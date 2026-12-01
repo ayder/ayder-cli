@@ -24,7 +24,8 @@ class ClaudeProvider(AIProvider):
         self.interaction_sink = interaction_sink
         # Lazy import
         from anthropic import AsyncAnthropic
-        self.client = AsyncAnthropic(api_key=config.api_key)
+        # RetryingProvider is the only retry layer (see the openai driver).
+        self.client = AsyncAnthropic(api_key=config.api_key, max_retries=0)
 
     async def chat(
         self,

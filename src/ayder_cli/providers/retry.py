@@ -113,6 +113,13 @@ def classify_error(
         return RetryVerdict.RETRYABLE
     if _match_name(exc, retry_on_names):
         return RetryVerdict.RETRYABLE
+    # 408 and 409 have no error class of their own in openai and anthropic; the SDKs
+    # retried them before their own retries were turned off, so ayder does.
+    if (
+        type(exc).__module__.split(".", 1)[0] in ("openai", "anthropic")
+        and getattr(exc, "status_code", None) in (408, 409)
+    ):
+        return RetryVerdict.RETRYABLE
     # google-genai raises one ClientError class for every 4xx; only 429 is transient.
     # By name and module, so retry.py does not import google-genai.
     if (
