@@ -71,8 +71,9 @@ def parse_plugin_toml(plugin_dir: Path) -> PluginManifest:
         )
 
     tools = data.get("tools", {})
-    definitions_file = tools.get("definitions")
-    if not definitions_file:
+    # A plugin that ships skills/ may have no tools (definitions_file "").
+    definitions_file = tools.get("definitions") or ""
+    if not definitions_file and not (plugin_dir / "skills").is_dir():
         raise PluginError("Missing [tools] definitions in plugin.toml")
 
     dependencies = {
@@ -414,6 +415,9 @@ def load_plugin_definitions(
     err = check_api_compatibility(manifest.api_version)
     if err:
         raise PluginError(err)
+
+    if not manifest.definitions_file:
+        return (), {}  # a skills-only plugin
 
     plugin_path = str(plugin_dir)
     sys.path.insert(0, plugin_path)
