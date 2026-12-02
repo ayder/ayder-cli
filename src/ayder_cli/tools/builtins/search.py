@@ -190,6 +190,10 @@ def _search_python(
         )
 
     if not found:
+        if skipped["hidden"] and listed is not None:
+            # Hidden folders are pruned before the gitignore check, so ignored
+            # files inside them were never counted: name both filters.
+            skipped["ignored"] = True
         return ToolSuccess(_no_matches_message(pattern, _skipped_note(skipped)))
 
     found.sort(key=lambda item: item[0])
