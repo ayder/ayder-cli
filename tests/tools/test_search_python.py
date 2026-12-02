@@ -257,3 +257,28 @@ def test_build_folders_stay_excluded_with_both_flags(tmp_path, ctx):
     assert "kept.py" in result
     for folder in (".venv", "__pycache__", "dist"):
         assert f"{folder}/" not in result
+
+
+# ---------------------------------------------------------------- step 5
+
+
+def test_no_match_names_the_filter_that_skipped_files(tmp_path, ctx):
+    (tmp_path / ".hidden").mkdir()
+    (tmp_path / ".hidden" / "x.py").write_text("needle\n")
+    (tmp_path / "other.py").write_text("hay\n")
+
+    result = search_codebase(ctx, "needle")
+
+    assert "No matches found" in result
+    assert "Not searched: hidden paths (include_hidden=true)" in result
+    assert "include_ignored" not in result
+
+
+def test_no_hint_when_nothing_was_skipped(tmp_path, ctx):
+    # preservation
+    (tmp_path / "other.py").write_text("hay\n")
+
+    result = search_codebase(ctx, "needle")
+
+    assert "No matches found" in result
+    assert "Not searched" not in result

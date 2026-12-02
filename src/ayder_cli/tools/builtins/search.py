@@ -148,9 +148,13 @@ def _search_python(
         listed = None
         if not target_is_file and not include_ignored:
             listed = _git_listed(abs_target, deadline)
+        skipped = {"hidden": False, "ignored": False}
         found = []
-        for path in _candidate_files(abs_target, target_is_file, include_hidden):
+        for path in _candidate_files(
+            abs_target, target_is_file, include_hidden, skipped
+        ):
             if listed is not None and path not in listed:
+                skipped["ignored"] = True
                 continue
             if time.monotonic() > deadline:
                 raise _SearchTimeout()
@@ -174,7 +178,7 @@ def _search_python(
         )
 
     if not found:
-        return ToolSuccess(_no_matches_message(pattern))
+        return ToolSuccess(_no_matches_message(pattern, _skipped_note(skipped)))
 
     found.sort(key=lambda item: item[0])
 
@@ -198,28 +202,32 @@ def _search_python(
     )
 
 
-def _candidate_files(abs_target, target_is_file, include_hidden=False):
+def _candidate_files(abs_target, target_is_file, include_hidden, skipped):
     """Regular files to search, in sorted walk order.
 
     Symlinks and non-regular entries (FIFOs, sockets, devices) are skipped:
     a symlink may lead outside the sandbox, and reading a FIFO blocks.
-    Hidden names below the target are skipped unless include_hidden.
+    Hidden names below the target are skipped unless include_hidden, and
+    skipped["hidden"] records that one was.
     """
     if target_is_file:
         yield abs_target
         return
     for dirpath, dirnames, filenames in os.walk(abs_target, followlinks=False):
-        dirnames[:] = sorted(
-            d
-            for d in dirnames
-            if d not in _EXCLUDE_DIRS
-            and not d.endswith(_EXCLUDE_DIR_SUFFIXES)
-            and (include_hidden or not d.startswith("."))
-        )
+        kept = []
+        for d in dirnames:
+            if d in _EXCLUDE_DIRS or d.endswith(_EXCLUDE_DIR_SUFFIXES):
+                continue
+            if not include_hidden and d.startswith("."):
+                skipped["hidden"] = True
+                continue
+            kept.append(d)
+        dirnames[:] = sorted(kept)
         for name in sorted(filenames):
             if name.endswith(_EXCLUDE_SUFFIXES):
                 continue
             if not include_hidden and name.startswith("."):
+                skipped["hidden"] = True
                 continue
             path = Path(dirpath) / name
             try:
@@ -499,10 +507,20 @@ def _render_locations(files, pattern, max_results, project_ctx, notes=()):
     return "\n".join(formatted)
 
 
-def _no_matches_message(pattern, notes=()):
+def _skipped_note(skipped):
+    """A 'Not searched' line naming the filters that left files out, if any."""
+    parts = []
+    if skipped["hidden"]:
+        parts.append("hidden paths (include_hidden=true)")
+    if skipped["ignored"]:
+        parts.append("gitignored files (include_ignored=true)")
+    return [f"Not searched: {', '.join(parts)}."] if parts else []
+
+
+def _no_matches_message(pattern, hints=()):
     parts = ["=== SEARCH RESULTS ===", f'Pattern: "{pattern}"']
-    parts.extend(notes)
     parts.append("No matches found.")
+    parts.extend(hints)
     parts.append("=== END SEARCH RESULTS ===")
     return "\n".join(parts)
 
