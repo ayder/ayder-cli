@@ -14,7 +14,9 @@ TOOL_DEFINITIONS: Tuple[ToolDefinition, ...] = (
         tags=("core",),
         func_ref="ayder_cli.tools.builtins.search:search_codebase",
         description=(
-            "Search file contents with a regex. Scope with 'directory' "
+            "Search file contents line by line with a Python regex (lookarounds "
+            "and backreferences work). Hidden and gitignored files are skipped "
+            "unless include_hidden / include_ignored. Scope with 'directory' "
             "(a directory or a single file) and/or a 'file_pattern' glob."
         ),
         description_template="Codebase will be searched for pattern '{pattern}'",
@@ -33,8 +35,9 @@ TOOL_DEFINITIONS: Tuple[ToolDefinition, ...] = (
                     "type": "string",
                     "description": (
                         "Optional glob filter. 'core.py' matches that filename in "
-                        "any directory; 'src/core.py' anchors to that exact path; "
-                        "'*.py' filters by extension; 'src/**/*.py' scopes a subtree."
+                        "any directory; 'src/core.py' is that path from the project "
+                        "root; '*.py' filters by extension; 'src/**/*.py' scopes a "
+                        "subtree; a leading '!' excludes (e.g. '!*.md')."
                     ),
                 },
                 "case_sensitive": {
