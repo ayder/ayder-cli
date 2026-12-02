@@ -207,7 +207,10 @@ def _search_python(
         return ToolSuccess(_out_of_range_message(pattern, total, offset))
     page = []
     index = 0
+    files_after = 0
     for _, path, lines, hits in found:
+        if index >= offset + max_results:
+            files_after += 1
         chosen = [
             hit
             for k, hit in enumerate(hits)
@@ -229,9 +232,13 @@ def _search_python(
             )
     if output_format == "locations":
         return ToolSuccess(
-            _render_locations(files, pattern, total, offset, len(found), project_ctx)
+            _render_locations(
+                files, pattern, total, offset, len(found), files_after, project_ctx
+            )
         )
-    return ToolSuccess(_render_full(files, pattern, total, offset, project_ctx))
+    return ToolSuccess(
+        _render_full(files, pattern, total, offset, files_after, project_ctx)
+    )
 
 
 def _candidate_files(abs_target, target_is_file, include_hidden, skipped):
@@ -499,7 +506,15 @@ def _range_text(total, offset, shown):
     return suffix, notice
 
 
-def _render_full(files, pattern, total, offset, project_ctx):
+def _files_after_text(files_after):
+    """How many files with matches come after this page, if any."""
+    if not files_after:
+        return None
+    noun = "file" if files_after == 1 else "files"
+    return f"{files_after} more {noun} with matches not shown."
+
+
+def _render_full(files, pattern, total, offset, files_after, project_ctx):
     """Render a page of results as headed blocks of matching lines."""
     shown = sum(1 for _, entries in files for e in entries if e[1] == "match")
     suffix, notice = _range_text(total, offset, shown)
@@ -522,13 +537,17 @@ def _render_full(files, pattern, total, offset, project_ctx):
                 formatted.append(f"  {text}")
         formatted.append("")
 
+    if files_after:
+        formatted.append(_files_after_text(files_after))
     if notice:
         formatted.append(notice)
     formatted.append("\n=== END SEARCH RESULTS ===")
     return "\n".join(formatted)
 
 
-def _render_locations(files, pattern, total, offset, file_count, project_ctx):
+def _render_locations(
+    files, pattern, total, offset, file_count, files_after, project_ctx
+):
     """Render a page of results as 'file: line, line, ...' — where without what."""
     shown = sum(1 for _, entries in files for e in entries if e[1] == "match")
     _, notice = _range_text(total, offset, shown)
@@ -543,8 +562,11 @@ def _render_locations(files, pattern, total, offset, file_count, project_ctx):
             rel_file = _to_rel(file_path, project_ctx)
             formatted.append(f"{rel_file}: {', '.join(line_numbers)}")
 
-    if notice:
+    if files_after or notice:
         formatted.append("")
+    if files_after:
+        formatted.append(_files_after_text(files_after))
+    if notice:
         formatted.append(notice)
     formatted.append("\n=== END SEARCH RESULTS ===")
     return "\n".join(formatted)

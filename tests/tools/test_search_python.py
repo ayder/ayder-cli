@@ -448,3 +448,30 @@ def test_negative_offset_is_a_validation_error(tmp_path, ctx):
     assert isinstance(result, ToolError)
     assert result.category == "validation"
     assert "offset" in result
+
+
+# ---------------------------------------------------------------- step 11
+
+
+@pytest.fixture
+def three_files(tmp_path, ctx):
+    for name in ("a.py", "b.py", "c.py"):
+        (tmp_path / name).write_text("hit\n" * 30)
+    return ctx
+
+
+def test_files_after_the_page_are_counted(three_files):
+    full = search_codebase(three_files, "hit", max_results=50)
+    locations = search_codebase(
+        three_files, "hit", max_results=50, output_format="locations"
+    )
+
+    assert "1 more file with matches not shown" in full
+    assert "1 more file with matches not shown" in locations
+
+
+def test_no_files_after_the_last_page(three_files):
+    # preservation: only files after the page count (n2).
+    result = search_codebase(three_files, "hit", max_results=10, offset=60)
+
+    assert "more file" not in result
