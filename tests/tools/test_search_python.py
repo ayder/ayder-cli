@@ -94,3 +94,17 @@ def test_large_file_switch_gives_the_same_result(tmp_path, ctx):
 
     assert str(small) == str(default)
     assert "Matches found: 9" in default
+
+
+# ---------------------------------------------------------------- step 2
+
+
+def test_totals_past_the_limit_are_exact(tmp_path, ctx):
+    (tmp_path / "many.py").write_text("hit\n" * 120)
+
+    full = search_codebase(ctx, "hit", max_results=50)
+    locations = search_codebase(ctx, "hit", max_results=50, output_format="locations")
+
+    assert "Matches found: 120 (showing first 50)" in full
+    assert "showing first 50 of 120 matches" in full
+    assert "Matches found: 120 in 1 file(s)" in locations

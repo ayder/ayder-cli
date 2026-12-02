@@ -127,9 +127,6 @@ def _search_python(
         precheck_rx = regex.compile(pattern, flags | regex.MULTILINE)
     glob = _FileGlob(file_pattern) if file_pattern else None
 
-    # 'full' and 'locations' keep at most max_results + 1 matches per file,
-    # so a total past the limit is a floor, shown as 'N+'.
-    per_file_cap = max_results + 1 if output_format in ("full", "locations") else None
     context = context_lines if output_format == "full" else 0
 
     try:
@@ -165,15 +162,15 @@ def _search_python(
         )
 
     files = [
-        (path, _entries(lines, hits[:per_file_cap], context))
+        (path, _entries(lines, hits, context))
         for _, path, lines, hits in found
     ]
     if output_format == "locations":
         return ToolSuccess(
-            _render_locations(files, pattern, max_results, project_ctx, approximate=True)
+            _render_locations(files, pattern, max_results, project_ctx)
         )
     return ToolSuccess(
-        _render_full(files, pattern, max_results, project_ctx, approximate=True)
+        _render_full(files, pattern, max_results, project_ctx)
     )
 
 
@@ -344,16 +341,15 @@ def _glob_to_regex(glob):
     return "".join(out)
 
 
-def _render_full(files, pattern, max_results, project_ctx, approximate=False, notes=()):
+def _render_full(files, pattern, max_results, project_ctx, notes=()):
     """Render parsed results as headed blocks of matching lines."""
     total = sum(1 for _, entries in files for e in entries if e[1] == "match")
     truncated = total > max_results
-    plus = "+" if truncated and approximate else ""
 
     formatted = ["=== SEARCH RESULTS ===", f'Pattern: "{pattern}"']
     formatted.extend(notes)
     if truncated:
-        formatted.append(f"Matches found: {total}{plus} (showing first {max_results})")
+        formatted.append(f"Matches found: {total} (showing first {max_results})")
     else:
         formatted.append(f"Matches found: {total}")
     formatted.append("")
@@ -382,20 +378,17 @@ def _render_full(files, pattern, max_results, project_ctx, approximate=False, no
 
     if truncated:
         formatted.append(
-            f"[Results truncated: showing first {max_results} of {total}{plus} "
+            f"[Results truncated: showing first {max_results} of {total} "
             f"matches. {_TRUNCATION_HINT}]"
         )
     formatted.append("\n=== END SEARCH RESULTS ===")
     return "\n".join(formatted)
 
 
-def _render_locations(
-    files, pattern, max_results, project_ctx, approximate=False, notes=()
-):
+def _render_locations(files, pattern, max_results, project_ctx, notes=()):
     """Render parsed results as 'file: line, line, ...' — where without what."""
     total = sum(1 for _, entries in files for e in entries if e[1] == "match")
     truncated = total > max_results
-    plus = "+" if truncated and approximate else ""
 
     formatted = ["=== SEARCH RESULTS ===", f'Pattern: "{pattern}"']
     formatted.extend(notes)
@@ -404,7 +397,7 @@ def _render_locations(
         formatted.append("=== END SEARCH RESULTS ===")
         return "\n".join(formatted)
 
-    formatted.append(f"Matches found: {total}{plus} in {len(files)} file(s)")
+    formatted.append(f"Matches found: {total} in {len(files)} file(s)")
     formatted.append("")
 
     shown = 0
@@ -426,7 +419,7 @@ def _render_locations(
     if truncated:
         formatted.append("")
         formatted.append(
-            f"[Results truncated: showing first {max_results} of {total}{plus} "
+            f"[Results truncated: showing first {max_results} of {total} "
             f"matches. {_TRUNCATION_HINT}]"
         )
     formatted.append("\n=== END SEARCH RESULTS ===")
