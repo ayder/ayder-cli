@@ -45,12 +45,16 @@ def _make_app(tool_tags):
     status_bar = MagicMock()
     # request_turn defers work into a prepare() callback; run it synchronously.
     app = SimpleNamespace(
-        chat_loop=SimpleNamespace(config=SimpleNamespace(tool_tags=frozenset(tool_tags))),
+        chat_loop=SimpleNamespace(
+            config=SimpleNamespace(tool_tags=None if tool_tags is None else frozenset(tool_tags))
+        ),
         request_turn=MagicMock(
             side_effect=lambda prepare=None, **kw: prepare() if prepare else None
         ),
         query_one=MagicMock(return_value=status_bar),
-        registry=SimpleNamespace(project_plugins=[]),
+        registry=SimpleNamespace(project_plugins=[], skill_scope=None),
+        update_system_prompt_model=MagicMock(),
+        messages=[{"role": "system", "content": "s"}],
     )
     return app, status_bar
 
@@ -71,3 +75,17 @@ def test_toggle_enable_refreshes_status_badges():
         handle_plugin(app, "mcp", MagicMock())
     assert "mcp" in app.chat_loop.config.tool_tags
     status_bar.refresh_plugin_badges.assert_called()
+
+
+def test_toggle_with_every_tag_enabled_disables_only_the_named_plugin(install_global_plugins):
+    """tool_tags None (no filter) means every plugin is on; /plugin demo turns off demo alone."""
+    install_global_plugins(
+        dict(name="demo", tags=("demo",)), dict(name="other", tags=("other",))
+    )
+    app, _ = _make_app(None)
+
+    with patch("ayder_cli.tools.plugin_status.get_all", return_value={}):
+        handle_plugin(app, "demo", MagicMock())
+
+    assert {"demo", "other"} & app.chat_loop.config.tool_tags == {"other"}
+    app.update_system_prompt_model.assert_called_once_with()

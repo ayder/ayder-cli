@@ -176,6 +176,7 @@ def test_tui_prompt_builds_carry_the_markdown_line(tmp_path):
     app.chat_loop = MagicMock()
     app.chat_loop.config.tool_tags = frozenset({"core"})
     app._startup_tool_tags = frozenset({"core"})
+    app.context_manager = MagicMock()
 
     app._init_system_prompt()
     assert app.messages[0]["content"].count(MARKDOWN_LINE) == 1

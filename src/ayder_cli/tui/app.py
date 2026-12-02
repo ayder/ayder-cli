@@ -561,7 +561,11 @@ class AyderApp(App):
                 chat_view.add_assistant_message(content)
 
     def update_system_prompt_model(self) -> None:
-        """Rebuild the system prompt (after /model, and on resume)."""
+        """Rebuild the system prompt (after /model, /provider, /plugin, and on resume).
+
+        The context manager's frozen copy is replaced too, so a manager that
+        sends its frozen prompt (Ollama) sends the new one.
+        """
         from ayder_cli.prompts import get_system_prompt
 
         if self.messages and self.messages[0].get("role") == "system":
@@ -571,9 +575,9 @@ class AyderApp(App):
                 base_prompt = self._system_prompt_override
             else:
                 base_prompt = get_system_prompt(self.config.prompt)
-            self.messages[0]["content"] = (
-                base_prompt + self._environment_prompt + tool_prompts + self._capability_prompts
-            )
+            prompt = base_prompt + self._environment_prompt + tool_prompts + self._capability_prompts
+            self.messages[0]["content"] = prompt
+            self.context_manager.freeze_system_prompt(prompt, self.registry.get_schemas(tags=tags))
 
     def _animate_activity(self) -> None:
         """Animate spinners in the activity bar and refresh the running chat items.
