@@ -249,7 +249,7 @@ All LLM provider implementations live here. Previously some sat under `services/
 | `providers/orchestrator.py` | Driver-keyed provider factory | `ProviderOrchestrator`, `provider_orchestrator` |
 | `providers/retry.py` | Retry wrapper: backoff with jitter, mid-stream recovery, the server's `Retry-After`, the stall timeout (`request_timeout_seconds`) and a slot per attempt from the profile's pool | `RetryingProvider`, `RetryConfig`, `ProviderStallTimeout`, `classify_error` |
 | `providers/request_slots.py` | Per-profile pools of request slots shared by the main chat and its agents (`max_concurrent_requests`) | `RequestSlots`, `slots_for` |
-| `providers/evren.py` | evren gateway terms-of-use acceptance (used by `/model`) | `EVREN_HOST`, `EvrenTerms`, `is_evren_terms_error`, `fetch_terms`, `accept_terms` |
+| `providers/evren.py` | evren gateway: terms-of-use acceptance (used by `/model`), concurrency refusals (read by the request pool) and the quota (`/quota`) | `EVREN_HOST`, `EvrenTerms`, `is_evren_url`, `is_evren_terms_error`, `fetch_terms`, `accept_terms`, `concurrency_limit_from`, `fetch_quota`, `format_quota` |
 | `providers/impl/ollama.py` | Native Ollama provider (ollama SDK) | `OllamaProvider` |
 | `providers/impl/ollama_inspector.py` | Ollama model introspection | `OllamaInspector`, `ModelInfo`, `RuntimeState` |
 | `providers/impl/openai.py` | OpenAI / OpenAI-compatible backend | `OpenAIProvider` |

@@ -103,7 +103,9 @@ async def test_a_request_waiting_to_retry_gives_its_slot_back():
 
 @pytest.mark.asyncio
 async def test_waiting_for_a_slot_is_not_a_stall():
-    cfg = _config(1).model_copy(update={"request_timeout_seconds": 0.2})
+    # Retry off: a stall raises at once instead of being retried, and the pool
+    # still applies (the provider is wrapped for the pool alone).
+    cfg = _config(1, enabled=False).model_copy(update={"request_timeout_seconds": 0.2})
     tracker = _tracker()
     streaming = _maybe_wrap_with_retry(FakeProvider(tracker, hold=0.15, chunks=3), cfg, None)
     waiting = _maybe_wrap_with_retry(FakeProvider(tracker, hold=0.01), cfg, None)
