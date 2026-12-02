@@ -304,6 +304,10 @@ class Config(BaseModel):
     # the cap is the user's choice. Set per [llm.<provider>] profile, or in [app]
     # as a default for every profile.
     request_timeout_seconds: float = Field(default=0.0)
+    # LLM requests this profile may have in flight at once, shared by the main
+    # chat and its agents. 0 = unlimited (default): the number is the user's
+    # choice. Set per [llm.<provider>] profile, or in [app] as a default.
+    max_concurrent_requests: int = Field(default=0)
     prompt: str = Field(default="STANDARD")
     chat_protocol: str = Field(default="ollama")
     # Ollama thinking mode. Defaults on because most local models in the
@@ -486,6 +490,13 @@ class Config(BaseModel):
     def validate_request_timeout_seconds(cls, v: float) -> float:
         if v < 0:
             raise ValueError("request_timeout_seconds must be >= 0 (0 = no timeout)")
+        return v
+
+    @field_validator("max_concurrent_requests")
+    @classmethod
+    def validate_max_concurrent_requests(cls, v: int) -> int:
+        if v < 0:
+            raise ValueError("max_concurrent_requests must be >= 0 (0 = unlimited)")
         return v
 
     @model_validator(mode="after")
