@@ -25,6 +25,10 @@ TOOL_DEFINITIONS: Tuple[ToolDefinition, ...] = (
                     "type": "string",
                     "description": "Regex pattern to search for. Patterns starting with '-' (e.g. '-> str') are safe.",
                 },
+                "literal": {
+                    "type": "boolean",
+                    "description": "Take the pattern verbatim, not as a regex (e.g. 'a.b[0]('). Default: false.",
+                },
                 "file_pattern": {
                     "type": "string",
                     "description": (

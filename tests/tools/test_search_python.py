@@ -282,3 +282,15 @@ def test_no_hint_when_nothing_was_skipped(tmp_path, ctx):
 
     assert "No matches found" in result
     assert "Not searched" not in result
+
+
+# ---------------------------------------------------------------- step 6
+
+
+def test_literal_takes_the_pattern_verbatim(tmp_path, ctx):
+    (tmp_path / "a.py").write_text("x = a.b[0](1)\n")
+
+    result = search_codebase(ctx, "a.b[0](", literal=True)
+
+    assert isinstance(result, ToolSuccess), result
+    assert "Line 1: x = a.b[0](1)" in result

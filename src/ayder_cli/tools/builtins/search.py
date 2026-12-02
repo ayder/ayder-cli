@@ -66,6 +66,7 @@ def search_codebase(
     output_format: str = "full",
     include_hidden: bool = False,
     include_ignored: bool = False,
+    literal: bool = False,
 ) -> str:
     """
     Search for a regex across the codebase.
@@ -102,6 +103,7 @@ def search_codebase(
             timeout_s=_SEARCH_TIMEOUT_S,
             include_hidden=include_hidden,
             include_ignored=include_ignored,
+            literal=literal,
         )
     except PathOutsideSandboxError as e:
         return ToolError(f"Security Error: {e}", "security")
@@ -125,6 +127,7 @@ def _search_python(
     large_file_bytes=_LARGE_FILE_BYTES,
     include_hidden=False,
     include_ignored=False,
+    literal=False,
 ):
     """Search files under abs_target and render the result.
 
@@ -133,13 +136,14 @@ def _search_python(
     """
     deadline = time.monotonic() + timeout_s
     flags = 0 if case_sensitive else regex.IGNORECASE
+    source = regex.escape(pattern) if literal else pattern
     try:
-        line_rx = regex.compile(pattern, flags)
+        line_rx = regex.compile(source, flags)
     except regex.error as e:
         return ToolError(f"Error: invalid regex '{pattern}': {e}", "validation")
     precheck_rx = None
-    if not any(token in pattern for token in _PRECHECK_BYPASS):
-        precheck_rx = regex.compile(pattern, flags | regex.MULTILINE)
+    if not any(token in source for token in _PRECHECK_BYPASS):
+        precheck_rx = regex.compile(source, flags | regex.MULTILINE)
     glob = _FileGlob(file_pattern) if file_pattern else None
 
     context = context_lines if output_format == "full" else 0
