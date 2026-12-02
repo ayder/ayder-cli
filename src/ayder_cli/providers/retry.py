@@ -6,6 +6,7 @@ import enum
 import math
 import random
 from contextlib import AbstractAsyncContextManager, nullcontext
+from contextvars import ContextVar
 from dataclasses import dataclass, field
 from datetime import datetime, timezone
 from email.utils import parsedate_to_datetime
@@ -16,6 +17,13 @@ from ayder_cli.providers.base import AIProvider, NormalizedStreamChunk
 from ayder_cli.providers.request_slots import LimitFrom, RequestSlots
 
 logger = get_logger("llm")
+
+
+# Where a retry is announced: ChatLoop sets this to its system-message callback
+# for the turn, so the notice reaches the chat (or the agent) that is waiting.
+retry_notice: ContextVar[Optional[Callable[[str], None]]] = ContextVar(
+    "ayder_retry_notice", default=None
+)
 
 
 class RetryVerdict(enum.Enum):
@@ -255,6 +263,22 @@ class RetryingProvider(AIProvider):
             return nullcontext()
         return self._slots.hold(self._limit_from)
 
+    def _announce(self, reason: str, delay: float, attempt: int) -> None:
+        """Tell the waiting chat why the next attempt is delayed and for how long."""
+        notice = retry_notice.get()
+        if notice is not None:
+            notice(
+                f"{reason}: retrying in {round(delay, 1):g} s "
+                f"(attempt {attempt + 2} of {self._retry.max_attempts})."
+            )
+
+    def _reason(self, exc: BaseException) -> str:
+        limit = self._limit_from(exc) if self._limit_from is not None else None
+        if limit:
+            code = getattr(exc, "code", None)
+            return f"Provider busy ({getattr(exc, 'status_code', '?')} {code}, limit {limit})"
+        return type(exc).__name__
+
     async def list_models(self) -> List[str]:
         return await self._inner.list_models()
 
@@ -330,6 +354,7 @@ class RetryingProvider(AIProvider):
                     "({} attempts left)",
                     delay, remaining,
                 )
+                self._announce("Empty response", delay, attempt)
                 await self._sleep(delay)
                 if self._on_reconnect is not None:
                     try:
@@ -365,6 +390,7 @@ class RetryingProvider(AIProvider):
                     "retrying in {:.2f}s ({} attempts left)",
                     type(exc).__name__, delay, remaining,
                 )
+                self._announce(self._reason(exc), delay, attempt)
                 await self._sleep(delay)
                 if self._on_reconnect is not None:
                     try:
