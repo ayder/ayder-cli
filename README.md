@@ -843,6 +843,14 @@ ayder install-plugin https://github.com/ayder/ayder-plugins/tree/main/python-too
 
 Plugins can also be hosted in any public GitHub repository — point `install-plugin` at any repo or subdirectory containing a `plugin.toml`.
 
+When the TUI starts, ayder checks in the background whether any installed
+plugin has a higher `version` at the source it was installed from (a local
+folder, or the GitHub repository's default branch), and shows one message
+naming them with the `ayder update-plugin` command to run. Nothing is updated
+automatically. A GitHub source is checked at most once a day; the result is
+kept in `~/.ayder/plugins/update-check.json`. When the check cannot reach a
+source, it says nothing.
+
 An installed plugin's tools are enabled at startup. `/plugin <tag>` switches a
 plugin's capability tag off and on for the session (`/plugin` alone opens a
 picker); the system prompt is rebuilt, so the plugin's tool prompts and skills
