@@ -3,8 +3,11 @@ from __future__ import annotations
 
 import asyncio
 import enum
+import math
 import random
 from dataclasses import dataclass, field
+from datetime import datetime, timezone
+from email.utils import parsedate_to_datetime
 from typing import Any, AsyncGenerator, Callable, Dict, Iterable, List, Optional
 
 from ayder_cli.log import get_logger
@@ -152,6 +155,31 @@ def compute_delay(cfg: RetryConfig, attempt: int) -> float:
     if not cfg.jitter:
         return base
     return random.uniform(base / 2.0, base)
+
+
+def retry_after_seconds(exc: BaseException) -> Optional[float]:
+    """Seconds the server asked to wait, from the error response's Retry-After header.
+
+    The header holds seconds or an HTTP-date. None when the error has no response,
+    the header is absent, or its value cannot be read.
+    """
+    headers = getattr(getattr(exc, "response", None), "headers", None)
+    value = headers.get("retry-after") if headers is not None else None
+    if not isinstance(value, str):
+        return None
+    try:
+        seconds = float(value)
+    except ValueError:
+        try:
+            when = parsedate_to_datetime(value)
+        except (TypeError, ValueError):
+            return None
+        if when.tzinfo is None:
+            when = when.replace(tzinfo=timezone.utc)
+        seconds = (when - datetime.now(timezone.utc)).total_seconds()
+    if not math.isfinite(seconds):
+        return None
+    return max(seconds, 0.0)
 
 
 def _is_meaningful(chunk: NormalizedStreamChunk) -> bool:
@@ -309,7 +337,12 @@ class RetryingProvider(AIProvider):
                         attempt + 1, type(exc).__name__,
                     )
                     raise
-                delay = compute_delay(self._retry, attempt)
+                # The server's Retry-After wins over ayder's own backoff.
+                server_delay = retry_after_seconds(exc)
+                delay = (
+                    server_delay if server_delay is not None
+                    else compute_delay(self._retry, attempt)
+                )
                 logger.info(
                     "Provider stream failed ({}); "
                     "retrying in {:.2f}s ({} attempts left)",
