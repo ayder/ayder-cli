@@ -170,3 +170,25 @@ def test_a_cache_that_cannot_be_saved_does_not_stop_the_check(global_dir, loguru
 
     assert check_plugin_updates(None, NOW, Fetch({RAW: _toml("1.1.0")})) == [UPDATE]
     assert "could not save its cache" in loguru_caplog.at_level("DEBUG").text
+
+
+# -- The message (step 3) -----------------------------------------------------
+
+
+def test_the_message_for_one_update():
+    from ayder_cli.tools.plugin_updates import update_message
+
+    assert update_message([UPDATE]) == (
+        "Plugin updates available: zendriver-tools 1.0.0 → 1.1.0. "
+        "Run `ayder update-plugin zendriver-tools` (or `ayder update-plugin` for all)."
+    )
+
+
+def test_the_message_for_several_updates():
+    from ayder_cli.tools.plugin_updates import update_message
+
+    other = PluginUpdate("venv-tools", "1.0.0", "1.0.1", "project")
+    assert update_message([UPDATE, other]) == (
+        "Plugin updates available: zendriver-tools 1.0.0 → 1.1.0, venv-tools 1.0.0 → 1.0.1. "
+        "Run `ayder update-plugin <name>` (or `ayder update-plugin` for all)."
+    )

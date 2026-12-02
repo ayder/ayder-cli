@@ -167,3 +167,13 @@ def check_plugin_updates(
     if changed:
         _write_cache(sources)
     return updates
+
+
+def update_message(updates: list[PluginUpdate]) -> str:
+    """The chat message naming the updates, in the order given."""
+    listed = ", ".join(f"{u.name} {u.installed} → {u.latest}" for u in updates)
+    target = updates[0].name if len(updates) == 1 else "<name>"
+    return (
+        f"Plugin updates available: {listed}. "
+        f"Run `ayder update-plugin {target}` (or `ayder update-plugin` for all)."
+    )
