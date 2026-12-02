@@ -13,7 +13,7 @@ from typing import Any, AsyncGenerator, Callable, Dict, Iterable, List, Optional
 
 from ayder_cli.log import get_logger
 from ayder_cli.providers.base import AIProvider, NormalizedStreamChunk
-from ayder_cli.providers.request_slots import RequestSlots
+from ayder_cli.providers.request_slots import LimitFrom, RequestSlots
 
 logger = get_logger("llm")
 
@@ -238,10 +238,12 @@ class RetryingProvider(AIProvider):
         sleep: Callable[[float], Any] = asyncio.sleep,
         request_timeout_seconds: float = 0.0,
         slots: Optional[RequestSlots] = None,
+        limit_from: Optional[LimitFrom] = None,
     ) -> None:
         # Deliberately bypass AIProvider.__init__ — we delegate to `inner`.
         self._inner = inner
         self._slots = slots
+        self._limit_from = limit_from
         self._request_timeout = request_timeout_seconds
         self._retry = retry_config
         self._on_reconnect = on_reconnect
@@ -249,7 +251,9 @@ class RetryingProvider(AIProvider):
 
     def _hold(self) -> AbstractAsyncContextManager[None]:
         """A slot from the profile's pool, or no wait when there is no pool."""
-        return self._slots.hold() if self._slots is not None else nullcontext()
+        if self._slots is None:
+            return nullcontext()
+        return self._slots.hold(self._limit_from)
 
     async def list_models(self) -> List[str]:
         return await self._inner.list_models()
