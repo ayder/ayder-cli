@@ -2,7 +2,6 @@
 
 import json
 import sys
-import subprocess
 from unittest.mock import patch, MagicMock
 import pytest
 from ayder_cli.core.context import ProjectContext
@@ -20,12 +19,6 @@ impl.file_editor = filesystem.file_editor
 impl.MAX_FILE_SIZE = filesystem.MAX_FILE_SIZE
 
 impl.search_codebase = search.search_codebase
-impl._search_with_ripgrep = search._search_with_ripgrep
-impl._search_with_grep = search._search_with_grep
-impl._format_search_results = search._format_search_results
-impl._format_grep_results = search._format_grep_results
-impl._format_files_only = search._format_files_only
-impl._format_count_results = search._format_count_results
 
 impl.bash = shell.bash
 
@@ -612,121 +605,6 @@ class TestSearchCodebaseErrors:
         assert "Error during search" in result
 
 
-class TestSearchWithRipgrepErrors:
-    """Test _search_with_ripgrep error paths - Lines 283-287."""
-
-    def test_ripgrep_non_zero_exit(self, tmp_path, project_context):
-        """Test ripgrep non-zero exit code handling - Line 283."""
-        with patch('shutil.which', return_value='/usr/bin/rg'):
-            with patch('subprocess.run') as mock_run:
-                mock_run.return_value = MagicMock(returncode=2, stderr="Mocked error")
-                
-                result = impl._search_with_ripgrep(
-                    "pattern", None, True, 0, 50, tmp_path, project_context
-                )
-                assert isinstance(result, ToolError)
-                assert result.category == "execution"
-                assert "Error: ripgrep failed" in result
-                assert "exit code 2" in result
-
-    def test_ripgrep_timeout(self, tmp_path, project_context):
-        """Test ripgrep timeout handling - Lines 284-285."""
-        with patch('shutil.which', return_value='/usr/bin/rg'):
-            with patch('subprocess.run', side_effect=subprocess.TimeoutExpired("cmd", 60)):
-                result = impl._search_with_ripgrep(
-                    "pattern", None, True, 0, 50, tmp_path, project_context
-                )
-                assert isinstance(result, ToolError)
-                assert result.category == "execution"
-                assert "Search timed out" in result
-
-    def test_ripgrep_general_exception(self, tmp_path, project_context):
-        """Test ripgrep general exception handling - Lines 286-287."""
-        with patch('shutil.which', return_value='/usr/bin/rg'):
-            with patch('subprocess.run', side_effect=OSError("Mocked error")):
-                result = impl._search_with_ripgrep(
-                    "pattern", None, True, 0, 50, tmp_path, project_context
-                )
-                assert isinstance(result, ToolError)
-                assert result.category == "execution"
-                assert "Error executing ripgrep" in result
-
-
-class TestSearchWithGrepFallback:
-    """Test _search_with_grep fallback - Lines 293-325."""
-
-    def test_grep_fallback_used_when_no_ripgrep(self, tmp_path, project_context):
-        """Test grep fallback when ripgrep is not available - Lines 293-325."""
-        # Create a test file with content
-        test_file = tmp_path / "test.py"
-        test_file.write_text("def hello():\n    print('hello')\n")
-        
-        # Mock shutil.which to return None for rg (ripgrep not found)
-        with patch('shutil.which', return_value=None):
-            result = impl.search_codebase(project_context, "hello", directory=str(tmp_path))
-            # Should use grep fallback and find the pattern
-            assert "SEARCH RESULTS" in result
-
-    def test_grep_no_matches(self, tmp_path, project_context):
-        """Test grep when no matches found - Line 319."""
-        with patch('subprocess.run') as mock_run:
-            mock_run.return_value = MagicMock(returncode=1, stdout="")
-
-            result = impl._search_with_grep(
-                "nonexistent_pattern", None, True, 0, 50, tmp_path, project_context
-            )
-            assert isinstance(result, ToolSuccess)
-            assert "No matches found" in result
-
-    def test_grep_non_zero_exit(self, tmp_path, project_context):
-        """Test grep non-zero exit code handling - Line 321."""
-        with patch('subprocess.run') as mock_run:
-            mock_run.return_value = MagicMock(returncode=2, stderr="Mocked grep error")
-
-            result = impl._search_with_grep(
-                "pattern", None, True, 0, 50, tmp_path, project_context
-            )
-            assert isinstance(result, ToolError)
-            assert result.category == "execution"
-            assert "Error: grep failed" in result
-            assert "exit code 2" in result
-
-    def test_grep_timeout(self, tmp_path, project_context):
-        """Test grep timeout handling - Lines 322-323."""
-        with patch('subprocess.run', side_effect=subprocess.TimeoutExpired("cmd", 60)):
-            result = impl._search_with_grep(
-                "pattern", None, True, 0, 50, tmp_path, project_context
-            )
-            assert isinstance(result, ToolError)
-            assert result.category == "execution"
-            assert "Search timed out" in result
-
-    def test_grep_general_exception(self, tmp_path, project_context):
-        """Test grep general exception handling - Lines 324-325."""
-        with patch('subprocess.run', side_effect=OSError("Mocked error")):
-            result = impl._search_with_grep(
-                "pattern", None, True, 0, 50, tmp_path, project_context
-            )
-            assert isinstance(result, ToolError)
-            assert result.category == "execution"
-            assert "Error executing grep" in result
-
-
-class TestFormatSearchResultsErrors:
-    """Test error handling in _format_search_results - Lines 351-352."""
-
-    def test_format_search_results_path_conversion_error(self, tmp_path, project_context):
-        """Test path conversion error handling in _format_search_results."""
-        # Create raw output with a path that will cause conversion issues
-        raw_output = "/some/random/path.py\n1: print('hello')\n"
-        
-        result = impl._format_search_results(raw_output, "pattern", 50, project_context)
-        
-        # Should still format without crashing
-        assert "SEARCH RESULTS" in result
-        assert "Pattern:" in result
-
-
 class TestFileEditorInsert:
     """Test insert_line() function."""
 
@@ -905,37 +783,24 @@ class TestFileExplorerFile:
         assert info["extension"] is None or info["extension"] == ""
 
 
-class TestFormatGrepResultsErrors:
-    """Test error handling in _format_grep_results - Lines 391-392."""
-
-    def test_format_grep_results_path_conversion_error(self, tmp_path, project_context):
-        """Test path conversion error handling in _format_grep_results."""
-        # Create raw output with a path that will cause conversion issues
-        raw_output = "/some/random/path.py:1:print('hello')\n"
-
-        result = impl._format_grep_results(raw_output, "pattern", 50, project_context)
-
-        # Should still format without crashing
-        assert "SEARCH RESULTS" in result
-        assert "Pattern:" in result
-
-
 class TestSearchOutputFormats:
-    """Test search_codebase output_format parameter."""
+    """search_codebase output_format on a real tree."""
 
-    def test_format_files_only(self, tmp_path, project_context):
-        """Test _format_files_only helper."""
-        raw = f"{tmp_path}/file1.py\n{tmp_path}/file2.py\n"
-        result = impl._format_files_only(raw, "pattern", project_context)
+    def test_files_only(self, tmp_path, project_context):
+        (tmp_path / "file1.py").write_text("pattern\n")
+        (tmp_path / "file2.py").write_text("pattern\npattern\n")
+        result = impl.search_codebase(
+            project_context, "pattern", output_format="files_only"
+        )
         assert "Files with matches: 2" in result
         assert "SEARCH RESULTS" in result
 
-    def test_format_count_results(self, tmp_path, project_context):
-        """Test _format_count_results helper."""
-        raw = f"{tmp_path}/file1.py:5\n{tmp_path}/file2.py:3\n"
-        result = impl._format_count_results(raw, "pattern", project_context)
+    def test_count(self, tmp_path, project_context):
+        (tmp_path / "file1.py").write_text("pattern\n" * 5)
+        (tmp_path / "file2.py").write_text("pattern\n" * 3)
+        result = impl.search_codebase(project_context, "pattern", output_format="count")
         assert "Total matches: 8" in result
-        assert "SEARCH RESULTS" in result
+        assert "file1.py: 5" in result
 
 
 class TestFileEditorDryRun:

@@ -1,7 +1,7 @@
 """Tests for codebase search functionality."""
 
 import pytest
-from unittest.mock import patch, MagicMock
+from unittest.mock import MagicMock
 
 from ayder_cli.tools.builtins import search, utils_tools
 from ayder_cli.core.context import ProjectContext
@@ -36,103 +36,58 @@ def search_context(tmp_path):
 
 
 class TestSearchCodebase:
-    """Test search_codebase functionality."""
+    """search_codebase on a real tree."""
 
-    @patch("ayder_cli.tools.builtins.search.shutil.which")
-    @patch("ayder_cli.tools.builtins.search.subprocess.run")
-    def test_basic_search(self, mock_run, mock_which, search_context):
-        """Test basic pattern search."""
-        mock_which.return_value = "/usr/bin/rg"
-        mock_run.return_value = MagicMock(
-            returncode=0,
-            stdout="test_file.py\n1:def read_file():\n",
-            stderr=""
-        )
-
+    def test_basic_search(self, search_context):
         result = impl.search_codebase(search_context, "def read_file")
 
         assert isinstance(result, ToolSuccess)
-        assert "Matches found" in result
-        mock_run.assert_called_once()
-        cmd = mock_run.call_args[0][0]
-        assert "def read_file" in cmd
+        assert "Matches found: 1" in result
+        assert "Line 1: def read_file():" in result
 
-    @patch("ayder_cli.tools.builtins.search.shutil.which")
-    @patch("ayder_cli.tools.builtins.search.subprocess.run")
-    def test_search_no_matches(self, mock_run, mock_which, search_context):
-        """Test search with no matches."""
-        mock_which.return_value = "/usr/bin/rg"
-        mock_run.return_value = MagicMock(returncode=1, stdout="", stderr="")
-
+    def test_search_no_matches(self, search_context):
         result = impl.search_codebase(search_context, "nonexistent_pattern")
 
         assert isinstance(result, ToolSuccess)
         assert "No matches found" in result
 
-    @patch("ayder_cli.tools.builtins.search.shutil.which")
-    @patch("ayder_cli.tools.builtins.search.subprocess.run")
-    def test_case_insensitive_search(self, mock_run, mock_which, search_context):
-        """Test case-insensitive search."""
-        mock_which.return_value = "/usr/bin/rg"
-        mock_run.return_value = MagicMock(returncode=0, stdout="", stderr="")
+    def test_case_insensitive_search(self, search_context):
+        sensitive = impl.search_codebase(search_context, "READ_FILE")
+        insensitive = impl.search_codebase(
+            search_context, "READ_FILE", case_sensitive=False
+        )
 
-        impl.search_codebase(search_context, "READ_FILE", case_sensitive=False)
-        
-        cmd = mock_run.call_args[0][0]
-        assert "--ignore-case" in cmd
+        assert "No matches found" in sensitive
+        assert "def read_file" in insensitive
 
-    @patch("ayder_cli.tools.builtins.search.shutil.which")
-    @patch("ayder_cli.tools.builtins.search.subprocess.run")
-    def test_file_pattern_filter(self, mock_run, mock_which, search_context):
-        """Test search filtered by file pattern."""
-        mock_which.return_value = "/usr/bin/rg"
-        mock_run.return_value = MagicMock(returncode=0, stdout="", stderr="")
+    def test_file_pattern_filter(self, search_context):
+        result = impl.search_codebase(
+            search_context, "DEBUG|def", file_pattern="*.py", output_format="files_only"
+        )
 
-        impl.search_codebase(search_context, "def", file_pattern="*.py")
-        
-        cmd = mock_run.call_args[0][0]
-        assert "--glob" in cmd
-        assert "*.py" in cmd
+        assert "test_file.py" in result
+        assert "subdir/nested.py" in result
+        assert "config.txt" not in result
 
-    @patch("ayder_cli.tools.builtins.search.shutil.which")
-    @patch("ayder_cli.tools.builtins.search.subprocess.run")
-    def test_max_results_limit(self, mock_run, mock_which, search_context):
-        """Test max results limit."""
-        mock_which.return_value = "/usr/bin/rg"
-        mock_run.return_value = MagicMock(returncode=0, stdout="", stderr="")
+    def test_max_results_limit(self, search_context):
+        result = impl.search_codebase(search_context, "def", max_results=2)
 
-        impl.search_codebase(search_context, "def", max_results=10)
+        assert len([ln for ln in result.splitlines() if ln.startswith("Line ")]) == 2
+        assert "Results truncated" in result
 
-        cmd = mock_run.call_args[0][0]
-        assert "--max-count" in cmd
-        # One extra match is requested so truncation can be detected and reported.
-        assert "11" in cmd
+    def test_search_in_subdirectories(self, search_context):
+        result = impl.search_codebase(search_context, "def", directory="subdir")
 
-    @patch("ayder_cli.tools.builtins.search.shutil.which")
-    @patch("ayder_cli.tools.builtins.search.subprocess.run")
-    def test_search_in_subdirectories(self, mock_run, mock_which, search_context):
-        """Test search in subdirectories."""
-        mock_which.return_value = "/usr/bin/rg"
-        mock_run.return_value = MagicMock(returncode=0, stdout="", stderr="")
+        assert "subdir/nested.py" in result
+        assert "test_file.py" not in result
 
-        impl.search_codebase(search_context, "def", directory="subdir")
-        
-        cmd = mock_run.call_args[0][0]
-        # Should contain the absolute path to subdir
-        assert str(search_context.root / "subdir") in cmd
+    def test_context_lines(self, search_context):
+        result = impl.search_codebase(
+            search_context, "def nested", context_lines=1, directory="subdir"
+        )
 
-    @patch("ayder_cli.tools.builtins.search.shutil.which")
-    @patch("ayder_cli.tools.builtins.search.subprocess.run")
-    def test_context_lines(self, mock_run, mock_which, search_context):
-        """Test searching with context lines."""
-        mock_which.return_value = "/usr/bin/rg"
-        mock_run.return_value = MagicMock(returncode=0, stdout="", stderr="")
-
-        impl.search_codebase(search_context, "def", context_lines=3)
-        
-        cmd = mock_run.call_args[0][0]
-        assert "--context" in cmd
-        assert "3" in cmd
+        assert "Line 1: def nested_function():" in result
+        assert "  2-     return 42" in result
 
 
 @pytest.fixture
@@ -202,61 +157,6 @@ class TestGetProjectStructure:
         # Verify deeper items are present with more depth
         structure_deep = impl.get_project_structure(structure_context, max_depth=5)
         assert len(structure_deep) > len(structure_shallow)
-
-
-class TestToolIntegration:
-    """Test integration between dispatcher and search tools."""
-
-    @patch("ayder_cli.tools.builtins.search.shutil.which")
-    @patch("ayder_cli.tools.builtins.search.subprocess.run")
-    def test_dispatcher_calls_search_codebase(self, mock_run, mock_which, search_context):
-        """Test that dispatcher correctly calls search_codebase."""
-        mock_which.return_value = "/usr/bin/rg"
-        mock_run.return_value = MagicMock(returncode=0, stdout="", stderr="")
-
-        # Direct call simulating dispatch
-        impl.search_codebase(search_context, "pattern")
-        
-        mock_run.assert_called()
-
-    @patch("ayder_cli.tools.builtins.search.shutil.which")
-    @patch("ayder_cli.tools.builtins.search.subprocess.run")
-    def test_dispatcher_with_kwargs(self, mock_run, mock_which, search_context):
-        """Test dispatcher with keyword arguments."""
-        mock_which.return_value = "/usr/bin/rg"
-        mock_run.return_value = MagicMock(returncode=0, stdout="", stderr="")
-
-        impl.search_codebase(search_context, "pattern", case_sensitive=False)
-        
-        cmd = mock_run.call_args[0][0]
-        assert "--ignore-case" in cmd
-
-    @patch("ayder_cli.tools.builtins.search.shutil.which")
-    @patch("ayder_cli.tools.builtins.search.subprocess.run")
-    def test_dispatcher_with_json_string(self, mock_run, mock_which, search_context):
-        """Test dispatcher handling (simulated) for complex types."""
-        # Note: Argument parsing happens before search_codebase is called in real app
-        # but we can test the underlying function behavior
-        mock_which.return_value = "/usr/bin/rg"
-        mock_run.return_value = MagicMock(returncode=0, stdout="", stderr="")
-
-        impl.search_codebase(search_context, "pattern")
-        mock_run.assert_called()
-
-
-class TestSearchFallback:
-    """Test fallback mechanisms."""
-
-    @patch("ayder_cli.tools.builtins.search.shutil.which")
-    @patch("ayder_cli.tools.builtins.search.subprocess.run")
-    def test_search_executes_without_error(self, mock_run, mock_which, search_context):
-        """Test that search executes without raising exception."""
-        mock_which.return_value = None  # Force grep fallback
-        mock_run.return_value = MagicMock(returncode=0, stdout="", stderr="")
-
-        result = impl.search_codebase(search_context, "pattern")
-        assert isinstance(result, ToolSuccess)
-        assert "SEARCH RESULTS" in result
 
 
 def test_to_rel_failure_logs_error_type_only(loguru_caplog):

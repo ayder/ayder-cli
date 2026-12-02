@@ -1,11 +1,17 @@
 """
 Codebase search tools for ayder-cli.
+
+search_codebase searches in-process with the `regex` module: no ripgrep or
+grep binary is needed, and every machine gives the same answer.
 """
 
-import re
-import shutil
+import os
+import stat
 import subprocess
+import time
 from pathlib import Path
+
+import regex
 
 from ayder_cli.core.context import PathOutsideSandboxError, ProjectContext
 from ayder_cli.core.result import ToolSuccess, ToolError
@@ -13,34 +19,40 @@ from ayder_cli.log import get_logger
 
 logger = get_logger("tool")
 
-# Build artifacts excluded from every search.
-_RG_IGNORE_GLOBS = (
-    "!.git/",
-    "!__pycache__/",
-    "!*.pyc",
-    "!.venv/",
-    "!.ayder/",
-    "!.claude/",
-    "!dist/",
-    "!build/",
-    "!*.egg-info/",
-    "!htmlcov/",
+# Build folders never searched, at any depth, whatever the include flags.
+# node_modules is listed because outside a git repo no .gitignore covers it.
+_EXCLUDE_DIRS = frozenset(
+    {
+        ".git",
+        "__pycache__",
+        ".venv",
+        "node_modules",
+        "dist",
+        "build",
+        "htmlcov",
+    }
 )
-_GREP_EXCLUDE_DIRS = (
-    ".git",
-    "__pycache__",
-    ".venv",
-    ".ayder",
-    ".claude",
-    "dist",
-    "build",
-    "htmlcov",
-)
+_EXCLUDE_DIR_SUFFIXES = (".egg-info",)
+_EXCLUDE_SUFFIXES = (".pyc",)
+
+_SEARCH_TIMEOUT_S = 60
+# Above this size a file is read line by line, without the whole-file
+# precheck, so a huge file can't exhaust memory. Results are the same.
+_LARGE_FILE_BYTES = 8 * 1024 * 1024
+# A NUL byte in the first block marks a file as binary.
+_BINARY_SNIFF_BYTES = 8192
+# Pattern text that can make the whole-file MULTILINE precheck miss a line
+# the per-line match would find (D6): the precheck is skipped for them.
+_PRECHECK_BYPASS = ("\\A", "\\Z", "\\n", "(?!", "(?<!", "(?-")
 
 _TRUNCATION_HINT = (
-    "Use output_format='count' for the true total, "
+    "Use output_format='count' for per-file totals, "
     "or narrow the search with file_pattern."
 )
+
+
+class _SearchTimeout(Exception):
+    """The search ran past its deadline."""
 
 
 def search_codebase(
@@ -52,14 +64,21 @@ def search_codebase(
     max_results: int = 50,
     directory: str = ".",
     output_format: str = "full",
+    include_hidden: bool = False,
+    include_ignored: bool = False,
+    literal: bool = False,
+    max_line_chars: int = 0,
+    offset: int = 0,
 ) -> str:
     """
-    Search for a pattern across the codebase using ripgrep (or grep fallback).
+    Search for a regex across the codebase.
     Returns matching lines with file paths and line numbers.
     The 'directory' scope may be a directory or a single file.
     Supports output_format: 'full' (default), 'files_only', 'count', 'locations'.
     """
     try:
+        if offset < 0:
+            raise ValueError("offset must be 0 or more")
         abs_target = project_ctx.validate_path(directory)
 
         if abs_target.is_file():
@@ -75,30 +94,23 @@ def search_codebase(
                 "validation",
             )
 
-        if shutil.which("rg"):
-            return _search_with_ripgrep(
-                pattern,
-                file_pattern,
-                case_sensitive,
-                context_lines,
-                max_results,
-                abs_target,
-                project_ctx,
-                output_format,
-                target_is_file=target_is_file,
-            )
-        else:
-            return _search_with_grep(
-                pattern,
-                file_pattern,
-                case_sensitive,
-                context_lines,
-                max_results,
-                abs_target,
-                project_ctx,
-                output_format,
-                target_is_file=target_is_file,
-            )
+        return _search_python(
+            pattern,
+            file_pattern,
+            case_sensitive,
+            context_lines,
+            max_results,
+            abs_target,
+            project_ctx,
+            output_format,
+            target_is_file=target_is_file,
+            timeout_s=_SEARCH_TIMEOUT_S,
+            include_hidden=include_hidden,
+            include_ignored=include_ignored,
+            literal=literal,
+            max_line_chars=max_line_chars,
+            offset=offset,
+        )
     except PathOutsideSandboxError as e:
         return ToolError(f"Security Error: {e}", "security")
     except ValueError as e:
@@ -107,297 +119,416 @@ def search_codebase(
         return ToolError(f"Error during search: {str(e)}", "execution")
 
 
-def _search_with_ripgrep(
+def _search_python(
     pattern,
     file_pattern,
     case_sensitive,
     context_lines,
     max_results,
-    abs_directory,
+    abs_target,
     project_ctx,
     output_format="full",
     target_is_file=False,
+    timeout_s=_SEARCH_TIMEOUT_S,
+    large_file_bytes=_LARGE_FILE_BYTES,
+    include_hidden=False,
+    include_ignored=False,
+    literal=False,
+    max_line_chars=0,
+    offset=0,
 ):
-    """Implementation using ripgrep."""
-    cmd = [shutil.which("rg"), "--color", "never", "--no-messages"]
+    """Search files under abs_target and render the result.
 
-    if output_format == "files_only":
-        cmd.append("--files-with-matches")
-    elif output_format == "count":
-        # --with-filename keeps 'path:count' shape for single-file targets.
-        cmd.extend(["--count", "--with-filename"])
-    else:  # full, locations
-        # One extra match lets the formatter tell "exactly max_results"
-        # from "more were available" and say so instead of lying.
-        cmd.extend(["--line-number", "--heading", "--max-count", str(max_results + 1)])
+    Hidden and gitignored files below the target are skipped unless the
+    include flags say otherwise; the target itself is always searched.
+    """
+    deadline = time.monotonic() + timeout_s
+    flags = 0 if case_sensitive else regex.IGNORECASE
+    source = regex.escape(pattern) if literal else pattern
+    try:
+        line_rx = regex.compile(source, flags)
+    except regex.error as e:
+        return ToolError(f"Error: invalid regex '{pattern}': {e}", "validation")
+    precheck_rx = None
+    if not any(token in source for token in _PRECHECK_BYPASS):
+        precheck_rx = regex.compile(source, flags | regex.MULTILINE)
+    glob = _FileGlob(file_pattern) if file_pattern else None
 
-    if not case_sensitive:
-        cmd.append("--ignore-case")
-    if context_lines > 0 and output_format == "full":
-        cmd.extend(["--context", str(context_lines)])
-    if file_pattern:
-        # rg matches globs against the full path under the (absolute) search
-        # root, so a bare 'src/core.py' would never match. '**/' makes path
-        # globs suffix-anchored, which is what "search this file" means here.
-        if "/" in file_pattern and not file_pattern.startswith(("**/", "/", "!")):
-            file_pattern = f"**/{file_pattern}"
-        cmd.extend(["--glob", file_pattern])
-
-    for ignore in _RG_IGNORE_GLOBS:
-        cmd.extend(["--glob", ignore])
-
-    # -e keeps patterns that start with '-' (e.g. '-> str') from being
-    # parsed as flags.
-    cmd.extend(["-e", pattern, str(abs_directory)])
+    context = context_lines if output_format == "full" else 0
 
     try:
-        result = subprocess.run(cmd, capture_output=True, text=True, timeout=60)
-        if result.returncode == 0:
-            if output_format == "files_only":
-                return ToolSuccess(
-                    _format_files_only(result.stdout, pattern, project_ctx)
-                )
-            if output_format == "count":
-                known = (
-                    project_ctx.to_relative(abs_directory) if target_is_file else None
-                )
-                return ToolSuccess(
-                    _format_count_results(
-                        result.stdout, pattern, project_ctx, known_file=known
-                    )
-                )
-            # rg omits the filename heading when given one explicit file, so
-            # tell the parser what it searched.
-            known = project_ctx.to_relative(abs_directory) if target_is_file else None
-            files = _parse_rg_heading_output(result.stdout, known_file=known)
-            # The per-file --max-count cap means totals are a floor, not exact.
-            if output_format == "locations":
-                return ToolSuccess(
-                    _render_locations(
-                        files, pattern, max_results, project_ctx, approximate=True
-                    )
-                )
-            return ToolSuccess(
-                _render_full(
-                    files, pattern, max_results, project_ctx, approximate=True
-                )
-            )
-        elif result.returncode == 1:
-            return ToolSuccess(_no_matches_message(pattern))
-        else:
-            return ToolError(
-                f"Error: ripgrep failed with exit code {result.returncode}\n{result.stderr}",
-                "execution",
-            )
-    except subprocess.TimeoutExpired:
-        return ToolError("Error: Search timed out after 60 seconds.", "execution")
-    except Exception as e:  # noqa: BLE001 - subprocess boundary: ripgrep spawn and decode failures become a ToolError
-        return ToolError(f"Error executing ripgrep: {str(e)}", "execution")
-
-
-def _search_with_grep(
-    pattern,
-    file_pattern,
-    case_sensitive,
-    context_lines,
-    max_results,
-    abs_directory,
-    project_ctx,
-    output_format="full",
-    target_is_file=False,
-):
-    """Fallback implementation using grep."""
-    notes = []
-    # -H forces 'path:...' prefixes even for single-file targets.
-    cmd = ["grep", "-r", "-E", "-H"]
-
-    if output_format == "files_only":
-        cmd.append("-l")
-    elif output_format == "count":
-        cmd.append("-c")
-    else:  # full, locations
-        cmd.append("-n")
-
-    if not case_sensitive:
-        cmd.append("-i")
-    if context_lines > 0 and output_format == "full":
-        cmd.extend(["-C", str(context_lines)])
-
-    if file_pattern:
-        # grep's --include has no path-glob support; degrade loudly, not silently.
-        include_pattern = file_pattern.split("/")[-1]
-        if "/" in file_pattern:
-            notes.append(
-                f"Note: grep fallback approximates the path glob '{file_pattern}' "
-                f"to basename '{include_pattern}' (matches that name in any "
-                f"directory)."
-            )
-        # --include must precede the --exclude options: GNU grep >= 3.6
-        # searches glob-unmatched files unless the FIRST filter option is an
-        # --include, so exclude-first ordering disables the filter entirely.
-        cmd.extend(["--include", include_pattern])
-
-    for exclude_dir in _GREP_EXCLUDE_DIRS:
-        cmd.append(f"--exclude-dir={exclude_dir}")
-    cmd.append("--exclude=*.pyc")
-
-    # -e keeps patterns that start with '-' from being parsed as flags.
-    cmd.extend(["-e", pattern, str(abs_directory)])
-
-    try:
-        result = subprocess.run(cmd, capture_output=True, text=True, timeout=60)
-        if result.returncode == 0:
-            if output_format == "files_only":
-                return ToolSuccess(
-                    _format_files_only(result.stdout, pattern, project_ctx, notes)
-                )
-            if output_format == "count":
-                return ToolSuccess(
-                    _format_count_results(result.stdout, pattern, project_ctx, notes)
-                )
-            files = _parse_grep_output(
-                result.stdout, abs_target=abs_directory, target_is_file=target_is_file
-            )
-            if output_format == "locations":
-                return ToolSuccess(
-                    _render_locations(
-                        files, pattern, max_results, project_ctx, notes=notes
-                    )
-                )
-            return ToolSuccess(
-                _render_full(files, pattern, max_results, project_ctx, notes=notes)
-            )
-        elif result.returncode == 1:
-            return ToolSuccess(_no_matches_message(pattern, notes))
-        else:
-            return ToolError(
-                f"Error: grep failed with exit code {result.returncode}\n{result.stderr}",
-                "execution",
-            )
-    except subprocess.TimeoutExpired:
-        return ToolError("Error: Search timed out after 60 seconds.", "execution")
-    except Exception as e:  # noqa: BLE001 - subprocess boundary: grep spawn and decode failures become a ToolError
-        return ToolError(f"Error executing grep: {str(e)}", "execution")
-
-
-def _parse_rg_heading_output(raw_output, known_file=None):
-    """Parse rg --heading output into [(file_path, entries)].
-
-    Each entry is (line_no, kind, text) with kind in 'match' | 'context' |
-    'separator'. In heading mode a block starts with the file path and blank
-    lines separate blocks, so headers are identified by position — never by
-    guessing from content (which broke on context lines like '294-' and on
-    '--' group separators). known_file covers single-file targets, where rg
-    omits the heading entirely.
-    """
-    files = []
-    entries = None
-    in_block = False
-    if known_file is not None:
-        entries = []
-        files.append((known_file, entries))
-        in_block = True
-
-    for line in raw_output.split("\n"):
-        if line == "":
-            if known_file is None:
-                in_block = False
-            continue
-        if not in_block:
-            entries = []
-            files.append((line, entries))
-            in_block = True
-            continue
-        if line == "--":
-            entries.append((None, "separator", ""))
-            continue
-        m = re.match(r"^(\d+)([:-])(.*)$", line)
-        if m:
-            kind = "match" if m.group(2) == ":" else "context"
-            entries.append((m.group(1), kind, m.group(3)))
-        else:
-            # Unexpected shape inside a block; keep it visible rather than drop it.
-            entries.append((None, "context", line))
-    return files
-
-
-def _parse_grep_output(raw_output, abs_target=None, target_is_file=False):
-    """Parse grep -H output ('path:line:content', context 'path-line-content')
-    into the same [(file_path, entries)] structure as the rg parser.
-
-    The ':' form is tried before the '-' form so directory names containing
-    '-<digits>-' can't steal a match line; context lines in such paths remain
-    a best-effort parse on this fallback engine.
-    """
-    by_path = {}
-    order = []
-    prefix = str(abs_target) if target_is_file and abs_target is not None else None
-
-    def entry_list(path):
-        if path not in by_path:
-            by_path[path] = []
-            order.append(path)
-        return by_path[path]
-
-    for line in raw_output.split("\n"):
-        if not line:
-            continue
-        if line == "--":
-            if order:
-                by_path[order[-1]].append((None, "separator", ""))
-            continue
-        if prefix is not None and line.startswith(prefix):
-            rest = line[len(prefix) :]
-            m = re.match(r"^([:-])(\d+)\1(.*)$", rest)
-            if not m:
+        listed = None
+        if not target_is_file and not include_ignored:
+            listed = _git_listed(abs_target, deadline)
+        skipped = {"hidden": False, "ignored": False}
+        found = []
+        for path in _candidate_files(
+            abs_target, target_is_file, include_hidden, skipped
+        ):
+            if listed is not None and path not in listed:
+                skipped["ignored"] = True
                 continue
-            sep, line_no, text = m.group(1), m.group(2), m.group(3)
-            path = prefix
-        else:
-            m = re.match(r"^(.*?):(\d+):(.*)$", line)
-            if m:
-                path, line_no, text = m.groups()
-                sep = ":"
+            if time.monotonic() > deadline:
+                raise _SearchTimeout()
+            rel = _rel_for_glob(path, project_ctx, abs_target)
+            if glob is not None and not target_is_file and not glob.matches(rel):
+                continue
+            lines = _read_lines(path, precheck_rx, large_file_bytes, deadline)
+            if lines is None:
+                continue
+            hits = [
+                i
+                for i, line in enumerate(lines)
+                if line_rx.search(line, timeout=_remaining(deadline))
+            ]
+            if not hits:
+                continue
+            found.append((_to_rel(str(path), project_ctx), str(path), lines, hits))
+    except (_SearchTimeout, TimeoutError):
+        return ToolError(
+            f"Error: Search timed out after {timeout_s} seconds.", "execution"
+        )
+
+    if not found:
+        return ToolSuccess(_no_matches_message(pattern, _skipped_note(skipped)))
+
+    found.sort(key=lambda item: item[0])
+
+    if output_format == "files_only":
+        return ToolSuccess(_render_files_only([rel for rel, *_ in found], pattern))
+    if output_format == "count":
+        return ToolSuccess(
+            _render_count([(rel, len(hits)) for rel, _, _, hits in found], pattern)
+        )
+
+    # The page: matches offset+1 .. offset+max_results, in path then line order.
+    total = sum(len(hits) for *_, hits in found)
+    if offset >= total:
+        return ToolSuccess(_out_of_range_message(pattern, total, offset))
+    page = []
+    index = 0
+    files_after = 0
+    for _, path, lines, hits in found:
+        if index >= offset + max_results:
+            files_after += 1
+        chosen = [
+            hit
+            for k, hit in enumerate(hits)
+            if offset <= index + k < offset + max_results
+        ]
+        index += len(hits)
+        if chosen:
+            page.append((path, lines, chosen))
+    files = [(path, _entries(lines, chosen, context)) for path, lines, chosen in page]
+    if max_line_chars > 0 and output_format == "full":
+        try:
+            files = [
+                (path, [_cut(e, line_rx, max_line_chars, deadline) for e in entries])
+                for path, entries in files
+            ]
+        except (_SearchTimeout, TimeoutError):
+            return ToolError(
+                f"Error: Search timed out after {timeout_s} seconds.", "execution"
+            )
+    if output_format == "locations":
+        return ToolSuccess(
+            _render_locations(
+                files, pattern, total, offset, len(found), files_after, project_ctx
+            )
+        )
+    return ToolSuccess(
+        _render_full(files, pattern, total, offset, files_after, project_ctx)
+    )
+
+
+def _candidate_files(abs_target, target_is_file, include_hidden, skipped):
+    """Regular files to search, in sorted walk order.
+
+    Symlinks and non-regular entries (FIFOs, sockets, devices) are skipped:
+    a symlink may lead outside the sandbox, and reading a FIFO blocks.
+    Hidden names below the target are skipped unless include_hidden, and
+    skipped["hidden"] records that one was.
+    """
+    if target_is_file:
+        yield abs_target
+        return
+    for dirpath, dirnames, filenames in os.walk(abs_target, followlinks=False):
+        kept = []
+        for d in dirnames:
+            if d in _EXCLUDE_DIRS or d.endswith(_EXCLUDE_DIR_SUFFIXES):
+                continue
+            if not include_hidden and d.startswith("."):
+                skipped["hidden"] = True
+                continue
+            kept.append(d)
+        dirnames[:] = sorted(kept)
+        for name in sorted(filenames):
+            if name.endswith(_EXCLUDE_SUFFIXES):
+                continue
+            if not include_hidden and name.startswith("."):
+                skipped["hidden"] = True
+                continue
+            path = Path(dirpath) / name
+            try:
+                mode = os.lstat(path).st_mode
+            except OSError:
+                continue
+            if stat.S_ISREG(mode):
+                yield path
+
+
+def _git_listed(abs_target, deadline):
+    """The files under abs_target that .gitignore does not exclude.
+
+    None means gitignore does not apply: git is missing, the target is not in
+    a work tree, or the target itself is ignored (an explicit target is
+    searched whole, as rg does). Submodule contents are not listed by git.
+    """
+    env = {**os.environ, "GIT_OPTIONAL_LOCKS": "0"}
+
+    def git(*args):
+        return subprocess.run(
+            ["git", *args],
+            cwd=abs_target,
+            capture_output=True,
+            env=env,
+            timeout=_remaining(deadline),
+        )
+
+    try:
+        if git("check-ignore", "-q", ".").returncode != 1:
+            return None
+        proc = git("ls-files", "-co", "--exclude-standard", "-z")
+    except (OSError, subprocess.SubprocessError):
+        return None
+    if proc.returncode != 0:
+        return None
+    names = proc.stdout.decode("utf-8", errors="surrogateescape").split("\0")
+    return {abs_target / name for name in names if name}
+
+
+def _remaining(deadline):
+    """Seconds left before the deadline; raises once it has passed."""
+    left = deadline - time.monotonic()
+    if left <= 0:
+        raise _SearchTimeout()
+    return left
+
+
+def _read_lines(path, precheck_rx, large_file_bytes, deadline):
+    """The file's lines, or None for a binary, unreadable or non-matching file.
+
+    Lines split on '\\n' only, with a trailing '\\r' dropped, so line numbers
+    match rg and editors.
+    """
+    try:
+        size = path.stat().st_size
+        if size > large_file_bytes:
+            return _read_lines_streamed(path)
+        data = path.read_bytes()
+    except OSError:
+        return None
+    if b"\x00" in data[:_BINARY_SNIFF_BYTES]:
+        return None
+    text = data.decode("utf-8", errors="replace")
+    if precheck_rx is not None and not precheck_rx.search(
+        text, timeout=_remaining(deadline)
+    ):
+        return None
+    lines = text.split("\n")
+    if lines and lines[-1] == "":
+        lines.pop()
+    return [line[:-1] if line.endswith("\r") else line for line in lines]
+
+
+def _read_lines_streamed(path):
+    """Line-by-line read for large files: memory stays bounded by the longest line."""
+    with open(path, "rb") as handle:
+        if b"\x00" in handle.read(_BINARY_SNIFF_BYTES):
+            return None
+        handle.seek(0)
+        lines = []
+        for raw in handle:
+            line = raw.decode("utf-8", errors="replace")
+            if line.endswith("\n"):
+                line = line[:-1]
+            if line.endswith("\r"):
+                line = line[:-1]
+            lines.append(line)
+        return lines
+
+
+def _entries(lines, hits, context):
+    """[(line_no, kind, text)] for the hits plus their context lines.
+
+    kind is 'match', 'context' or 'separator'; a separator marks a gap
+    between two context groups, as rg's '--' did.
+    """
+    if context <= 0:
+        return [(str(i + 1), "match", lines[i]) for i in hits]
+    hit_set = set(hits)
+    wanted = sorted(
+        {
+            j
+            for i in hits
+            for j in range(max(0, i - context), min(len(lines), i + context + 1))
+        }
+    )
+    entries = []
+    previous = None
+    for j in wanted:
+        if previous is not None and j != previous + 1:
+            entries.append((None, "separator", ""))
+        kind = "match" if j in hit_set else "context"
+        entries.append((str(j + 1), kind, lines[j]))
+        previous = j
+    return entries
+
+
+def _cut(entry, line_rx, width, deadline):
+    """Cut a long line to `width` characters, marking each cut side.
+
+    A match line keeps a window centred on its first match, widened to show
+    the whole match; a context line keeps its start.
+    """
+    line_no, kind, text = entry
+    if len(text) <= width:
+        return entry
+    start = 0
+    span = width
+    if kind == "match":
+        found = line_rx.search(text, timeout=_remaining(deadline))
+        if found is not None:
+            match_start, match_end = found.span()
+            span = max(width, match_end - match_start)
+            centred = match_start - (span - (match_end - match_start)) // 2
+            start = max(0, min(centred, len(text) - span))
+    end = start + span
+    shown = text[start:end]
+    if start > 0:
+        shown = f"… [+{start} chars] {shown}"
+    if end < len(text):
+        shown = f"{shown} … [+{len(text) - end} chars]"
+    return (line_no, kind, shown)
+
+
+def _rel_for_glob(path, project_ctx, abs_target):
+    """The posix path a file_pattern is matched against."""
+    try:
+        return Path(path).relative_to(project_ctx.root).as_posix()
+    except ValueError:
+        return Path(path).relative_to(abs_target).as_posix()
+
+
+class _FileGlob:
+    """A file_pattern: a name glob without '/', a path glob with one.
+
+    A name glob matches the file name in any directory. A path glob matches
+    the whole project-relative path ('src/core.py' is that one file, not
+    'lib/src/core.py'). A leading '!' negates. Supports *, ?, **, [...] and
+    {a,b}.
+    """
+
+    def __init__(self, glob):
+        self.negate = glob.startswith("!")
+        if self.negate:
+            glob = glob[1:]
+        self.by_name = "/" not in glob
+        self.rx = regex.compile(f"^{_glob_to_regex(glob.lstrip('/'))}$")
+
+    def matches(self, rel_path):
+        subject = rel_path.rsplit("/", 1)[-1] if self.by_name else rel_path
+        return bool(self.rx.match(subject)) != self.negate
+
+
+def _glob_to_regex(glob):
+    """Translate a glob to regex source: '*' and '?' stay inside one segment."""
+    out = []
+    i = 0
+    while i < len(glob):
+        if glob.startswith("**/", i):
+            out.append("(?:[^/]*/)*")
+            i += 3
+            continue
+        if glob.startswith("**", i):
+            out.append(".*")
+            i += 2
+            continue
+        char = glob[i]
+        if char == "*":
+            out.append("[^/]*")
+        elif char == "?":
+            out.append("[^/]")
+        elif char == "[":
+            end = glob.find("]", i + 2)
+            if end == -1:
+                out.append(regex.escape(char))
             else:
-                m = re.match(r"^(.*?)-(\d+)-(.*)$", line)
-                if not m:
-                    continue
-                path, line_no, text = m.groups()
-                sep = "-"
-        kind = "match" if sep == ":" else "context"
-        entry_list(path).append((line_no, kind, text))
+                body = glob[i + 1 : end].replace("\\", "\\\\")
+                if body.startswith("!"):
+                    body = "^" + body[1:]
+                out.append(f"[{body}]")
+                i = end + 1
+                continue
+        elif char == "{":
+            end = glob.find("}", i)
+            if end == -1:
+                out.append(regex.escape(char))
+            else:
+                options = glob[i + 1 : end].split(",")
+                out.append("(?:" + "|".join(_glob_to_regex(o) for o in options) + ")")
+                i = end + 1
+                continue
+        else:
+            out.append(regex.escape(char))
+        i += 1
+    return "".join(out)
 
-    return [(path, by_path[path]) for path in order]
+
+def _range_text(total, offset, shown):
+    """Header suffix and truncation notice for a page of `shown` matches."""
+    last = offset + shown
+    if offset == 0 and last >= total:
+        return "", None
+    if offset == 0:
+        suffix = f" (showing first {shown})"
+        shown_range = f"first {shown}"
+    else:
+        suffix = f" (showing {offset + 1}–{last})"
+        shown_range = f"{offset + 1}–{last}"
+    if last < total:
+        notice = (
+            f"[Results truncated: showing {shown_range} of {total} matches; "
+            f"next offset={last}. {_TRUNCATION_HINT}]"
+        )
+    else:
+        notice = f"[Last page: showing {shown_range} of {total} matches.]"
+    return suffix, notice
 
 
-def _render_full(files, pattern, max_results, project_ctx, approximate=False, notes=()):
-    """Render parsed results as headed blocks of matching lines."""
-    total = sum(1 for _, entries in files for e in entries if e[1] == "match")
-    truncated = total > max_results
-    plus = "+" if truncated and approximate else ""
+def _files_after_text(files_after):
+    """How many files with matches come after this page, if any."""
+    if not files_after:
+        return None
+    noun = "file" if files_after == 1 else "files"
+    return f"{files_after} more {noun} with matches not shown."
+
+
+def _render_full(files, pattern, total, offset, files_after, project_ctx):
+    """Render a page of results as headed blocks of matching lines."""
+    shown = sum(1 for _, entries in files for e in entries if e[1] == "match")
+    suffix, notice = _range_text(total, offset, shown)
 
     formatted = ["=== SEARCH RESULTS ===", f'Pattern: "{pattern}"']
-    formatted.extend(notes)
-    if truncated:
-        formatted.append(f"Matches found: {total}{plus} (showing first {max_results})")
-    else:
-        formatted.append(f"Matches found: {total}")
+    formatted.append(f"Matches found: {total}{suffix}")
     formatted.append("")
 
-    shown = 0
     for file_path, entries in files:
-        if shown >= max_results:
-            break
         rel_file = _to_rel(file_path, project_ctx)
-        formatted.append("─" * 67)
         formatted.append(f"FILE: {rel_file}")
-        formatted.append("─" * 67)
         for line_no, kind, text in entries:
             if kind == "match":
-                if shown >= max_results:
-                    break
                 formatted.append(f"Line {line_no}: {text}")
-                shown += 1
             elif kind == "separator":
                 formatted.append("  --")
             elif line_no is not None:
@@ -406,124 +537,82 @@ def _render_full(files, pattern, max_results, project_ctx, approximate=False, no
                 formatted.append(f"  {text}")
         formatted.append("")
 
-    if truncated:
-        formatted.append(
-            f"[Results truncated: showing first {max_results} of {total}{plus} "
-            f"matches. {_TRUNCATION_HINT}]"
-        )
+    if files_after:
+        formatted.append(_files_after_text(files_after))
+    if notice:
+        formatted.append(notice)
     formatted.append("\n=== END SEARCH RESULTS ===")
     return "\n".join(formatted)
 
 
 def _render_locations(
-    files, pattern, max_results, project_ctx, approximate=False, notes=()
+    files, pattern, total, offset, file_count, files_after, project_ctx
 ):
-    """Render parsed results as 'file: line, line, ...' — where without what."""
-    total = sum(1 for _, entries in files for e in entries if e[1] == "match")
-    truncated = total > max_results
-    plus = "+" if truncated and approximate else ""
+    """Render a page of results as 'file: line, line, ...' — where without what."""
+    shown = sum(1 for _, entries in files for e in entries if e[1] == "match")
+    _, notice = _range_text(total, offset, shown)
 
     formatted = ["=== SEARCH RESULTS ===", f'Pattern: "{pattern}"']
-    formatted.extend(notes)
-    if total == 0:
-        formatted.append("No matches found.")
-        formatted.append("=== END SEARCH RESULTS ===")
-        return "\n".join(formatted)
-
-    formatted.append(f"Matches found: {total}{plus} in {len(files)} file(s)")
+    formatted.append(f"Matches found: {total} in {file_count} file(s)")
     formatted.append("")
 
-    shown = 0
     for file_path, entries in files:
-        if shown >= max_results:
-            break
-        line_numbers = []
-        for line_no, kind, _ in entries:
-            if kind != "match":
-                continue
-            if shown >= max_results:
-                break
-            line_numbers.append(line_no)
-            shown += 1
+        line_numbers = [line_no for line_no, kind, _ in entries if kind == "match"]
         if line_numbers:
             rel_file = _to_rel(file_path, project_ctx)
             formatted.append(f"{rel_file}: {', '.join(line_numbers)}")
 
-    if truncated:
+    if files_after or notice:
         formatted.append("")
-        formatted.append(
-            f"[Results truncated: showing first {max_results} of {total}{plus} "
-            f"matches. {_TRUNCATION_HINT}]"
-        )
+    if files_after:
+        formatted.append(_files_after_text(files_after))
+    if notice:
+        formatted.append(notice)
     formatted.append("\n=== END SEARCH RESULTS ===")
     return "\n".join(formatted)
 
 
-def _no_matches_message(pattern, notes=()):
+def _skipped_note(skipped):
+    """A 'Not searched' line naming the filters that left files out, if any."""
+    parts = []
+    if skipped["hidden"]:
+        parts.append("hidden paths (include_hidden=true)")
+    if skipped["ignored"]:
+        parts.append("gitignored files (include_ignored=true)")
+    return [f"Not searched: {', '.join(parts)}."] if parts else []
+
+
+def _no_matches_message(pattern, hints=()):
     parts = ["=== SEARCH RESULTS ===", f'Pattern: "{pattern}"']
-    parts.extend(notes)
     parts.append("No matches found.")
+    parts.extend(hints)
     parts.append("=== END SEARCH RESULTS ===")
     return "\n".join(parts)
 
 
-def _format_files_only(raw_output, pattern, project_ctx, notes=()):
-    """Format file-list output (one path per line) for LLM consumption."""
-    lines = [line for line in raw_output.strip().split("\n") if line]
+def _out_of_range_message(pattern, total, offset):
+    parts = ["=== SEARCH RESULTS ===", f'Pattern: "{pattern}"']
+    parts.append(f"No matches in range ({total} total): offset={offset}.")
+    parts.append("=== END SEARCH RESULTS ===")
+    return "\n".join(parts)
+
+
+def _render_files_only(rel_files, pattern):
+    """The files with matches, one per line."""
     formatted = ["=== SEARCH RESULTS ===", f'Pattern: "{pattern}"']
-    formatted.extend(notes)
-    formatted.append(f"Files with matches: {len(lines)}\n")
-    for line in lines:
-        formatted.append(_to_rel(line, project_ctx))
+    formatted.append(f"Files with matches: {len(rel_files)}\n")
+    formatted.extend(rel_files)
     formatted.append("\n=== END SEARCH RESULTS ===")
     return "\n".join(formatted)
 
 
-def _format_count_results(raw_output, pattern, project_ctx, notes=(), known_file=None):
-    """Format count output (file:count per line) for LLM consumption.
-
-    Files with zero matches (grep -c lists every file scanned) are omitted.
-    known_file names the target when the engine printed a bare count for a
-    single-file search.
-    """
-    lines = [line for line in raw_output.strip().split("\n") if line]
-    entries = []
-    total = 0
-    for line in lines:
-        if known_file is not None and line.isdigit():
-            rel_file, count = known_file, int(line)
-        elif ":" in line:
-            file_path, count_str = line.rsplit(":", 1)
-            try:
-                count = int(count_str)
-            except ValueError:
-                continue
-            rel_file = _to_rel(file_path, project_ctx)
-        else:
-            continue
-        if count == 0:
-            continue
-        total += count
-        entries.append(f"{rel_file}: {count}")
-
+def _render_count(counts, pattern):
+    """Matching-line counts per file; files without matches are left out."""
     formatted = ["=== SEARCH RESULTS ===", f'Pattern: "{pattern}"']
-    formatted.extend(notes)
-    formatted.append(f"Total matches: {total}\n")
-    formatted.extend(entries)
+    formatted.append(f"Total matches: {sum(count for _, count in counts)}\n")
+    formatted.extend(f"{rel}: {count}" for rel, count in counts)
     formatted.append("\n=== END SEARCH RESULTS ===")
     return "\n".join(formatted)
-
-
-def _format_search_results(raw_output, pattern, max_results, project_ctx):
-    """Format raw rg --heading output as a full result block."""
-    files = _parse_rg_heading_output(raw_output)
-    return _render_full(files, pattern, max_results, project_ctx, approximate=True)
-
-
-def _format_grep_results(raw_output, pattern, max_results, project_ctx):
-    """Format raw grep output (file:line:content) as a full result block."""
-    files = _parse_grep_output(raw_output)
-    return _render_full(files, pattern, max_results, project_ctx)
 
 
 def _to_rel(path_str, project_ctx):
