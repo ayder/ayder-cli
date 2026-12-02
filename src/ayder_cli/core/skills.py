@@ -41,6 +41,10 @@ BUILTIN_HOME = _AYDER_HOME / "builtin"
 SKILL_FILE = "SKILL.md"
 MAX_SKILL_BYTES = 64 * 1024
 LINK_PROBLEM = "it links outside its skills directory"
+PLUGIN_PREFIX = "plugin:"
+RESERVED_PROBLEM = "the plugin: prefix is reserved for plugin skills"
+# Skills with these problems are never read, nor are their files served.
+_UNREAD_PROBLEMS = (LINK_PROBLEM, RESERVED_PROBLEM)
 
 LOADED_MARKER = "### SKILL LOADED: "
 END_MARKER = "### END SKILL: "
@@ -273,8 +277,8 @@ def _links_outside(skill_dir: Path, root: Path) -> bool:
 def discover_all(project_root: Path) -> list[SkillInfo]:
     """Every skill in every layer, overrides applied, sorted by name.
 
-    A skill that links outside its layer directory is listed with a problem
-    and is never read.
+    A skill that links outside its layer directory, or whose name takes the
+    plugin prefix, is listed with a problem and is never read.
     """
     merged: dict[str, SkillInfo] = {}
     for layer, root in layer_roots(project_root):
@@ -283,12 +287,18 @@ def discover_all(project_root: Path) -> list[SkillInfo]:
         for skill_dir in sorted(root.iterdir()):
             if not (skill_dir.is_dir() and (skill_dir / SKILL_FILE).is_file()):
                 continue
-            if _links_outside(skill_dir, root):
+            if skill_dir.name.startswith(PLUGIN_PREFIX):
+                problem = RESERVED_PROBLEM
+            elif _links_outside(skill_dir, root):
+                problem = LINK_PROBLEM
+            else:
+                problem = ""
+            if problem:
                 merged[skill_dir.name] = SkillInfo(
                     name=skill_dir.name,
                     path=skill_dir / SKILL_FILE,
                     layer=layer,
-                    problem=LINK_PROBLEM,
+                    problem=problem,
                 )
             else:
                 merged[skill_dir.name] = read_skill_info(skill_dir, layer)
@@ -394,8 +404,8 @@ def resolve_resource(info: SkillInfo, rel_path: str) -> Path:
         ValueError: the path names SKILL.md.
         FileNotFoundError: no such file.
     """
-    if info.problem == LINK_PROBLEM:
-        raise PathOutsideSandboxError(f"Security Alert: skill '{info.name}' {LINK_PROBLEM}")
+    if info.problem in _UNREAD_PROBLEMS:
+        raise PathOutsideSandboxError(f"Security Alert: skill '{info.name}': {info.problem}")
     skill_dir = info.path.parent
     candidate = Path(rel_path)
     if candidate.is_absolute():
