@@ -191,6 +191,22 @@ def _unused_tool(**kwargs):  # pragma: no cover - func_ref target, never importe
 
 
 @pytest.fixture(autouse=True)
+def _no_real_plugins_or_update_fetch(tmp_path_factory, monkeypatch):
+    """No test reads the real ~/.ayder/plugins or fetches a plugin's source.
+
+    Tests that install plugins point GLOBAL_PLUGINS_DIR elsewhere themselves.
+    """
+    from ayder_cli.tools import plugin_manager, plugin_updates
+
+    monkeypatch.setattr(plugin_manager, "GLOBAL_PLUGINS_DIR", tmp_path_factory.mktemp("no-plugins"))
+
+    def _offline(url):
+        raise OSError(f"tests do not fetch {url}")
+
+    monkeypatch.setattr(plugin_updates, "fetch_text", _offline)
+
+
+@pytest.fixture(autouse=True)
 def _no_recorded_global_plugins(monkeypatch):
     """Plugins installed on the developer's machine never reach a test.
 

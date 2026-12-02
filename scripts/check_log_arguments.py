@@ -218,11 +218,11 @@ CHAIN_TALLY: dict[str, int] = {"bind": 6, "opt": 103, "patch": 0}
 # unchanged - so the composition is gated too. Caller-supplied baselines (the
 # gate's own synthetic fixtures) are exempt: this is a fact about one file.
 FROZEN_TALLY: dict[str, int] = {
-    "R-name": 103,
+    "R-name": 104,
     "R-id": 41,
     "R-count": 94,
-    "R-status": 31,
-    "R-class": 12,
+    "R-status": 32,
+    "R-class": 14,
     "R-path": 25,
     # Both 5-04 deferrals are closed: the two asyncio rows now interpolate the
     # B2-prime normalized value, and the bridge's dynamic message is masked by
