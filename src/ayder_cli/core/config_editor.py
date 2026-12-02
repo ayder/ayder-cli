@@ -302,16 +302,25 @@ class DriverFields:
     fetch_models: bool = False
 
 
+# The retry layer reads these for every driver (runtime_factory._maybe_wrap_with_retry).
+_REQUEST_LIMITS = ("max_concurrent_requests", "request_timeout_seconds")
+
 DRIVER_FIELDS: dict[str, DriverFields] = {
     "openai": DriverFields(
-        True, True, ("num_ctx", "max_output_tokens", "reasoning_effort", "stop_sequences"), True
+        True, True,
+        ("num_ctx", "max_output_tokens", "reasoning_effort", "stop_sequences", *_REQUEST_LIMITS),
+        True,
     ),
     # The native Ollama path ignores api_key (ollama.com reads OLLAMA_API_KEY).
-    "ollama": DriverFields(True, False, ("num_ctx", "think", "reasoning_effort"), True),
-    "anthropic": DriverFields(False, True, ("num_ctx", "max_output_tokens", "stop_sequences")),
-    "google": DriverFields(False, True, ("num_ctx", "max_output_tokens")),
+    "ollama": DriverFields(
+        True, False, ("num_ctx", "think", "reasoning_effort", *_REQUEST_LIMITS), True
+    ),
+    "anthropic": DriverFields(
+        False, True, ("num_ctx", "max_output_tokens", "stop_sequences", *_REQUEST_LIMITS)
+    ),
+    "google": DriverFields(False, True, ("num_ctx", "max_output_tokens", *_REQUEST_LIMITS)),
 }
-GENERIC_FIELDS = DriverFields(True, True, ("num_ctx",))
+GENERIC_FIELDS = DriverFields(True, True, ("num_ctx", *_REQUEST_LIMITS))
 
 
 def driver_fields(driver: str) -> DriverFields:

@@ -395,18 +395,22 @@ def test_presets_come_from_defaults():
 
 def test_driver_fields():
     f = editor.driver_fields
+    limits = ("max_concurrent_requests", "request_timeout_seconds")  # every driver
     assert f("openai") == editor.DriverFields(
-        True, True, ("num_ctx", "max_output_tokens", "reasoning_effort", "stop_sequences"), True
+        True, True,
+        ("num_ctx", "max_output_tokens", "reasoning_effort", "stop_sequences", *limits), True,
     )
     assert f("ollama") == editor.DriverFields(
-        True, False, ("num_ctx", "think", "reasoning_effort"), True
+        True, False, ("num_ctx", "think", "reasoning_effort", *limits), True
     )
     assert f("anthropic") == editor.DriverFields(
-        False, True, ("num_ctx", "max_output_tokens", "stop_sequences"), False
+        False, True, ("num_ctx", "max_output_tokens", "stop_sequences", *limits), False
     )
-    assert f("google") == editor.DriverFields(False, True, ("num_ctx", "max_output_tokens"), False)
+    assert f("google") == editor.DriverFields(
+        False, True, ("num_ctx", "max_output_tokens", *limits), False
+    )
     for other in ("deepseek", "qwen", "glm", "dashscope", "zhipu"):
-        assert f(other) == editor.DriverFields(True, True, ("num_ctx",), False)
+        assert f(other) == editor.DriverFields(True, True, ("num_ctx", *limits), False)
 
 
 @pytest.mark.parametrize(

@@ -77,6 +77,10 @@ class Host(App):
         self.push_screen(self._make_screen(), self.results.append)
 
 
+# The retry layer reads these for every driver, so every form offers them.
+REQUEST_LIMITS = ("adv-max_concurrent_requests", "adv-request_timeout_seconds")
+
+
 def data(path):
     return tomllib.loads(path.read_text(encoding="utf-8"))
 
@@ -129,7 +133,7 @@ async def test_claude_preset_form(config_path):
         assert not screen.query("#fetch")
         assert screen.query_one("#adv-num_ctx", Input).value == str(DEFAULTS["anthropic"]["num_ctx"])
         assert {w.id for w in screen.query(".advanced-field")} == {
-            "adv-num_ctx", "adv-max_output_tokens", "adv-stop_sequences",
+            "adv-num_ctx", "adv-max_output_tokens", "adv-stop_sequences", *REQUEST_LIMITS,
         }
 
 
@@ -145,7 +149,7 @@ async def test_ollama_preset_form(config_path):
         assert not screen.query("#api-key")
         assert "OLLAMA_API_KEY" in text_of(screen, "#ollama-key-note")
         assert {w.id for w in screen.query(".advanced-field")} == {
-            "adv-num_ctx", "adv-think", "adv-reasoning_effort",
+            "adv-num_ctx", "adv-think", "adv-reasoning_effort", *REQUEST_LIMITS,
         }
 
 
@@ -1112,3 +1116,72 @@ async def test_model_picker_shows_a_filter_label():
     async with app.run_test(size=(100, 40)) as pilot:
         await pilot.pause()
         assert "Filter" in str(app.screen.query_one("#filter-label", Label).render())
+
+
+# --- Request limits in Advanced (2.5.9) -------------------------------------
+
+
+@pytest.mark.anyio
+async def test_evren_form_writes_the_request_limits(config_path):
+    app = Host(preset_form("evren"))
+    async with app.run_test(size=(100, 60)) as pilot:
+        await pilot.pause()
+        screen = app.screen
+        assert {w.id for w in screen.query(".advanced-field")} == {
+            "adv-num_ctx", "adv-max_output_tokens", "adv-reasoning_effort",
+            "adv-stop_sequences", *REQUEST_LIMITS,
+        }
+        screen.query_one("#api-key", Input).value = "k"
+        screen.query_one("#adv-max_concurrent_requests", Input).value = "4"
+        screen.query_one("#adv-request_timeout_seconds", Input).value = "2.5"
+        await save(pilot, screen)
+
+    profile = data(config_path)["llm"]["evren"]
+    assert (profile["max_concurrent_requests"], profile["request_timeout_seconds"]) == (4, 2.5)
+
+
+@pytest.mark.anyio
+async def test_edit_prefills_the_request_limits_and_clearing_removes_them(config_path):
+    config_path.write_text(CONFIG.replace(
+        'skills = "none"\n',
+        'skills = "none"\nmax_concurrent_requests = 3\nrequest_timeout_seconds = 30.5\n',
+    ), encoding="utf-8")
+    app = Host(edit_form("cloud"))
+    async with app.run_test(size=(100, 60)) as pilot:
+        await pilot.pause()
+        screen = app.screen
+        assert set(REQUEST_LIMITS) <= {w.id for w in screen.query(".advanced-field")}
+        assert screen.query_one("#adv-max_concurrent_requests", Input).value == "3"
+        assert screen.query_one("#adv-request_timeout_seconds", Input).value == "30.5"
+        screen.query_one("#adv-max_concurrent_requests", Input).value = ""
+        screen.query_one("#adv-request_timeout_seconds", Input).value = "60"
+        await save(pilot, screen)
+
+    profile = data(config_path)["llm"]["cloud"]
+    assert "max_concurrent_requests" not in profile
+    assert profile["request_timeout_seconds"] == 60
+
+
+@pytest.mark.anyio
+@pytest.mark.parametrize(
+    ("field", "value", "error"),
+    [
+        ("max_concurrent_requests", "2.5", "max_concurrent_requests must be a whole number"),
+        ("max_concurrent_requests", "-1", "max_concurrent_requests must be >= 0"),
+        ("request_timeout_seconds", "soon", "request_timeout_seconds must be a number"),
+        ("request_timeout_seconds", "-1", "request_timeout_seconds must be >= 0"),
+    ],
+)
+async def test_invalid_request_limits_are_shown_and_nothing_is_written(
+    config_path, field, value, error
+):
+    app = Host(edit_form("cloud"))
+    async with app.run_test(size=(100, 60)) as pilot:
+        await pilot.pause()
+        screen = app.screen
+        assert f"adv-{field}" in {w.id for w in screen.query(".advanced-field")}
+        screen.query_one(f"#adv-{field}", Input).value = value
+        await save(pilot, screen)
+        assert error in text_of(screen, "#error")
+
+    assert config_path.read_text(encoding="utf-8") == CONFIG
