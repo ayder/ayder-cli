@@ -362,6 +362,18 @@ def _no_plugins() -> list[LoadedPlugin]:
     return []
 
 
+def _every_tag() -> frozenset[str] | None:
+    return None
+
+
+def plugin_available(plugin: LoadedPlugin, tags: frozenset[str] | None) -> bool:
+    """True when one of the plugin's tags is in ``tags`` (None: every tag).
+
+    A plugin without tools has nothing to switch, so it is always available.
+    """
+    return tags is None or not plugin.has_tools or bool(plugin.tags & tags)
+
+
 @dataclass
 class SkillScope:
     """What one session or agent may use, and the history it reads.
@@ -369,8 +381,10 @@ class SkillScope:
     ``enabled`` None means every discovered skill (MR A). MR C resolves the
     ``skills`` setting to a concrete set. ``messages`` is bound by ChatLoop
     to the list it sends, so the active set always reflects that history.
-    ``plugins`` returns the loaded plugins, whose skills join the layers;
-    ``include_plugin_skills`` enables them all (the ``skills`` setting unset).
+    ``plugins`` returns the loaded plugins, whose skills join the layers
+    while the plugin is available under ``tool_tags()`` (the tags of the loop
+    that uses the scope; ChatLoop binds it). ``include_plugin_skills``
+    enables them all (the ``skills`` setting unset).
     """
 
     project_root: Path
@@ -378,18 +392,24 @@ class SkillScope:
     messages: list[dict[str, Any]] | None = None
     plugins: Callable[[], list[LoadedPlugin]] = _no_plugins
     include_plugin_skills: bool = False
+    tool_tags: Callable[[], frozenset[str] | None] = _every_tag
 
-    def plugin_skills(self) -> list[SkillInfo]:
-        """The skills of the loaded plugins."""
-        return [info for plugin in self.plugins() for info in plugin.skills]
+    def plugin_skills(self, tags: frozenset[str] | None) -> list[SkillInfo]:
+        """The skills of the plugins available under ``tags``."""
+        return [
+            info
+            for plugin in self.plugins()
+            if plugin_available(plugin, tags)
+            for info in plugin.skills
+        ]
 
     def all_skills(self) -> list[SkillInfo]:
-        """Every skill on disk plus the plugins' skills, ``enabled`` ignored.
+        """Every skill on disk plus available plugins' skills, ``enabled`` ignored.
 
         A plugin skill replaces a user or project folder of the same name,
         which the reserved prefix keeps from loading anyway.
         """
-        return self._merged(self.plugin_skills())
+        return self._merged(self.plugin_skills(self.tool_tags()))
 
     def _merged(self, plugin_skills: list[SkillInfo]) -> list[SkillInfo]:
         merged = {info.name: info for info in discover_all(self.project_root)}
@@ -397,7 +417,12 @@ class SkillScope:
         return [merged[name] for name in sorted(merged)]
 
     def enabled_skills(self) -> list[SkillInfo]:
-        plugin_skills = self.plugin_skills()
+        """The enabled skills under the loop's current tags."""
+        return self.enabled_skills_under(self.tool_tags())
+
+    def enabled_skills_under(self, tags: frozenset[str] | None) -> list[SkillInfo]:
+        """The enabled skills when ``tags`` are the enabled tool tags."""
+        plugin_skills = self.plugin_skills(tags)
         from_plugins = {info.name for info in plugin_skills} if self.include_plugin_skills else set()
         return [
             info
@@ -558,6 +583,7 @@ def build_scope(
     project_root: Path,
     setting: SkillsSetting,
     plugins: Callable[[], list[LoadedPlugin]] = _no_plugins,
+    tool_tags: Callable[[], frozenset[str] | None] = _every_tag,
 ) -> SkillScope:
     """A SkillScope for one runtime; warns once per unknown listed name.
 
@@ -575,6 +601,7 @@ def build_scope(
         enabled=enabled,
         plugins=plugins,
         include_plugin_skills=setting is None,
+        tool_tags=tool_tags,
     )
 
 

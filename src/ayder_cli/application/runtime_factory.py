@@ -11,7 +11,7 @@ import re
 from dataclasses import dataclass, field
 from datetime import datetime
 from pathlib import Path
-from typing import TYPE_CHECKING, Any
+from typing import TYPE_CHECKING, Any, Callable
 
 from ayder_cli.core.config import Config, load_config, load_config_for_provider
 from ayder_cli.core.reasoning import validate_effort
@@ -55,20 +55,29 @@ def _loaded_plugins(tool_registry: ToolRegistry) -> list[LoadedPlugin]:
     return global_plugins() + tool_registry.project_plugins
 
 
+def _config_tags(cfg: Config) -> frozenset[str] | None:
+    """A config's tool tags as the loops use them (None: every tag)."""
+    return frozenset(cfg.tool_tags) if cfg.tool_tags else None
+
+
 def apply_skill_setting(
     tool_registry: ToolRegistry,
     project_ctx: ProjectContext,
     setting: Any,
     messages: list[dict] | None = None,
+    tool_tags: Callable[[], frozenset[str] | None] | None = None,
 ) -> None:
     """Scope the registry's skills; hide the skill tool for "none", show it otherwise.
 
     Called at runtime construction and again on a provider switch, where
     ``messages`` is the live history (ChatLoop binds it only once).
+    ``tool_tags`` returns the tags plugin skills follow (default: every tag).
     """
     tool_registry.skill_scope = build_scope(
         Path(project_ctx.root), setting, functools.partial(_loaded_plugins, tool_registry)
     )
+    if tool_tags is not None:
+        tool_registry.skill_scope.tool_tags = tool_tags
     tool_registry.skill_scope.messages = messages
     if setting == "none":
         tool_registry.excluded_tools.add("skill")
@@ -129,7 +138,10 @@ def create_runtime(
         process_manager=process_manager,
         context_manager=context_mgr,
     )
-    apply_skill_setting(tool_registry, project_ctx, cfg.session_skills())
+    apply_skill_setting(
+        tool_registry, project_ctx, cfg.session_skills(),
+        tool_tags=functools.partial(_config_tags, cfg),
+    )
 
     # Format the final prompt (protocol injection now handled dynamically by chat_loop and protocols)
     if system_prompt_override is not None:

@@ -92,13 +92,13 @@ class ToolRegistry:
 
     def get_system_prompts(self, tags: frozenset | None = None) -> str:
         """Concatenated system_prompt blocks for enabled tools, then the
-        skill catalog when the skill tool is enabled."""
+        skill catalog when the skill tool is enabled; both follow ``tags``."""
         defs = self._selected_definitions(tags)
         prompts = "".join(td.system_prompt for td in defs if td.system_prompt)
         if self.skill_scope is not None and any(td.name == "skill" for td in defs):
             from ayder_cli.core.skills import format_catalog
 
-            prompts += format_catalog(self.skill_scope.enabled_skills())
+            prompts += format_catalog(self.skill_scope.enabled_skills_under(tags))
         return prompts
 
     def get_registered_tools(self) -> list:

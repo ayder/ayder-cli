@@ -315,11 +315,13 @@ class ChatLoop:
         self.llm = llm
         self.registry = registry
         self.messages = messages
-        # The skill tool derives the active skills from the history it sends.
+        # The skill tool derives the active skills from the history it sends,
+        # and offers plugin skills by the tags this loop enables.
+        self.config = config
         scope = getattr(registry, "skill_scope", None)
         if scope is not None:
             scope.messages = messages
-        self.config = config
+            scope.tool_tags = self._enabled_tags
         self.cb = callbacks
         self._total_tokens = 0
         # Set when run() stops with an error (stream failure, empty response,
@@ -354,6 +356,10 @@ class ChatLoop:
         self._ui_keys = _UiKeys()
         # The tool items of the current turn; run() starts it afresh.
         self._items = _ToolItems()
+
+    def _enabled_tags(self) -> frozenset | None:
+        """The tool tags this loop enables now (read by the skill scope)."""
+        return self.config.tool_tags
 
     def _reap_task(self, task: asyncio.Task) -> None:
         """Done-callback for a retained worker task.
