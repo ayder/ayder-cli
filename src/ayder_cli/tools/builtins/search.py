@@ -361,9 +361,10 @@ def _rel_for_glob(path, project_ctx, abs_target):
 class _FileGlob:
     """A file_pattern: a name glob without '/', a path glob with one.
 
-    A path glob matches as a suffix of the project-relative path ('src/core.py'
-    also matches 'lib/src/core.py'), as rg's '**/' rewrite did. A leading '!'
-    negates. Supports *, ?, **, [...] and {a,b}.
+    A name glob matches the file name in any directory. A path glob matches
+    the whole project-relative path ('src/core.py' is that one file, not
+    'lib/src/core.py'). A leading '!' negates. Supports *, ?, **, [...] and
+    {a,b}.
     """
 
     def __init__(self, glob):
@@ -371,11 +372,7 @@ class _FileGlob:
         if self.negate:
             glob = glob[1:]
         self.by_name = "/" not in glob
-        body = _glob_to_regex(glob.lstrip("/"))
-        if self.by_name or glob.startswith(("/", "**/")):
-            self.rx = regex.compile(f"^{body}$")
-        else:
-            self.rx = regex.compile(f"^(?:.*/)?{body}$")
+        self.rx = regex.compile(f"^{_glob_to_regex(glob.lstrip('/'))}$")
 
     def matches(self, rel_path):
         subject = rel_path.rsplit("/", 1)[-1] if self.by_name else rel_path

@@ -294,3 +294,48 @@ def test_literal_takes_the_pattern_verbatim(tmp_path, ctx):
 
     assert isinstance(result, ToolSuccess), result
     assert "Line 1: x = a.b[0](1)" in result
+
+
+# ---------------------------------------------------------------- step 7
+
+
+@pytest.fixture
+def glob_tree(tmp_path):
+    for rel in ("src/core.py", "lib/src/core.py", "lib/core.py", "src/deep/x.py", "README.md"):
+        path = tmp_path / rel
+        path.parent.mkdir(parents=True, exist_ok=True)
+        path.write_text("needle\n")
+    return ProjectContext(str(tmp_path))
+
+
+def _listed(result):
+    lines = str(result).splitlines()
+    start = next(i for i, ln in enumerate(lines) if ln.startswith("Files with matches"))
+    return {ln for ln in lines[start + 1 :] if ln and not ln.startswith("===")}
+
+
+def test_path_glob_is_anchored_at_the_project_root(glob_tree):
+    result = search_codebase(
+        glob_tree, "needle", file_pattern="src/core.py", output_format="files_only"
+    )
+
+    subtree = search_codebase(
+        glob_tree, "needle", file_pattern="src/**/*.py", output_format="files_only"
+    )
+
+    assert _listed(result) == {"src/core.py"}
+    assert _listed(subtree) == {"src/core.py", "src/deep/x.py"}
+
+
+def test_name_and_negated_globs(glob_tree):
+    # preservation
+    def files(glob):
+        return _listed(
+            search_codebase(
+                glob_tree, "needle", file_pattern=glob, output_format="files_only"
+            )
+        )
+
+    assert files("core.py") == {"src/core.py", "lib/src/core.py", "lib/core.py"}
+    assert "README.md" not in files("!*.md")
+    assert "src/core.py" in files("!*.md")
