@@ -1,4 +1,4 @@
-"""evren LLM gateway: terms-of-use acceptance.
+"""evren LLM gateway: terms-of-use acceptance and concurrency refusals.
 
 The gateway (https://evren-llmapi.ssyz.org.tr) is OpenAI-compatible but refuses every
 call with HTTP 403 ``terms_not_accepted`` until the account accepts the current terms.
@@ -8,11 +8,13 @@ from dataclasses import dataclass
 from typing import Final
 from urllib.parse import urlsplit
 
-from openai import AsyncOpenAI, PermissionDeniedError
+from openai import AsyncOpenAI, PermissionDeniedError, RateLimitError
 
 from ayder_cli.core.config import Config
 
 EVREN_HOST: Final[str] = "evren-llmapi.ssyz.org.tr"
+# The 429 codes of the concurrency limits announced on 17 Nov 2026.
+_CONCURRENCY_CODES: Final = frozenset({"concurrency_limit_exceeded", "fair_share_limit_exceeded"})
 
 
 @dataclass(frozen=True)
@@ -25,9 +27,30 @@ class EvrenTerms:
 
 def is_evren_terms_error(base_url: str | None, exc: BaseException) -> bool:
     """True when ``exc`` is evren refusing a call until its terms are accepted."""
-    if not base_url or urlsplit(base_url).hostname != EVREN_HOST:
+    if not is_evren_url(base_url):
         return False
     return isinstance(exc, PermissionDeniedError) and exc.code == "terms_not_accepted"
+
+
+def is_evren_url(base_url: str | None) -> bool:
+    """True when ``base_url`` points at the evren gateway."""
+    return bool(base_url) and urlsplit(base_url).hostname == EVREN_HOST
+
+
+def concurrency_limit_from(base_url: str | None, exc: BaseException) -> int | None:
+    """The limit an evren concurrency refusal reports; None for any other error.
+
+    evren refuses a request over the account's concurrency limit, or over its
+    share of a busy model, with 429 and ``error.code`` naming the limit; the
+    limit is in ``error.evren.concurrency_limit`` (live answer, 2026-12-02).
+    """
+    if not is_evren_url(base_url) or not isinstance(exc, RateLimitError):
+        return None
+    if str(exc.code or "").lower() not in _CONCURRENCY_CODES or not isinstance(exc.body, dict):
+        return None
+    details = exc.body.get("evren")
+    limit = details.get("concurrency_limit") if isinstance(details, dict) else None
+    return limit if isinstance(limit, int) and not isinstance(limit, bool) and limit > 0 else None
 
 
 def make_client(config: Config) -> AsyncOpenAI:
