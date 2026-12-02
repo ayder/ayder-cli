@@ -481,9 +481,7 @@ def _render_full(files, pattern, max_results, project_ctx, notes=()):
         if shown >= max_results:
             break
         rel_file = _to_rel(file_path, project_ctx)
-        formatted.append("─" * 67)
         formatted.append(f"FILE: {rel_file}")
-        formatted.append("─" * 67)
         for line_no, kind, text in entries:
             if kind == "match":
                 if shown >= max_results:

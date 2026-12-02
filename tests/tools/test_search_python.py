@@ -396,3 +396,17 @@ def test_lines_are_whole_by_default(tmp_path, ctx):
     result = search_codebase(ctx, "NEEDLE")
 
     assert _shown_text(result, "Line 1: ") == line
+
+
+# ---------------------------------------------------------------- step 9
+
+
+def test_file_header_is_one_line(tmp_path, ctx):
+    (tmp_path / "a.py").write_text("needle\n")
+    (tmp_path / "b.py").write_text("needle\n")
+
+    result = search_codebase(ctx, "needle")
+
+    assert "FILE: a.py" in result
+    assert "FILE: b.py" in result
+    assert not [ln for ln in str(result).splitlines() if ln and set(ln) == {"─"}]
