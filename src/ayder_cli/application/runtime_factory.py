@@ -6,6 +6,7 @@ eliminating the duplicate `_build_services()` / `AyderApp.__init__()` wiring.
 
 from __future__ import annotations
 
+import functools
 import re
 from dataclasses import dataclass, field
 from datetime import datetime
@@ -20,7 +21,8 @@ if TYPE_CHECKING:
     from ayder_cli.agents.config import AgentConfig
 from ayder_cli.core.context import ProjectContext, new_scratch_dir, reusable_scratch_dir
 from ayder_cli.core.skills import build_scope
-from ayder_cli.providers import AIProvider, provider_orchestrator
+from ayder_cli.providers import AIProvider, evren, provider_orchestrator
+from ayder_cli.providers.request_slots import slots_for
 from ayder_cli.providers.retry import RetryConfig, RetryingProvider
 from ayder_cli.tools.registry import ToolRegistry, create_default_registry
 from ayder_cli.process_manager import ProcessManager
@@ -162,7 +164,15 @@ def _maybe_wrap_with_retry(
     hook for drivers whose context manager exposes ``_cache_monitor`` (currently
     OllamaContextManager).
     """
-    if not cfg.retry.enabled and not cfg.request_timeout_seconds:
+    # An evren profile always gets a pool, so the limit evren reports in a
+    # concurrency refusal can shrink it (unlimited until then).
+    on_evren = evren.is_evren_url(cfg.base_url)
+    if (
+        not cfg.retry.enabled
+        and not cfg.request_timeout_seconds
+        and not cfg.max_concurrent_requests
+        and not on_evren
+    ):
         return provider
     retry_cfg = RetryConfig(
         enabled=cfg.retry.enabled,
@@ -182,6 +192,13 @@ def _maybe_wrap_with_retry(
         retry_cfg,
         on_reconnect=on_reconnect,
         request_timeout_seconds=cfg.request_timeout_seconds,
+        slots=(
+            slots_for(cfg.provider, cfg.max_concurrent_requests)
+            if cfg.max_concurrent_requests > 0 or on_evren else None
+        ),
+        limit_from=(
+            functools.partial(evren.concurrency_limit_from, cfg.base_url) if on_evren else None
+        ),
     )
 
 

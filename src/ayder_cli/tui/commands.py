@@ -222,6 +222,24 @@ async def _list_and_show_models(
         chat_view.add_system_message(f"Error listing models: {e}")
 
 
+def handle_quota(app: AyderApp, args: str, chat_view: ChatView) -> None:
+    """Show the evren account's concurrent requests and token quota."""
+    if not evren.is_evren_url(app.config.base_url):
+        chat_view.add_system_message("/quota is available for the evren profile only.")
+        return
+    asyncio.create_task(_show_quota(app, chat_view))
+
+
+async def _show_quota(app: AyderApp, chat_view: ChatView) -> None:
+    try:
+        quota = await evren.fetch_quota(evren.make_client(app.config))
+    except (openai.APIError, ValueError) as e:
+        logger.opt(exception=True).warning("Reading the evren quota failed")
+        chat_view.add_system_message(f"Could not read the evren quota: {e}")
+        return
+    chat_view.add_system_message(evren.format_quota(quota))
+
+
 async def _prompt_evren_terms(app: AyderApp, chat_view: ChatView) -> None:
     """Show the evren terms; on Approve accept them and list models again."""
     client = evren.make_client(app.config)
@@ -1358,6 +1376,7 @@ COMMAND_MAP: dict[str, Callable] = {
     "/load-context": handle_load_context,
     "/list-contexts": handle_list_contexts,
     "/context-stats": handle_context_stats,
+    "/quota": handle_quota,
     "/plan": handle_plan,
     "/ask": handle_ask,
     "/implement": handle_implement,

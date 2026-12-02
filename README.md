@@ -228,6 +228,7 @@ api_key = "AIza..."
 model = "gemini-3-pro"
 num_ctx = 1000000
 request_timeout_seconds = 0   # seconds the stream may stay silent before the attempt is retried; 0 = no timeout (default)
+max_concurrent_requests = 0   # requests this profile may have in flight at once, main chat and agents together; 0 = unlimited (default)
 ```
 
 Please adjust `num_ctx` context size window according to your local computer RAM. If Ollama crashes, decrease the value.
@@ -288,6 +289,8 @@ Once a profile is active, use `/model` in the TUI to swap models on the fly:
 If the provider rejects the listing request, `/model` shows the server's error.
 
 For the evren gateway (`evren-llmapi.ssyz.org.tr`), if your account has not accepted the current terms of use, `/model` shows them and asks you to Approve or Deny; Approve accepts them on the server.
+
+evren limits how many requests an account may have in flight. When it refuses one, ayder waits as long as evren's `Retry-After` asks, shows the wait in the chat, and lowers the evren profile's request pool to the limit evren reported; the pool grows back by one with each completed request, up to `max_concurrent_requests` (0 = no ceiling). The main chat and its agents share the pool; separate ayder sessions on one account do not. `/quota` shows the account's concurrent requests and token quota.
 
 Changes made with `/model` apply to the current session only. To make a model the permanent default, update `model = "..."` in your `config.toml`.
 
@@ -434,6 +437,7 @@ You can also manually manage context with the `context` tool and its slash-comma
 | `/load-context` | Load a saved context slot and restore it |
 | `/list-contexts` | List saved context slots |
 | `/context-stats` | Show current token and KV-cache usage |
+| `/quota` | evren profile: show concurrent requests and the token quota |
 | `/archive-completed-tasks` | Move completed tasks to `.ayder/task_archive/` |
 | `/agent list` | List configured agents and their current status |
 | `/agent <name> <task>` | Dispatch an agent to run a task in the background |

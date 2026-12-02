@@ -31,6 +31,7 @@ from ayder_cli.core.context_manager import ContextManager, truncate_tool_result
 from ayder_cli.core.result import ToolResultText, ToolSuccess
 from ayder_cli.log import emit_event, get_logger
 from ayder_cli.providers.base import _FunctionCall, _ToolCall
+from ayder_cli.providers.retry import retry_notice
 from ayder_cli.tools.definition import is_parallel_safe
 from ayder_cli.tools.normalization import canonicalize_arguments
 from ayder_cli.tools.schemas import TOOL_PERMISSIONS
@@ -613,7 +614,11 @@ class ChatLoop:
             return default
 
     async def run(self, *, no_tools: bool = False) -> None:
-        """Main loop: call LLM, handle tools, repeat until text-only or cancel."""
+        """Main loop: call LLM, handle tools, repeat until text-only or cancel.
+
+        Provider retries during the turn are announced as system messages.
+        """
+        notice_token = retry_notice.set(self.cb.on_system_message)
         self.error = None  # the TUI reuses one loop across turns
         self.outcome = None
         self._batch_stage = None
@@ -1029,6 +1034,7 @@ class ChatLoop:
             # Publish once, whatever happened; nothing assigns the outcome earlier.
             self.outcome = end.final()
             self.error = self.outcome.message
+            retry_notice.reset(notice_token)
 
     # -- Tool execution ------------------------------------------------------
 

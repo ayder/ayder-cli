@@ -3,14 +3,27 @@ from __future__ import annotations
 
 import asyncio
 import enum
+import math
 import random
+from contextlib import AbstractAsyncContextManager, nullcontext
+from contextvars import ContextVar
 from dataclasses import dataclass, field
+from datetime import datetime, timezone
+from email.utils import parsedate_to_datetime
 from typing import Any, AsyncGenerator, Callable, Dict, Iterable, List, Optional
 
 from ayder_cli.log import get_logger
 from ayder_cli.providers.base import AIProvider, NormalizedStreamChunk
+from ayder_cli.providers.request_slots import LimitFrom, RequestSlots
 
 logger = get_logger("llm")
+
+
+# Where a retry is announced: ChatLoop sets this to its system-message callback
+# for the turn, so the notice reaches the chat (or the agent) that is waiting.
+retry_notice: ContextVar[Optional[Callable[[str], None]]] = ContextVar(
+    "ayder_retry_notice", default=None
+)
 
 
 class RetryVerdict(enum.Enum):
@@ -113,6 +126,13 @@ def classify_error(
         return RetryVerdict.RETRYABLE
     if _match_name(exc, retry_on_names):
         return RetryVerdict.RETRYABLE
+    # 408 and 409 have no error class of their own in openai and anthropic; the SDKs
+    # retried them before their own retries were turned off, so ayder does.
+    if (
+        type(exc).__module__.split(".", 1)[0] in ("openai", "anthropic")
+        and getattr(exc, "status_code", None) in (408, 409)
+    ):
+        return RetryVerdict.RETRYABLE
     # google-genai raises one ClientError class for every 4xx; only 429 is transient.
     # By name and module, so retry.py does not import google-genai.
     if (
@@ -145,6 +165,31 @@ def compute_delay(cfg: RetryConfig, attempt: int) -> float:
     if not cfg.jitter:
         return base
     return random.uniform(base / 2.0, base)
+
+
+def retry_after_seconds(exc: BaseException) -> Optional[float]:
+    """Seconds the server asked to wait, from the error response's Retry-After header.
+
+    The header holds seconds or an HTTP-date. None when the error has no response,
+    the header is absent, or its value cannot be read.
+    """
+    headers = getattr(getattr(exc, "response", None), "headers", None)
+    value = headers.get("retry-after") if headers is not None else None
+    if not isinstance(value, str):
+        return None
+    try:
+        seconds = float(value)
+    except ValueError:
+        try:
+            when = parsedate_to_datetime(value)
+        except (TypeError, ValueError):
+            return None
+        if when.tzinfo is None:
+            when = when.replace(tzinfo=timezone.utc)
+        seconds = (when - datetime.now(timezone.utc)).total_seconds()
+    if not math.isfinite(seconds):
+        return None
+    return max(seconds, 0.0)
 
 
 def _is_meaningful(chunk: NormalizedStreamChunk) -> bool:
@@ -200,19 +245,46 @@ class RetryingProvider(AIProvider):
         on_reconnect: Optional[Callable[[], None]] = None,
         sleep: Callable[[float], Any] = asyncio.sleep,
         request_timeout_seconds: float = 0.0,
+        slots: Optional[RequestSlots] = None,
+        limit_from: Optional[LimitFrom] = None,
     ) -> None:
         # Deliberately bypass AIProvider.__init__ — we delegate to `inner`.
         self._inner = inner
+        self._slots = slots
+        self._limit_from = limit_from
         self._request_timeout = request_timeout_seconds
         self._retry = retry_config
         self._on_reconnect = on_reconnect
         self._sleep = sleep
 
+    def _hold(self) -> AbstractAsyncContextManager[None]:
+        """A slot from the profile's pool, or no wait when there is no pool."""
+        if self._slots is None:
+            return nullcontext()
+        return self._slots.hold(self._limit_from)
+
+    def _announce(self, reason: str, delay: float, attempt: int) -> None:
+        """Tell the waiting chat why the next attempt is delayed and for how long."""
+        notice = retry_notice.get()
+        if notice is not None:
+            notice(
+                f"{reason}: retrying in {round(delay, 1):g} s "
+                f"(attempt {attempt + 2} of {self._retry.max_attempts})."
+            )
+
+    def _reason(self, exc: BaseException) -> str:
+        limit = self._limit_from(exc) if self._limit_from is not None else None
+        if limit:
+            code = getattr(exc, "code", None)
+            return f"Provider busy ({getattr(exc, 'status_code', '?')} {code}, limit {limit})"
+        return type(exc).__name__
+
     async def list_models(self) -> List[str]:
         return await self._inner.list_models()
 
     async def chat(self, *args, **kwargs) -> NormalizedStreamChunk:
-        return await self._inner.chat(*args, **kwargs)
+        async with self._hold():
+            return await self._inner.chat(*args, **kwargs)
 
     async def stream_with_tools(
         self,
@@ -223,13 +295,14 @@ class RetryingProvider(AIProvider):
         verbose: bool = False,
     ) -> AsyncGenerator[NormalizedStreamChunk, None]:
         if not self._retry.enabled:
-            async for chunk in _stall_guarded(
-                self._inner.stream_with_tools(
-                    messages, model, tools=tools, options=options, verbose=verbose
-                ),
-                self._request_timeout,
-            ):
-                yield chunk
+            async with self._hold():
+                async for chunk in _stall_guarded(
+                    self._inner.stream_with_tools(
+                        messages, model, tools=tools, options=options, verbose=verbose
+                    ),
+                    self._request_timeout,
+                ):
+                    yield chunk
             return
 
         last_error: Optional[BaseException] = None
@@ -237,25 +310,28 @@ class RetryingProvider(AIProvider):
             committed = False
             usage_only_this_attempt: List[NormalizedStreamChunk] = []
             try:
-                async for chunk in _stall_guarded(
-                    self._inner.stream_with_tools(
-                        messages, model, tools=tools, options=options, verbose=verbose
-                    ),
-                    self._request_timeout,
-                ):
-                    if _is_meaningful(chunk):
-                        committed = True
-                        # Flush any usage-only prelude from this attempt first,
-                        # then yield the meaningful chunk.
-                        for pending in usage_only_this_attempt:
-                            yield pending
-                        usage_only_this_attempt = []
-                        yield chunk
-                    else:
-                        if committed:
+                # One slot per attempt, taken before the stall guard starts (waiting
+                # for a slot is not a stall) and given back before any backoff sleep.
+                async with self._hold():
+                    async for chunk in _stall_guarded(
+                        self._inner.stream_with_tools(
+                            messages, model, tools=tools, options=options, verbose=verbose
+                        ),
+                        self._request_timeout,
+                    ):
+                        if _is_meaningful(chunk):
+                            committed = True
+                            # Flush any usage-only prelude from this attempt first,
+                            # then yield the meaningful chunk.
+                            for pending in usage_only_this_attempt:
+                                yield pending
+                            usage_only_this_attempt = []
                             yield chunk
                         else:
-                            usage_only_this_attempt.append(chunk)
+                            if committed:
+                                yield chunk
+                            else:
+                                usage_only_this_attempt.append(chunk)
 
                 if committed:
                     return  # stream committed and completed cleanly
@@ -278,6 +354,7 @@ class RetryingProvider(AIProvider):
                     "({} attempts left)",
                     delay, remaining,
                 )
+                self._announce("Empty response", delay, attempt)
                 await self._sleep(delay)
                 if self._on_reconnect is not None:
                     try:
@@ -302,12 +379,18 @@ class RetryingProvider(AIProvider):
                         attempt + 1, type(exc).__name__,
                     )
                     raise
-                delay = compute_delay(self._retry, attempt)
+                # The server's Retry-After wins over ayder's own backoff.
+                server_delay = retry_after_seconds(exc)
+                delay = (
+                    server_delay if server_delay is not None
+                    else compute_delay(self._retry, attempt)
+                )
                 logger.info(
                     "Provider stream failed ({}); "
                     "retrying in {:.2f}s ({} attempts left)",
                     type(exc).__name__, delay, remaining,
                 )
+                self._announce(self._reason(exc), delay, attempt)
                 await self._sleep(delay)
                 if self._on_reconnect is not None:
                     try:

@@ -28,9 +28,12 @@ class OpenAIProvider(AIProvider):
     def __init__(self, config: Config, interaction_sink=None):
         self.config = config
         self.interaction_sink = interaction_sink
+        # RetryingProvider is the only retry layer: the SDK's own retries would
+        # repeat every failed request under each of its attempts.
         self.client = AsyncOpenAI(
             base_url=config.base_url,
             api_key=config.api_key,
+            max_retries=0,
         )
 
     async def list_models(self) -> List[str]:
