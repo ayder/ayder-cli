@@ -6,6 +6,7 @@ external search binary is needed run with PATH pointing at an empty folder.
 """
 
 import os
+import subprocess
 import time
 
 import pytest
@@ -145,3 +146,114 @@ def test_runaway_pattern_stops_at_the_deadline(tmp_path, ctx):
     assert result.category == "execution"
     assert "timed out" in result
     assert time.monotonic() - started < 2
+
+
+# ---------------------------------------------------------------- step 4
+
+
+def _git_init(root):
+    subprocess.run(["git", "init", "-q", str(root)], check=True)
+
+
+def test_gitignored_files_are_skipped_unless_included(tmp_path, ctx):
+    _git_init(tmp_path)
+    (tmp_path / ".gitignore").write_text("out/\n")
+    (tmp_path / "out").mkdir()
+    (tmp_path / "out" / "x.py").write_text("needle\n")
+    (tmp_path / "kept.py").write_text("needle\n")
+
+    default = search_codebase(ctx, "needle", output_format="files_only")
+    included = search_codebase(
+        ctx, "needle", output_format="files_only", include_ignored=True
+    )
+
+    assert "kept.py" in default
+    assert "out/x.py" not in default
+    assert "out/x.py" in included
+
+
+def test_hidden_paths_are_skipped_unless_included(tmp_path, ctx):
+    (tmp_path / ".hidden").mkdir()
+    (tmp_path / ".hidden" / "x.py").write_text("needle\n")
+    (tmp_path / "kept.py").write_text("needle\n")
+
+    default = search_codebase(ctx, "needle", output_format="files_only")
+    included = search_codebase(
+        ctx, "needle", output_format="files_only", include_hidden=True
+    )
+
+    assert "kept.py" in default
+    assert ".hidden/x.py" not in default
+    assert ".hidden/x.py" in included
+
+
+def test_ayder_notes_are_searchable_with_include_hidden(tmp_path, ctx):
+    (tmp_path / ".ayder" / "notes").mkdir(parents=True)
+    (tmp_path / ".ayder" / "notes" / "n.md").write_text("needle\n")
+
+    result = search_codebase(
+        ctx, "needle", output_format="files_only", include_hidden=True
+    )
+
+    assert ".ayder/notes/n.md" in result
+
+
+def test_node_modules_is_never_searched(tmp_path, ctx):
+    (tmp_path / "node_modules").mkdir()
+    (tmp_path / "node_modules" / "x.js").write_text("needle\n")
+    (tmp_path / "kept.js").write_text("needle\n")
+
+    result = search_codebase(
+        ctx,
+        "needle",
+        output_format="files_only",
+        include_hidden=True,
+        include_ignored=True,
+    )
+
+    assert "kept.js" in result
+    assert "node_modules" not in result
+
+
+def test_an_ignored_target_directory_is_searched(tmp_path, ctx):
+    # preservation: filters apply below the target (D4).
+    _git_init(tmp_path)
+    (tmp_path / ".gitignore").write_text("out/\n")
+    (tmp_path / "out").mkdir()
+    (tmp_path / "out" / "x.py").write_text("needle\n")
+
+    result = search_codebase(ctx, "needle", directory="out", output_format="files_only")
+
+    assert "out/x.py" in result
+
+
+def test_a_hidden_target_directory_is_searched(tmp_path, ctx):
+    # preservation: filters apply below the target (D4).
+    (tmp_path / ".hidden").mkdir()
+    (tmp_path / ".hidden" / "x.py").write_text("needle\n")
+
+    result = search_codebase(
+        ctx, "needle", directory=".hidden", output_format="files_only"
+    )
+
+    assert ".hidden/x.py" in result
+
+
+def test_build_folders_stay_excluded_with_both_flags(tmp_path, ctx):
+    # preservation
+    for folder in (".venv", "__pycache__", "dist"):
+        (tmp_path / folder).mkdir()
+        (tmp_path / folder / "x.py").write_text("needle\n")
+    (tmp_path / "kept.py").write_text("needle\n")
+
+    result = search_codebase(
+        ctx,
+        "needle",
+        output_format="files_only",
+        include_hidden=True,
+        include_ignored=True,
+    )
+
+    assert "kept.py" in result
+    for folder in (".venv", "__pycache__", "dist"):
+        assert f"{folder}/" not in result

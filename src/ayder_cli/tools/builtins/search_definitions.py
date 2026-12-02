@@ -49,6 +49,14 @@ TOOL_DEFINITIONS: Tuple[ToolDefinition, ...] = (
                     "type": "string",
                     "description": "Directory or single file to search (default: '.'). E.g. 'src' or 'src/core.py'.",
                 },
+                "include_hidden": {
+                    "type": "boolean",
+                    "description": "Also search hidden files and folders (names starting with '.'). Default: false.",
+                },
+                "include_ignored": {
+                    "type": "boolean",
+                    "description": "Also search files that .gitignore excludes. Default: false.",
+                },
                 "output_format": {
                     "type": "string",
                     "enum": ["full", "files_only", "count", "locations"],

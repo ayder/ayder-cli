@@ -7,6 +7,7 @@ grep binary is needed, and every machine gives the same answer.
 
 import os
 import stat
+import subprocess
 import time
 from pathlib import Path
 
@@ -18,19 +19,20 @@ from ayder_cli.log import get_logger
 
 logger = get_logger("tool")
 
-# Folders never searched, at any depth.
+# Build folders never searched, at any depth, whatever the include flags.
+# node_modules is listed because outside a git repo no .gitignore covers it.
 _EXCLUDE_DIRS = frozenset(
     {
         ".git",
         "__pycache__",
         ".venv",
-        ".ayder",
-        ".claude",
+        "node_modules",
         "dist",
         "build",
         "htmlcov",
     }
 )
+_EXCLUDE_DIR_SUFFIXES = (".egg-info",)
 _EXCLUDE_SUFFIXES = (".pyc",)
 
 _SEARCH_TIMEOUT_S = 60
@@ -62,6 +64,8 @@ def search_codebase(
     max_results: int = 50,
     directory: str = ".",
     output_format: str = "full",
+    include_hidden: bool = False,
+    include_ignored: bool = False,
 ) -> str:
     """
     Search for a regex across the codebase.
@@ -96,6 +100,8 @@ def search_codebase(
             output_format,
             target_is_file=target_is_file,
             timeout_s=_SEARCH_TIMEOUT_S,
+            include_hidden=include_hidden,
+            include_ignored=include_ignored,
         )
     except PathOutsideSandboxError as e:
         return ToolError(f"Security Error: {e}", "security")
@@ -117,8 +123,14 @@ def _search_python(
     target_is_file=False,
     timeout_s=_SEARCH_TIMEOUT_S,
     large_file_bytes=_LARGE_FILE_BYTES,
+    include_hidden=False,
+    include_ignored=False,
 ):
-    """Search files under abs_target and render the result."""
+    """Search files under abs_target and render the result.
+
+    Hidden and gitignored files below the target are skipped unless the
+    include flags say otherwise; the target itself is always searched.
+    """
     deadline = time.monotonic() + timeout_s
     flags = 0 if case_sensitive else regex.IGNORECASE
     try:
@@ -133,8 +145,13 @@ def _search_python(
     context = context_lines if output_format == "full" else 0
 
     try:
+        listed = None
+        if not target_is_file and not include_ignored:
+            listed = _git_listed(abs_target, deadline)
         found = []
-        for path in _candidate_files(abs_target, target_is_file):
+        for path in _candidate_files(abs_target, target_is_file, include_hidden):
+            if listed is not None and path not in listed:
+                continue
             if time.monotonic() > deadline:
                 raise _SearchTimeout()
             rel = _rel_for_glob(path, project_ctx, abs_target)
@@ -181,19 +198,28 @@ def _search_python(
     )
 
 
-def _candidate_files(abs_target, target_is_file):
+def _candidate_files(abs_target, target_is_file, include_hidden=False):
     """Regular files to search, in sorted walk order.
 
     Symlinks and non-regular entries (FIFOs, sockets, devices) are skipped:
     a symlink may lead outside the sandbox, and reading a FIFO blocks.
+    Hidden names below the target are skipped unless include_hidden.
     """
     if target_is_file:
         yield abs_target
         return
     for dirpath, dirnames, filenames in os.walk(abs_target, followlinks=False):
-        dirnames[:] = sorted(d for d in dirnames if d not in _EXCLUDE_DIRS)
+        dirnames[:] = sorted(
+            d
+            for d in dirnames
+            if d not in _EXCLUDE_DIRS
+            and not d.endswith(_EXCLUDE_DIR_SUFFIXES)
+            and (include_hidden or not d.startswith("."))
+        )
         for name in sorted(filenames):
             if name.endswith(_EXCLUDE_SUFFIXES):
+                continue
+            if not include_hidden and name.startswith("."):
                 continue
             path = Path(dirpath) / name
             try:
@@ -202,6 +228,36 @@ def _candidate_files(abs_target, target_is_file):
                 continue
             if stat.S_ISREG(mode):
                 yield path
+
+
+def _git_listed(abs_target, deadline):
+    """The files under abs_target that .gitignore does not exclude.
+
+    None means gitignore does not apply: git is missing, the target is not in
+    a work tree, or the target itself is ignored (an explicit target is
+    searched whole, as rg does). Submodule contents are not listed by git.
+    """
+    env = {**os.environ, "GIT_OPTIONAL_LOCKS": "0"}
+
+    def git(*args):
+        return subprocess.run(
+            ["git", *args],
+            cwd=abs_target,
+            capture_output=True,
+            env=env,
+            timeout=_remaining(deadline),
+        )
+
+    try:
+        if git("check-ignore", "-q", ".").returncode != 1:
+            return None
+        proc = git("ls-files", "-co", "--exclude-standard", "-z")
+    except (OSError, subprocess.SubprocessError):
+        return None
+    if proc.returncode != 0:
+        return None
+    names = proc.stdout.decode("utf-8", errors="surrogateescape").split("\0")
+    return {abs_target / name for name in names if name}
 
 
 def _remaining(deadline):
