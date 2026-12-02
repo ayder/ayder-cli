@@ -290,7 +290,7 @@ If the provider rejects the listing request, `/model` shows the server's error.
 
 For the evren gateway (`evren-llmapi.ssyz.org.tr`), if your account has not accepted the current terms of use, `/model` shows them and asks you to Approve or Deny; Approve accepts them on the server.
 
-evren limits how many requests an account may have in flight. When it refuses one, ayder waits as long as evren's `Retry-After` asks, shows the wait in the chat, and lowers the evren profile's request pool to the limit evren reported; the pool grows back by one with each completed request, up to `max_concurrent_requests` (0 = no ceiling). The main chat and its agents share the pool; separate ayder sessions on one account do not. `/quota` shows the account's concurrent requests and token quota.
+evren limits how many requests an account may have in flight. When it refuses one, ayder waits as long as evren's `Retry-After` asks, shows the wait in the chat, and lowers the evren profile's request pool to the limit evren reported; the pool grows back by one each time that many requests, started after the refusal, have completed, up to `max_concurrent_requests` (0 = no ceiling). The main chat and its agents share the pool; separate ayder sessions on one account do not. `/quota` shows the account's concurrent requests and token quota.
 
 Changes made with `/model` apply to the current session only. To make a model the permanent default, update `model = "..."` in your `config.toml`.
 
