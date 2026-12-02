@@ -190,6 +190,64 @@ def _unused_tool(**kwargs):  # pragma: no cover - func_ref target, never importe
     return "unused"
 
 
+@pytest.fixture(autouse=True)
+def _no_recorded_global_plugins(monkeypatch):
+    """Plugins installed on the developer's machine never reach a test.
+
+    Import-time discovery records them; each test starts with an empty record.
+    """
+    from ayder_cli.tools import plugin_manager
+
+    monkeypatch.setattr(plugin_manager, "_global_record", [])
+
+
+@pytest.fixture
+def restore_tool_tables():
+    """Undo what registering plugin tools adds to the global name tables."""
+    from ayder_cli.tools.definition import TOOL_DEFINITIONS_BY_NAME
+    from ayder_cli.tools.schemas import TOOL_PERMISSIONS
+
+    saved = dict(TOOL_DEFINITIONS_BY_NAME), dict(TOOL_PERMISSIONS)
+    yield
+    for table, before in zip((TOOL_DEFINITIONS_BY_NAME, TOOL_PERMISSIONS), saved):
+        table.clear()
+        table.update(before)
+
+
+@pytest.fixture
+def install_global_plugins(tmp_path, monkeypatch, restore_tool_tables):
+    """Install fixture plugins as global plugins, as ayder finds them at import.
+
+    ``install_global_plugins(*specs)``: each spec is a dict of
+    ``tests.tools.plugin_fixtures.write_plugin`` arguments plus ``name``. The
+    plugins are written to a temporary GLOBAL_PLUGINS_DIR and loaded by the
+    real discover_global_plugins(); what import time fixed is patched to the
+    result. Returns the global plugin record.
+    """
+    from ayder_cli.tools import definition, plugin_manager, registry
+    from tests.tools.plugin_fixtures import write_plugin
+
+    root = tmp_path / "global-plugins"
+    root.mkdir()
+    monkeypatch.setattr(plugin_manager, "GLOBAL_PLUGINS_DIR", root)
+
+    def install(*specs):
+        for spec in specs:
+            spec = dict(spec)
+            write_plugin(root, spec.pop("name"), **spec)
+        defs, handlers = plugin_manager.discover_global_plugins()
+        all_defs = definition._BUILTIN_DEFINITIONS + defs
+        monkeypatch.setattr(definition, "TOOL_DEFINITIONS", all_defs)
+        monkeypatch.setattr(definition, "_GLOBAL_PLUGIN_DEFS", defs)
+        monkeypatch.setattr(definition, "_PLUGIN_HANDLERS", handlers)
+        monkeypatch.setattr(registry, "TOOL_DEFINITIONS", all_defs)
+        for td in defs:
+            monkeypatch.setitem(definition.TOOL_DEFINITIONS_BY_NAME, td.name, td)
+        return plugin_manager.global_plugins()
+
+    return install
+
+
 @pytest.fixture
 def default_sigint_handler():
     """Python's default SIGINT handler, with everything a signal test could leave behind restored.

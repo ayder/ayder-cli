@@ -11,7 +11,7 @@ import re
 from dataclasses import dataclass, field
 from datetime import datetime
 from pathlib import Path
-from typing import TYPE_CHECKING, Any
+from typing import TYPE_CHECKING, Any, Callable
 
 from ayder_cli.core.config import Config, load_config, load_config_for_provider
 from ayder_cli.core.reasoning import validate_effort
@@ -20,10 +20,11 @@ from ayder_cli.core.context_manager_factory import context_manager_factory
 if TYPE_CHECKING:
     from ayder_cli.agents.config import AgentConfig
 from ayder_cli.core.context import ProjectContext, new_scratch_dir, reusable_scratch_dir
-from ayder_cli.core.skills import build_scope
+from ayder_cli.core.skills import LoadedPlugin, build_scope
 from ayder_cli.providers import AIProvider, evren, provider_orchestrator
 from ayder_cli.providers.request_slots import slots_for
 from ayder_cli.providers.retry import RetryConfig, RetryingProvider
+from ayder_cli.tools.plugin_manager import global_plugins
 from ayder_cli.tools.registry import ToolRegistry, create_default_registry
 from ayder_cli.process_manager import ProcessManager
 from ayder_cli.prompts import (
@@ -49,18 +50,39 @@ class RuntimeComponents:
     environment_prompt: str = ""  # frozen for the session; reused by TUI rebuilds
 
 
+def _loaded_plugins(tool_registry: ToolRegistry) -> list[LoadedPlugin]:
+    """The global plugins, then the registry's project plugins."""
+    return global_plugins() + tool_registry.project_plugins
+
+
+def _config_tags(cfg: Config) -> frozenset[str] | None:
+    """A config's tool tags as the loops use them (None: every tag)."""
+    return frozenset(cfg.tool_tags) if cfg.tool_tags else None
+
+
 def apply_skill_setting(
     tool_registry: ToolRegistry,
     project_ctx: ProjectContext,
     setting: Any,
     messages: list[dict] | None = None,
+    tool_tags: Callable[[], frozenset[str] | None] | None = None,
 ) -> None:
     """Scope the registry's skills; hide the skill tool for "none", show it otherwise.
 
     Called at runtime construction and again on a provider switch, where
     ``messages`` is the live history (ChatLoop binds it only once).
+    ``tool_tags`` returns the tags plugin skills follow; without it a new
+    scope keeps the previous scope's (the loop's, on a provider switch), or
+    follows every tag.
     """
-    tool_registry.skill_scope = build_scope(Path(project_ctx.root), setting)
+    previous = tool_registry.skill_scope
+    tool_registry.skill_scope = build_scope(
+        Path(project_ctx.root), setting, functools.partial(_loaded_plugins, tool_registry)
+    )
+    if tool_tags is None and previous is not None:
+        tool_tags = previous.tool_tags
+    if tool_tags is not None:
+        tool_registry.skill_scope.tool_tags = tool_tags
     tool_registry.skill_scope.messages = messages
     if setting == "none":
         tool_registry.excluded_tools.add("skill")
@@ -121,7 +143,10 @@ def create_runtime(
         process_manager=process_manager,
         context_manager=context_mgr,
     )
-    apply_skill_setting(tool_registry, project_ctx, cfg.session_skills())
+    apply_skill_setting(
+        tool_registry, project_ctx, cfg.session_skills(),
+        tool_tags=functools.partial(_config_tags, cfg),
+    )
 
     # Format the final prompt (protocol injection now handled dynamically by chat_loop and protocols)
     if system_prompt_override is not None:
@@ -254,7 +279,10 @@ def create_agent_runtime(
     )
     # An agent reads its own setting, then its provider profile's; never [app].
     skills_setting = agent_config.skills if agent_config.skills is not None else cfg.profile_skills
-    apply_skill_setting(tool_registry, project_ctx, skills_setting)
+    apply_skill_setting(
+        tool_registry, project_ctx, skills_setting,
+        tool_tags=functools.partial(_config_tags, cfg),
+    )
 
     # 5. Build agent system prompt
     identity_prefix = (

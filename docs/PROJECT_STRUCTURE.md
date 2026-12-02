@@ -156,7 +156,7 @@ cli.py:main()
 | `core/config_editor.py` | Comment-preserving edits of `[llm.<name>]` profiles (tomlkit) for the config wizard | `load_document()`, `save_document()`, `upsert_profile()`, `delete_profile()`, `set_default()`, `validate()`, `check_buildable()`, `PRESETS` |
 | `core/context.py` | Project sandboxing | `ProjectContext` |
 | `core/result.py` | Tool result types | `ToolSuccess`, `ToolError` |
-| `core/skills.py` | Skill discovery, delivery, built-in sync and the session filter | `SkillInfo`, `SkillScope`, `discover_all()`, `render_skill_block()`, `active_skills()`, `builtin_skills_root()`, `build_scope()`, `format_catalog()` |
+| `core/skills.py` | Skill discovery (built-in, user, project and plugin skills), delivery, built-in sync and the session filter | `SkillInfo`, `SkillScope`, `LoadedPlugin`, `discover_all()`, `plugin_skills()`, `plugin_available()`, `render_skill_block()`, `active_skills()`, `builtin_skills_root()`, `build_scope()`, `format_catalog()` |
 | `skills/<name>/SKILL.md` | Packaged built-in skills (data only, shipped in the wheel); synced to `~/.ayder/builtin/skills` when `~/.ayder/builtin/STAMP` (version + SHA-256) differs | - |
 | `core/context_manager.py` | ContextManager Protocol + shared utilities | `ContextManagerProtocol`, `ContextStats`, `truncate_tool_result()` |
 | `core/default_context_manager.py` | Tiered context manager for non-Ollama providers | `DefaultContextManager`, `TokenCounter`, `MessageTier` |
@@ -290,7 +290,7 @@ drivers, the registry, or `OllamaProvider` are required.
 | `tools/schemas.py` | Generated OpenAI schemas | `tools_schema`, `TOOL_PERMISSIONS` |
 | `tools/utils.py` | Tool utilities | `prepare_new_content()` |
 | `tools/plugin_api.py` | Public plugin entry-point contract | Plugin protocol |
-| `tools/plugin_manager.py` | Plugin discovery + lifecycle | `PluginManager` |
+| `tools/plugin_manager.py` | Plugin discovery + lifecycle; records loaded global plugins and rejects skill-name clashes | `discover_global_plugins()`, `global_plugins()`, `skill_clash()`, `loaded_plugin()`, `load_plugin_definitions()`, `install_plugin()` |
 | `tools/plugin_github.py` | GitHub-sourced plugin fetcher | remote-plugin loader |
 | `tools/builtins/filesystem.py` | File system tool impls | `file_explorer()`, `read_file()`, `file_editor()` |
 | `tools/builtins/search.py` | Search tool impls | `search_codebase()`, `get_project_structure()` |

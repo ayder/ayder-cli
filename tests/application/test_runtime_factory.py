@@ -149,6 +149,7 @@ class TestFactoryTUIIntegration:
             mock_components.tool_registry = Mock()
             mock_components.tool_registry.execute.return_value = "src/\n  main.py"
             mock_components.tool_registry.get_system_prompts.return_value = ""
+            mock_components.tool_registry.project_plugins = []
             mock_components.environment_prompt = ""
             mock_components.system_prompt = "test system prompt"
             mock_create_runtime.return_value = mock_components
@@ -192,6 +193,7 @@ class TestFactoryTUIIntegration:
             mock_components.tool_registry = Mock()
             mock_components.tool_registry.execute.return_value = "src/\n  main.py"
             mock_components.tool_registry.get_system_prompts.return_value = ""
+            mock_components.tool_registry.project_plugins = []
             mock_components.environment_prompt = ""
             mock_components.context_manager = Mock()
             mock_create_runtime.return_value = mock_components
@@ -235,6 +237,7 @@ class TestFactoryTUIIntegration:
             mock_components.config.logging_retention = "7 days"
             mock_components.llm_provider = Mock()
             mock_components.tool_registry = Mock()
+            mock_components.tool_registry.project_plugins = []
             mock_components.tool_registry.execute.return_value = "src/\n  main.py"
             mock_components.tool_registry.get_system_prompts.return_value = "[TOOLS]"
             mock_components.environment_prompt = ""

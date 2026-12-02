@@ -13,6 +13,7 @@ from datetime import datetime, timezone
 from pathlib import Path
 from typing import Any, Callable
 
+from ayder_cli.core.skills import LoadedPlugin, SkillInfo, plugin_skills
 from ayder_cli.log import get_logger
 from ayder_cli.tools.plugin_api import check_api_compatibility
 from ayder_cli.tools.plugin_github import (
@@ -25,6 +26,8 @@ logger = get_logger("plugin")
 # Plugin directories
 GLOBAL_PLUGINS_DIR = Path.home() / ".ayder" / "plugins"
 PROJECT_PLUGINS_DIR_NAME = ".ayder/plugins"
+# MCP is built in; the old plugin of this name loads nothing.
+LEGACY_MCP_PLUGIN = "mcp-tool"
 
 
 class PluginError(Exception):
@@ -71,8 +74,9 @@ def parse_plugin_toml(plugin_dir: Path) -> PluginManifest:
         )
 
     tools = data.get("tools", {})
-    definitions_file = tools.get("definitions")
-    if not definitions_file:
+    # A plugin that ships skills/ may have no tools (definitions_file "").
+    definitions_file = tools.get("definitions") or ""
+    if not definitions_file and not (plugin_dir / "skills").is_dir():
         raise PluginError("Missing [tools] definitions in plugin.toml")
 
     dependencies = {
@@ -406,7 +410,7 @@ def load_plugin_definitions(
     """
     manifest = parse_plugin_toml(plugin_dir)
 
-    if manifest.name == "mcp-tool":
+    if manifest.name == LEGACY_MCP_PLUGIN:
         logger.info("MCP is built in; skipping the legacy mcp-tool plugin")
         return (), {}
 
@@ -414,6 +418,9 @@ def load_plugin_definitions(
     err = check_api_compatibility(manifest.api_version)
     if err:
         raise PluginError(err)
+
+    if not manifest.definitions_file:
+        return (), {}  # a skills-only plugin
 
     plugin_path = str(plugin_dir)
     sys.path.insert(0, plugin_path)
@@ -451,14 +458,62 @@ def load_plugin_definitions(
             sys.path.remove(plugin_path)
 
 
+# Global plugins the last discover_global_plugins() call loaded, in load order.
+_global_record: list[LoadedPlugin] = []
+
+
+def global_plugins() -> list[LoadedPlugin]:
+    """The global plugins loaded by the last discovery, in load order."""
+    return list(_global_record)
+
+
+def skill_clash(
+    plugin_name: str, skills: list[SkillInfo], loaded: list[LoadedPlugin]
+) -> bool:
+    """True, with a warning, when a loaded plugin already provides one of ``skills``.
+
+    The plugin is then rejected: none of its tools or skills load. Checked
+    before its modules are imported.
+    """
+    owners = {info.name: plugin.name for plugin in loaded for info in plugin.skills}
+    clash = next((info.name for info in skills if info.name in owners), None)
+    if clash is None:
+        return False
+    logger.warning(
+        "Plugin '{}' was not loaded: plugin '{}' already provides the skill {}",
+        plugin_name,
+        owners[clash],
+        clash,
+    )
+    return True
+
+
+def loaded_plugin(
+    plugin_dir: Path, defs: tuple, skills: list[SkillInfo]
+) -> LoadedPlugin | None:
+    """The record of a plugin that loaded; None for the legacy mcp-tool plugin."""
+    if parse_plugin_toml(plugin_dir).name == LEGACY_MCP_PLUGIN:
+        return None
+    return LoadedPlugin(
+        name=plugin_dir.name,
+        root=plugin_dir,
+        tags=frozenset(tag for td in defs for tag in td.tags),
+        has_tools=bool(defs),
+        skills=tuple(skills),
+    )
+
+
 def discover_global_plugins() -> tuple[tuple, dict[str, Callable]]:
     """Discover and load all globally installed plugins.
 
     Called at import time by definition.py. Returns merged definitions
     and handlers from all compatible global plugins.
     """
+    global _global_record
     all_defs: list = []
     all_handlers: dict[str, Callable] = {}
+    record: list[LoadedPlugin] = []
+    _global_record = record
 
     if not GLOBAL_PLUGINS_DIR.exists():
         return (), {}
@@ -470,7 +525,13 @@ def discover_global_plugins() -> tuple[tuple, dict[str, Callable]]:
         if not toml_path.exists():
             continue
         try:
+            skills = plugin_skills(plugin_dir.name, plugin_dir)
+            if skill_clash(plugin_dir.name, skills, record):
+                continue
             defs, handlers = load_plugin_definitions(plugin_dir)
+            loaded = loaded_plugin(plugin_dir, defs, skills)
+            if loaded is not None:
+                record.append(loaded)
             all_defs.extend(defs)
             all_handlers.update(handlers)
             logger.info(
