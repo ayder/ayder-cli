@@ -21,6 +21,7 @@ if TYPE_CHECKING:
 from ayder_cli.core.context import ProjectContext, new_scratch_dir, reusable_scratch_dir
 from ayder_cli.core.skills import build_scope
 from ayder_cli.providers import AIProvider, provider_orchestrator
+from ayder_cli.providers.request_slots import slots_for
 from ayder_cli.providers.retry import RetryConfig, RetryingProvider
 from ayder_cli.tools.registry import ToolRegistry, create_default_registry
 from ayder_cli.process_manager import ProcessManager
@@ -162,7 +163,11 @@ def _maybe_wrap_with_retry(
     hook for drivers whose context manager exposes ``_cache_monitor`` (currently
     OllamaContextManager).
     """
-    if not cfg.retry.enabled and not cfg.request_timeout_seconds:
+    if (
+        not cfg.retry.enabled
+        and not cfg.request_timeout_seconds
+        and not cfg.max_concurrent_requests
+    ):
         return provider
     retry_cfg = RetryConfig(
         enabled=cfg.retry.enabled,
@@ -182,6 +187,10 @@ def _maybe_wrap_with_retry(
         retry_cfg,
         on_reconnect=on_reconnect,
         request_timeout_seconds=cfg.request_timeout_seconds,
+        slots=(
+            slots_for(cfg.provider, cfg.max_concurrent_requests)
+            if cfg.max_concurrent_requests > 0 else None
+        ),
     )
 
 

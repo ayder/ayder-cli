@@ -5,6 +5,7 @@ import asyncio
 import enum
 import math
 import random
+from contextlib import AbstractAsyncContextManager, nullcontext
 from dataclasses import dataclass, field
 from datetime import datetime, timezone
 from email.utils import parsedate_to_datetime
@@ -12,6 +13,7 @@ from typing import Any, AsyncGenerator, Callable, Dict, Iterable, List, Optional
 
 from ayder_cli.log import get_logger
 from ayder_cli.providers.base import AIProvider, NormalizedStreamChunk
+from ayder_cli.providers.request_slots import RequestSlots
 
 logger = get_logger("llm")
 
@@ -235,19 +237,26 @@ class RetryingProvider(AIProvider):
         on_reconnect: Optional[Callable[[], None]] = None,
         sleep: Callable[[float], Any] = asyncio.sleep,
         request_timeout_seconds: float = 0.0,
+        slots: Optional[RequestSlots] = None,
     ) -> None:
         # Deliberately bypass AIProvider.__init__ — we delegate to `inner`.
         self._inner = inner
+        self._slots = slots
         self._request_timeout = request_timeout_seconds
         self._retry = retry_config
         self._on_reconnect = on_reconnect
         self._sleep = sleep
 
+    def _hold(self) -> AbstractAsyncContextManager[None]:
+        """A slot from the profile's pool, or no wait when there is no pool."""
+        return self._slots.hold() if self._slots is not None else nullcontext()
+
     async def list_models(self) -> List[str]:
         return await self._inner.list_models()
 
     async def chat(self, *args, **kwargs) -> NormalizedStreamChunk:
-        return await self._inner.chat(*args, **kwargs)
+        async with self._hold():
+            return await self._inner.chat(*args, **kwargs)
 
     async def stream_with_tools(
         self,
@@ -258,13 +267,14 @@ class RetryingProvider(AIProvider):
         verbose: bool = False,
     ) -> AsyncGenerator[NormalizedStreamChunk, None]:
         if not self._retry.enabled:
-            async for chunk in _stall_guarded(
-                self._inner.stream_with_tools(
-                    messages, model, tools=tools, options=options, verbose=verbose
-                ),
-                self._request_timeout,
-            ):
-                yield chunk
+            async with self._hold():
+                async for chunk in _stall_guarded(
+                    self._inner.stream_with_tools(
+                        messages, model, tools=tools, options=options, verbose=verbose
+                    ),
+                    self._request_timeout,
+                ):
+                    yield chunk
             return
 
         last_error: Optional[BaseException] = None
@@ -272,25 +282,28 @@ class RetryingProvider(AIProvider):
             committed = False
             usage_only_this_attempt: List[NormalizedStreamChunk] = []
             try:
-                async for chunk in _stall_guarded(
-                    self._inner.stream_with_tools(
-                        messages, model, tools=tools, options=options, verbose=verbose
-                    ),
-                    self._request_timeout,
-                ):
-                    if _is_meaningful(chunk):
-                        committed = True
-                        # Flush any usage-only prelude from this attempt first,
-                        # then yield the meaningful chunk.
-                        for pending in usage_only_this_attempt:
-                            yield pending
-                        usage_only_this_attempt = []
-                        yield chunk
-                    else:
-                        if committed:
+                # One slot per attempt, taken before the stall guard starts (waiting
+                # for a slot is not a stall) and given back before any backoff sleep.
+                async with self._hold():
+                    async for chunk in _stall_guarded(
+                        self._inner.stream_with_tools(
+                            messages, model, tools=tools, options=options, verbose=verbose
+                        ),
+                        self._request_timeout,
+                    ):
+                        if _is_meaningful(chunk):
+                            committed = True
+                            # Flush any usage-only prelude from this attempt first,
+                            # then yield the meaningful chunk.
+                            for pending in usage_only_this_attempt:
+                                yield pending
+                            usage_only_this_attempt = []
                             yield chunk
                         else:
-                            usage_only_this_attempt.append(chunk)
+                            if committed:
+                                yield chunk
+                            else:
+                                usage_only_this_attempt.append(chunk)
 
                 if committed:
                     return  # stream committed and completed cleanly

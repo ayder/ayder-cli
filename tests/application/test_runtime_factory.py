@@ -411,6 +411,7 @@ def test_agent_prompt_uses_final_message_contract_not_summary_block():
     parent = MagicMock(
         provider="ollama", tool_tags=None, retry=MagicMock(enabled=False),
         request_timeout_seconds=0,  # a MagicMock value would be truthy and wrap the provider
+        max_concurrent_requests=0,  # likewise
     )
     fake_reg = MagicMock()
     fake_reg.get_system_prompts.return_value = "\n[tools]\n"
