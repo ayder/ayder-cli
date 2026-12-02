@@ -64,6 +64,13 @@ _ADVANCED_LABELS = {
     "reasoning_effort": "Reasoning effort",
     "think": "Thinking (think)",
     "stop_sequences": "Stop sequences (comma-separated)",
+    "max_concurrent_requests": "Max concurrent requests (0 = unlimited)",
+    "request_timeout_seconds": "Request timeout, seconds (0 = none)",
+}
+# Placeholders for empty numeric fields: what the built-in default means.
+_ADVANCED_PLACEHOLDERS = {
+    "max_concurrent_requests": "unlimited",
+    "request_timeout_seconds": "no timeout",
 }
 
 
@@ -197,12 +204,13 @@ class ProfileFormScreen(ModalScreen[SaveResult | None]):
     def _advanced_widget(self, key: str) -> Input | Select[str]:
         value = self._values.get(key)
         widget_id = f"adv-{key}"
-        if key in ("num_ctx", "max_output_tokens"):
+        if key in ("num_ctx", "max_output_tokens", "max_concurrent_requests",
+                   "request_timeout_seconds"):
             return Input(
                 "" if value is None else str(value),
                 id=widget_id,
-                type="integer",
-                placeholder="built-in default",
+                type="number" if key == "request_timeout_seconds" else "integer",
+                placeholder=_ADVANCED_PLACEHOLDERS.get(key, "built-in default"),
                 classes="advanced-field",
             )
         if key == "stop_sequences":
@@ -317,6 +325,12 @@ class ProfileFormScreen(ModalScreen[SaveResult | None]):
         if key == "stop_sequences":
             items = [item.strip() for item in raw.split(",") if item.strip()]
             return items or None
+        if key == "request_timeout_seconds":
+            try:
+                seconds = float(raw)
+            except ValueError as e:
+                raise ProfileEditError(f"{key} must be a number.") from e
+            return int(seconds) if seconds.is_integer() else seconds
         try:
             return int(raw)
         except ValueError as e:
