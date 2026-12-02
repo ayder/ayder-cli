@@ -67,6 +67,7 @@ def search_codebase(
     include_hidden: bool = False,
     include_ignored: bool = False,
     literal: bool = False,
+    max_line_chars: int = 0,
 ) -> str:
     """
     Search for a regex across the codebase.
@@ -104,6 +105,7 @@ def search_codebase(
             include_hidden=include_hidden,
             include_ignored=include_ignored,
             literal=literal,
+            max_line_chars=max_line_chars,
         )
     except PathOutsideSandboxError as e:
         return ToolError(f"Security Error: {e}", "security")
@@ -128,6 +130,7 @@ def _search_python(
     include_hidden=False,
     include_ignored=False,
     literal=False,
+    max_line_chars=0,
 ):
     """Search files under abs_target and render the result.
 
@@ -197,6 +200,16 @@ def _search_python(
         (path, _entries(lines, hits, context))
         for _, path, lines, hits in found
     ]
+    if max_line_chars > 0 and output_format == "full":
+        try:
+            files = [
+                (path, [_cut(e, line_rx, max_line_chars, deadline) for e in entries])
+                for path, entries in files
+            ]
+        except (_SearchTimeout, TimeoutError):
+            return ToolError(
+                f"Error: Search timed out after {timeout_s} seconds.", "execution"
+            )
     if output_format == "locations":
         return ToolSuccess(
             _render_locations(files, pattern, max_results, project_ctx)
@@ -348,6 +361,33 @@ def _entries(lines, hits, context):
         entries.append((str(j + 1), kind, lines[j]))
         previous = j
     return entries
+
+
+def _cut(entry, line_rx, width, deadline):
+    """Cut a long line to `width` characters, marking each cut side.
+
+    A match line keeps a window centred on its first match, widened to show
+    the whole match; a context line keeps its start.
+    """
+    line_no, kind, text = entry
+    if len(text) <= width:
+        return entry
+    start = 0
+    span = width
+    if kind == "match":
+        found = line_rx.search(text, timeout=_remaining(deadline))
+        if found is not None:
+            match_start, match_end = found.span()
+            span = max(width, match_end - match_start)
+            centred = match_start - (span - (match_end - match_start)) // 2
+            start = max(0, min(centred, len(text) - span))
+    end = start + span
+    shown = text[start:end]
+    if start > 0:
+        shown = f"… [+{start} chars] {shown}"
+    if end < len(text):
+        shown = f"{shown} … [+{len(text) - end} chars]"
+    return (line_no, kind, shown)
 
 
 def _rel_for_glob(path, project_ctx, abs_target):

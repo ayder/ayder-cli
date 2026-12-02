@@ -6,6 +6,7 @@ external search binary is needed run with PATH pointing at an empty folder.
 """
 
 import os
+import re
 import subprocess
 import time
 
@@ -339,3 +340,59 @@ def test_name_and_negated_globs(glob_tree):
     assert files("core.py") == {"src/core.py", "lib/src/core.py", "lib/core.py"}
     assert "README.md" not in files("!*.md")
     assert "src/core.py" in files("!*.md")
+
+
+# ---------------------------------------------------------------- step 8
+
+
+def _shown_text(result, prefix):
+    line = next(ln for ln in str(result).splitlines() if ln.startswith(prefix))
+    return line[len(prefix) :]
+
+
+def _without_markers(text):
+    return re.sub(r"… \[\+\d+ chars\]", "", text)
+
+
+def test_long_line_is_cut_to_a_window_around_the_match(tmp_path, ctx):
+    line = "x" * 3000 + "NEEDLE" + "y" * 1994
+    (tmp_path / "long.txt").write_text(line + "\n")
+
+    result = search_codebase(ctx, "NEEDLE", max_line_chars=200)
+
+    text = _shown_text(result, "Line 1: ")
+    assert "NEEDLE" in text
+    assert text.startswith("… [+")
+    assert len(_without_markers(text).strip()) <= 200
+
+
+def test_a_match_longer_than_the_cap_is_shown_whole(tmp_path, ctx):
+    match = "M" * 300
+    line = "x" * 2000 + match + "y" * 2700
+    (tmp_path / "long.txt").write_text(line + "\n")
+
+    result = search_codebase(ctx, "M{300}", max_line_chars=200)
+
+    text = _shown_text(result, "Line 1: ")
+    assert match in text
+    assert len(_without_markers(text).strip()) <= 300
+    assert text.startswith("… [+")
+    assert text.endswith(" chars]")
+
+
+def test_long_context_lines_are_cut_with_a_marker(tmp_path, ctx):
+    (tmp_path / "a.txt").write_text("needle\n" + "c" * 5000 + "\n")
+
+    result = search_codebase(ctx, "needle", context_lines=1, max_line_chars=200)
+
+    assert _shown_text(result, "  2- ").endswith("… [+4800 chars]")
+
+
+def test_lines_are_whole_by_default(tmp_path, ctx):
+    # preservation
+    line = "x" * 3000 + "NEEDLE" + "y" * 1994
+    (tmp_path / "long.txt").write_text(line + "\n")
+
+    result = search_codebase(ctx, "NEEDLE")
+
+    assert _shown_text(result, "Line 1: ") == line

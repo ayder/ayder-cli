@@ -45,6 +45,10 @@ TOOL_DEFINITIONS: Tuple[ToolDefinition, ...] = (
                     "type": "integer",
                     "description": "Context lines around each match, shown only with output_format 'full' (default: 0).",
                 },
+                "max_line_chars": {
+                    "type": "integer",
+                    "description": "Cut each shown line to about this many characters around its match, marking the cut with '… [+N chars]' ('full' only). 0 (default) shows lines whole.",
+                },
                 "max_results": {
                     "type": "integer",
                     "description": "Maximum matches shown for 'full'/'locations' output (default: 50). The output says so when results are truncated.",
