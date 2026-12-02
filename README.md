@@ -454,6 +454,13 @@ later one overrides an earlier one with the same name:
 2. your skills in `~/.ayder/skills/<name>/`
 3. project skills in `<project>/.ayder/skills/<name>/`
 
+Installed plugins add their own skills (see [Plugins](#plugins)): a plugin's
+`skills/<name>/` folder is the skill `plugin:<name>`, listed with the source
+`plugin:<plugin-name>`. The `plugin:` prefix is reserved for them: a user or
+project skill folder named `plugin:…` is listed with a problem and never read.
+A plugin's skills are offered while one of its tags is enabled (`/plugin`); a
+plugin that has skills but no tools offers them always.
+
 ayder ships a `development-workflow` skill for multi-step software work: a plan
 note and tasks, approval before any project file changes, then execution with
 per-task status. Small edits and questions skip it. The system prompt is a general assistant;
@@ -465,9 +472,9 @@ model. The `skills` setting chooses them:
 
 | `skills` | Enabled skills |
 |---|---|
-| not set | the built-in skills (`development-workflow`), including your or the project's copy of the same name |
+| not set | the built-in skills (`development-workflow`), including your or the project's copy of the same name, and the skills of enabled plugins |
 | `"none"` or `[]` | none: no skill tool, no catalog |
-| `["a", "b"]` | exactly these names, from any layer |
+| `["a", "b"]` | exactly these names, from any layer; a plugin skill is named `plugin:<name>` |
 
 The main session reads `[llm.<provider>].skills`, then `[app].skills`. An
 agent reads `[agents.<name>].skills`, then its provider profile's; never
@@ -835,6 +842,20 @@ ayder install-plugin https://github.com/ayder/ayder-plugins/tree/main/python-too
 ```
 
 Plugins can also be hosted in any public GitHub repository — point `install-plugin` at any repo or subdirectory containing a `plugin.toml`.
+
+An installed plugin's tools are enabled at startup. `/plugin <tag>` switches a
+plugin's capability tag off and on for the session (`/plugin` alone opens a
+picker); the system prompt is rebuilt, so the plugin's tool prompts and skills
+follow the switch, and switching a plugin off unloads its active skills.
+Project plugins in `<project>/.ayder/plugins/` behave the same way.
+
+A plugin can ship skills that teach the model its tools: each
+`skills/<name>/SKILL.md` in the plugin folder becomes the skill
+`plugin:<name>` (see [Skills](#skills)); `plugin.toml` declares nothing for
+them. A plugin with a `skills/` folder may omit `[tools]` and ship skills only.
+Two plugins may not ship a skill of the same name: the plugin loaded later
+(global plugins before project plugins, each in folder-name order) is not
+loaded, and a warning names both.
 
 ## License
 
