@@ -53,6 +53,10 @@ TOOL_DEFINITIONS: Tuple[ToolDefinition, ...] = (
                     "type": "integer",
                     "description": "Maximum matches shown for 'full'/'locations' output (default: 50). The output says so when results are truncated.",
                 },
+                "offset": {
+                    "type": "integer",
+                    "description": "Skip this many matches before showing max_results, in path then line order ('full' and 'locations' only). The truncation notice gives the next offset. Default: 0.",
+                },
                 "directory": {
                     "type": "string",
                     "description": "Directory or single file to search (default: '.'). E.g. 'src' or 'src/core.py'.",

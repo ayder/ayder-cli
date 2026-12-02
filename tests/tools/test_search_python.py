@@ -410,3 +410,41 @@ def test_file_header_is_one_line(tmp_path, ctx):
     assert "FILE: a.py" in result
     assert "FILE: b.py" in result
     assert not [ln for ln in str(result).splitlines() if ln and set(ln) == {"─"}]
+
+
+# ---------------------------------------------------------------- step 10
+
+
+def _match_numbers(result):
+    return [
+        int(m.group(1))
+        for m in re.finditer(r"^Line (\d+): ", str(result), flags=re.MULTILINE)
+    ]
+
+
+def test_offset_pages_through_matches(tmp_path, ctx):
+    (tmp_path / "many.py").write_text("hit\n" * 120)
+
+    result = search_codebase(ctx, "hit", max_results=50, offset=100)
+
+    assert _match_numbers(result) == list(range(101, 121))
+    assert "showing 101–120 of 120" in result
+
+
+def test_offset_past_the_end_says_so(tmp_path, ctx):
+    (tmp_path / "many.py").write_text("hit\n" * 120)
+
+    result = search_codebase(ctx, "hit", offset=500)
+
+    assert "No matches in range (120 total)" in result
+    assert "No matches found" not in result
+
+
+def test_negative_offset_is_a_validation_error(tmp_path, ctx):
+    (tmp_path / "many.py").write_text("hit\n" * 5)
+
+    result = search_codebase(ctx, "hit", offset=-1)
+
+    assert isinstance(result, ToolError)
+    assert result.category == "validation"
+    assert "offset" in result

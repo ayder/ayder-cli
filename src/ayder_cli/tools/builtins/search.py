@@ -46,7 +46,7 @@ _BINARY_SNIFF_BYTES = 8192
 _PRECHECK_BYPASS = ("\\A", "\\Z", "\\n", "(?!", "(?<!", "(?-")
 
 _TRUNCATION_HINT = (
-    "Use output_format='count' for the true total, "
+    "Use output_format='count' for per-file totals, "
     "or narrow the search with file_pattern."
 )
 
@@ -68,6 +68,7 @@ def search_codebase(
     include_ignored: bool = False,
     literal: bool = False,
     max_line_chars: int = 0,
+    offset: int = 0,
 ) -> str:
     """
     Search for a regex across the codebase.
@@ -76,6 +77,8 @@ def search_codebase(
     Supports output_format: 'full' (default), 'files_only', 'count', 'locations'.
     """
     try:
+        if offset < 0:
+            raise ValueError("offset must be 0 or more")
         abs_target = project_ctx.validate_path(directory)
 
         if abs_target.is_file():
@@ -106,6 +109,7 @@ def search_codebase(
             include_ignored=include_ignored,
             literal=literal,
             max_line_chars=max_line_chars,
+            offset=offset,
         )
     except PathOutsideSandboxError as e:
         return ToolError(f"Security Error: {e}", "security")
@@ -131,6 +135,7 @@ def _search_python(
     include_ignored=False,
     literal=False,
     max_line_chars=0,
+    offset=0,
 ):
     """Search files under abs_target and render the result.
 
@@ -196,10 +201,22 @@ def _search_python(
             _render_count([(rel, len(hits)) for rel, _, _, hits in found], pattern)
         )
 
-    files = [
-        (path, _entries(lines, hits, context))
-        for _, path, lines, hits in found
-    ]
+    # The page: matches offset+1 .. offset+max_results, in path then line order.
+    total = sum(len(hits) for *_, hits in found)
+    if offset >= total:
+        return ToolSuccess(_out_of_range_message(pattern, total, offset))
+    page = []
+    index = 0
+    for _, path, lines, hits in found:
+        chosen = [
+            hit
+            for k, hit in enumerate(hits)
+            if offset <= index + k < offset + max_results
+        ]
+        index += len(hits)
+        if chosen:
+            page.append((path, lines, chosen))
+    files = [(path, _entries(lines, chosen, context)) for path, lines, chosen in page]
     if max_line_chars > 0 and output_format == "full":
         try:
             files = [
@@ -212,11 +229,9 @@ def _search_python(
             )
     if output_format == "locations":
         return ToolSuccess(
-            _render_locations(files, pattern, max_results, project_ctx)
+            _render_locations(files, pattern, total, offset, len(found), project_ctx)
         )
-    return ToolSuccess(
-        _render_full(files, pattern, max_results, project_ctx)
-    )
+    return ToolSuccess(_render_full(files, pattern, total, offset, project_ctx))
 
 
 def _candidate_files(abs_target, target_is_file, include_hidden, skipped):
@@ -463,31 +478,42 @@ def _glob_to_regex(glob):
     return "".join(out)
 
 
-def _render_full(files, pattern, max_results, project_ctx, notes=()):
-    """Render parsed results as headed blocks of matching lines."""
-    total = sum(1 for _, entries in files for e in entries if e[1] == "match")
-    truncated = total > max_results
+def _range_text(total, offset, shown):
+    """Header suffix and truncation notice for a page of `shown` matches."""
+    last = offset + shown
+    if offset == 0 and last >= total:
+        return "", None
+    if offset == 0:
+        suffix = f" (showing first {shown})"
+        shown_range = f"first {shown}"
+    else:
+        suffix = f" (showing {offset + 1}–{last})"
+        shown_range = f"{offset + 1}–{last}"
+    if last < total:
+        notice = (
+            f"[Results truncated: showing {shown_range} of {total} matches; "
+            f"next offset={last}. {_TRUNCATION_HINT}]"
+        )
+    else:
+        notice = f"[Last page: showing {shown_range} of {total} matches.]"
+    return suffix, notice
+
+
+def _render_full(files, pattern, total, offset, project_ctx):
+    """Render a page of results as headed blocks of matching lines."""
+    shown = sum(1 for _, entries in files for e in entries if e[1] == "match")
+    suffix, notice = _range_text(total, offset, shown)
 
     formatted = ["=== SEARCH RESULTS ===", f'Pattern: "{pattern}"']
-    formatted.extend(notes)
-    if truncated:
-        formatted.append(f"Matches found: {total} (showing first {max_results})")
-    else:
-        formatted.append(f"Matches found: {total}")
+    formatted.append(f"Matches found: {total}{suffix}")
     formatted.append("")
 
-    shown = 0
     for file_path, entries in files:
-        if shown >= max_results:
-            break
         rel_file = _to_rel(file_path, project_ctx)
         formatted.append(f"FILE: {rel_file}")
         for line_no, kind, text in entries:
             if kind == "match":
-                if shown >= max_results:
-                    break
                 formatted.append(f"Line {line_no}: {text}")
-                shown += 1
             elif kind == "separator":
                 formatted.append("  --")
             elif line_no is not None:
@@ -496,52 +522,30 @@ def _render_full(files, pattern, max_results, project_ctx, notes=()):
                 formatted.append(f"  {text}")
         formatted.append("")
 
-    if truncated:
-        formatted.append(
-            f"[Results truncated: showing first {max_results} of {total} "
-            f"matches. {_TRUNCATION_HINT}]"
-        )
+    if notice:
+        formatted.append(notice)
     formatted.append("\n=== END SEARCH RESULTS ===")
     return "\n".join(formatted)
 
 
-def _render_locations(files, pattern, max_results, project_ctx, notes=()):
-    """Render parsed results as 'file: line, line, ...' — where without what."""
-    total = sum(1 for _, entries in files for e in entries if e[1] == "match")
-    truncated = total > max_results
+def _render_locations(files, pattern, total, offset, file_count, project_ctx):
+    """Render a page of results as 'file: line, line, ...' — where without what."""
+    shown = sum(1 for _, entries in files for e in entries if e[1] == "match")
+    _, notice = _range_text(total, offset, shown)
 
     formatted = ["=== SEARCH RESULTS ===", f'Pattern: "{pattern}"']
-    formatted.extend(notes)
-    if total == 0:
-        formatted.append("No matches found.")
-        formatted.append("=== END SEARCH RESULTS ===")
-        return "\n".join(formatted)
-
-    formatted.append(f"Matches found: {total} in {len(files)} file(s)")
+    formatted.append(f"Matches found: {total} in {file_count} file(s)")
     formatted.append("")
 
-    shown = 0
     for file_path, entries in files:
-        if shown >= max_results:
-            break
-        line_numbers = []
-        for line_no, kind, _ in entries:
-            if kind != "match":
-                continue
-            if shown >= max_results:
-                break
-            line_numbers.append(line_no)
-            shown += 1
+        line_numbers = [line_no for line_no, kind, _ in entries if kind == "match"]
         if line_numbers:
             rel_file = _to_rel(file_path, project_ctx)
             formatted.append(f"{rel_file}: {', '.join(line_numbers)}")
 
-    if truncated:
+    if notice:
         formatted.append("")
-        formatted.append(
-            f"[Results truncated: showing first {max_results} of {total} "
-            f"matches. {_TRUNCATION_HINT}]"
-        )
+        formatted.append(notice)
     formatted.append("\n=== END SEARCH RESULTS ===")
     return "\n".join(formatted)
 
@@ -560,6 +564,13 @@ def _no_matches_message(pattern, hints=()):
     parts = ["=== SEARCH RESULTS ===", f'Pattern: "{pattern}"']
     parts.append("No matches found.")
     parts.extend(hints)
+    parts.append("=== END SEARCH RESULTS ===")
+    return "\n".join(parts)
+
+
+def _out_of_range_message(pattern, total, offset):
+    parts = ["=== SEARCH RESULTS ===", f'Pattern: "{pattern}"']
+    parts.append(f"No matches in range ({total} total): offset={offset}.")
     parts.append("=== END SEARCH RESULTS ===")
     return "\n".join(parts)
 
