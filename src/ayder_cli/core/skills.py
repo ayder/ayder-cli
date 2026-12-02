@@ -19,7 +19,7 @@ import os
 import re
 import shutil
 import tempfile
-from dataclasses import dataclass
+from dataclasses import dataclass, replace
 from pathlib import Path
 from typing import Any, Literal
 
@@ -303,6 +303,42 @@ def discover_all(project_root: Path) -> list[SkillInfo]:
             else:
                 merged[skill_dir.name] = read_skill_info(skill_dir, layer)
     return [merged[name] for name in sorted(merged)]
+
+
+@dataclass(frozen=True)
+class LoadedPlugin:
+    """A plugin the loaders accepted: its tools' tags and its skills."""
+
+    name: str
+    root: Path
+    tags: frozenset[str]
+    has_tools: bool
+    skills: tuple[SkillInfo, ...] = ()
+
+
+def plugin_skills(plugin_name: str, plugin_dir: Path) -> list[SkillInfo]:
+    """The skills a plugin ships in its ``skills/`` folder, sorted by name.
+
+    Each ``skills/<folder>/SKILL.md`` is the skill ``plugin:<folder>`` in the
+    layer ``plugin:<plugin_name>``. One that links outside ``skills/`` is
+    listed with a problem and never read, as in the other layers.
+    """
+    root = Path(plugin_dir) / "skills"
+    if not root.is_dir():
+        return []
+    layer = f"{PLUGIN_PREFIX}{plugin_name}"
+    found = []
+    for skill_dir in sorted(root.iterdir()):
+        if not (skill_dir.is_dir() and (skill_dir / SKILL_FILE).is_file()):
+            continue
+        if _links_outside(skill_dir, root):
+            info = SkillInfo(
+                name=skill_dir.name, path=skill_dir / SKILL_FILE, layer=layer, problem=LINK_PROBLEM
+            )
+        else:
+            info = read_skill_info(skill_dir, layer)
+        found.append(replace(info, name=f"{PLUGIN_PREFIX}{skill_dir.name}"))
+    return sorted(found, key=lambda info: info.name)
 
 
 def find_skill(project_root: Path, name: str) -> SkillInfo | None:
