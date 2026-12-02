@@ -190,6 +190,30 @@ def _unused_tool(**kwargs):  # pragma: no cover - func_ref target, never importe
     return "unused"
 
 
+@pytest.fixture(autouse=True)
+def _no_recorded_global_plugins(monkeypatch):
+    """Plugins installed on the developer's machine never reach a test.
+
+    Import-time discovery records them; each test starts with an empty record.
+    """
+    from ayder_cli.tools import plugin_manager
+
+    monkeypatch.setattr(plugin_manager, "_global_record", [])
+
+
+@pytest.fixture
+def restore_tool_tables():
+    """Undo what registering plugin tools adds to the global name tables."""
+    from ayder_cli.tools.definition import TOOL_DEFINITIONS_BY_NAME
+    from ayder_cli.tools.schemas import TOOL_PERMISSIONS
+
+    saved = dict(TOOL_DEFINITIONS_BY_NAME), dict(TOOL_PERMISSIONS)
+    yield
+    for table, before in zip((TOOL_DEFINITIONS_BY_NAME, TOOL_PERMISSIONS), saved):
+        table.clear()
+        table.update(before)
+
+
 @pytest.fixture
 def default_sigint_handler():
     """Python's default SIGINT handler, with everything a signal test could leave behind restored.

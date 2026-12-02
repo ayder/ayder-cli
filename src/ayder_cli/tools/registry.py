@@ -12,6 +12,7 @@ from typing import Any, Callable, Dict, List
 
 from ayder_cli.core.context import ProjectContext
 from ayder_cli.core.result import ToolError, ToolResult
+from ayder_cli.core.skills import LoadedPlugin
 from ayder_cli.log import get_logger
 from ayder_cli.tools.definition import TOOL_DEFINITIONS
 from ayder_cli.tools.execution import execute_tool
@@ -37,6 +38,7 @@ class ToolRegistry:
         self.app = app
         self.skill_scope: Any = None  # SkillScope; the runtime factory sets it
         self.excluded_tools: set[str] = set()  # names hidden from the model
+        self.project_plugins: list[LoadedPlugin] = []  # loaded project plugins, in order
         self._registry: Dict[str, Callable] = {}
         self._dynamic_definitions: list = []
         self.hooks = HookManager()
@@ -175,8 +177,12 @@ def create_default_registry(
 
 def _load_project_plugins(reg: ToolRegistry, project_path: Path) -> None:
     """Load project-local plugins and register them dynamically."""
+    from ayder_cli.core.skills import plugin_skills
     from ayder_cli.tools.plugin_manager import (
+        global_plugins,
         load_plugin_definitions,
+        loaded_plugin,
+        skill_clash,
         PROJECT_PLUGINS_DIR_NAME,
         GLOBAL_PLUGINS_DIR,
     )
@@ -200,6 +206,10 @@ def _load_project_plugins(reg: ToolRegistry, project_path: Path) -> None:
                     f"global and project-local plugins"
                 )
 
+            skills = plugin_skills(plugin_dir.name, plugin_dir)
+            if skill_clash(plugin_dir.name, skills, global_plugins() + reg.project_plugins):
+                continue
+
             defs, handlers = load_plugin_definitions(plugin_dir)
 
             # Pre-check all names before registering any
@@ -214,6 +224,9 @@ def _load_project_plugins(reg: ToolRegistry, project_path: Path) -> None:
             # All checks passed — register all
             for td in defs:
                 reg.register_dynamic_tool(td, handlers[td.name])
+            loaded = loaded_plugin(plugin_dir, defs, skills)
+            if loaded is not None:
+                reg.project_plugins.append(loaded)
 
             logger.info(
                 "Loaded project plugin '{}' ({} tools)", plugin_dir.name, len(defs)
