@@ -33,6 +33,7 @@ def write_plugin(
     system_prompt: str | None = None,
     tools: bool = True,
     raises: bool = False,
+    version: str = "1.0.0",
 ) -> Path:
     """Write the plugin ``name`` under ``root`` and return its folder.
 
@@ -45,7 +46,7 @@ def write_plugin(
     toml = (
         "[plugin]\n"
         f'name = "{name}"\n'
-        'version = "1.0.0"\n'
+        f'version = "{version}"\n'
         "api_version = 1\n"
         f'description = "{name} plugin"\n'
         'author = "test"\n'
@@ -84,3 +85,22 @@ def write_plugin(
             encoding="utf-8",
         )
     return plugin_dir
+
+
+def record_install(plugins_dir: Path, name: str, *, version: str, source: str,
+                   source_type: str = "local") -> None:
+    """Add ``name`` to ``plugins_dir/plugins.json`` as ``install-plugin`` does."""
+    import json
+
+    manifest = Path(plugins_dir) / "plugins.json"
+    data = json.loads(manifest.read_text(encoding="utf-8")) if manifest.exists() else {"plugins": {}}
+    data["plugins"][name] = {
+        "version": version,
+        "api_version": 1,
+        "source": source,
+        "source_type": source_type,
+        "installed_at": "2026-12-01T00:00:00+00:00",
+        "commit_sha": None,
+    }
+    Path(plugins_dir).mkdir(parents=True, exist_ok=True)
+    manifest.write_text(json.dumps(data, indent=2), encoding="utf-8")

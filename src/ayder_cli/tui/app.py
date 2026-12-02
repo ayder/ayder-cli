@@ -781,6 +781,29 @@ class AyderApp(App):
         if self._first_run:
             open_config_wizard(self, chat_view, first_run=True)
 
+        # Installed plugins with a newer version at their source: checked in a
+        # thread, so startup never waits; the message follows when it is done.
+        self._plugin_update_task = asyncio.create_task(self._announce_plugin_updates())
+
+    async def _announce_plugin_updates(self) -> None:
+        """Show one chat message naming installed plugins that can be updated."""
+        from datetime import datetime, timezone
+
+        from ayder_cli.tools import plugin_updates
+
+        updates = await asyncio.to_thread(
+            plugin_updates.check_plugin_updates,
+            Path(self.registry.project_ctx.root),
+            datetime.now(timezone.utc),
+        )
+        if not updates:
+            return
+        try:
+            chat_view = self.query_one("#chat-view", ChatView)
+        except NoMatches:
+            return  # the app closed while the check ran
+        chat_view.add_system_message(plugin_updates.update_message(updates))
+
     def _position_banner(self) -> None:
         """Size the top spacer so the banner sits just above the input bar."""
         chat_view = self.query_one("#chat-view", ChatView)

@@ -291,6 +291,7 @@ drivers, the registry, or `OllamaProvider` are required.
 | `tools/utils.py` | Tool utilities | `prepare_new_content()` |
 | `tools/plugin_api.py` | Public plugin entry-point contract | Plugin protocol |
 | `tools/plugin_manager.py` | Plugin discovery + lifecycle; records loaded global plugins and rejects skill-name clashes | `discover_global_plugins()`, `global_plugins()`, `skill_clash()`, `loaded_plugin()`, `load_plugin_definitions()`, `install_plugin()` |
+| `tools/plugin_updates.py` | Startup check for newer versions of installed plugins at their sources (local folder or GitHub default branch), cached 24 h | `check_plugin_updates()`, `update_message()`, `PluginUpdate`, `raw_plugin_toml_url()` |
 | `tools/plugin_github.py` | GitHub-sourced plugin fetcher | remote-plugin loader |
 | `tools/builtins/filesystem.py` | File system tool impls | `file_explorer()`, `read_file()`, `file_editor()` |
 | `tools/builtins/search.py` | Search tool impls | `search_codebase()`, `get_project_structure()` |

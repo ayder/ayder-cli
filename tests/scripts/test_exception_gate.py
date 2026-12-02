@@ -370,7 +370,7 @@ def test_full_tree_census_is_frozen():
     # boundary) adds one.
     code, out = _run()
     assert "broad=132" in out, out
-    assert "files=123/123" in out, out
+    assert "files=124/124" in out, out
     code, out = _run("--expect-broad", "137")
     assert code == 1
     assert "census: found 132" in out

@@ -83,6 +83,7 @@
 {"class":"R-name","site":{"arg_index":"pos:0","expr":"name","message":"Error loading definitions from {}","method":"error","path":"tools/definition.py","qualname":"_discover_definitions"}}
 {"class":"R-name","site":{"arg_index":"pos:0","expr":"name","message":"Failed to import {}","method":"warning","path":"tools/definition.py","qualname":"_discover_definitions"}}
 {"class":"R-name","site":{"arg_index":"pos:0","expr":"name","message":"Malformed tool arguments for '{}': {} chars \u2014 replacing with empty dict","method":"warning","path":"providers/impl/ollama.py","qualname":"OllamaProvider._convert_messages"}}
+{"class":"R-name","site":{"arg_index":"pos:0","expr":"name","message":"Plugin update check skipped {!r} ({})","method":"debug","path":"tools/plugin_updates.py","qualname":"check_plugin_updates"}}
 {"class":"R-name","site":{"arg_index":"pos:0","expr":"name","message":"Uninstalled plugin '{}'","method":"info","path":"tools/plugin_manager.py","qualname":"uninstall_plugin"}}
 {"class":"R-name","site":{"arg_index":"pos:0","expr":"name","message":"cancel: agent='{}' \u2014 no running/queued instances","method":"debug","path":"agents/registry.py","qualname":"AgentRegistry.cancel"}}
 {"class":"R-name","site":{"arg_index":"pos:0","expr":"name","message":"cancel: agent='{}' cancelled {} instance(s): {}","method":"debug","path":"agents/registry.py","qualname":"AgentRegistry.cancel"}}
@@ -124,6 +125,7 @@
 {"class":"R-id","site":{"arg_index":"pos:0","expr":"run_id","message":"Agent panel completion update failed for run {}","method":"debug","path":"tui/app.py","qualname":"AyderApp.__init__._agent_complete"}}
 {"class":"R-id","site":{"arg_index":"pos:0","expr":"run_id","message":"Agent panel could not show run {} of agent {}","method":"debug","path":"tui/commands.py","qualname":"handle_agent"}}
 {"class":"R-id","site":{"arg_index":"pos:0","expr":"run_id","message":"agent dispatch: run #{} agent='{}' gen={} task_id={} branch={}","method":"debug","path":"agents/registry.py","qualname":"AgentRegistry.create_run"}}
+{"class":"R-status","site":{"arg_index":"pos:0","expr":"scope","message":"Plugin update check skipped the {} plugins ({})","method":"debug","path":"tools/plugin_updates.py","qualname":"_installed"}}
 {"class":"R-count","site":{"arg_index":"pos:0","expr":"self._actual_context_length","message":"Context: failed to detect context length from Ollama, falling back to configured num_ctx={}","method":"warning","path":"core/ollama_context_manager.py","qualname":"OllamaContextManager.detect_context_length"}}
 {"class":"R-id","site":{"arg_index":"pos:0","expr":"self._current_generation","message":"agent generation -> {} (settled reset; {} run(s) retained)","method":"debug","path":"agents/registry.py","qualname":"AgentRegistry.new_generation"}}
 {"class":"R-count","site":{"arg_index":"pos:0","expr":"self._history[-1].ns_per_token","message":"KV-cache invalidated: was {:.0f} ns/tok, now {:.0f} ns/tok. Prefix likely changed.","method":"warning","path":"core/cache_monitor.py","qualname":"CacheMonitor.record"}}
@@ -162,6 +164,7 @@
 {"class":"R-class","site":{"arg_index":"pos:0","expr":"type(e).__name__","message":"Error in insert_line preview: {}","method":"warning","path":"tools/utils.py","qualname":"prepare_new_content"}}
 {"class":"R-class","site":{"arg_index":"pos:0","expr":"type(e).__name__","message":"Failed to convert path to relative: {}","method":"debug","path":"tools/builtins/search.py","qualname":"_to_rel"}}
 {"class":"R-class","site":{"arg_index":"pos:0","expr":"type(e).__name__","message":"Security error in replace_string: {}","method":"warning","path":"tools/utils.py","qualname":"prepare_new_content"}}
+{"class":"R-class","site":{"arg_index":"pos:0","expr":"type(exc).__name__","message":"Plugin update check could not save its cache ({})","method":"debug","path":"tools/plugin_updates.py","qualname":"_write_cache"}}
 {"class":"R-class","site":{"arg_index":"pos:0","expr":"type(exc).__name__","message":"Provider stream failed ({}); retrying in {:.2f}s ({} attempts left)","method":"info","path":"providers/retry.py","qualname":"RetryingProvider.stream_with_tools"}}
 {"class":"R-class","site":{"arg_index":"pos:0","expr":"type(usage_obj).__name__","message":"Provider usage is malformed ({}); using the estimate","method":"warning","path":"loops/chat_loop.py","qualname":"ChatLoop.run"}}
 {"class":"R-count","site":{"arg_index":"pos:0","expr":"used","message":"Context: compaction triggered \u2014 {} tokens used, budget={}, threshold={:.0f}%","method":"info","path":"core/ollama_context_manager.py","qualname":"OllamaContextManager.should_compact"}}
@@ -239,6 +242,8 @@
 {"class":"R-status","site":{"arg_index":"pos:1","expr":"think","message":"Ollama model {!r} rejected think={!r}; retrying with think=False","method":"info","path":"providers/impl/ollama.py","qualname":"OllamaProvider._stream_in_content"}}
 {"class":"R-status","site":{"arg_index":"pos:1","expr":"think","message":"Ollama model {!r} rejected think={!r}; retrying with think=False","method":"info","path":"providers/impl/ollama.py","qualname":"OllamaProvider._stream_native"}}
 {"class":"R-class","site":{"arg_index":"pos:1","expr":"type(exc).__name__","message":"Built-in skills were not synced to {} ({}); reading the packaged copy","method":"warning","path":"core/skills.py","qualname":"_sync_builtin_skills"}}
+{"class":"R-class","site":{"arg_index":"pos:1","expr":"type(exc).__name__","message":"Plugin update check skipped the {} plugins ({})","method":"debug","path":"tools/plugin_updates.py","qualname":"_installed"}}
+{"class":"R-class","site":{"arg_index":"pos:1","expr":"type(exc).__name__","message":"Plugin update check skipped {!r} ({})","method":"debug","path":"tools/plugin_updates.py","qualname":"check_plugin_updates"}}
 {"class":"R-class","site":{"arg_index":"pos:1","expr":"type(exc).__name__","message":"Provider retry budget exhausted after {} attempts; raising {}","method":"warning","path":"providers/retry.py","qualname":"RetryingProvider.stream_with_tools"}}
 {"class":"R-class","site":{"arg_index":"pos:1","expr":"type(exc).__name__","message":"Unreadable context slot at {}: {}","method":"warning","path":"tools/builtins/context.py","qualname":"_scan_context_dir"}}
 {"class":"R-name","site":{"arg_index":"pos:2","expr":"', '.join(discovered_modules)","message":"Auto-discovered {} tool definitions from {} modules: {}","method":"info","path":"tools/definition.py","qualname":"_discover_definitions"}}
