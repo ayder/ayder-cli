@@ -50,6 +50,7 @@ def _make_app(tool_tags):
             side_effect=lambda prepare=None, **kw: prepare() if prepare else None
         ),
         query_one=MagicMock(return_value=status_bar),
+        registry=SimpleNamespace(project_plugins=[]),
     )
     return app, status_bar
 

@@ -1140,7 +1140,8 @@ def _available_plugin_tags(
 ) -> list[str]:
     """Capability tags to offer in /plugin.
 
-    Combines tags from currently-loaded tools with tags for installed plugins
+    Combines tags from currently-loaded tools (and recorded project plugins:
+    ``tool_definitions`` is anything with ``tags``) with tags for installed plugins
     that published a status badge but contribute no live tools right now (e.g.
     the mcp-tool plugin when its MCP server is configured but unreachable) — so
     an installed plugin stays visible/toggleable regardless of live state. The
@@ -1173,7 +1174,7 @@ def handle_plugin(app: "AyderApp", args: str, chat_view: ChatView) -> None:
     from ayder_cli.tools import plugin_status
 
     available_plugins_list = _available_plugin_tags(
-        TOOL_DEFINITIONS, plugin_status.get_all()
+        (*TOOL_DEFINITIONS, *app.registry.project_plugins), plugin_status.get_all()
     )
 
     # Read current tags for the (eager) picker display; the MUTATION of

@@ -215,6 +215,40 @@ def restore_tool_tables():
 
 
 @pytest.fixture
+def install_global_plugins(tmp_path, monkeypatch, restore_tool_tables):
+    """Install fixture plugins as global plugins, as ayder finds them at import.
+
+    ``install_global_plugins(*specs)``: each spec is a dict of
+    ``tests.tools.plugin_fixtures.write_plugin`` arguments plus ``name``. The
+    plugins are written to a temporary GLOBAL_PLUGINS_DIR and loaded by the
+    real discover_global_plugins(); what import time fixed is patched to the
+    result. Returns the global plugin record.
+    """
+    from ayder_cli.tools import definition, plugin_manager, registry
+    from tests.tools.plugin_fixtures import write_plugin
+
+    root = tmp_path / "global-plugins"
+    root.mkdir()
+    monkeypatch.setattr(plugin_manager, "GLOBAL_PLUGINS_DIR", root)
+
+    def install(*specs):
+        for spec in specs:
+            spec = dict(spec)
+            write_plugin(root, spec.pop("name"), **spec)
+        defs, handlers = plugin_manager.discover_global_plugins()
+        all_defs = definition._BUILTIN_DEFINITIONS + defs
+        monkeypatch.setattr(definition, "TOOL_DEFINITIONS", all_defs)
+        monkeypatch.setattr(definition, "_GLOBAL_PLUGIN_DEFS", defs)
+        monkeypatch.setattr(definition, "_PLUGIN_HANDLERS", handlers)
+        monkeypatch.setattr(registry, "TOOL_DEFINITIONS", all_defs)
+        for td in defs:
+            monkeypatch.setitem(definition.TOOL_DEFINITIONS_BY_NAME, td.name, td)
+        return plugin_manager.global_plugins()
+
+    return install
+
+
+@pytest.fixture
 def default_sigint_handler():
     """Python's default SIGINT handler, with everything a signal test could leave behind restored.
 

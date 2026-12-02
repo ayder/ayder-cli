@@ -169,9 +169,11 @@ def _enable_installed_plugin_tags(tool_tags, plugin_defs, status_names) -> froze
 
     A plugin the user deliberately installed (e.g. mcp-tool) should work without a
     manual /plugin toggle, so its capability tags are merged into the effective
-    ``tool_tags``. Tags come from loaded plugin tool definitions and from any
-    status badge a plugin published (so an installed-but-disconnected plugin like
-    mcp-tool is still enabled). Builtin/optional tags stay governed by config.
+    ``tool_tags``. Tags come from loaded plugins (``plugin_defs``: global plugin
+    tool definitions and recorded project plugins, anything with ``tags``) and
+    from any status badge a plugin published (so an installed-but-disconnected
+    plugin like mcp-tool is still enabled). Builtin/optional tags stay governed
+    by config.
 
     ``tool_tags`` of ``None`` means "no filter / everything enabled" — left as-is.
     """
@@ -374,6 +376,17 @@ class AyderApp(App):
         self._setup_registry_callbacks()
         self._setup_registry_middleware()
 
+        # Settled before the first prompt, so installed plugins' tool prompts
+        # and skills are in it: config tags plus installed plugins' tags.
+        from ayder_cli.tools import plugin_status
+        from ayder_cli.tools.definition import _GLOBAL_PLUGIN_DEFS
+
+        self._startup_tool_tags = _enable_installed_plugin_tags(
+            frozenset(self.config.tool_tags) if self.config.tool_tags else None,
+            (*_GLOBAL_PLUGIN_DEFS, *self.registry.project_plugins),
+            plugin_status.get_all().keys(),
+        )
+
         self.messages: list[dict] = list(initial_messages) if initial_messages else []
         if not self._resuming:
             self._init_system_prompt()
@@ -488,14 +501,6 @@ class AyderApp(App):
         self._callbacks = AppCallbacks(self)
         max_output_tokens = self.config.max_output_tokens
         stop_sequences = list(self.config.stop_sequences)
-        tool_tags = frozenset(self.config.tool_tags) if self.config.tool_tags else None
-        # Auto-enable installed plugins so they work without a manual /plugin toggle.
-        from ayder_cli.tools import plugin_status
-        from ayder_cli.tools.definition import _GLOBAL_PLUGIN_DEFS
-
-        tool_tags = _enable_installed_plugin_tags(
-            tool_tags, _GLOBAL_PLUGIN_DEFS, plugin_status.get_all().keys()
-        )
         self.chat_loop = ChatLoop(
             llm=self.llm,
             registry=self.registry,
@@ -507,7 +512,7 @@ class AyderApp(App):
                 max_output_tokens=max_output_tokens,
                 stop_sequences=stop_sequences,
                 permissions=self.permissions,
-                tool_tags=tool_tags,
+                tool_tags=self._startup_tool_tags,
                 max_history=self.config.max_history_messages,
                 max_iterations=self.config.max_iterations,
                 session_id=self._session_id,
@@ -541,8 +546,7 @@ class AyderApp(App):
             base_prompt = self._system_prompt_override
         else:
             base_prompt = get_system_prompt(self.config.prompt)
-        tags = frozenset(self.config.tool_tags) if self.config.tool_tags else None
-        tool_prompts = self.registry.get_system_prompts(tags=tags)
+        tool_prompts = self.registry.get_system_prompts(tags=self._startup_tool_tags)
         system_prompt = base_prompt + self._environment_prompt + tool_prompts
         self.messages.append({"role": "system", "content": system_prompt})
 

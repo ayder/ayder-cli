@@ -24,6 +24,7 @@ def _app():
     app.messages = []
     app.chat_loop = MagicMock()
     app.chat_loop.config.tool_tags = frozenset({"core"})
+    app._startup_tool_tags = frozenset({"core"})
     return app
 
 
