@@ -121,7 +121,10 @@ def _search_python(
     """Search files under abs_target and render the result."""
     deadline = time.monotonic() + timeout_s
     flags = 0 if case_sensitive else regex.IGNORECASE
-    line_rx = regex.compile(pattern, flags)
+    try:
+        line_rx = regex.compile(pattern, flags)
+    except regex.error as e:
+        return ToolError(f"Error: invalid regex '{pattern}': {e}", "validation")
     precheck_rx = None
     if not any(token in pattern for token in _PRECHECK_BYPASS):
         precheck_rx = regex.compile(pattern, flags | regex.MULTILINE)
@@ -137,14 +140,18 @@ def _search_python(
             rel = _rel_for_glob(path, project_ctx, abs_target)
             if glob is not None and not target_is_file and not glob.matches(rel):
                 continue
-            lines = _read_lines(path, precheck_rx, large_file_bytes)
+            lines = _read_lines(path, precheck_rx, large_file_bytes, deadline)
             if lines is None:
                 continue
-            hits = [i for i, line in enumerate(lines) if line_rx.search(line)]
+            hits = [
+                i
+                for i, line in enumerate(lines)
+                if line_rx.search(line, timeout=_remaining(deadline))
+            ]
             if not hits:
                 continue
             found.append((_to_rel(str(path), project_ctx), str(path), lines, hits))
-    except _SearchTimeout:
+    except (_SearchTimeout, TimeoutError):
         return ToolError(
             f"Error: Search timed out after {timeout_s} seconds.", "execution"
         )
@@ -197,7 +204,15 @@ def _candidate_files(abs_target, target_is_file):
                 yield path
 
 
-def _read_lines(path, precheck_rx, large_file_bytes):
+def _remaining(deadline):
+    """Seconds left before the deadline; raises once it has passed."""
+    left = deadline - time.monotonic()
+    if left <= 0:
+        raise _SearchTimeout()
+    return left
+
+
+def _read_lines(path, precheck_rx, large_file_bytes, deadline):
     """The file's lines, or None for a binary, unreadable or non-matching file.
 
     Lines split on '\\n' only, with a trailing '\\r' dropped, so line numbers
@@ -213,7 +228,9 @@ def _read_lines(path, precheck_rx, large_file_bytes):
     if b"\x00" in data[:_BINARY_SNIFF_BYTES]:
         return None
     text = data.decode("utf-8", errors="replace")
-    if precheck_rx is not None and not precheck_rx.search(text):
+    if precheck_rx is not None and not precheck_rx.search(
+        text, timeout=_remaining(deadline)
+    ):
         return None
     lines = text.split("\n")
     if lines and lines[-1] == "":

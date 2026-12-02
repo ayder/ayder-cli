@@ -6,11 +6,12 @@ external search binary is needed run with PATH pointing at an empty folder.
 """
 
 import os
+import time
 
 import pytest
 
 from ayder_cli.core.context import ProjectContext
-from ayder_cli.core.result import ToolSuccess
+from ayder_cli.core.result import ToolError, ToolSuccess
 from ayder_cli.tools.builtins import search
 from ayder_cli.tools.builtins.search import search_codebase
 
@@ -108,3 +109,39 @@ def test_totals_past_the_limit_are_exact(tmp_path, ctx):
     assert "Matches found: 120 (showing first 50)" in full
     assert "showing first 50 of 120 matches" in full
     assert "Matches found: 120 in 1 file(s)" in locations
+
+
+# ---------------------------------------------------------------- step 3
+
+
+def test_invalid_regex_is_a_validation_error_naming_the_pattern(tmp_path, ctx):
+    (tmp_path / "a.py").write_text("def foo(): pass\n")
+
+    result = search_codebase(ctx, "def (")
+
+    assert isinstance(result, ToolError)
+    assert result.category == "validation"
+    assert "def (" in result
+    assert "position" in result
+
+
+@pytest.mark.timeout(10)
+def test_runaway_pattern_stops_at_the_deadline(tmp_path, ctx):
+    (tmp_path / "a.txt").write_text("a" * 40 + "!\n")
+
+    started = time.monotonic()
+    result = search._search_python(
+        "(a|aa)+$",
+        None,
+        True,
+        0,
+        50,
+        tmp_path,
+        ctx,
+        timeout_s=0.5,
+    )
+
+    assert isinstance(result, ToolError)
+    assert result.category == "execution"
+    assert "timed out" in result
+    assert time.monotonic() - started < 2
