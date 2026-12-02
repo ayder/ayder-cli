@@ -71,11 +71,16 @@ def apply_skill_setting(
 
     Called at runtime construction and again on a provider switch, where
     ``messages`` is the live history (ChatLoop binds it only once).
-    ``tool_tags`` returns the tags plugin skills follow (default: every tag).
+    ``tool_tags`` returns the tags plugin skills follow; without it a new
+    scope keeps the previous scope's (the loop's, on a provider switch), or
+    follows every tag.
     """
+    previous = tool_registry.skill_scope
     tool_registry.skill_scope = build_scope(
         Path(project_ctx.root), setting, functools.partial(_loaded_plugins, tool_registry)
     )
+    if tool_tags is None and previous is not None:
+        tool_tags = previous.tool_tags
     if tool_tags is not None:
         tool_registry.skill_scope.tool_tags = tool_tags
     tool_registry.skill_scope.messages = messages
@@ -274,7 +279,10 @@ def create_agent_runtime(
     )
     # An agent reads its own setting, then its provider profile's; never [app].
     skills_setting = agent_config.skills if agent_config.skills is not None else cfg.profile_skills
-    apply_skill_setting(tool_registry, project_ctx, skills_setting)
+    apply_skill_setting(
+        tool_registry, project_ctx, skills_setting,
+        tool_tags=functools.partial(_config_tags, cfg),
+    )
 
     # 5. Build agent system prompt
     identity_prefix = (
