@@ -1,0 +1,96 @@
+"""search_codebase's pure-Python engine.
+
+Plan: .ayder/superpowers_20261203/plans/2026-12-03-search-codebase-python.md.
+The tool searches in-process: no rg, no grep. Tests that must prove no
+external search binary is needed run with PATH pointing at an empty folder.
+"""
+
+import os
+
+import pytest
+
+from ayder_cli.core.context import ProjectContext
+from ayder_cli.core.result import ToolSuccess
+from ayder_cli.tools.builtins import search
+from ayder_cli.tools.builtins.search import search_codebase
+
+
+@pytest.fixture
+def no_search_binaries(tmp_path_factory, monkeypatch):
+    """PATH with nothing on it: no rg, no grep."""
+    empty = tmp_path_factory.mktemp("empty-path")
+    monkeypatch.setenv("PATH", str(empty))
+
+
+@pytest.fixture
+def ctx(tmp_path):
+    return ProjectContext(str(tmp_path))
+
+
+# ---------------------------------------------------------------- step 1
+
+
+def test_searches_with_no_rg_or_grep_on_path(tmp_path, ctx, no_search_binaries):
+    (tmp_path / "a.py").write_text("def foo():\n    pass\n")
+
+    result = search_codebase(ctx, "def foo")
+
+    assert isinstance(result, ToolSuccess), result
+    assert "Line 1: def foo():" in result
+
+
+def test_binary_files_are_not_searched(tmp_path, ctx, no_search_binaries):
+    (tmp_path / "text.py").write_text("needle\n")
+    (tmp_path / "blob.bin").write_bytes(b"needle\x00\x01\x02 needle\n")
+
+    result = search_codebase(ctx, "needle", output_format="count")
+
+    assert isinstance(result, ToolSuccess), result
+    assert "text.py: 1" in result
+    assert "blob.bin" not in result
+
+
+@pytest.mark.timeout(10)
+def test_symlinks_and_fifos_are_not_searched(
+    tmp_path_factory, no_search_binaries
+):
+    root = tmp_path_factory.mktemp("proj")
+    outside = tmp_path_factory.mktemp("outside")
+    (outside / "secret.py").write_text("needle\n")
+    (root / "real.py").write_text("needle\n")
+    os.symlink(outside / "secret.py", root / "link.py")
+    os.mkfifo(root / "pipe.py")
+    ctx = ProjectContext(str(root))
+
+    result = search_codebase(ctx, "needle", output_format="files_only")
+
+    assert isinstance(result, ToolSuccess), result
+    assert "real.py" in result
+    assert "link.py" not in result
+    assert "pipe.py" not in result
+
+
+def test_large_file_switch_gives_the_same_result(tmp_path, ctx):
+    # internal contract: the line-by-line path for big files (D7).
+    body = "".join(
+        f"line {i} {'needle' if i % 7 == 0 else 'hay'}\n" for i in range(60)
+    )
+    (tmp_path / "big.txt").write_text(body)
+    common = dict(
+        pattern="needle",
+        file_pattern=None,
+        case_sensitive=True,
+        context_lines=1,
+        max_results=50,
+        abs_target=tmp_path,
+        project_ctx=ctx,
+        output_format="full",
+        target_is_file=False,
+        timeout_s=60,
+    )
+
+    small = search._search_python(**common, large_file_bytes=64)
+    default = search._search_python(**common)
+
+    assert str(small) == str(default)
+    assert "Matches found: 9" in default

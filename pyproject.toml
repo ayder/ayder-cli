@@ -38,6 +38,9 @@ dependencies = [
     "python-dotenv>=1.0.0",
     "tiktoken>=0.7.0",
     "tomlkit>=0.13",
+    # search_codebase: the only Python regex engine with a per-call timeout.
+    # Already installed through tiktoken.
+    "regex>=2024.11.6",
 ]
 
 [project.optional-dependencies]
@@ -132,7 +135,7 @@ help = "Upload the package to the real PyPI"
 ignore_missing_imports = false
 
 [[tool.mypy.overrides]]
-module = ["zhipuai", "dashscope"]
+module = ["zhipuai", "dashscope", "regex"]
 ignore_missing_imports = true
 
 [tool.ruff.lint]
