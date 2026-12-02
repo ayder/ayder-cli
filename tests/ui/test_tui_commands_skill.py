@@ -1,9 +1,10 @@
 """/skill appends the skill block as a user message (spec 4.6)."""
 
+from pathlib import Path
 from unittest.mock import MagicMock
 
 from ayder_cli.core.context import ProjectContext
-from ayder_cli.core.skills import active_skills
+from ayder_cli.core.skills import SkillScope, active_skills
 from ayder_cli.tui.commands import COMMAND_MAP, handle_skill
 
 
@@ -19,6 +20,7 @@ def _app(tmp_path):
     app = AyderApp.__new__(AyderApp)
     app.registry = MagicMock()
     app.registry.project_ctx = ProjectContext(str(tmp_path))
+    app.registry.skill_scope = SkillScope(project_root=Path(tmp_path))
     app.messages = [{"role": "system", "content": "base"}]
     app._agent_registry = None
     app.query_one = MagicMock(return_value=MagicMock())

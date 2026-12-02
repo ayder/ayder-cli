@@ -19,9 +19,9 @@ import os
 import re
 import shutil
 import tempfile
-from dataclasses import dataclass
+from dataclasses import dataclass, replace
 from pathlib import Path
-from typing import Any, Literal
+from typing import Any, Callable, Literal
 
 from ayder_cli.core.context import PathOutsideSandboxError, ProjectContext
 from ayder_cli.core.result import ToolError
@@ -41,6 +41,10 @@ BUILTIN_HOME = _AYDER_HOME / "builtin"
 SKILL_FILE = "SKILL.md"
 MAX_SKILL_BYTES = 64 * 1024
 LINK_PROBLEM = "it links outside its skills directory"
+PLUGIN_PREFIX = "plugin:"
+RESERVED_PROBLEM = "the plugin: prefix is reserved for plugin skills"
+# Skills with these problems are never read, nor are their files served.
+_UNREAD_PROBLEMS = (LINK_PROBLEM, RESERVED_PROBLEM)
 
 LOADED_MARKER = "### SKILL LOADED: "
 END_MARKER = "### END SKILL: "
@@ -273,8 +277,8 @@ def _links_outside(skill_dir: Path, root: Path) -> bool:
 def discover_all(project_root: Path) -> list[SkillInfo]:
     """Every skill in every layer, overrides applied, sorted by name.
 
-    A skill that links outside its layer directory is listed with a problem
-    and is never read.
+    A skill that links outside its layer directory, or whose name takes the
+    plugin prefix, is listed with a problem and is never read.
     """
     merged: dict[str, SkillInfo] = {}
     for layer, root in layer_roots(project_root):
@@ -283,16 +287,58 @@ def discover_all(project_root: Path) -> list[SkillInfo]:
         for skill_dir in sorted(root.iterdir()):
             if not (skill_dir.is_dir() and (skill_dir / SKILL_FILE).is_file()):
                 continue
-            if _links_outside(skill_dir, root):
+            if skill_dir.name.startswith(PLUGIN_PREFIX):
+                problem = RESERVED_PROBLEM
+            elif _links_outside(skill_dir, root):
+                problem = LINK_PROBLEM
+            else:
+                problem = ""
+            if problem:
                 merged[skill_dir.name] = SkillInfo(
                     name=skill_dir.name,
                     path=skill_dir / SKILL_FILE,
                     layer=layer,
-                    problem=LINK_PROBLEM,
+                    problem=problem,
                 )
             else:
                 merged[skill_dir.name] = read_skill_info(skill_dir, layer)
     return [merged[name] for name in sorted(merged)]
+
+
+@dataclass(frozen=True)
+class LoadedPlugin:
+    """A plugin the loaders accepted: its tools' tags and its skills."""
+
+    name: str
+    root: Path
+    tags: frozenset[str]
+    has_tools: bool
+    skills: tuple[SkillInfo, ...] = ()
+
+
+def plugin_skills(plugin_name: str, plugin_dir: Path) -> list[SkillInfo]:
+    """The skills a plugin ships in its ``skills/`` folder, sorted by name.
+
+    Each ``skills/<folder>/SKILL.md`` is the skill ``plugin:<folder>`` in the
+    layer ``plugin:<plugin_name>``. One that links outside ``skills/`` is
+    listed with a problem and never read, as in the other layers.
+    """
+    root = Path(plugin_dir) / "skills"
+    if not root.is_dir():
+        return []
+    layer = f"{PLUGIN_PREFIX}{plugin_name}"
+    found = []
+    for skill_dir in sorted(root.iterdir()):
+        if not (skill_dir.is_dir() and (skill_dir / SKILL_FILE).is_file()):
+            continue
+        if _links_outside(skill_dir, root):
+            info = SkillInfo(
+                name=skill_dir.name, path=skill_dir / SKILL_FILE, layer=layer, problem=LINK_PROBLEM
+            )
+        else:
+            info = read_skill_info(skill_dir, layer)
+        found.append(replace(info, name=f"{PLUGIN_PREFIX}{skill_dir.name}"))
+    return sorted(found, key=lambda info: info.name)
 
 
 def find_skill(project_root: Path, name: str) -> SkillInfo | None:
@@ -312,6 +358,22 @@ def list_line(info: SkillInfo) -> str:
 # -- Scope -------------------------------------------------------------------------
 
 
+def _no_plugins() -> list[LoadedPlugin]:
+    return []
+
+
+def _every_tag() -> frozenset[str] | None:
+    return None
+
+
+def plugin_available(plugin: LoadedPlugin, tags: frozenset[str] | None) -> bool:
+    """True when one of the plugin's tags is in ``tags`` (None: every tag).
+
+    A plugin without tools has nothing to switch, so it is always available.
+    """
+    return tags is None or not plugin.has_tools or bool(plugin.tags & tags)
+
+
 @dataclass
 class SkillScope:
     """What one session or agent may use, and the history it reads.
@@ -319,17 +381,53 @@ class SkillScope:
     ``enabled`` None means every discovered skill (MR A). MR C resolves the
     ``skills`` setting to a concrete set. ``messages`` is bound by ChatLoop
     to the list it sends, so the active set always reflects that history.
+    ``plugins`` returns the loaded plugins, whose skills join the layers
+    while the plugin is available under ``tool_tags()`` (the tags of the loop
+    that uses the scope; ChatLoop binds it). ``include_plugin_skills``
+    enables them all (the ``skills`` setting unset).
     """
 
     project_root: Path
     enabled: frozenset[str] | None = None
     messages: list[dict[str, Any]] | None = None
+    plugins: Callable[[], list[LoadedPlugin]] = _no_plugins
+    include_plugin_skills: bool = False
+    tool_tags: Callable[[], frozenset[str] | None] = _every_tag
 
-    def enabled_skills(self) -> list[SkillInfo]:
+    def plugin_skills(self, tags: frozenset[str] | None) -> list[SkillInfo]:
+        """The skills of the plugins available under ``tags``."""
         return [
             info
-            for info in discover_all(self.project_root)
-            if self.enabled is None or info.name in self.enabled
+            for plugin in self.plugins()
+            if plugin_available(plugin, tags)
+            for info in plugin.skills
+        ]
+
+    def all_skills(self) -> list[SkillInfo]:
+        """Every skill on disk plus available plugins' skills, ``enabled`` ignored.
+
+        A plugin skill replaces a user or project folder of the same name,
+        which the reserved prefix keeps from loading anyway.
+        """
+        return self._merged(self.plugin_skills(self.tool_tags()))
+
+    def _merged(self, plugin_skills: list[SkillInfo]) -> list[SkillInfo]:
+        merged = {info.name: info for info in discover_all(self.project_root)}
+        merged.update((info.name, info) for info in plugin_skills)
+        return [merged[name] for name in sorted(merged)]
+
+    def enabled_skills(self) -> list[SkillInfo]:
+        """The enabled skills under the loop's current tags."""
+        return self.enabled_skills_under(self.tool_tags())
+
+    def enabled_skills_under(self, tags: frozenset[str] | None) -> list[SkillInfo]:
+        """The enabled skills when ``tags`` are the enabled tool tags."""
+        plugin_skills = self.plugin_skills(tags)
+        from_plugins = {info.name for info in plugin_skills} if self.include_plugin_skills else set()
+        return [
+            info
+            for info in self._merged(plugin_skills)
+            if self.enabled is None or info.name in self.enabled or info.name in from_plugins
         ]
 
     def find(self, name: str) -> SkillInfo | None:
@@ -394,8 +492,8 @@ def resolve_resource(info: SkillInfo, rel_path: str) -> Path:
         ValueError: the path names SKILL.md.
         FileNotFoundError: no such file.
     """
-    if info.problem == LINK_PROBLEM:
-        raise PathOutsideSandboxError(f"Security Alert: skill '{info.name}' {LINK_PROBLEM}")
+    if info.problem in _UNREAD_PROBLEMS:
+        raise PathOutsideSandboxError(f"Security Alert: skill '{info.name}': {info.problem}")
     skill_dir = info.path.parent
     candidate = Path(rel_path)
     if candidate.is_absolute():
@@ -481,14 +579,30 @@ def resolve_enabled(setting: SkillsSetting) -> frozenset[str]:
     return frozenset(setting)
 
 
-def build_scope(project_root: Path, setting: SkillsSetting) -> SkillScope:
-    """A SkillScope for one runtime; warns once per unknown listed name."""
+def build_scope(
+    project_root: Path,
+    setting: SkillsSetting,
+    plugins: Callable[[], list[LoadedPlugin]] = _no_plugins,
+    tool_tags: Callable[[], frozenset[str] | None] = _every_tag,
+) -> SkillScope:
+    """A SkillScope for one runtime; warns once per unknown listed name.
+
+    With ``setting`` unset the loaded plugins' skills are enabled too (P4); an
+    explicit list is exact and may name ``plugin:<skill>``.
+    """
     enabled = resolve_enabled(setting)
     if isinstance(setting, list) and setting:
         known = {info.name for info in discover_all(project_root)}
+        known.update(info.name for plugin in plugins() for info in plugin.skills)
         for name in sorted(enabled - known):
             logger.warning("skills lists {!r}, but no skill directory provides it", name)
-    return SkillScope(project_root=Path(project_root), enabled=enabled)
+    return SkillScope(
+        project_root=Path(project_root),
+        enabled=enabled,
+        plugins=plugins,
+        include_plugin_skills=setting is None,
+        tool_tags=tool_tags,
+    )
 
 
 def format_catalog(skills: list[SkillInfo]) -> str:

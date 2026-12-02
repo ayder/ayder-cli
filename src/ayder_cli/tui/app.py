@@ -169,9 +169,11 @@ def _enable_installed_plugin_tags(tool_tags, plugin_defs, status_names) -> froze
 
     A plugin the user deliberately installed (e.g. mcp-tool) should work without a
     manual /plugin toggle, so its capability tags are merged into the effective
-    ``tool_tags``. Tags come from loaded plugin tool definitions and from any
-    status badge a plugin published (so an installed-but-disconnected plugin like
-    mcp-tool is still enabled). Builtin/optional tags stay governed by config.
+    ``tool_tags``. Tags come from loaded plugins (``plugin_defs``: global plugin
+    tool definitions and recorded project plugins, anything with ``tags``) and
+    from any status badge a plugin published (so an installed-but-disconnected
+    plugin like mcp-tool is still enabled). Builtin/optional tags stay governed
+    by config.
 
     ``tool_tags`` of ``None`` means "no filter / everything enabled" — left as-is.
     """
@@ -374,6 +376,17 @@ class AyderApp(App):
         self._setup_registry_callbacks()
         self._setup_registry_middleware()
 
+        # Settled before the first prompt, so installed plugins' tool prompts
+        # and skills are in it: config tags plus installed plugins' tags.
+        from ayder_cli.tools import plugin_status
+        from ayder_cli.tools.definition import _GLOBAL_PLUGIN_DEFS
+
+        self._startup_tool_tags = _enable_installed_plugin_tags(
+            frozenset(self.config.tool_tags) if self.config.tool_tags else None,
+            (*_GLOBAL_PLUGIN_DEFS, *self.registry.project_plugins),
+            plugin_status.get_all().keys(),
+        )
+
         self.messages: list[dict] = list(initial_messages) if initial_messages else []
         if not self._resuming:
             self._init_system_prompt()
@@ -472,14 +485,6 @@ class AyderApp(App):
         # Add TUI-only commands to autocomplete
         if "/permission" not in self.commands:
             self.commands.append("/permission")
-        # Add /skill <name> completions using the shared skill discovery backend.
-        from ayder_cli.tools.builtins.skill import discover_skills
-
-        try:
-            for _skill in discover_skills(rt.project_ctx):
-                self.commands.append(f"/skill {_skill.name}")
-        except (AttributeError, TypeError):
-            pass
 
         self._activity_timer: Timer | None = None
 
@@ -488,14 +493,6 @@ class AyderApp(App):
         self._callbacks = AppCallbacks(self)
         max_output_tokens = self.config.max_output_tokens
         stop_sequences = list(self.config.stop_sequences)
-        tool_tags = frozenset(self.config.tool_tags) if self.config.tool_tags else None
-        # Auto-enable installed plugins so they work without a manual /plugin toggle.
-        from ayder_cli.tools import plugin_status
-        from ayder_cli.tools.definition import _GLOBAL_PLUGIN_DEFS
-
-        tool_tags = _enable_installed_plugin_tags(
-            tool_tags, _GLOBAL_PLUGIN_DEFS, plugin_status.get_all().keys()
-        )
         self.chat_loop = ChatLoop(
             llm=self.llm,
             registry=self.registry,
@@ -507,7 +504,7 @@ class AyderApp(App):
                 max_output_tokens=max_output_tokens,
                 stop_sequences=stop_sequences,
                 permissions=self.permissions,
-                tool_tags=tool_tags,
+                tool_tags=self._startup_tool_tags,
                 max_history=self.config.max_history_messages,
                 max_iterations=self.config.max_iterations,
                 session_id=self._session_id,
@@ -528,6 +525,14 @@ class AyderApp(App):
 
         self.chat_loop.config.pre_iteration_hook = _composed_pre_iteration
 
+        # /skill <name> completions: every skill the session's scope knows,
+        # read once the ChatLoop has bound the scope.
+        try:
+            for _skill in self.registry.skill_scope.all_skills():
+                self.commands.append(f"/skill {_skill.name}")
+        except (AttributeError, TypeError):
+            pass
+
         # A restored system prompt names the old session's scratch directory,
         # start time and tool set; rebuild it for this session.
         if self._resuming:
@@ -541,8 +546,7 @@ class AyderApp(App):
             base_prompt = self._system_prompt_override
         else:
             base_prompt = get_system_prompt(self.config.prompt)
-        tags = frozenset(self.config.tool_tags) if self.config.tool_tags else None
-        tool_prompts = self.registry.get_system_prompts(tags=tags)
+        tool_prompts = self.registry.get_system_prompts(tags=self._startup_tool_tags)
         system_prompt = base_prompt + self._environment_prompt + tool_prompts
         self.messages.append({"role": "system", "content": system_prompt})
 
@@ -557,7 +561,11 @@ class AyderApp(App):
                 chat_view.add_assistant_message(content)
 
     def update_system_prompt_model(self) -> None:
-        """Rebuild the system prompt (after /model, and on resume)."""
+        """Rebuild the system prompt (after /model, /provider, /plugin, and on resume).
+
+        The context manager's frozen copy is replaced too, so a manager that
+        sends its frozen prompt (Ollama) sends the new one.
+        """
         from ayder_cli.prompts import get_system_prompt
 
         if self.messages and self.messages[0].get("role") == "system":
@@ -567,9 +575,9 @@ class AyderApp(App):
                 base_prompt = self._system_prompt_override
             else:
                 base_prompt = get_system_prompt(self.config.prompt)
-            self.messages[0]["content"] = (
-                base_prompt + self._environment_prompt + tool_prompts + self._capability_prompts
-            )
+            prompt = base_prompt + self._environment_prompt + tool_prompts + self._capability_prompts
+            self.messages[0]["content"] = prompt
+            self.context_manager.freeze_system_prompt(prompt, self.registry.get_schemas(tags=tags))
 
     def _animate_activity(self) -> None:
         """Animate spinners in the activity bar and refresh the running chat items.
@@ -772,6 +780,29 @@ class AyderApp(App):
 
         if self._first_run:
             open_config_wizard(self, chat_view, first_run=True)
+
+        # Installed plugins with a newer version at their source: checked in a
+        # thread, so startup never waits; the message follows when it is done.
+        self._plugin_update_task = asyncio.create_task(self._announce_plugin_updates())
+
+    async def _announce_plugin_updates(self) -> None:
+        """Show one chat message naming installed plugins that can be updated."""
+        from datetime import datetime, timezone
+
+        from ayder_cli.tools import plugin_updates
+
+        updates = await asyncio.to_thread(
+            plugin_updates.check_plugin_updates,
+            Path(self.registry.project_ctx.root),
+            datetime.now(timezone.utc),
+        )
+        if not updates:
+            return
+        try:
+            chat_view = self.query_one("#chat-view", ChatView)
+        except NoMatches:
+            return  # the app closed while the check ran
+        chat_view.add_system_message(plugin_updates.update_message(updates))
 
     def _position_banner(self) -> None:
         """Size the top spacer so the banner sits just above the input bar."""

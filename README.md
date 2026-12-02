@@ -119,7 +119,7 @@ The generated file includes an `[llm.evren]` profile for the evren gateway (`htt
 `/config` opens the config wizard at any time; it is the same screen the first run shows. It lists the `[llm.<name>]` profiles (★ marks the default, "(in use)" the session's profile) and edits them in place:
 
 - **`a` add:** pick Claude, Gemini, Evren, Ollama, or any OpenAI-compatible endpoint; each comes with its default settings. A provider whose SDK extra is not installed is greyed out with the command to install it (e.g. `pip install ayder-cli[anthropic]`). Picking a preset whose seeded profile still has an empty API key (`anthropic`, `gemini`, `evren`) edits that profile instead of adding a copy.
-- **`e` / Enter edit:** the form shows only the keys the profile's driver reads: base URL as Host, Port and Path (with a preview), a masked API key, the model, and an Advanced section (`num_ctx`, `max_output_tokens`, `reasoning_effort`, `think`, `stop_sequences`, depending on the driver). Empty advanced fields are not written. For OpenAI-compatible and Ollama profiles, **Fetch models** lists the endpoint's models in a picker: type to filter, ↑↓ to move, Enter to fill the Model field, Esc to keep it (the evren terms are shown first when the gateway asks for them).
+- **`e` / Enter edit:** the form shows only the keys the profile's driver reads: base URL as Host, Port and Path (with a preview), a masked API key, the model, and an Advanced section (`num_ctx`, `max_output_tokens`, `reasoning_effort`, `think`, `stop_sequences`, depending on the driver, and for every driver `max_concurrent_requests` and `request_timeout_seconds`). Empty advanced fields are not written. For OpenAI-compatible and Ollama profiles, **Fetch models** lists the endpoint's models in a picker: type to filter, ↑↓ to move, Enter to fill the Model field, Esc to keep it (the evren terms are shown first when the gateway asks for them).
 - **`s` set default:** writes `provider` under `[app]` and switches the session to it. A profile becomes the default only if its provider can be built, so a missing SDK or a bad URL can never stop the next start.
 - **`d` delete:** asks first; the default profile, the session's profile, a profile an agent uses, and the last profile cannot be deleted.
 
@@ -228,6 +228,7 @@ api_key = "AIza..."
 model = "gemini-3-pro"
 num_ctx = 1000000
 request_timeout_seconds = 0   # seconds the stream may stay silent before the attempt is retried; 0 = no timeout (default)
+max_concurrent_requests = 0   # requests this profile may have in flight at once, main chat and agents together; 0 = unlimited (default)
 ```
 
 Please adjust `num_ctx` context size window according to your local computer RAM. If Ollama crashes, decrease the value.
@@ -288,6 +289,8 @@ Once a profile is active, use `/model` in the TUI to swap models on the fly:
 If the provider rejects the listing request, `/model` shows the server's error.
 
 For the evren gateway (`evren-llmapi.ssyz.org.tr`), if your account has not accepted the current terms of use, `/model` shows them and asks you to Approve or Deny; Approve accepts them on the server.
+
+evren limits how many requests an account may have in flight. When it refuses one, ayder waits as long as evren's `Retry-After` asks, shows the wait in the chat, and lowers the evren profile's request pool to the limit evren reported; the pool grows back by one each time that many requests, started after the refusal, have completed, up to `max_concurrent_requests` (0 = no ceiling). The main chat and its agents share the pool; separate ayder sessions on one account do not. `/quota` shows the account's concurrent requests and token quota.
 
 Changes made with `/model` apply to the current session only. To make a model the permanent default, update `model = "..."` in your `config.toml`.
 
@@ -434,6 +437,7 @@ You can also manually manage context with the `context` tool and its slash-comma
 | `/load-context` | Load a saved context slot and restore it |
 | `/list-contexts` | List saved context slots |
 | `/context-stats` | Show current token and KV-cache usage |
+| `/quota` | evren profile: show concurrent requests and the token quota |
 | `/archive-completed-tasks` | Move completed tasks to `.ayder/task_archive/` |
 | `/agent list` | List configured agents and their current status |
 | `/agent <name> <task>` | Dispatch an agent to run a task in the background |
@@ -450,6 +454,13 @@ later one overrides an earlier one with the same name:
 2. your skills in `~/.ayder/skills/<name>/`
 3. project skills in `<project>/.ayder/skills/<name>/`
 
+Installed plugins add their own skills (see [Plugins](#plugins)): a plugin's
+`skills/<name>/` folder is the skill `plugin:<name>`, listed with the source
+`plugin:<plugin-name>`. The `plugin:` prefix is reserved for them: a user or
+project skill folder named `plugin:…` is listed with a problem and never read.
+A plugin's skills are offered while one of its tags is enabled (`/plugin`); a
+plugin that has skills but no tools offers them always.
+
 ayder ships a `development-workflow` skill for multi-step software work: a plan
 note and tasks, approval before any project file changes, then execution with
 per-task status. Small edits and questions skip it. The system prompt is a general assistant;
@@ -461,9 +472,9 @@ model. The `skills` setting chooses them:
 
 | `skills` | Enabled skills |
 |---|---|
-| not set | the built-in skills (`development-workflow`), including your or the project's copy of the same name |
+| not set | the built-in skills (`development-workflow`), including your or the project's copy of the same name, and the skills of enabled plugins |
 | `"none"` or `[]` | none: no skill tool, no catalog |
-| `["a", "b"]` | exactly these names, from any layer |
+| `["a", "b"]` | exactly these names, from any layer; a plugin skill is named `plugin:<name>` |
 
 The main session reads `[llm.<provider>].skills`, then `[app].skills`. An
 agent reads `[agents.<name>].skills`, then its provider profile's; never
@@ -831,6 +842,28 @@ ayder install-plugin https://github.com/ayder/ayder-plugins/tree/main/python-too
 ```
 
 Plugins can also be hosted in any public GitHub repository — point `install-plugin` at any repo or subdirectory containing a `plugin.toml`.
+
+When the TUI starts, ayder checks in the background whether any installed
+plugin has a higher `version` at the source it was installed from (a local
+folder, or the GitHub repository's default branch), and shows one message
+naming them with the `ayder update-plugin` command to run. Nothing is updated
+automatically. A GitHub source is checked at most once a day; the result is
+kept in `~/.ayder/plugins/update-check.json`. When the check cannot reach a
+source, it says nothing.
+
+An installed plugin's tools are enabled at startup. `/plugin <tag>` switches a
+plugin's capability tag off and on for the session (`/plugin` alone opens a
+picker); the system prompt is rebuilt, so the plugin's tool prompts and skills
+follow the switch, and switching a plugin off unloads its active skills.
+Project plugins in `<project>/.ayder/plugins/` behave the same way.
+
+A plugin can ship skills that teach the model its tools: each
+`skills/<name>/SKILL.md` in the plugin folder becomes the skill
+`plugin:<name>` (see [Skills](#skills)); `plugin.toml` declares nothing for
+them. A plugin with a `skills/` folder may omit `[tools]` and ship skills only.
+Two plugins may not ship a skill of the same name: the plugin loaded later
+(global plugins before project plugins, each in folder-name order) is not
+loaded, and a warning names both.
 
 ## License
 

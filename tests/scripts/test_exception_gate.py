@@ -365,9 +365,12 @@ def test_full_tree_census_is_frozen():
     # loops/chat_loop.py (turn integrity, step 2) adds the loop's generic guard
     # (one); the per-call handler only moves from `_safe_exec` to `_run_call`.
     # Step 6 adds the turn boundary's `except BaseException` (one).
+    # providers/request_slots.py (2.5.9, per-profile request pools) adds one
+    # module and no handler. RetryingProvider._announce (2.5.9, the retry notice
+    # boundary) adds one.
     code, out = _run()
-    assert "broad=131" in out, out
-    assert "files=122/122" in out, out
+    assert "broad=132" in out, out
+    assert "files=124/124" in out, out
     code, out = _run("--expect-broad", "137")
     assert code == 1
-    assert "census: found 131" in out
+    assert "census: found 132" in out

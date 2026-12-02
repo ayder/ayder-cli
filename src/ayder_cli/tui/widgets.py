@@ -376,6 +376,9 @@ class AgentBox(_Expandable):
         self.result = ""
         self.tool_ids: set[str] = set()
         self.assignment: str | None = None  # AgentRegistry.run_label, set by the first event
+        # The agent's latest system message (a retry notice, say), shown in place of the
+        # label until its next tool call or its finish.
+        self.notice: str | None = None
         self.live = True
 
     def _elapsed(self) -> float:
@@ -387,15 +390,21 @@ class AgentBox(_Expandable):
             self.refresh_item()
 
     def note_tool(self, call_id: str) -> None:
-        if call_id not in self.tool_ids:
+        if call_id not in self.tool_ids or self.notice is not None:
             self.tool_ids.add(call_id)
+            self.notice = None
             self.refresh_item()
+
+    def note_system(self, text: str) -> None:
+        self.notice = text
+        self.refresh_item()
 
     def finish(self, result: str, status: str) -> None:
         self.finished = time.monotonic()
         self.live = False
         self.status = status
         self.result = result or ""
+        self.notice = None
         self.remove_class("running")
         if status not in ("done", "completed", "cancelled"):
             self.add_class("-error")
@@ -413,7 +422,10 @@ class AgentBox(_Expandable):
             state = (f"○ cancelled {secs}", "$warning")
         else:
             state = (f"✗ failed {secs}", "$error")
-        label = f"— {self.assignment}" if self.assignment else ""
+        if self.notice:
+            label = f"— {self.notice}"
+        else:
+            label = f"— {self.assignment}" if self.assignment else ""
         if not self.expanded:
             return _one_line(self.agent_name, state, label, tools, width)
         head = Content.assemble(
@@ -650,6 +662,8 @@ class ChatView(VerticalScroll):
         box.set_assignment(assignment)
         if event == "tool_start" and isinstance(data, dict):
             box.note_tool(str(data.get("call_id") or data.get("name") or ""))
+        elif event == "system_message" and isinstance(data, str):
+            box.note_system(data)
 
     def agent_completed(self, run_id: int, name: str, result: str, status: str) -> None:
         self._agent_box(run_id, name).finish(result, status)

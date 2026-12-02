@@ -20,8 +20,8 @@ import openai
 from ayder_cli.providers import evren, provider_orchestrator, ProviderUnavailableError
 from ayder_cli.application.runtime_factory import _maybe_wrap_with_retry, apply_skill_setting
 from ayder_cli.core.result import ToolError
-from ayder_cli.core.skills import SkillInfo, active_skills, render_skill_block
-from ayder_cli.tools.builtins.skill import _after_change, discover_skills
+from ayder_cli.core.skills import SkillInfo, active_skills, render_skill_block, unload_notice
+from ayder_cli.tools.builtins.skill import _after_change
 from ayder_cli.tui.config_wizard import ConfigWizardScreen
 from ayder_cli.tui.screens import (
     AgentListScreen,
@@ -220,6 +220,24 @@ async def _list_and_show_models(
             await _prompt_evren_terms(app, chat_view)
             return
         chat_view.add_system_message(f"Error listing models: {e}")
+
+
+def handle_quota(app: AyderApp, args: str, chat_view: ChatView) -> None:
+    """Show the evren account's concurrent requests and token quota."""
+    if not evren.is_evren_url(app.config.base_url):
+        chat_view.add_system_message("/quota is available for the evren profile only.")
+        return
+    asyncio.create_task(_show_quota(app, chat_view))
+
+
+async def _show_quota(app: AyderApp, chat_view: ChatView) -> None:
+    try:
+        quota = await evren.fetch_quota(evren.make_client(app.config))
+    except (openai.APIError, ValueError) as e:
+        logger.opt(exception=True).warning("Reading the evren quota failed")
+        chat_view.add_system_message(f"Could not read the evren quota: {e}")
+        return
+    chat_view.add_system_message(evren.format_quota(quota))
 
 
 async def _prompt_evren_terms(app: AyderApp, chat_view: ChatView) -> None:
@@ -948,7 +966,7 @@ def _load_skill_for_user(
 
 def handle_skill(app: "AyderApp", args: str, chat_view: ChatView) -> None:
     """Load a skill as a user message: /skill <name> [command], or a picker."""
-    skills = discover_skills(app.registry.project_ctx)
+    skills = app.registry.skill_scope.all_skills()
 
     if not skills:
         chat_view.add_system_message("No skills found.")
@@ -1122,7 +1140,8 @@ def _available_plugin_tags(
 ) -> list[str]:
     """Capability tags to offer in /plugin.
 
-    Combines tags from currently-loaded tools with tags for installed plugins
+    Combines tags from currently-loaded tools (and recorded project plugins:
+    ``tool_definitions`` is anything with ``tags``) with tags for installed plugins
     that published a status badge but contribute no live tools right now (e.g.
     the mcp-tool plugin when its MCP server is configured but unreachable) — so
     an installed plugin stays visible/toggleable regardless of live state. The
@@ -1149,19 +1168,47 @@ def _refresh_status_badges(app: "AyderApp") -> None:
         logger.opt(exception=True).debug("Status-bar badge refresh failed")
 
 
+def _enabled_tags(tool_tags, available: list[str]) -> set[str]:
+    """The enabled tags; ``None`` (no filter) means every available one."""
+    if tool_tags is None:
+        return {"core", "metadata", *available}
+    return set(tool_tags)
+
+
+def _unload_unavailable_skills(app: "AyderApp", chat_view: ChatView) -> None:
+    """Unload active skills whose plugin the new tags switched off (P3)."""
+    scope = app.registry.skill_scope
+    if scope is None:
+        return
+    offered = {info.name for info in scope.plugin_skills(app.chat_loop.config.tool_tags)}
+    from_plugins = {info.name for info in scope.plugin_skills(None)}
+    active = [load.name for load in active_skills(app.messages)]
+    gone = [name for name in active if name in from_plugins and name not in offered]
+    if not gone:
+        return
+    app.messages.append({"role": "user", "content": unload_notice(gone)})
+    _after_change(app, [name for name in active if name not in gone])
+    chat_view.add_system_message(f"Unloaded skills of disabled plugins: {', '.join(gone)}")
+
+
+def _after_plugin_change(app: "AyderApp", chat_view: ChatView) -> None:
+    """Rebuild the prompt for the new tags and unload what they switched off."""
+    app.update_system_prompt_model()
+    _unload_unavailable_skills(app, chat_view)
+
+
 def handle_plugin(app: "AyderApp", args: str, chat_view: ChatView) -> None:
     """Toggle dynamic tool plugins (e.g. venv, http, background)."""
     from ayder_cli.tools.definition import TOOL_DEFINITIONS
     from ayder_cli.tools import plugin_status
 
     available_plugins_list = _available_plugin_tags(
-        TOOL_DEFINITIONS, plugin_status.get_all()
+        (*TOOL_DEFINITIONS, *app.registry.project_plugins), plugin_status.get_all()
     )
 
     # Read current tags for the (eager) picker display; the MUTATION of
     # chat_loop.config.tool_tags is deferred into prepare (run_loop=False).
-    existing_tags = app.chat_loop.config.tool_tags
-    current_tags = set(existing_tags) if existing_tags is not None else {"core", "metadata"}
+    current_tags = _enabled_tags(app.chat_loop.config.tool_tags, available_plugins_list)
 
     if args.strip():
         plugin_name = args.strip().lower()
@@ -1174,8 +1221,7 @@ def handle_plugin(app: "AyderApp", args: str, chat_view: ChatView) -> None:
 
         def _prepare() -> None:
             # Re-read tool_tags at turn-prep so we toggle against current state.
-            existing = app.chat_loop.config.tool_tags
-            tags = set(existing) if existing is not None else {"core", "metadata"}
+            tags = _enabled_tags(app.chat_loop.config.tool_tags, available_plugins_list)
             if plugin_name in tags:
                 tags.remove(plugin_name)
                 status = "disabled"
@@ -1185,6 +1231,7 @@ def handle_plugin(app: "AyderApp", args: str, chat_view: ChatView) -> None:
             app.chat_loop.config.tool_tags = frozenset(tags)
             _refresh_status_badges(app)
             chat_view.add_system_message(f"Plugin '{plugin_name}' {status}.")
+            _after_plugin_change(app, chat_view)
 
         app.request_turn(prepare=_prepare, run_loop=False)
     else:
@@ -1211,6 +1258,7 @@ def handle_plugin(app: "AyderApp", args: str, chat_view: ChatView) -> None:
                 chat_view.add_system_message(
                     f"Plugins updated: {', '.join(enabled) if enabled else 'none enabled'}"
                 )
+                _after_plugin_change(app, chat_view)
 
             app.request_turn(prepare=_prepare, run_loop=False)
 
@@ -1358,6 +1406,7 @@ COMMAND_MAP: dict[str, Callable] = {
     "/load-context": handle_load_context,
     "/list-contexts": handle_list_contexts,
     "/context-stats": handle_context_stats,
+    "/quota": handle_quota,
     "/plan": handle_plan,
     "/ask": handle_ask,
     "/implement": handle_implement,

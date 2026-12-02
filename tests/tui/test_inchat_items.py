@@ -498,3 +498,22 @@ def test_help_and_the_registry_name_the_expand_shortcuts():
         "Ctrl+T": "Expand thinking",
         "Ctrl+G": "Expand agent items",
     }
+
+
+@pytest.mark.anyio
+async def test_an_agents_system_message_shows_until_its_next_tool(themed_app):
+    """An agent's retry notice (a system message) is shown in its box (Fable review, finding 2)."""
+    notice = "Provider busy (429 concurrency_limit_exceeded, limit 8): retrying in 15 s (attempt 2 of 6)."
+    app = themed_app()
+    async with app.run_test(size=(200, 40)) as pilot:
+        chat = app.query_one(ChatView)
+        chat.agent_event(7, "reviewer", "thinking_start", None, "fix the parser · T12")
+        chat.agent_event(7, "reviewer", "system_message", notice)
+        await _settle(app, pilot, chat)
+        (box,) = chat.query(AgentBox)
+        assert notice in _text(box)
+        assert "fix the parser" not in _text(box)
+        chat.agent_event(7, "reviewer", "tool_start", {"call_id": "a1", "name": "x"})
+        await _settle(app, pilot, chat)
+        assert notice not in _text(box)
+        assert "fix the parser · T12" in _text(box)
