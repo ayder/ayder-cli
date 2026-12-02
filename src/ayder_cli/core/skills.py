@@ -21,7 +21,7 @@ import shutil
 import tempfile
 from dataclasses import dataclass, replace
 from pathlib import Path
-from typing import Any, Literal
+from typing import Any, Callable, Literal
 
 from ayder_cli.core.context import PathOutsideSandboxError, ProjectContext
 from ayder_cli.core.result import ToolError
@@ -358,6 +358,10 @@ def list_line(info: SkillInfo) -> str:
 # -- Scope -------------------------------------------------------------------------
 
 
+def _no_plugins() -> list[LoadedPlugin]:
+    return []
+
+
 @dataclass
 class SkillScope:
     """What one session or agent may use, and the history it reads.
@@ -365,17 +369,40 @@ class SkillScope:
     ``enabled`` None means every discovered skill (MR A). MR C resolves the
     ``skills`` setting to a concrete set. ``messages`` is bound by ChatLoop
     to the list it sends, so the active set always reflects that history.
+    ``plugins`` returns the loaded plugins, whose skills join the layers;
+    ``include_plugin_skills`` enables them all (the ``skills`` setting unset).
     """
 
     project_root: Path
     enabled: frozenset[str] | None = None
     messages: list[dict[str, Any]] | None = None
+    plugins: Callable[[], list[LoadedPlugin]] = _no_plugins
+    include_plugin_skills: bool = False
+
+    def plugin_skills(self) -> list[SkillInfo]:
+        """The skills of the loaded plugins."""
+        return [info for plugin in self.plugins() for info in plugin.skills]
+
+    def all_skills(self) -> list[SkillInfo]:
+        """Every skill on disk plus the plugins' skills, ``enabled`` ignored.
+
+        A plugin skill replaces a user or project folder of the same name,
+        which the reserved prefix keeps from loading anyway.
+        """
+        return self._merged(self.plugin_skills())
+
+    def _merged(self, plugin_skills: list[SkillInfo]) -> list[SkillInfo]:
+        merged = {info.name: info for info in discover_all(self.project_root)}
+        merged.update((info.name, info) for info in plugin_skills)
+        return [merged[name] for name in sorted(merged)]
 
     def enabled_skills(self) -> list[SkillInfo]:
+        plugin_skills = self.plugin_skills()
+        from_plugins = {info.name for info in plugin_skills} if self.include_plugin_skills else set()
         return [
             info
-            for info in discover_all(self.project_root)
-            if self.enabled is None or info.name in self.enabled
+            for info in self._merged(plugin_skills)
+            if self.enabled is None or info.name in self.enabled or info.name in from_plugins
         ]
 
     def find(self, name: str) -> SkillInfo | None:
@@ -527,14 +554,28 @@ def resolve_enabled(setting: SkillsSetting) -> frozenset[str]:
     return frozenset(setting)
 
 
-def build_scope(project_root: Path, setting: SkillsSetting) -> SkillScope:
-    """A SkillScope for one runtime; warns once per unknown listed name."""
+def build_scope(
+    project_root: Path,
+    setting: SkillsSetting,
+    plugins: Callable[[], list[LoadedPlugin]] = _no_plugins,
+) -> SkillScope:
+    """A SkillScope for one runtime; warns once per unknown listed name.
+
+    With ``setting`` unset the loaded plugins' skills are enabled too (P4); an
+    explicit list is exact and may name ``plugin:<skill>``.
+    """
     enabled = resolve_enabled(setting)
     if isinstance(setting, list) and setting:
         known = {info.name for info in discover_all(project_root)}
+        known.update(info.name for plugin in plugins() for info in plugin.skills)
         for name in sorted(enabled - known):
             logger.warning("skills lists {!r}, but no skill directory provides it", name)
-    return SkillScope(project_root=Path(project_root), enabled=enabled)
+    return SkillScope(
+        project_root=Path(project_root),
+        enabled=enabled,
+        plugins=plugins,
+        include_plugin_skills=setting is None,
+    )
 
 
 def format_catalog(skills: list[SkillInfo]) -> str:

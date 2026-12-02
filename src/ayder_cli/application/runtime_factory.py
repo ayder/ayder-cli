@@ -20,10 +20,11 @@ from ayder_cli.core.context_manager_factory import context_manager_factory
 if TYPE_CHECKING:
     from ayder_cli.agents.config import AgentConfig
 from ayder_cli.core.context import ProjectContext, new_scratch_dir, reusable_scratch_dir
-from ayder_cli.core.skills import build_scope
+from ayder_cli.core.skills import LoadedPlugin, build_scope
 from ayder_cli.providers import AIProvider, evren, provider_orchestrator
 from ayder_cli.providers.request_slots import slots_for
 from ayder_cli.providers.retry import RetryConfig, RetryingProvider
+from ayder_cli.tools.plugin_manager import global_plugins
 from ayder_cli.tools.registry import ToolRegistry, create_default_registry
 from ayder_cli.process_manager import ProcessManager
 from ayder_cli.prompts import (
@@ -49,6 +50,11 @@ class RuntimeComponents:
     environment_prompt: str = ""  # frozen for the session; reused by TUI rebuilds
 
 
+def _loaded_plugins(tool_registry: ToolRegistry) -> list[LoadedPlugin]:
+    """The global plugins, then the registry's project plugins."""
+    return global_plugins() + tool_registry.project_plugins
+
+
 def apply_skill_setting(
     tool_registry: ToolRegistry,
     project_ctx: ProjectContext,
@@ -60,7 +66,9 @@ def apply_skill_setting(
     Called at runtime construction and again on a provider switch, where
     ``messages`` is the live history (ChatLoop binds it only once).
     """
-    tool_registry.skill_scope = build_scope(Path(project_ctx.root), setting)
+    tool_registry.skill_scope = build_scope(
+        Path(project_ctx.root), setting, functools.partial(_loaded_plugins, tool_registry)
+    )
     tool_registry.skill_scope.messages = messages
     if setting == "none":
         tool_registry.excluded_tools.add("skill")

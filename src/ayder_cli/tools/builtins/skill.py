@@ -104,7 +104,7 @@ def skill(
             lines = [_marked(list_line(s), s.name in active_names) for s in skills]
             # Skills the user loaded with /skill, which the filter does not limit.
             listed = {s.name for s in skills}
-            on_disk = {s.name: s for s in discover_all(scope.project_root)}
+            on_disk = {s.name: s for s in scope.all_skills()}
             for active in active_names:
                 if active not in listed:
                     line = list_line(on_disk[active]) if active in on_disk else f"- {active}"
@@ -131,7 +131,7 @@ def skill(
             info = scope.find(name)
             if info is None and name in active_names:
                 # Loaded by the user with /skill, which the filter does not limit.
-                info = next((s for s in discover_all(scope.project_root) if s.name == name), None)
+                info = next((s for s in scope.all_skills() if s.name == name), None)
             if info is None:
                 return _not_found(scope, name)
             try:

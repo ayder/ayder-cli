@@ -21,7 +21,7 @@ from ayder_cli.providers import evren, provider_orchestrator, ProviderUnavailabl
 from ayder_cli.application.runtime_factory import _maybe_wrap_with_retry, apply_skill_setting
 from ayder_cli.core.result import ToolError
 from ayder_cli.core.skills import SkillInfo, active_skills, render_skill_block
-from ayder_cli.tools.builtins.skill import _after_change, discover_skills
+from ayder_cli.tools.builtins.skill import _after_change
 from ayder_cli.tui.config_wizard import ConfigWizardScreen
 from ayder_cli.tui.screens import (
     AgentListScreen,
@@ -966,7 +966,7 @@ def _load_skill_for_user(
 
 def handle_skill(app: "AyderApp", args: str, chat_view: ChatView) -> None:
     """Load a skill as a user message: /skill <name> [command], or a picker."""
-    skills = discover_skills(app.registry.project_ctx)
+    skills = app.registry.skill_scope.all_skills()
 
     if not skills:
         chat_view.add_system_message("No skills found.")

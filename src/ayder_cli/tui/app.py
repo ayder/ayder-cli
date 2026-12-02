@@ -485,14 +485,6 @@ class AyderApp(App):
         # Add TUI-only commands to autocomplete
         if "/permission" not in self.commands:
             self.commands.append("/permission")
-        # Add /skill <name> completions using the shared skill discovery backend.
-        from ayder_cli.tools.builtins.skill import discover_skills
-
-        try:
-            for _skill in discover_skills(rt.project_ctx):
-                self.commands.append(f"/skill {_skill.name}")
-        except (AttributeError, TypeError):
-            pass
 
         self._activity_timer: Timer | None = None
 
@@ -532,6 +524,14 @@ class AyderApp(App):
                     await result
 
         self.chat_loop.config.pre_iteration_hook = _composed_pre_iteration
+
+        # /skill <name> completions: every skill the session's scope knows,
+        # read once the ChatLoop has bound the scope.
+        try:
+            for _skill in self.registry.skill_scope.all_skills():
+                self.commands.append(f"/skill {_skill.name}")
+        except (AttributeError, TypeError):
+            pass
 
         # A restored system prompt names the old session's scratch directory,
         # start time and tool set; rebuild it for this session.
