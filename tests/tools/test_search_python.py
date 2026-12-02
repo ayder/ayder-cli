@@ -475,3 +475,20 @@ def test_no_files_after_the_last_page(three_files):
     result = search_codebase(three_files, "hit", max_results=10, offset=60)
 
     assert "more file" not in result
+
+
+# ---------------------------------------------------------------- step 13
+
+
+def test_hint_names_both_filters_when_hidden_files_may_be_ignored(tmp_path, ctx):
+    _git_init(tmp_path)
+    (tmp_path / ".gitignore").write_text(".hidden/\n")
+    (tmp_path / ".hidden").mkdir()
+    (tmp_path / ".hidden" / "x.py").write_text("needle\n")
+    (tmp_path / "other.py").write_text("hay\n")
+
+    result = search_codebase(ctx, "needle")
+
+    assert "No matches found" in result
+    assert "hidden paths (include_hidden=true)" in result
+    assert "gitignored files (include_ignored=true)" in result

@@ -37,7 +37,8 @@ TOOL_DEFINITIONS: Tuple[ToolDefinition, ...] = (
                         "Optional glob filter. 'core.py' matches that filename in "
                         "any directory; 'src/core.py' is that path from the project "
                         "root; '*.py' filters by extension; 'src/**/*.py' scopes a "
-                        "subtree; a leading '!' excludes (e.g. '!*.md')."
+                        "subtree; a leading '!' excludes (e.g. '!*.md'). Ignored "
+                        "when 'directory' is a single file."
                     ),
                 },
                 "case_sensitive": {
