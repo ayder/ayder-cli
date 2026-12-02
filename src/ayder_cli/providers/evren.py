@@ -82,3 +82,45 @@ async def accept_terms(client: AsyncOpenAI, version: int) -> int:
     data = await client.post("terms/accept", body={"version": version}, cast_to=object)
     accepted = data.get("accepted_version") if isinstance(data, dict) else None
     return accepted if isinstance(accepted, int) else version
+
+
+async def fetch_quota(client: AsyncOpenAI) -> dict:
+    """Read the account's quota and concurrency (``GET /v1/quota``).
+
+    Raises the SDK's ``APIError`` on a failed request and ``ValueError`` on a
+    response that is not a JSON object.
+    """
+    data = await client.get("quota", cast_to=object)
+    if not isinstance(data, dict):
+        raise ValueError(f"unexpected evren quota response: {data!r}")
+    return data
+
+
+def _count(value: object) -> str | None:
+    if isinstance(value, bool) or not isinstance(value, int):
+        return None
+    return f"{value:,}"
+
+
+def format_quota(quota: dict) -> str:
+    """The quota as chat lines; a line whose fields evren left out is skipped."""
+    lines = ["evren quota"]
+    now, limit = _count(quota.get("concurrent_requests")), _count(quota.get("concurrency_limit"))
+    if now and limit:
+        lines.append(f"- Concurrent requests: {now} of {limit}")
+    model_now = _count(quota.get("model_concurrent_requests"))
+    model_limit = _count(quota.get("model_concurrency_limit"))
+    if model_now and model_limit:
+        model = quota.get("model")
+        name = f" ({model})" if isinstance(model, str) and model else ""
+        share = ", fair share active" if quota.get("fair_share_active") is True else ""
+        lines.append(f"- This model{name}: {model_now} of {model_limit}{share}")
+    used, cap = _count(quota.get("used_tokens")), _count(quota.get("cap"))
+    minutes = quota.get("window_minutes")
+    if used and cap and isinstance(minutes, int):
+        lines.append(f"- {minutes}-minute window: {used} of {cap} tokens"
+                     f" (resets {quota.get('reset_at')})")
+    daily, daily_limit = _count(quota.get("daily_used_tokens")), _count(quota.get("daily_limit_tokens"))
+    if daily and daily_limit:
+        lines.append(f"- Daily tokens: {daily} of {daily_limit} (resets {quota.get('daily_reset_at')})")
+    return "\n".join(lines)
