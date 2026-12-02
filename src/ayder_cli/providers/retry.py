@@ -266,11 +266,15 @@ class RetryingProvider(AIProvider):
     def _announce(self, reason: str, delay: float, attempt: int) -> None:
         """Tell the waiting chat why the next attempt is delayed and for how long."""
         notice = retry_notice.get()
-        if notice is not None:
+        if notice is None:
+            return
+        try:
             notice(
                 f"{reason}: retrying in {round(delay, 1):g} s "
                 f"(attempt {attempt + 2} of {self._retry.max_attempts})."
             )
+        except Exception:  # noqa: BLE001 - notice boundary: a chat that cannot show the notice must not abort the retry
+            logger.opt(exception=True).warning("Retry notice callback raised")
 
     def _reason(self, exc: BaseException) -> str:
         limit = self._limit_from(exc) if self._limit_from is not None else None

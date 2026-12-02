@@ -15,12 +15,13 @@ from ayder_cli.core.config import Config
 from ayder_cli.providers.evren import concurrency_limit_from
 from ayder_cli.providers.impl.openai import OpenAIProvider
 from ayder_cli.providers.retry import RetryConfig, RetryingProvider
-from tests.loops.turn_fakes import make_loop, run_turn
+from tests.loops.turn_fakes import RecordingCallbacks, make_loop, run_turn
 from tests.providers.llm_http_fakes import RecordingSleep, Script, patch_openai, status, stream_ok
 from tests.providers.test_evren_limits import CAPTURED_429, EVREN
 
 
-def _loop(monkeypatch, script: Script, base_url: str = "https://llm.test/v1", **retry):
+def _loop(monkeypatch, script: Script, base_url: str = "https://llm.test/v1",
+          callbacks: RecordingCallbacks | None = None, **retry):
     patch_openai(monkeypatch, script)
     inner = OpenAIProvider(Config(provider="p", driver="openai", base_url=base_url,
                                   api_key="k", model="m"))
@@ -28,7 +29,7 @@ def _loop(monkeypatch, script: Script, base_url: str = "https://llm.test/v1", **
         inner, RetryConfig(**retry), sleep=RecordingSleep(),
         limit_from=functools.partial(concurrency_limit_from, base_url),
     )
-    return make_loop(provider, model="m")
+    return make_loop(provider, model="m", callbacks=callbacks)
 
 
 def test_a_retried_error_is_announced(monkeypatch):
@@ -58,3 +59,16 @@ def test_an_empty_response_is_announced(monkeypatch):
     run_turn(loop)
 
     assert "Empty response: retrying in 2 s (attempt 2 of 6)." in loop.cb.system
+
+
+def test_a_failing_notice_does_not_stop_the_retry(monkeypatch):
+    """The notice is best effort: a chat that cannot show it still gets the reply
+    (Fable review, finding 3)."""
+    callbacks = RecordingCallbacks(raises={"on_system_message": RuntimeError("ui down")})
+    loop = _loop(monkeypatch, Script([status(429, headers={"Retry-After": "1"}),
+                                      stream_ok("openai")]), callbacks=callbacks)
+
+    run_turn(loop)
+
+    assert loop.outcome.status == "completed"
+    assert [args for _, args in loop.cb.of("on_assistant_content")] == [("ok",)]

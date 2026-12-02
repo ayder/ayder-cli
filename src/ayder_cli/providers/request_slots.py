@@ -20,9 +20,10 @@ class RequestSlots:
     """A pool of request slots, sized by the configured limit and the server's.
 
     ``limit`` is the profile's ``max_concurrent_requests`` (0 = none). A server
-    limit, read from a refusal, lowers the pool; each completed request raises
-    it by one, and once it reaches the configured limit it no longer applies.
-    Capacity 0 means unlimited.
+    limit N, read from a refusal, sets the pool to N and starts a new epoch.
+    Only requests that took their slot in the current epoch count; after N of
+    them complete the server limit rises by one, and once it reaches the
+    configured limit it no longer applies. Capacity 0 means unlimited.
 
     Waiters are plain futures created on the running loop at each wait, so one
     pool serves any event loop over the process's lifetime.
@@ -31,6 +32,8 @@ class RequestSlots:
     def __init__(self, limit: int = 0) -> None:
         self._limit = limit
         self._server: Optional[int] = None
+        self._epoch = 0  # advanced by each refusal
+        self._counted = 0  # completions toward the next rise, this epoch
         self._in_use = 0
         self._waiters: list[asyncio.Future[None]] = []
 
@@ -49,13 +52,20 @@ class RequestSlots:
         self._wake()
 
     def server_limit(self, limit: int) -> None:
-        """Lower the pool to the limit the server reported."""
+        """Set the pool to the limit the server reported; requests already in
+        flight no longer count toward growing it back."""
         self._server = limit
+        self._epoch += 1
+        self._counted = 0
 
-    def _completed(self) -> None:
-        if self._server is None:
+    def _completed(self, epoch: int) -> None:
+        if self._server is None or epoch != self._epoch:
+            return
+        self._counted += 1
+        if self._counted < self._server:
             return
         self._server += 1
+        self._counted = 0
         if self._limit and self._server >= self._limit:
             self._server = None
         self._wake()
@@ -71,7 +81,7 @@ class RequestSlots:
             if not waiter.done():
                 waiter.set_result(None)
 
-    async def _acquire(self) -> None:
+    async def _acquire(self) -> int:
         while not self._has_room():
             waiter = asyncio.get_running_loop().create_future()
             self._waiters.append(waiter)
@@ -82,6 +92,7 @@ class RequestSlots:
                     self._waiters.remove(waiter)
                 raise
         self._in_use += 1
+        return self._epoch
 
     def _release(self) -> None:
         self._in_use -= 1
@@ -102,9 +113,10 @@ class _Hold:
     def __init__(self, pool: RequestSlots, limit_from: Optional[LimitFrom]) -> None:
         self._pool = pool
         self._limit_from = limit_from
+        self._epoch = 0
 
     async def __aenter__(self) -> None:
-        await self._pool._acquire()
+        self._epoch = await self._pool._acquire()
 
     async def __aexit__(
         self,
@@ -114,7 +126,7 @@ class _Hold:
     ) -> None:
         self._pool._release()
         if exc is None:
-            self._pool._completed()
+            self._pool._completed(self._epoch)
         elif self._limit_from is not None:
             limit = self._limit_from(exc)
             if limit:
