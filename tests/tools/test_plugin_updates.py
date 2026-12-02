@@ -6,8 +6,10 @@ its ``plugins.json`` entry, with the source folder or URL it came from.
 
 from __future__ import annotations
 
+import json
 import shutil
-from datetime import datetime, timezone
+from datetime import datetime, timedelta, timezone
+from urllib.error import HTTPError, URLError
 
 import pytest
 
@@ -72,3 +74,99 @@ def test_a_broken_plugins_json_skips_only_its_scope(global_dir, tmp_path):
     (project / ".ayder" / "plugins" / "plugins.json").write_text("{not json", encoding="utf-8")
 
     assert check_plugin_updates(project, NOW) == [PluginUpdate("g", "1.0.0", "1.1.0", "global")]
+
+
+# -- GitHub sources and the 24-hour cache (step 2) ---------------------------
+
+
+GITHUB = "https://github.com/ayder/ayder-plugins/tree/main/zendriver-tools"
+RAW = "https://raw.githubusercontent.com/ayder/ayder-plugins/HEAD/zendriver-tools/plugin.toml"
+
+
+class Fetch:
+    """Answers each URL from ``pages``; an exception there is raised."""
+
+    def __init__(self, pages):
+        self.pages = pages
+        self.urls: list[str] = []
+
+    def __call__(self, url):
+        self.urls.append(url)
+        page = self.pages[url]
+        if isinstance(page, BaseException):
+            raise page
+        return page
+
+
+def _toml(version):
+    return f'[plugin]\nname = "zendriver-tools"\nversion = "{version}"\n'
+
+
+def _install_github(global_dir, installed="1.0.0"):
+    write_plugin(global_dir, "zendriver-tools", tags=("browser",), version=installed)
+    record_install(global_dir, "zendriver-tools", version=installed, source=GITHUB,
+                   source_type="github")
+
+
+UPDATE = PluginUpdate("zendriver-tools", "1.0.0", "1.1.0", "global")
+
+
+def test_a_github_source_is_read_from_its_default_branch(global_dir):
+    _install_github(global_dir)
+    fetch = Fetch({RAW: _toml("1.1.0")})
+
+    assert check_plugin_updates(None, NOW, fetch) == [UPDATE]
+    assert fetch.urls == [RAW]
+    cache = json.loads((global_dir / "update-check.json").read_text(encoding="utf-8"))
+    assert cache["sources"][RAW]["version"] == "1.1.0"
+
+
+def test_a_github_source_is_fetched_at_most_once_a_day(global_dir):
+    _install_github(global_dir)
+    fetch = Fetch({RAW: _toml("1.1.0")})
+    check_plugin_updates(None, NOW, fetch)
+
+    assert check_plugin_updates(None, NOW + timedelta(hours=23), fetch) == [UPDATE]
+    assert fetch.urls == [RAW]
+    assert check_plugin_updates(None, NOW + timedelta(hours=25), fetch) == [UPDATE]
+    assert fetch.urls == [RAW, RAW]
+
+
+def test_an_updated_plugin_is_not_reported_from_the_cache(global_dir):
+    _install_github(global_dir)
+    fetch = Fetch({RAW: _toml("1.1.0")})
+    check_plugin_updates(None, NOW, fetch)
+    record_install(global_dir, "zendriver-tools", version="1.1.0", source=GITHUB,
+                   source_type="github")
+
+    assert check_plugin_updates(None, NOW + timedelta(hours=1), fetch) == []
+    assert fetch.urls == [RAW]
+
+
+@pytest.mark.parametrize("failure", [
+    HTTPError(RAW, 404, "Not Found", {}, None),  # type: ignore[arg-type]
+    URLError("offline"),
+])
+def test_a_failed_fetch_is_skipped_and_tried_again(global_dir, loguru_caplog, failure):
+    _install_github(global_dir)
+    fetch = Fetch({RAW: failure})
+
+    assert check_plugin_updates(None, NOW, fetch) == []
+    assert "'zendriver-tools'" in loguru_caplog.at_level("DEBUG").text
+    fetch.pages[RAW] = _toml("1.1.0")
+    assert check_plugin_updates(None, NOW + timedelta(minutes=1), fetch) == [UPDATE]
+
+
+def test_a_garbled_cache_counts_as_empty(global_dir):
+    _install_github(global_dir)
+    (global_dir / "update-check.json").write_text("{garbage", encoding="utf-8")
+
+    assert check_plugin_updates(None, NOW, Fetch({RAW: _toml("1.1.0")})) == [UPDATE]
+
+
+def test_a_cache_that_cannot_be_saved_does_not_stop_the_check(global_dir, loguru_caplog):
+    _install_github(global_dir)
+    (global_dir / "update-check.json").mkdir()  # neither readable nor writable as a file
+
+    assert check_plugin_updates(None, NOW, Fetch({RAW: _toml("1.1.0")})) == [UPDATE]
+    assert "could not save its cache" in loguru_caplog.at_level("DEBUG").text

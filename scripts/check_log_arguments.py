@@ -222,7 +222,7 @@ FROZEN_TALLY: dict[str, int] = {
     "R-id": 41,
     "R-count": 94,
     "R-status": 32,
-    "R-class": 14,
+    "R-class": 15,
     "R-path": 25,
     # Both 5-04 deferrals are closed: the two asyncio rows now interpolate the
     # B2-prime normalized value, and the bridge's dynamic message is masked by
