@@ -96,6 +96,19 @@ def _compose_agent_prompt(
     return "\n\n".join(parts)
 
 
+# Time for the event loop to answer a worker thread's registry read, beyond any
+# wait the caller asked for. A transport margin, not a limit on agent work.
+_LOOP_ANSWER_MARGIN_S = 5
+
+
+class RegistryLoopTimeout(RuntimeError):
+    """The registry's event loop did not answer a worker thread in time."""
+
+    def __init__(self, seconds: float) -> None:
+        super().__init__(f"the agent registry did not answer within {seconds} s")
+        self.seconds = seconds
+
+
 class AgentRegistry:
     """Manages agent lifecycle: create_run, cancel, status, capability prompts.
 
@@ -177,10 +190,20 @@ class AgentRegistry:
 
         Fails explicitly if the loop is unset — registry state is loop-owned, so a
         worker thread must never read/mutate it directly (single-loop invariant, §4).
+
+        Raises:
+            RegistryLoopTimeout: the loop did not answer within
+                _LOOP_ANSWER_MARGIN_S (busy or shutting down). The hand-off is
+                cancelled; fn() does not run unless the loop had already started it.
         """
         if self._loop is None:
             raise RuntimeError("AgentRegistry loop not set (call set_loop first)")
-        return asyncio.run_coroutine_threadsafe(self._on_loop_coro(fn), self._loop).result()
+        future = asyncio.run_coroutine_threadsafe(self._on_loop_coro(fn), self._loop)
+        try:
+            return future.result(timeout=_LOOP_ANSWER_MARGIN_S)
+        except TimeoutError:
+            future.cancel()
+            raise RegistryLoopTimeout(_LOOP_ANSWER_MARGIN_S) from None
 
     def get_status(self, name: str) -> str | None:
         """Get agent status: aggregate across all instances."""
