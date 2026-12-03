@@ -106,6 +106,34 @@ def capture_loguru():
     return loguru_capture
 
 
+_REPO_ROOT = pathlib.Path(__file__).resolve().parent.parent
+
+
+@pytest.fixture(scope="session", autouse=True)
+def repo_log_redirect(tmp_path_factory):
+    """No test writes a log file inside the repository (2.5.11 spec S7).
+
+    Tests that run the real ``cli.main()`` install sinks at the configured paths, relative to the
+    working directory, and those sinks outlive the test. Every sink path ``setup_logging`` builds
+    passes through ``_ensure_parent``; a path inside the repository is moved under this session's
+    temporary directory, keeping its relative path. Yields that directory.
+    """
+    from ayder_cli import logging_config
+
+    root = tmp_path_factory.mktemp("repo-logs")
+    original = logging_config._ensure_parent
+
+    def redirected(path: str) -> str:
+        target = pathlib.Path(path).expanduser().resolve()
+        if target.is_relative_to(_REPO_ROOT):
+            return original(str(root / target.relative_to(_REPO_ROOT)))
+        return original(path)
+
+    with pytest.MonkeyPatch.context() as mp:
+        mp.setattr(logging_config, "_ensure_parent", redirected)
+        yield root
+
+
 def pytest_configure(config):
     config.addinivalue_line(
         "markers",
