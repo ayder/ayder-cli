@@ -259,42 +259,52 @@ def _is_crlf(raw: str) -> bool:
     return crlf > 0 and raw.count("\n") == crlf and raw.count("\r") == crlf
 
 
-def _line_ends(text: str) -> str:
-    """The kinds of line end in *text*, e.g. 'CRLF' or 'CR, LF'."""
+_LINE_END = re.compile(r"\r\n|\r|\n")
+
+
+def _line_end_counts(text: str) -> dict[str, int]:
+    """How many line ends of each kind *text* has, in the order CR, CRLF, LF."""
     crlf = text.count("\r\n")
-    kinds = [
-        name for name, present in (
-            ("CR", text.count("\r") > crlf), ("CRLF", crlf > 0), ("LF", text.count("\n") > crlf),
-        ) if present
-    ]
-    return ", ".join(kinds)
+    counts = {"CR": text.count("\r") - crlf, "CRLF": crlf, "LF": text.count("\n") - crlf}
+    return {kind: n for kind, n in counts.items() if n}
 
 
-def _ends(text: str) -> list[str]:
-    """Each line's end, in order ('' for an unterminated last line): one per row
-    of the text's LF-space lines."""
-    ends = re.findall(r"\r\n|\r|\n", text)
-    return ends + [""] if text and not text.endswith(("\n", "\r")) else ends
+def _inventory(counts: dict[str, int], counted: bool) -> str:
+    if not counts:
+        return "none"
+    return ", ".join(f"{n} {kind}" if counted else kind for kind, n in counts.items())
 
 
-def _line_end_notes(stored: str, written: str, old_lines: list[str], new_lines: list[str]) -> str:
-    """Name the line-end changes a diff in LF space does not show: the kinds of
-    line end in the file, and unchanged lines whose own line end changes."""
+def _line_end_notes(stored: str, written: str, rows_to_lf: bool, whole_file: bool) -> str:
+    """Name the line-end changes a diff in LF space does not show, from the file's
+    line-end inventory before and after (never from a row alignment, which repeated
+    rows make unreliable). *rows_to_lf*: the edit reads the file's line ends as LF
+    and writes them back so. *whole_file*: the caller wrote the whole file."""
+    if "\r" not in stored and "\r" not in written:
+        return ""  # LF only, before and after: the diff shows every line end
+    before, after = _line_end_counts(stored), _line_end_counts(written)
     notes = []
-    before, after = _line_ends(stored), _line_ends(written)
-    if before and after and before != after:
-        notes.append(f"The line endings change ({before} → {after}).")
-    old_ends, new_ends = _ends(stored), _ends(written)
-    retained = sum(
-        old_ends[i1 + k] != new_ends[j1 + k]
-        for tag, i1, i2, j1, _ in difflib.SequenceMatcher(None, old_lines, new_lines).get_opcodes()
-        if tag == "equal"
-        for k in range(i2 - i1)
-    )
-    if retained == 1:
-        notes.append("1 unchanged line changes its line ending.")
-    elif retained:
-        notes.append(f"{retained} unchanged lines change their line ending.")
+    if before.keys() != after.keys():
+        notes.append(
+            f"The line endings change ({_inventory(before, False)} → {_inventory(after, False)})."
+        )
+    elif before != after and len(before) > 1:
+        notes.append(
+            f"The line endings change ({_inventory(before, True)} → {_inventory(after, True)})."
+        )
+    elif (
+        whole_file and len(before) > 1
+        and _LINE_END.findall(stored) != _LINE_END.findall(written)
+    ):
+        notes.append(
+            "This write uses the supplied mixed line endings. "
+            "The diff shows all line endings as LF."
+        )
+    if rows_to_lf and "\r" in stored and "\r" in written:
+        notes.append(
+            "Existing line endings are read as LF before the edit. "
+            "Any carriage-return byte in the output comes from the edit text."
+        )
     return "".join(f" {note}" for note in notes)
 
 
@@ -308,6 +318,7 @@ def _finalize(
     creates: bool = False,
     keep_crlf: bool = False,
     old_raw: str | None = None,
+    whole_file: bool = False,
 ) -> str:
     """Write *new_content* and return *success_msg*, or, when *dry_run* is set,
     return a unified diff and write nothing. *creates* is the caller's own record
@@ -317,7 +328,8 @@ def _finalize(
     Otherwise *new_content* is written exactly as given, on every platform.
     *old_raw* is the file as stored, when its line ends may differ from
     *old_content*'s: the diff is shown in LF space, and a change to the line ends
-    is announced."""
+    is announced. *whole_file*: the caller (write) supplied the whole file, so no
+    line of it is kept from the stored file."""
     if dry_run:
         stored = old_content if old_raw is None else old_raw
         written = new_content.replace("\n", "\r\n") if keep_crlf else new_content
@@ -334,7 +346,9 @@ def _finalize(
                 "the text is unchanged. Nothing written."
             )
         old_lines, new_lines = _diff_lines(old_lf), _diff_lines(new_lf)
-        note = _line_end_notes(stored, written, old_lines, new_lines)
+        note = _line_end_notes(
+            stored, written, rows_to_lf=not whole_file and not keep_crlf, whole_file=whole_file
+        )
         # A scratch-dir path stays absolute; a/ and b/ prefixes only fit relative ones.
         absolute = Path(str(rel_path)).is_absolute()
         diff = "".join(
@@ -464,7 +478,7 @@ def file_editor(
                 return _finalize(
                     abs_path, rel_path, old_content, content,
                     f"Successfully wrote to {rel_path} ({detail})", dry_run,
-                    creates=not existed, old_raw=old_raw,
+                    creates=not existed, old_raw=old_raw, whole_file=True,
                 )
 
             elif operation == "replace":

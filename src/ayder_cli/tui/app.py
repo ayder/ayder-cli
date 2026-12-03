@@ -670,11 +670,12 @@ class AyderApp(App):
             if text.startswith("[DRY RUN] Would rewrite the line endings"):
                 source = shown if Path(shown).is_absolute() else f"a/{shown}"
                 return f"--- {source}\n+++ {target}\n(line endings change; the text is unchanged)"
-            header, _, diff = text.partition("\n")
             written = f"[DRY RUN] No changes written to {shown}."
-            if not header.startswith(written):
+            if not text.startswith(written):
                 return None  # a refusal, a no-op, or nothing to show
-            note = header[len(written):].strip()  # what the tool adds about line endings
+            # the known prefix first: a file name may itself hold a newline
+            note, _, diff = text[len(written):].partition("\n")
+            note = note.strip()  # what the tool adds about line endings
             diff = diff.rstrip("\n")
             return (f"{diff}\n{note}" if note else diff) or None
 

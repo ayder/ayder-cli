@@ -172,11 +172,131 @@ class TestLineEndingsRound2:
         file_editor(project_context, str(f), "replace", old_string="a", new_string="a\r", regex=regex)
         assert f.read_bytes() == b"a\r\n\r\nb\r\n"
 
-    def test_retained_lines_changing_endings_are_announced(self, tmp_path, project_context):
-        f = tmp_path / "m.txt"
-        f.write_bytes(b"one\r\ntwo\r\nthree\n")
-        result = file_editor(project_context, str(f), "append", content="new\r\n", dry_run=True)
+
+class TestLineEndNotes:
+    """Codex round 3 + Fable design, revised by Codex: notes about line ends come from
+    the file-level inventory, never from a row alignment. Baseline regressions unless
+    marked; each also pins the bytes the real edit writes."""
+
+    RULE = (" Existing line endings are read as LF before the edit."
+            " Any carriage-return byte in the output comes from the edit text.")
+
+    def _check(self, project_context, f, stored, call, header_notes, written):
+        f.write_bytes(stored)
+        result = file_editor(project_context, str(f), **call, dry_run=True)
         assert str(result).split("\n", 1)[0] == (
-            "[DRY RUN] No changes written to m.txt. "
-            "2 unchanged lines change their line ending."
+            f"[DRY RUN] No changes written to {f.name}.{header_notes}"
+        ), result
+        file_editor(project_context, str(f), **call)
+        assert f.read_bytes() == written
+
+    def test_insert_before_a_repeated_row(self, tmp_path, project_context):
+        self._check(project_context, tmp_path / "f.txt", b"x\nx\r\n",
+                    {"operation": "insert", "line_number": 1, "content": "x\r\n"},
+                    " The line endings change (1 CRLF, 1 LF → 1 CRLF, 2 LF)." + self.RULE,
+                    b"x\r\nx\nx\n")
+
+    def test_insert_into_a_long_file_of_repeated_rows(self, tmp_path, project_context):
+        rows = b"a,1\r\nb,2\r\n" * 109 + b"a,1\r\nb,2\n"
+        self._check(project_context, tmp_path / "f.csv", rows,
+                    {"operation": "insert", "line_number": 1, "content": "id,val\r\n"},
+                    " The line endings change (219 CRLF, 1 LF → 1 CRLF, 220 LF)." + self.RULE,
+                    b"id,val\r\n" + rows.replace(b"\r\n", b"\n"))
+
+    def test_append_crlf_to_a_mixed_file(self, tmp_path, project_context):
+        self._check(project_context, tmp_path / "m.txt", b"one\r\ntwo\r\nthree\n",
+                    {"operation": "append", "content": "new\r\n"},
+                    " The line endings change (2 CRLF, 1 LF → 1 CRLF, 3 LF)." + self.RULE,
+                    b"one\ntwo\nthree\nnew\r\n")
+
+    def test_append_lf_to_a_mixed_file(self, tmp_path, project_context):
+        self._check(project_context, tmp_path / "m.txt", b"one\r\ntwo\r\nthree\n",
+                    {"operation": "append", "content": "new\n"},
+                    " The line endings change (CRLF, LF → LF).",
+                    b"one\ntwo\nthree\nnew\n")
+
+    def test_delete_the_only_crlf_row(self, tmp_path, project_context):
+        """Preservation."""
+        self._check(project_context, tmp_path / "m.txt", b"a\r\nb\n",
+                    {"operation": "delete", "line_number": 1},
+                    " The line endings change (CRLF, LF → LF).",
+                    b"b\n")
+
+    def test_regex_replacement_bringing_its_own_crlf(self, tmp_path, project_context):
+        self._check(project_context, tmp_path / "m.txt", b"a\r\nb\n",
+                    {"operation": "replace", "old_string": "a\n", "new_string": "x\r\n",
+                     "regex": True},
+                    self.RULE,
+                    b"x\r\nb\n")
+
+    def test_replacement_ending_in_cr_joins_the_files_lf(self, tmp_path, project_context):
+        self._check(project_context, tmp_path / "m.txt", b"a\r\nb\nc\n",
+                    {"operation": "replace", "old_string": "c", "new_string": "C\r"},
+                    self.RULE,
+                    b"a\nb\nC\r\n")
+
+    def test_regex_replace_all_joins(self, tmp_path, project_context):
+        self._check(project_context, tmp_path / "m.txt", b"a\r\nb\na\n",
+                    {"operation": "replace", "old_string": "a", "new_string": "A\r",
+                     "regex": True, "replace_all": True},
+                    " The line endings change (1 CRLF, 2 LF → 2 CRLF, 1 LF)." + self.RULE,
+                    b"A\r\nb\nA\r\n")
+
+    def test_insert_ending_in_cr_before_an_unterminated_tail(self, tmp_path, project_context):
+        self._check(project_context, tmp_path / "m.txt", b"a\r\nb\nlast",
+                    {"operation": "insert", "line_number": 3, "content": "new\r"},
+                    " The line endings change (1 CRLF, 1 LF → 1 CRLF, 2 LF)." + self.RULE,
+                    b"a\nb\nnew\r\nlast")
+
+    def test_append_cr_to_a_cr_file(self, tmp_path, project_context):
+        self._check(project_context, tmp_path / "r.txt", b"a\rb\r",
+                    {"operation": "append", "content": "c\r"},
+                    " The line endings change (CR → CR, LF)." + self.RULE,
+                    b"a\nb\nc\r")
+
+    def test_append_cr_and_crlf_to_a_file_with_all_three(self, tmp_path, project_context):
+        self._check(project_context, tmp_path / "m.txt", b"a\rb\r\nc\n",
+                    {"operation": "append", "content": "d\re\r\n"},
+                    " The line endings change (1 CR, 1 CRLF, 1 LF → 1 CR, 1 CRLF, 3 LF)."
+                    + self.RULE,
+                    b"a\nb\nc\nd\re\r\n")
+
+    def test_crlf_appended_to_a_file_without_line_ends(self, tmp_path, project_context):
+        self._check(project_context, tmp_path / "x.txt", b"x",
+                    {"operation": "append", "content": "y\r\n"},
+                    " The line endings change (none → CRLF, LF).",
+                    b"x\ny\r\n")
+
+    def test_write_removing_the_last_line_end(self, tmp_path, project_context):
+        self._check(project_context, tmp_path / "x.txt", b"x\r\n",
+                    {"operation": "write", "content": "y"},
+                    " The line endings change (CRLF → none).",
+                    b"y")
+
+    def test_mixed_write_with_new_counts(self, tmp_path, project_context):
+        self._check(project_context, tmp_path / "w.txt", b"a\r\nb\r\nc\r\nd\n",
+                    {"operation": "write", "content": "a\nb\nc\nD\r\n"},
+                    " The line endings change (3 CRLF, 1 LF → 1 CRLF, 3 LF).",
+                    b"a\nb\nc\nD\r\n")
+
+    def test_mixed_write_moving_endings_with_equal_counts(self, tmp_path, project_context):
+        self._check(project_context, tmp_path / "w.txt", b"a\r\nb\n",
+                    {"operation": "write", "content": "A\nB\r\n"},
+                    " This write uses the supplied mixed line endings."
+                    " The diff shows all line endings as LF.",
+                    b"A\nB\r\n")
+
+    def test_same_count_redistribution_with_the_same_text(self, tmp_path, project_context):
+        """Preservation: the line-ending-only branch still answers it."""
+        f = tmp_path / "w.txt"
+        f.write_bytes(b"a\r\nb\n")
+        result = file_editor(project_context, str(f), "write", content="a\nb\r\n", dry_run=True)
+        assert result == (
+            "[DRY RUN] Would rewrite the line endings of w.txt; the text is unchanged. "
+            "Nothing written."
         )
+
+    def test_pure_crlf_append_has_no_note(self, tmp_path, project_context):
+        """Preservation."""
+        self._check(project_context, tmp_path / "c.txt", b"a\r\n",
+                    {"operation": "append", "content": "b\n"}, "", b"a\r\nb\r\n")

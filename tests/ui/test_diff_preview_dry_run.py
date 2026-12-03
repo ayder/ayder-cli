@@ -181,7 +181,7 @@ def test_other_tools_confirm_without_waiting_for_a_worker(tmp_path):
         loop.set_default_executor(ThreadPoolExecutor(max_workers=1))
         busy = loop.run_in_executor(None, release.wait)
         confirm = asyncio.create_task(
-            app._request_confirmation("run_shell_command", {"command": "ls"})
+            app._request_confirmation("bash", {"command": "ls"})  # the ! shortcut's tool
         )
         await asyncio.sleep(0.05)
         opened = bool(pushed)
@@ -191,3 +191,27 @@ def test_other_tools_confirm_without_waiting_for_a_worker(tmp_path):
         return opened
 
     assert asyncio.run(scenario())
+
+
+def test_file_name_with_a_newline_keeps_its_preview(tmp_path):
+    """Codex review of branch D, round 3."""
+    f = tmp_path / "meeting\nnotes.txt"
+    f.write_text("a\n")
+    preview = _app(tmp_path)._generate_diff("file_editor", {
+        "file_path": str(f), "operation": "append", "content": "b\n",
+    })
+    assert preview is not None and "+b" in preview.split("\n")
+
+
+def test_preview_ends_with_the_line_end_notes(tmp_path):
+    """Codex round 3 + Fable design: the long repeated-row insert's notes reach the dialog."""
+    f = tmp_path / "f.csv"
+    f.write_bytes(b"a,1\r\nb,2\r\n" * 109 + b"a,1\r\nb,2\n")
+    preview = _app(tmp_path)._generate_diff("file_editor", {
+        "file_path": str(f), "operation": "insert", "line_number": 1, "content": "id,val\r\n",
+    })
+    assert preview.split("\n")[-1] == (
+        "The line endings change (219 CRLF, 1 LF → 1 CRLF, 220 LF)."
+        " Existing line endings are read as LF before the edit."
+        " Any carriage-return byte in the output comes from the edit text."
+    )
