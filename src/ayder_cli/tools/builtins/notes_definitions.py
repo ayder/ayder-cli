@@ -19,7 +19,9 @@ TOOL_DEFINITIONS: Tuple[ToolDefinition, ...] = (
             "create | read | update | list | delete. Notes are caller-named (you "
             "choose `note_id`); create fails if the id already exists (then use "
             "read/update). Output is bounded plain text (use offset/max_chars/limit "
-            "to page); prefer this over file_editor for note operations."
+            "to page); prefer this over file_editor for note operations. A note "
+            "holds free-form findings, plans or context; for a unit of work with "
+            "a status, dependencies and a branch, use task."
         ),
         description_template="Note action `{action}`",
         tags=("metadata",),
