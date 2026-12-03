@@ -15,7 +15,7 @@ import sys
 import pytest
 
 from ayder_cli.core.context import ProjectContext
-from ayder_cli.core.result import ToolSuccess
+from ayder_cli.core.result import ToolError, ToolSuccess
 from ayder_cli.tools.builtins.task_tool import task
 
 pytest.importorskip("fcntl")
@@ -72,3 +72,24 @@ def test_create_takes_the_lock_and_listing_skips_it(ctx, tmp_path):
     listed = task(ctx, action="list", status="all")
     assert "TASK-001" in listed
     assert ".lock" not in listed
+
+
+def test_a_lock_that_cannot_be_opened_is_a_self_correctable_error(ctx, tmp_path):
+    """Red (C2): a symlinked .lock leaked the raw OSError, with the absolute path,
+    out of the tool. It is now an execution error naming the file and the remedy."""
+    from ayder_cli.tools.registry import create_default_registry
+
+    assert isinstance(task(ctx, action="create", title="Locked", body="x"), ToolSuccess)
+    lock = tmp_path / ".ayder" / "tasks" / ".lock"
+    lock.unlink()
+    lock.symlink_to(tmp_path / "elsewhere")
+
+    result = create_default_registry(ctx).execute(
+        "task", {"action": "update", "identifier": "1", "section": "Notes", "content": "y"}
+    )
+
+    assert isinstance(result, ToolError)
+    assert result.category == "execution"
+    assert result.startswith("Error: the task lock .ayder/tasks/.lock could not be opened")
+    assert "remove it and retry" in result
+    assert str(tmp_path) not in result

@@ -71,6 +71,10 @@ _DEFAULT_LIST_LIMIT = 30
 _MAX_LIST_LIMIT = 100
 
 
+class TaskLockError(Exception):
+    """The task lock file could not be opened; the message is model-facing."""
+
+
 @contextmanager
 def _tasks_dir_lock(project_ctx: ProjectContext) -> Iterator[None]:
     """Hold an exclusive cross-process lock on ``.ayder/tasks/.lock``.
@@ -82,13 +86,25 @@ def _tasks_dir_lock(project_ctx: ProjectContext) -> Iterator[None]:
     deleted and recreated ``.lock`` would let two processes hold it at once.
     Where flock is unavailable (Windows) this is a no-op and only the thread
     locks apply.
+
+    Raises:
+        TaskLockError: The lock file can't be opened (a symlink, which is
+            refused, or an OS error); the message names it relative to the
+            project and gives the remedy.
     """
     if not _HAS_FLOCK:
         yield
         return
     path = _get_tasks_dir(project_ctx) / ".lock"
     flags = os.O_WRONLY | os.O_CREAT | os.O_APPEND | getattr(os, "O_NOFOLLOW", 0)
-    fd = os.open(path, flags, 0o600)
+    try:
+        fd = os.open(path, flags, 0o600)
+    except OSError as exc:
+        raise TaskLockError(
+            f"the task lock .ayder/tasks/.lock could not be opened "
+            f"({exc.strerror or type(exc).__name__}). If it is a symlink or not "
+            "a regular file, remove it and retry."
+        ) from exc
     try:
         fcntl.flock(fd, fcntl.LOCK_EX)
         yield
@@ -541,6 +557,8 @@ def task(
     except PathOutsideSandboxError as exc:
         # An unconfined .ayder/tasks (e.g. a symlink leaving the project).
         return ToolError(f"Security Error: {exc}", "security")
+    except TaskLockError as exc:
+        return ToolError(f"Error: {exc}", "execution")
     except ValueError as exc:
         return ToolError(f"Error: {exc}", "validation")
 
