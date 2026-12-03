@@ -641,13 +641,17 @@ class AyderApp(App):
         
         try:
             path = Path(file_path)
+            if operation == "append" and not arguments.get("content"):
+                return None  # the tool appends nothing: there is no change to show
             if not path.exists():
-                if operation in ("write", "append"):
+                if operation == "write":
                     new_content = arguments.get("content", "")
                     return "\n".join(f"+{line}" for line in new_content.split("\n"))
-                return None
-
-            original = path.read_text(encoding="utf-8")
+                if operation != "append":
+                    return None
+                original = ""  # append creates the file: diff it against nothing
+            else:
+                original = path.read_text(encoding="utf-8")
             original_lines = original.splitlines(keepends=True)
 
             if operation == "write":

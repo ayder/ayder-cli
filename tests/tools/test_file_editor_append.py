@@ -38,7 +38,6 @@ class TestAppendExistingFile:
         target = tmp_path / "notes.md"
         target.write_text("a\nb\n")
         result = file_editor(project_context, str(target), "append", content="c\nd\ne\n")
-        assert result.is_success, result
         assert result == "Successfully appended 3 lines to notes.md (2 → 5 lines)"
 
     def test_total_comes_from_the_new_content(self, tmp_path, project_context):
@@ -46,8 +45,8 @@ class TestAppendExistingFile:
         target = tmp_path / "notes.md"
         target.write_text("a\x0c")
         result = file_editor(project_context, str(target), "append", content="b")
-        assert target.read_text() == "a\x0c\nb"
         assert result == "Successfully appended 1 lines to notes.md (1 → 3 lines)"
+        assert target.read_text() == "a\x0c\nb"
 
     def test_dry_run_returns_diff_and_keeps_bytes(self, tmp_path, project_context):
         target = tmp_path / "notes.md"

@@ -90,9 +90,9 @@ TOOL_DEFINITIONS: Tuple[ToolDefinition, ...] = (
         name="file_editor",
         description=(
             "Modify files. Operations: 'write' (replace the file's entire contents with "
-            "`content`, creating it if absent; send the complete file in one call; to add to the "
-            "end, use 'append'), "
-            "'append' (add `content` to the end of the file, creating it if absent), "
+            "`content`, creating it if absent; send the complete file in one call), "
+            "'append' (add `content` to the end of the file, creating it if absent; use it "
+            "instead of 'write' to add to a file), "
             "'replace' (literal byte-exact substring match, never normalized: a shorter "
             "old_string matches inside a longer line and leaves the surrounding whitespace "
             "untouched, while an old_string containing whitespace the file lacks fails to "

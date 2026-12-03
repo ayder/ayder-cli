@@ -1,4 +1,5 @@
 """Tests for ConfirmResult dataclass and CLIConfirmScreen."""
+import pytest
 from unittest.mock import patch, MagicMock
 
 
@@ -322,8 +323,7 @@ class TestGenerateDiff:
         diff = app._generate_diff("file_editor", {
             "operation": "append", "file_path": str(f), "content": "b\nc\n",
         })
-        assert diff is not None
-        assert self._changed(diff) == ["+b", "+c"]
+        assert self._changed(diff or "") == ["+b", "+c"]
 
     def test_append_preview_follows_the_separator_rule(self, tmp_path):
         """An unterminated last line gains its newline, then the chunk follows."""
@@ -335,8 +335,7 @@ class TestGenerateDiff:
         diff = app._generate_diff("file_editor", {
             "operation": "append", "file_path": str(f), "content": "three\n",
         })
-        assert diff is not None
-        assert self._changed(diff) == ["-two", "+two", "+three"]
+        assert self._changed(diff or "") == ["-two", "+two", "+three"]
 
     def test_append_to_missing_file_previews_added_lines(self, tmp_path):
         from ayder_cli.tui import AyderApp
@@ -345,8 +344,20 @@ class TestGenerateDiff:
         diff = app._generate_diff("file_editor", {
             "operation": "append", "file_path": str(tmp_path / "new.md"), "content": "x\ny\n",
         })
-        assert diff is not None
-        assert "+x" in diff and "+y" in diff
+        assert self._changed(diff or "") == ["+x", "+y"]
+
+    @pytest.mark.parametrize("arguments", [{"content": ""}, {}], ids=["empty", "omitted"])
+    def test_append_without_content_has_no_preview(self, tmp_path, arguments):
+        """The tool appends nothing for an empty chunk, so the dialog shows no change."""
+        from ayder_cli.tui import AyderApp
+
+        f = tmp_path / "notes.md"
+        f.write_text("one\ntwo")
+        app = AyderApp.__new__(AyderApp)
+        diff = app._generate_diff("file_editor", {
+            "operation": "append", "file_path": str(f), **arguments,
+        })
+        assert diff is None
 
 
 class TestRunTuiPermissions:
