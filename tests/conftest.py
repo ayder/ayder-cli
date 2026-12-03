@@ -113,12 +113,14 @@ _REPO_ROOT = pathlib.Path(__file__).resolve().parent.parent
 def repo_log_redirect(tmp_path_factory):
     """No test writes a log file inside the repository (2.5.11 spec S7).
 
-    Tests that run the real ``cli.main()`` install sinks at the configured paths, relative to the
-    working directory, and those sinks outlive the test. Every sink path ``setup_logging`` builds
-    passes through ``_ensure_parent``; a path inside the repository is moved under this session's
-    temporary directory, keeping its relative path. Yields that directory.
+    Tests that run the real ``cli.main()`` or construct the real ``AyderApp`` install sinks at the
+    configured paths, relative to the working directory, and those sinks outlive the test.
+    ``cli.main()`` also sets the log directory (``stderr.log``, MCP server logs). Every sink path
+    ``setup_logging`` builds passes through ``_ensure_parent``, and the directory is set through
+    ``set_log_dir``; a path inside the repository is moved under this session's temporary
+    directory, keeping its relative path. Yields that directory.
     """
-    from ayder_cli import logging_config
+    from ayder_cli import cli, logging_config
 
     root = tmp_path_factory.mktemp("repo-logs")
     original = logging_config._ensure_parent
@@ -129,8 +131,18 @@ def repo_log_redirect(tmp_path_factory):
             return original(str(root / target.relative_to(_REPO_ROOT)))
         return original(path)
 
+    original_set_log_dir = logging_config.set_log_dir
+
+    def set_log_dir(file_path: str) -> None:
+        original_set_log_dir(file_path)
+        directory = logging_config.get_log_dir()
+        if directory.is_relative_to(_REPO_ROOT):
+            logging_config._log_dir = root / directory.relative_to(_REPO_ROOT)
+
     with pytest.MonkeyPatch.context() as mp:
         mp.setattr(logging_config, "_ensure_parent", redirected)
+        mp.setattr(logging_config, "set_log_dir", set_log_dir)
+        mp.setattr(cli, "set_log_dir", set_log_dir)  # cli.main() calls the name it imported
         yield root
 
 
