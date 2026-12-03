@@ -21,7 +21,9 @@ TOOL_DEFINITIONS: Tuple[ToolDefinition, ...] = (
             "`action`: create | list | show | status | update_status | update | "
             "update_dependencies. "
             "Output is bounded plain text (use offset/limit/max_chars/section to "
-            "page); prefer this over file_editor for all task operations."
+            "page); prefer this over file_editor for all task operations. A task "
+            "is a unit of work with a status, dependencies and a branch; for "
+            "free-form findings, plans or context, use note."
         ),
         description_template="Task action `{action}`",
         tags=("metadata",),
@@ -77,7 +79,8 @@ TOOL_DEFINITIONS: Tuple[ToolDefinition, ...] = (
                 "branch": {
                     "type": "string",
                     "description": (
-                        "[create] Working branch. Defaults to 'agent/<slug>'."
+                        "[create] The branch recorded in the task's Branch: line "
+                        "(default 'agent/<slug>'). Creates no git branch."
                     ),
                 },
                 "status": {

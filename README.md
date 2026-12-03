@@ -432,6 +432,7 @@ You can also manually manage context with the `context` tool and its slash-comma
 | `/skill` | Load a skill as a user message: `/skill <name> [request]`, or pick one |
 | `/verbose` | Toggle verbose mode |
 | `/logging` | Set log level for current session (NONE, ERROR, WARNING, INFO, DEBUG, TRACE) |
+| `/clear` | Clear the conversation (same as Ctrl+L); it is saved first as the `latest-context-before-clear` context slot |
 | `/compact` | Summarize conversation, save a context snapshot, clear, and reload |
 | `/save-context` | Summarize conversation and save it to a named context slot (no clear) |
 | `/load-context` | Load a saved context slot and restore it |
