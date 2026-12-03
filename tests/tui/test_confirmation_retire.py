@@ -228,9 +228,9 @@ async def test_ctrl_c_with_the_instruction_inputs_text_selected_copies_it_and_th
     async with app.run_test(size=(120, 40)) as pilot:
         dialog = await _a_turn_waits_on_the_dialog(app, pilot, registry)
         box = dialog.query_one("#instruction-input", Input)
-        box.display = True
+        await pilot.press("down", "down", "enter")  # "Instruct" opens and focuses the input
+        await _pause(pilot)
         box.value = "keep this"
-        box.focus()
         await _pause(pilot)
         box.select_all()
         await _pause(pilot)

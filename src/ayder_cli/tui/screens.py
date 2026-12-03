@@ -68,6 +68,15 @@ class CLIConfirmScreen(ModalScreen[ConfirmResult | None]):
         if self._retired:
             self.dismiss(None)
 
+    def on_mount(self) -> None:
+        # Hidden by the theme CSS until "Instruct" is chosen. Textual's auto-focus does not skip a
+        # widget hidden that way, and a focused input takes the y/n keys as text.
+        input_widget = self.query_one("#instruction-input", Input)
+        input_widget.can_focus = False
+        if input_widget.has_focus:
+            panes = self.query("#diff-scroll")
+            self.set_focus(panes.first() if panes else None)
+
     def compose(self) -> ComposeResult:
         """Compose the modal."""
         with Vertical():
@@ -138,8 +147,7 @@ class CLIConfirmScreen(ModalScreen[ConfirmResult | None]):
             self.dismiss(ConfirmResult("instruct", instructions=text))
         else:
             # Empty input, go back to list
-            input_widget = self.query_one("#instruction-input", Input)
-            input_widget.display = False
+            self._hide_instructions()
             self._update_display()
 
     def on_key(self, event) -> None:
@@ -149,7 +157,7 @@ class CLIConfirmScreen(ModalScreen[ConfirmResult | None]):
         if input_widget.display and input_widget.has_focus:
             if event.key.lower() == "escape":
                 event.stop()
-                input_widget.display = False
+                self._hide_instructions()
                 self._update_display()
             return
 
@@ -196,8 +204,15 @@ class CLIConfirmScreen(ModalScreen[ConfirmResult | None]):
             self.dismiss(ConfirmResult("deny"))
         elif action == "instruct":
             input_widget = self.query_one("#instruction-input", Input)
+            input_widget.can_focus = True
             input_widget.display = True
             input_widget.focus()
+
+    def _hide_instructions(self) -> None:
+        """Hide the instruction input; while hidden it cannot take focus."""
+        input_widget = self.query_one("#instruction-input", Input)
+        input_widget.display = False
+        input_widget.can_focus = False
 
 
 class CLIPermissionScreen(ModalScreen[set | None]):
