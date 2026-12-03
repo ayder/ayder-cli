@@ -245,14 +245,23 @@ class TestToolNeedsConfirmation:
         assert not loop._tool_needs_confirmation("nonexistent_tool")
 
 
+def _registry(root):
+    """The preview resolves paths through the app's project context, as the tool does."""
+    from types import SimpleNamespace
+    from ayder_cli.core.context import ProjectContext
+
+    return SimpleNamespace(project_ctx=ProjectContext(str(root)))
+
+
 class TestGenerateDiff:
     """Tests for AyderApp._generate_diff."""
 
-    def test_non_file_tool_returns_none(self):
+    def test_non_file_tool_returns_none(self, tmp_path):
         """Test that non-file-modifying tools return None."""
         from ayder_cli.tui import AyderApp
 
         app = AyderApp.__new__(AyderApp)
+        app.registry = _registry(tmp_path)
         assert app._generate_diff("read_file", {"file_path": "test.py"}) is None
         assert app._generate_diff("bash", {"command": "ls"}) is None
 
@@ -261,6 +270,7 @@ class TestGenerateDiff:
         from ayder_cli.tui import AyderApp
 
         app = AyderApp.__new__(AyderApp)
+        app.registry = _registry(tmp_path)
         new_file = str(tmp_path / "new.py")
         diff = app._generate_diff("file_editor", {
             "file_path": new_file,
@@ -278,6 +288,7 @@ class TestGenerateDiff:
         existing.write_text("old content\n")
 
         app = AyderApp.__new__(AyderApp)
+        app.registry = _registry(tmp_path)
         diff = app._generate_diff("file_editor", {
             "file_path": str(existing),
             "operation": "write",
@@ -295,6 +306,7 @@ class TestGenerateDiff:
         f.write_text("def foo():\n    pass\n")
 
         app = AyderApp.__new__(AyderApp)
+        app.registry = _registry(tmp_path)
         diff = app._generate_diff("file_editor", {
             "operation": "replace",
             "file_path": str(f),
@@ -320,6 +332,7 @@ class TestGenerateDiff:
         f = tmp_path / "notes.md"
         f.write_text("a\n")
         app = AyderApp.__new__(AyderApp)
+        app.registry = _registry(tmp_path)
         diff = app._generate_diff("file_editor", {
             "operation": "append", "file_path": str(f), "content": "b\nc\n",
         })
@@ -332,6 +345,7 @@ class TestGenerateDiff:
         f = tmp_path / "notes.md"
         f.write_text("one\ntwo")
         app = AyderApp.__new__(AyderApp)
+        app.registry = _registry(tmp_path)
         diff = app._generate_diff("file_editor", {
             "operation": "append", "file_path": str(f), "content": "three\n",
         })
@@ -341,6 +355,7 @@ class TestGenerateDiff:
         from ayder_cli.tui import AyderApp
 
         app = AyderApp.__new__(AyderApp)
+        app.registry = _registry(tmp_path)
         diff = app._generate_diff("file_editor", {
             "operation": "append", "file_path": str(tmp_path / "new.md"), "content": "x\ny\n",
         })
@@ -354,6 +369,7 @@ class TestGenerateDiff:
         f = tmp_path / "notes.md"
         f.write_text("one\ntwo")
         app = AyderApp.__new__(AyderApp)
+        app.registry = _registry(tmp_path)
         diff = app._generate_diff("file_editor", {
             "operation": "append", "file_path": str(f), **arguments,
         })
