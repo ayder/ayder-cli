@@ -55,3 +55,34 @@ class TestMissingParametersNameThemselves:
         assert isinstance(result, ToolError) and result.category == "validation"
         assert target.read_text() == "one\ntwo\n"
 
+
+
+class TestMisplacedParameterHint:
+    """Step 7. Baseline regression: the parent says nothing about the misplaced text."""
+
+    def test_content_sent_to_replace(self, project_context, target):
+        result = _edit(project_context, target, "replace", old_string="one", content="uno")
+        assert result == (
+            "Error: 'replace' requires 'new_string' (missing). "
+            "'content' is not used by 'replace'; pass the new text as 'new_string'."
+        )
+
+    @pytest.mark.parametrize("operation, kwargs", [
+        ("write", {}), ("append", {}), ("insert", {"line_number": 1}),
+    ], ids=["write", "append", "insert"])
+    def test_new_string_sent_instead_of_content(
+        self, project_context, target, operation, kwargs
+    ):
+        result = _edit(project_context, target, operation, new_string="x", **kwargs)
+        assert result == (
+            f"Error: '{operation}' requires 'content' (missing). "
+            f"'new_string' is not used by '{operation}'; use 'content'."
+        )
+
+    def test_unused_parameter_is_ignored_when_nothing_is_missing(
+        self, project_context, target
+    ):
+        """Preservation (D2): an extra old_string on write still writes."""
+        result = _edit(project_context, target, "write", content="new\n", old_string="one")
+        assert result.is_success, result
+        assert target.read_text() == "new\n"
