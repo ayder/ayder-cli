@@ -94,7 +94,7 @@ TOOL_DEFINITIONS: Tuple[ToolDefinition, ...] = (
         name="get_project_structure",
         description=(
             "Generate a tree-style project structure summary. Hidden and "
-            "gitignored entries are skipped (the same file set as search_codebase)."
+            "gitignored entries are skipped (the same skip rules as search_codebase)."
         ),
         description_template="Project structure will be displayed",
         tags=("core",),
