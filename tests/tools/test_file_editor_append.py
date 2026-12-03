@@ -68,10 +68,23 @@ class TestAppendExistingFile:
         assert "'content'" in result
         assert target.read_bytes() == b"one\n"
 
-    def test_missing_file_is_refused(self, tmp_path, project_context):
+
+
+class TestAppendCreatesMissingFile:
+    """Step 2 (D1). Baseline regression: step 1 refuses a missing file."""
+
+    def test_creates_file_and_parent_dirs(self, tmp_path, project_context):
+        target = tmp_path / "sub" / "dir" / "new.md"
+        result = file_editor(project_context, str(target), "append", content="a\nb\n")
+        assert target.is_file(), result
+        assert target.read_bytes() == b"a\nb\n"
+        assert result == "Successfully appended 2 lines to sub/dir/new.md (created, 2 lines)"
+
+    def test_dry_run_creates_nothing(self, tmp_path, project_context):
+        target = tmp_path / "sub" / "dir" / "new.md"
         result = file_editor(
-            project_context, str(tmp_path / "absent.md"), "append", content="x\n"
+            project_context, str(target), "append", content="a\n", dry_run=True
         )
-        assert isinstance(result, ToolError)
-        assert result == "Error: File 'absent.md' does not exist."
-        assert not (tmp_path / "absent.md").exists()
+        assert result.startswith("[DRY RUN]"), result
+        assert "+a\n" in result
+        assert not (tmp_path / "sub").exists()

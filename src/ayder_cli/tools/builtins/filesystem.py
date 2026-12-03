@@ -448,18 +448,23 @@ def file_editor(
             elif operation == "append":
                 if content is None:
                     return ToolError("Error: 'content' parameter is required for 'append' operation.", "validation")
-                if not abs_path.exists():
-                    return ToolError(f"Error: File '{rel_path}' does not exist.")
-                with open(abs_path, "r", encoding="utf-8") as f:
-                    old_content = f.read()
+                existed = abs_path.exists()
+                old_content = abs_path.read_text(encoding="utf-8") if existed else ""
                 # never glue the chunk onto an unterminated last line
                 separator = "\n" if old_content and not old_content.endswith("\n") else ""
                 new_content = old_content + separator + content
-                msg = (
-                    f"Successfully appended {len(content.splitlines())} lines to {rel_path} "
-                    f"({len(old_content.splitlines())} → {len(new_content.splitlines())} lines)"
+                added = len(content.splitlines())
+                detail = (
+                    f"{len(old_content.splitlines())} → {len(new_content.splitlines())} lines"
+                    if existed
+                    else f"created, {added} lines"
                 )
-                return _finalize(abs_path, rel_path, old_content, new_content, msg, dry_run)
+                if not dry_run:
+                    abs_path.parent.mkdir(parents=True, exist_ok=True)  # like `cat >> file`
+                return _finalize(
+                    abs_path, rel_path, old_content, new_content,
+                    f"Successfully appended {added} lines to {rel_path} ({detail})", dry_run,
+                )
 
             elif operation == "delete":
                 if line_number is None:
