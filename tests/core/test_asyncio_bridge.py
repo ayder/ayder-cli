@@ -15,9 +15,11 @@ belongs to someone else. With no previous handler we call CPython's default one,
 flagged, so the bridge can drop exactly that one raw copy instead of printing
 unnormalized context reprs beside our normalized record.
 
-**Last resort.** A DIAGNOSTIC record - WARNING+ or one carrying an exception -
-that no prose sink would receive goes to stderr through a fixed project
-formatter, masked. Records below that bar which nothing accepts are deliberately
+**Last resort.** A DIAGNOSTIC record - WARNING+ (asyncio diagnostics are
+always ERROR or CRITICAL) - that no prose sink would receive goes to stderr
+through a fixed project formatter, masked. A third-party record below WARNING
+is not a diagnostic even with a traceback: it is the library's own handled
+event (2.5.11). Records below that bar which nothing accepts are deliberately
 silent: level NONE, a channel allowlist and per-channel thresholds are the
 operator turning output OFF, not output going missing. That path exists because
 logging is already broken, so it is exception-total: hostile messages, hostile
@@ -534,11 +536,10 @@ def test_external_warning_with_every_prose_sink_off_falls_back_once(tmp_path, ca
     assert "abc123leaked" not in err
 
 
-def test_below_warning_with_exception_still_falls_back(capsys):
-    """`exc_info` is what makes a record diagnostic, independent of level.
-
-    Every prose sink is off, so nothing can take it: a DEBUG record carrying a
-    traceback must still surface rather than being treated as chatter.
+def test_external_below_warning_exception_does_not_fall_back(capsys):
+    """2.5.11 S3, baseline regression: a third-party record below WARNING is the
+    library's own handled event, not an ayder diagnostic, even with a traceback.
+    Every prose sink is off, so the WARNING leg shows the fallback still works.
     """
     setup_logging(LoggingSettings(level="INFO", file_enabled=False, console=False))
     capsys.readouterr()
@@ -550,10 +551,65 @@ def test_below_warning_with_exception_still_falls_back(capsys):
         # a DEBUG record on them never reaches the bridge at all.
         logging.getLogger("some.lib").debug("low severity", exc_info=True)
     flush()
-
     err = capsys.readouterr().err
-    assert "DEBUG some.lib: low severity" in err, err
-    assert "ValueError" in err and "inner failure" in err
+    assert "low severity" not in err, err
+
+    try:
+        raise ValueError("outer failure")
+    except ValueError:
+        logging.getLogger("some.lib").warning("degraded", exc_info=True)
+    flush()
+    err = capsys.readouterr().err
+    assert "WARNING some.lib: degraded" in err, err
+    assert "outer failure" in err, err
+
+
+def _raise_and_log(log_call, message: str) -> None:
+    try:
+        raise RuntimeError(f"{message} cause")
+    except RuntimeError:
+        log_call(message)
+
+
+def test_external_debug_exception_skips_errors_log(tmp_path):
+    """2.5.11 S3, baseline regression: zendriver-style DEBUG tracebacks stay out of errors.log."""
+    setup_logging(_settings(tmp_path, level="DEBUG"))
+    _raise_and_log(lambda m: logging.getLogger("some.lib").debug(m, exc_info=True),
+                   "lib handled it")
+    flush()
+    assert "lib handled it" not in (tmp_path / "errors.log").read_text()
+
+
+def test_external_debug_exception_still_reaches_main_log(tmp_path):
+    """Preservation: the floor applies to errors.log only; DEBUG logging keeps it."""
+    setup_logging(_settings(tmp_path, level="DEBUG"))
+    _raise_and_log(lambda m: logging.getLogger("some.lib").debug(m, exc_info=True),
+                   "lib handled it")
+    flush()
+    text = (tmp_path / "ayder.log").read_text()
+    assert "lib handled it" in text and "lib handled it cause" in text
+
+
+def test_external_warning_exception_reaches_errors_log(tmp_path):
+    """Preservation: WARNING and above from a library is still a diagnostic."""
+    setup_logging(_settings(tmp_path, level="DEBUG"))
+    _raise_and_log(lambda m: logging.getLogger("some.lib").warning(m, exc_info=True),
+                   "lib degraded")
+    flush()
+    text = (tmp_path / "errors.log").read_text()
+    assert "lib degraded" in text
+    assert "RuntimeError: lib degraded cause" in text
+
+
+def test_unbound_loguru_exception_counts_as_external(tmp_path, capsys):
+    """2.5.11 S3, baseline regression: a raw loguru record has no channel; it is
+    read as external (never indexed), so a DEBUG traceback skips errors.log quietly."""
+    setup_logging(_settings(tmp_path, level="DEBUG"))
+    capsys.readouterr()
+    _raise_and_log(lambda m: logger.opt(exception=True).debug(m), "raw record")
+    flush()
+    assert "raw record" not in (tmp_path / "errors.log").read_text()
+    assert "Traceback" not in capsys.readouterr().err
 
 
 def test_no_duplicate_when_the_record_does_reach_prose(tmp_path, capsys):
@@ -583,15 +639,19 @@ def test_failed_setup_state_predicate_false(tmp_path, monkeypatch, capsys):
     assert "ERROR ayder.core: asyncio error" in capsys.readouterr().err
 
 
-@pytest.mark.parametrize("level, channels, has_exc, channel, expected", [
-    pytest.param("DEBUG", None, False, "core", True, id="file-on-debug"),
-    pytest.param("NONE", None, False, "core", False, id="level-none-plain"),
-    pytest.param("NONE", None, True, "core", True, id="level-none-exception"),
-    pytest.param("INFO", frozenset({"core"}), False, "external", False,
+@pytest.mark.parametrize("level, channels, has_exc, channel, record_level, expected", [
+    pytest.param("DEBUG", None, False, "core", "INFO", True, id="file-on-debug"),
+    pytest.param("NONE", None, False, "core", "INFO", False, id="level-none-plain"),
+    pytest.param("NONE", None, True, "core", "INFO", True, id="level-none-exception"),
+    pytest.param("INFO", frozenset({"core"}), False, "external", "INFO", False,
                  id="channel-excluded"),
-    pytest.param("INFO", frozenset({"core"}), True, "external", True,
-                 id="channel-excluded-but-exception"),
+    # 2.5.11 S3: an external exception below WARNING no longer reaches errors.log.
+    pytest.param("INFO", frozenset({"core"}), True, "external", "INFO", False,
+                 id="channel-excluded-external-info-exception"),
+    pytest.param("INFO", frozenset({"core"}), True, "external", "WARNING", True,
+                 id="channel-excluded-external-warning-exception"),
 ])
-def test_predicate_matrix(tmp_path, level, channels, has_exc, channel, expected):
+def test_predicate_matrix(tmp_path, level, channels, has_exc, channel, record_level,
+                          expected):
     setup_logging(_settings(tmp_path, level=level, channels=channels))
-    assert would_reach_prose(channel, level_no("INFO"), has_exc) is expected
+    assert would_reach_prose(channel, level_no(record_level), has_exc) is expected
