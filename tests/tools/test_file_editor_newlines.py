@@ -58,3 +58,53 @@ class TestDryRunMarksMissingFinalNewline:
         result = file_editor(project_context, str(target), "append",
                              content="c\n", dry_run=True)
         assert MARKER not in str(result)
+
+
+class TestCrlfFilesKeepCrlf:
+    """Step 10 (S5). Baseline regression: the parent rewrites every line to LF."""
+
+    @pytest.fixture
+    def crlf(self, tmp_path):
+        f = tmp_path / "w.txt"
+        f.write_bytes(b"one\r\ntwo\r\n")
+        return f
+
+    def test_insert(self, project_context, crlf):
+        file_editor(project_context, str(crlf), "insert", content="three", line_number=99)
+        assert crlf.read_bytes() == b"one\r\ntwo\r\nthree\r\n"
+
+    def test_append(self, project_context, crlf):
+        file_editor(project_context, str(crlf), "append", content="three\n")
+        assert crlf.read_bytes() == b"one\r\ntwo\r\nthree\r\n"
+
+    def test_replace_across_a_line_boundary(self, project_context, crlf):
+        result = file_editor(project_context, str(crlf), "replace",
+                             old_string="one\ntwo", new_string="uno\ndos")
+        assert crlf.read_bytes() == b"uno\r\ndos\r\n", result
+
+    def test_delete(self, project_context, crlf):
+        file_editor(project_context, str(crlf), "delete", line_number=1)
+        assert crlf.read_bytes() == b"two\r\n"
+
+    def test_crlf_in_the_new_text_is_not_doubled(self, project_context, crlf):
+        file_editor(project_context, str(crlf), "append", content="three\r\nfour\r\n")
+        assert crlf.read_bytes() == b"one\r\ntwo\r\nthree\r\nfour\r\n"
+
+    def test_lf_file_stays_lf(self, tmp_path, project_context):
+        """Preservation."""
+        f = tmp_path / "l.txt"
+        f.write_bytes(b"one\ntwo\n")
+        file_editor(project_context, str(f), "insert", content="three", line_number=99)
+        assert f.read_bytes() == b"one\ntwo\nthree\n"
+
+    def test_mixed_endings_behave_as_today(self, tmp_path, project_context):
+        """Preservation: only an all-CRLF file is kept CRLF."""
+        f = tmp_path / "m.txt"
+        f.write_bytes(b"one\r\ntwo\n")
+        file_editor(project_context, str(f), "insert", content="three", line_number=99)
+        assert f.read_bytes() == b"one\ntwo\nthree\n"
+
+    def test_write_is_verbatim(self, project_context, crlf):
+        """Preservation: write sends the complete file, so it is not converted."""
+        file_editor(project_context, str(crlf), "write", content="a\nb\n")
+        assert crlf.read_bytes() == b"a\nb\n"

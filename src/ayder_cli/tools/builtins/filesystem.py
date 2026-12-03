@@ -250,10 +250,15 @@ def _finalize(
     success_msg: str,
     dry_run: bool,
     creates: bool = False,
+    keep_crlf: bool = False,
 ) -> str:
     """Write *new_content* and return *success_msg*, or, when *dry_run* is set,
     return a unified diff and write nothing. *creates* is the caller's own record
-    that the file was absent, so an empty new file is announced, not called a no-op."""
+    that the file was absent, so an empty new file is announced, not called a no-op.
+    *keep_crlf*: the file's newlines are all CRLF; the edit, made in LF space, is
+    written back with CRLF (a CRLF inside the new text is not doubled)."""
+    if keep_crlf:
+        new_content = new_content.replace("\r\n", "\n")
     if dry_run:
         if old_content == new_content:
             if creates:  # writing "" still creates the file
@@ -275,11 +280,19 @@ def _finalize(
             )
         )
         return ToolSuccess(f"[DRY RUN] No changes written to {rel_path}.\n{diff}")
-    _atomic_write(abs_path, new_content)
+    _atomic_write(abs_path, new_content, newline="\r\n" if keep_crlf else None)
     return ToolSuccess(success_msg)
 
 
-def _atomic_write(abs_path: Path, content: str) -> None:
+def _is_crlf(abs_path: Path) -> bool:
+    """True when the file exists and every newline in it is CRLF."""
+    if not abs_path.exists():
+        return False
+    raw = abs_path.read_bytes()
+    return b"\n" in raw and raw.count(b"\r\n") == raw.count(b"\n")
+
+
+def _atomic_write(abs_path: Path, content: str, newline: str | None = None) -> None:
     """Replace *abs_path* with *content* atomically, keeping its mode.
 
     A crash or encoding error mid-write never leaves a truncated target, and
@@ -289,7 +302,7 @@ def _atomic_write(abs_path: Path, content: str) -> None:
         dir=str(abs_path.parent), prefix=f".{abs_path.name}.", suffix=".tmp"
     )
     try:
-        with os.fdopen(tmp_fd, "w", encoding="utf-8") as f:
+        with os.fdopen(tmp_fd, "w", encoding="utf-8", newline=newline) as f:
             f.write(content)
         if abs_path.exists():
             os.chmod(tmp_name, os.stat(abs_path).st_mode)
@@ -437,6 +450,7 @@ def file_editor(
                 return _finalize(
                     abs_path, rel_path, file_content, new_content,
                     f"Successfully replaced {count} {noun} in {rel_path}", dry_run,
+                    keep_crlf=_is_crlf(abs_path),
                 )
 
             elif operation == "insert":
@@ -463,7 +477,10 @@ def file_editor(
                     )
                 else:
                     msg = f"Successfully inserted content at line {line_number} in {rel_path}"
-                return _finalize(abs_path, rel_path, old_content, new_content, msg, dry_run)
+                return _finalize(
+                    abs_path, rel_path, old_content, new_content, msg, dry_run,
+                    keep_crlf=_is_crlf(abs_path),
+                )
 
             elif operation == "append":
                 if content is None:
@@ -486,6 +503,7 @@ def file_editor(
                 return _finalize(
                     abs_path, rel_path, old_content, new_content,
                     f"Successfully appended {added} lines to {rel_path} ({detail})", dry_run,
+                    keep_crlf=_is_crlf(abs_path),
                 )
 
             elif operation == "delete":
@@ -504,6 +522,7 @@ def file_editor(
                 return _finalize(
                     abs_path, rel_path, old_content, new_content,
                     f"Deleted line {line_number} from {rel_path}: '{preview}'", dry_run,
+                    keep_crlf=_is_crlf(abs_path),
                 )
 
             else:
