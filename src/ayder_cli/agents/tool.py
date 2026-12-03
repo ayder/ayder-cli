@@ -11,6 +11,7 @@ import asyncio
 import json
 from typing import TYPE_CHECKING, Callable
 
+from ayder_cli.agents.registry import _LOOP_ANSWER_MARGIN_S, RegistryLoopTimeout
 from ayder_cli.core.result import ToolError
 from ayder_cli.tools.definition import ToolDefinition, parallel_safe_when
 
@@ -103,9 +104,6 @@ AGENT_TOOL_DEFINITION = ToolDefinition(
 )
 
 
-# Beyond the caller's own timeout_s: time for the loop to hand back await_run's
-# answer. A transport margin, not a limit on agent work (await_run times out first).
-_LOOP_ANSWER_MARGIN_S = 5
 
 # Terminal statuses that mean the run failed; collecting one is a ToolError.
 _FAILED_STATUSES = ("error", "timeout", "cancelled")
@@ -120,6 +118,37 @@ def create_agent_handler(registry: AgentRegistry) -> Callable[..., str]:
     """
 
     def handle_agent(
+        *,
+        action: str,
+        name: str | None = None,
+        task: str = "",
+        task_id: str | None = None,
+        branch_name: str | None = None,
+        base_branch: str | None = None,
+        run_id: int | None = None,
+        wait: bool = False,
+        timeout_s: int | None = None,
+    ) -> str:
+        """Every registry read can time out; say so as a ToolError."""
+        try:
+            return _handle_agent(
+                action=action, name=name, task=task, task_id=task_id,
+                branch_name=branch_name, base_branch=base_branch,
+                run_id=run_id, wait=wait, timeout_s=timeout_s,
+            )
+        except RegistryLoopTimeout as exc:
+            if (action or "").strip().lower() == "call":
+                return ToolError(
+                    f"Error: {exc}; the dispatch may have gone through. Check "
+                    'agent(action="status") before dispatching again.',
+                    "execution",
+                )
+            return ToolError(
+                f"Error: {exc}; the event loop may be busy or shutting down. Retry.",
+                "execution",
+            )
+
+    def _handle_agent(
         *,
         action: str,
         name: str | None = None,
