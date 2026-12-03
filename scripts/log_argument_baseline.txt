@@ -160,10 +160,7 @@
 {"class":"R-name","site":{"arg_index":"pos:0","expr":"tool_name","message":"Pre-execute callback failed for {}","method":"warning","path":"tools/hooks.py","qualname":"HookManager.run_pre_callbacks"}}
 {"class":"R-name","site":{"arg_index":"pos:0","expr":"tool_name","message":"Tool '{}' raised during execution","method":"error","path":"tools/execution.py","qualname":"execute_tool"}}
 {"class":"R-name","site":{"arg_index":"pos:0","expr":"tool_name","message":"Tool call: {} ({} args)","method":"debug","path":"tools/execution.py","qualname":"execute_tool"}}
-{"class":"R-class","site":{"arg_index":"pos:0","expr":"type(e).__name__","message":"Error in delete_line preview: {}","method":"warning","path":"tools/utils.py","qualname":"prepare_new_content"}}
-{"class":"R-class","site":{"arg_index":"pos:0","expr":"type(e).__name__","message":"Error in insert_line preview: {}","method":"warning","path":"tools/utils.py","qualname":"prepare_new_content"}}
 {"class":"R-class","site":{"arg_index":"pos:0","expr":"type(e).__name__","message":"Failed to convert path to relative: {}","method":"debug","path":"tools/builtins/search.py","qualname":"_to_rel"}}
-{"class":"R-class","site":{"arg_index":"pos:0","expr":"type(e).__name__","message":"Security error in replace_string: {}","method":"warning","path":"tools/utils.py","qualname":"prepare_new_content"}}
 {"class":"R-class","site":{"arg_index":"pos:0","expr":"type(exc).__name__","message":"Plugin update check could not save its cache ({})","method":"debug","path":"tools/plugin_updates.py","qualname":"_write_cache"}}
 {"class":"R-class","site":{"arg_index":"pos:0","expr":"type(exc).__name__","message":"Provider stream failed ({}); retrying in {:.2f}s ({} attempts left)","method":"info","path":"providers/retry.py","qualname":"RetryingProvider.stream_with_tools"}}
 {"class":"R-class","site":{"arg_index":"pos:0","expr":"type(usage_obj).__name__","message":"Provider usage is malformed ({}); using the estimate","method":"warning","path":"loops/chat_loop.py","qualname":"ChatLoop.run"}}

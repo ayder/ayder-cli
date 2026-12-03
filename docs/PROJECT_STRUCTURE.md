@@ -288,7 +288,6 @@ drivers, the registry, or `OllamaProvider` are required.
 | `tools/normalization.py` | Parameter aliasing + path resolution | normalization helpers shared by registry |
 | `tools/hooks.py` | Pre/post execution callback scaffolding | hook registration + invocation |
 | `tools/schemas.py` | Generated OpenAI schemas | `tools_schema`, `TOOL_PERMISSIONS` |
-| `tools/utils.py` | Tool utilities | `prepare_new_content()` |
 | `tools/plugin_api.py` | Public plugin entry-point contract | Plugin protocol |
 | `tools/plugin_manager.py` | Plugin discovery + lifecycle; records loaded global plugins and rejects skill-name clashes | `discover_global_plugins()`, `global_plugins()`, `skill_clash()`, `loaded_plugin()`, `load_plugin_definitions()`, `install_plugin()` |
 | `tools/plugin_updates.py` | Startup check for newer versions of installed plugins at their sources (local folder or GitHub default branch), cached 24 h | `check_plugin_updates()`, `update_message()`, `PluginUpdate`, `raw_plugin_toml_url()` |

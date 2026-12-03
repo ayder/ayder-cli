@@ -206,10 +206,10 @@ FROZEN_CHAIN_SITES: dict[tuple[str, str, str, str], tuple[str, int]] = {
 # The 94 `exception=True` inputs are homogeneous, so they are governed as one
 # package-wide shape/count rule rather than 94 site identities - their per-site
 # discipline is C10's.
-FROZEN_EXCEPTION_TRUE = 98
+FROZEN_EXCEPTION_TRUE = 97
 
 # Live chain inputs, counted per method. Printed on every run.
-CHAIN_TALLY: dict[str, int] = {"bind": 6, "opt": 102, "patch": 0}
+CHAIN_TALLY: dict[str, int] = {"bind": 6, "opt": 101, "patch": 0}
 
 # The reviewed composition of THE COMMITTED baseline, frozen by the Phase 5
 # census: 252 retained non-path + 22 paths + 2 deferred interpolated rows, plus
@@ -222,7 +222,7 @@ FROZEN_TALLY: dict[str, int] = {
     "R-id": 41,
     "R-count": 94,
     "R-status": 32,
-    "R-class": 15,
+    "R-class": 12,
     "R-path": 25,
     # Both 5-04 deferrals are closed: the two asyncio rows now interpolate the
     # B2-prime normalized value, and the bridge's dynamic message is masked by

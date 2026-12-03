@@ -49,7 +49,7 @@ BATCHES: dict[str, list[str]] = {
         "core/cache_monitor.py",
     ],
     "tools-root": [
-        "tools/plugin_manager.py", "tools/utils.py", "tools/definition.py",
+        "tools/plugin_manager.py", "tools/definition.py",
         "tools/hooks.py", "tools/builtins/context.py", "tools/registry.py",
         "tools/plugin_github.py", "tools/execution.py", "tools/builtins/notes.py",
         "tools/builtins/search.py", "cli_runner.py", "prompts.py",
@@ -340,7 +340,6 @@ CHANNELS: dict[str, str] = {
     "tools/plugin_manager.py": "plugin",
     "tools/plugin_github.py": "plugin",
     "tools/definition.py": "plugin",
-    "tools/utils.py": "tool",
     "tools/hooks.py": "tool",
     "tools/registry.py": "tool",
     "tools/execution.py": "tool",
@@ -368,7 +367,7 @@ NO_LOGGER = {
 CENSUS: dict[str, tuple[int, int]] = {      # batch -> (files, calls)
     "providers": (8, 35),
     "loops-core": (5, 38),
-    "tools-root": (14, 33),
+    "tools-root": (13, 27),
     "agents-tui": (6, 23),
 }
 
