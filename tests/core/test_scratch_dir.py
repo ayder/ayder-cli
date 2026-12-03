@@ -97,6 +97,23 @@ class TestSandbox:
         with pytest.raises(ValueError):
             ctx.validate_path(str(tmp_path / "other.txt"))
 
+    def test_the_refusal_names_both_allowed_roots(self, ctx, tmp_path):
+        """Red (A1): the error named only the project root, so a model planned
+        around a constraint that wasn't real."""
+        with pytest.raises(ValueError) as exc:
+            ctx.validate_path(str(tmp_path / "other.txt"))
+        message = str(exc.value)
+        assert f"scratch directory '{ctx.scratch_dir}'" in message
+        assert f"outside project root '{ctx.root}'" in message
+
+    def test_without_a_scratch_dir_the_refusal_names_only_the_root(self, tmp_path):
+        ctx = ProjectContext(str(tmp_path / "proj"))
+        with pytest.raises(ValueError) as exc:
+            ctx.validate_path("/tmp/x.txt")
+        message = str(exc.value)
+        assert message.endswith(f"is outside project root '{ctx.root}'")
+        assert "scratch directory" not in message
+
     def test_a_symlink_out_of_the_scratch_dir_is_refused(self, ctx, tmp_path):
         (ctx.scratch_dir / "escape").symlink_to(tmp_path)
         with pytest.raises(ValueError):
