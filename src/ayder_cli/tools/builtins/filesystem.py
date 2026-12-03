@@ -259,9 +259,6 @@ def _is_crlf(raw: str) -> bool:
     return crlf > 0 and raw.count("\n") == crlf and raw.count("\r") == crlf
 
 
-_LINE_END = re.compile(r"\r\n|\r|\n")
-
-
 def _line_end_counts(text: str) -> dict[str, int]:
     """How many line ends of each kind *text* has, in the order CR, CRLF, LF."""
     crlf = text.count("\r\n")
@@ -292,10 +289,9 @@ def _line_end_notes(stored: str, written: str, rows_to_lf: bool, whole_file: boo
         notes.append(
             f"The line endings change ({_inventory(before, True)} → {_inventory(after, True)})."
         )
-    elif (
-        whole_file and len(before) > 1
-        and _LINE_END.findall(stored) != _LINE_END.findall(written)
-    ):
+    elif whole_file and len(before) > 1:
+        # same counts, but the text changed: the supplied ends may sit on other rows
+        # than before, and no row identity can say which, so say it neutrally
         notes.append(
             "This write uses the supplied mixed line endings. "
             "The diff shows all line endings as LF."

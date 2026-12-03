@@ -187,6 +187,7 @@ class TestLineEndNotes:
         assert str(result).split("\n", 1)[0] == (
             f"[DRY RUN] No changes written to {f.name}.{header_notes}"
         ), result
+        assert f.read_bytes() == stored  # the dry run wrote nothing
         file_editor(project_context, str(f), **call)
         assert f.read_bytes() == written
 
@@ -286,6 +287,19 @@ class TestLineEndNotes:
                     " The diff shows all line endings as LF.",
                     b"A\nB\r\n")
 
+    def test_mixed_write_keeping_the_order_of_line_ends(self, tmp_path, project_context):
+        """Codex round 4: the ordered line ends match, yet the CRLF moves from row15
+        to row14, outside every hunk; a mixed write with equal counts is always told."""
+        rows = [f"row{n:02}" for n in range(1, 31)]
+        stored = "".join(r + ("\r\n" if n == 15 else "\n") for n, r in enumerate(rows, 1))
+        new_rows = ["header"] + rows[:-1]
+        written = "".join(r + ("\r\n" if n == 15 else "\n") for n, r in enumerate(new_rows, 1))
+        self._check(project_context, tmp_path / "w.txt", stored.encode(),
+                    {"operation": "write", "content": written},
+                    " This write uses the supplied mixed line endings."
+                    " The diff shows all line endings as LF.",
+                    written.encode())
+
     def test_same_count_redistribution_with_the_same_text(self, tmp_path, project_context):
         """Preservation: the line-ending-only branch still answers it."""
         f = tmp_path / "w.txt"
@@ -295,6 +309,9 @@ class TestLineEndNotes:
             "[DRY RUN] Would rewrite the line endings of w.txt; the text is unchanged. "
             "Nothing written."
         )
+        assert f.read_bytes() == b"a\r\nb\n"
+        file_editor(project_context, str(f), "write", content="a\nb\r\n")
+        assert f.read_bytes() == b"a\nb\r\n"
 
     def test_pure_crlf_append_has_no_note(self, tmp_path, project_context):
         """Preservation."""
