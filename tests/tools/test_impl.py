@@ -561,7 +561,8 @@ class TestFileEditorReplaceExceptions:
         test_file = tmp_path / "test.txt"
         test_file.write_text("content")
 
-        with patch('builtins.open', side_effect=IOError("Mocked IO error")):
+        # file_editor reads the file once, as bytes (2.5.11, Codex review of branch D)
+        with patch('pathlib.Path.read_bytes', side_effect=IOError("Mocked IO error")):
             result = impl.file_editor(project_context, str(test_file), "replace", old_string="old", new_string="new")
             assert isinstance(result, ToolError)
             assert result.category == "execution"
