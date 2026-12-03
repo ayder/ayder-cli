@@ -448,6 +448,8 @@ def file_editor(
             elif operation == "append":
                 if content is None:
                     return ToolError("Error: 'content' parameter is required for 'append' operation.", "validation")
+                if content == "":
+                    return ToolSuccess(f"Nothing appended to {rel_path} (content is empty)")
                 existed = abs_path.exists()
                 old_content = abs_path.read_text(encoding="utf-8") if existed else ""
                 # never glue the chunk onto an unterminated last line

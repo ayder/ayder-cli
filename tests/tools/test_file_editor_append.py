@@ -88,3 +88,39 @@ class TestAppendCreatesMissingFile:
         assert result.startswith("[DRY RUN]"), result
         assert "+a\n" in result
         assert not (tmp_path / "sub").exists()
+
+
+class TestAppendEmptyContent:
+    """Step 3. Baseline regression: step 2 runs "" through _finalize and adds the separator."""
+
+    def test_empty_content_changes_nothing(self, tmp_path, project_context):
+        target = tmp_path / "notes.md"
+        target.write_text("one\ntwo")
+        result = file_editor(project_context, str(target), "append", content="")
+        assert target.read_bytes() == b"one\ntwo"
+        assert result.is_success, result
+        assert result == "Nothing appended to notes.md (content is empty)"
+
+    def test_empty_content_creates_no_file(self, tmp_path, project_context):
+        target = tmp_path / "absent.md"
+        result = file_editor(project_context, str(target), "append", content="")
+        assert not target.exists()
+        assert result == "Nothing appended to absent.md (content is empty)"
+
+    def test_empty_content_dry_run_gives_the_same_reply(self, tmp_path, project_context):
+        target = tmp_path / "notes.md"
+        target.write_text("one\ntwo")
+        result = file_editor(
+            project_context, str(target), "append", content="", dry_run=True
+        )
+        assert result == "Nothing appended to notes.md (content is empty)"
+
+    def test_empty_string_and_missing_content_differ(self, tmp_path, project_context):
+        """Preservation: "" is a no-op success, None stays a validation error."""
+        target = tmp_path / "notes.md"
+        target.write_text("one\n")
+        empty = file_editor(project_context, str(target), "append", content="")
+        missing = file_editor(project_context, str(target), "append", content=None)
+        assert empty.is_success, empty
+        assert isinstance(missing, ToolError) and missing.category == "validation"
+        assert target.read_bytes() == b"one\n"
