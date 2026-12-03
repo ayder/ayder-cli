@@ -239,12 +239,14 @@ def _finalize(
     new_content: str,
     success_msg: str,
     dry_run: bool,
+    creates: bool = False,
 ) -> str:
     """Write *new_content* and return *success_msg*, or, when *dry_run* is set,
-    return a unified diff and write nothing."""
+    return a unified diff and write nothing. *creates* is the caller's own record
+    that the file was absent, so an empty new file is announced, not called a no-op."""
     if dry_run:
         if old_content == new_content:
-            if not Path(abs_path).exists():  # writing "" still creates the file
+            if creates:  # writing "" still creates the file
                 return ToolSuccess(
                     f"[DRY RUN] Would create {rel_path} as an empty file. Nothing written."
                 )
@@ -375,6 +377,7 @@ def file_editor(
                 return _finalize(
                     abs_path, rel_path, old_content, content,
                     f"Successfully wrote to {rel_path} ({detail})", dry_run,
+                    creates=not existed,
                 )
 
             elif operation == "replace":

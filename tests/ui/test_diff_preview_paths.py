@@ -170,3 +170,12 @@ def test_write_empty_content_to_missing_file_announces_creation(tmp_path):
         "file_path": str(tmp_path / "sub" / "new.md"), "operation": "write", "content": "",
     })
     assert (diff or "").splitlines() == ["--- /dev/null", "+++ b/new.md", "(new empty file)"]
+
+
+@pytest.mark.parametrize("arguments", [{}, {"content": None}], ids=["omitted", "null"])
+def test_write_without_content_to_missing_file_has_no_preview(tmp_path, arguments):
+    """Baseline regression (Codex round 3): the tool refuses these, so nothing is shown."""
+    diff = _app(tmp_path)._generate_diff("file_editor", {
+        "file_path": str(tmp_path / "new.md"), "operation": "write", **arguments,
+    })
+    assert diff is None

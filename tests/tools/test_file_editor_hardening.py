@@ -173,3 +173,23 @@ class TestDryRunEmptyNewFile:
         target.write_text("x\n")
         result = file_editor(project_context, str(target), "write", content="x\n", dry_run=True)
         assert result == "[DRY RUN] No changes would be made to same.md."
+
+    def test_file_removed_between_read_and_dry_run_is_not_called_empty(
+        self, tmp_path, project_context, monkeypatch
+    ):
+        """Baseline regression (Codex round 3): an editor deletes the file after write
+        has read it; the dry run judges creation from what write saw, not a second look."""
+        from pathlib import Path
+
+        target = tmp_path / "same.md"
+        target.write_text("x\n")
+        real_read_text = Path.read_text
+
+        def read_then_vanish(self, *a, **k):
+            text = real_read_text(self, *a, **k)
+            self.unlink()
+            return text
+
+        monkeypatch.setattr(Path, "read_text", read_then_vanish)
+        result = file_editor(project_context, str(target), "write", content="x\n", dry_run=True)
+        assert result == "[DRY RUN] No changes would be made to same.md."

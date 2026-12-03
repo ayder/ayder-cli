@@ -652,13 +652,15 @@ class AyderApp(App):
             if path.exists():
                 original = path.read_text(encoding="utf-8")
             elif operation in ("write", "append"):
+                if not isinstance(arguments.get("content"), str):
+                    return None  # the tool refuses a write without content
+                if arguments["content"] == "":
+                    # the tool creates an empty file: say so, without inventing a diff row
+                    return f"--- /dev/null\n+++ b/{path.name}\n(new empty file)"
                 original = ""  # the tool creates the file: diff it against nothing
             else:
                 return None
             original_lines = original.splitlines(keepends=True)
-            if not path.exists() and operation == "write" and not arguments.get("content"):
-                # the tool creates an empty file: say so, without inventing a diff row
-                return f"--- /dev/null\n+++ b/{path.name}\n(new empty file)"
 
             if operation == "write":
                 new_content = arguments.get("content", "")
