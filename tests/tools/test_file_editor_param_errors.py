@@ -86,3 +86,16 @@ class TestMisplacedParameterHint:
         result = _edit(project_context, target, "write", content="new\n", old_string="one")
         assert result.is_success, result
         assert target.read_text() == "new\n"
+
+    def test_empty_stand_in_still_earns_the_hint(self, project_context, target):
+        """Preservation: "" is a value, so content="" still stands in for new_string."""
+        result = _edit(project_context, target, "replace", old_string="one", content="")
+        assert result == (
+            "Error: 'replace' requires 'new_string' (missing). "
+            "'content' is not used by 'replace'; pass the new text as 'new_string'."
+        )
+
+    def test_hint_only_for_the_missing_parameters_stand_in(self, project_context, target):
+        """Preservation: new_string is present, so content gets no hint."""
+        result = _edit(project_context, target, "replace", new_string="", content="spare")
+        assert result == "Error: 'replace' requires 'old_string' (missing)."
