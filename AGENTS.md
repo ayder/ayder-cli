@@ -132,7 +132,6 @@ ayder-cli/
 │   │   ├── execution.py        # Tool execution pipeline
 │   │   ├── hooks.py            # Middleware and execution callbacks
 │   │   ├── normalization.py    # Argument aliases, path resolution, coercion
-│   │   ├── utils.py            # Tool utilities
 │   │   ├── mcp.py              # Built-in MCP tools from .ayder/mcp.json
 │   │   ├── mcp_client.py       # MCP sessions + synchronous dispatch bridge
 │   │   ├── plugin_manager.py   # Install/update/load external plugins

@@ -1,4 +1,5 @@
 """Tests for ConfirmResult dataclass and CLIConfirmScreen."""
+import pytest
 from unittest.mock import patch, MagicMock
 
 
@@ -244,14 +245,23 @@ class TestToolNeedsConfirmation:
         assert not loop._tool_needs_confirmation("nonexistent_tool")
 
 
+def _registry(root):
+    """The preview resolves paths through the app's project context, as the tool does."""
+    from types import SimpleNamespace
+    from ayder_cli.core.context import ProjectContext
+
+    return SimpleNamespace(project_ctx=ProjectContext(str(root)))
+
+
 class TestGenerateDiff:
     """Tests for AyderApp._generate_diff."""
 
-    def test_non_file_tool_returns_none(self):
+    def test_non_file_tool_returns_none(self, tmp_path):
         """Test that non-file-modifying tools return None."""
         from ayder_cli.tui import AyderApp
 
         app = AyderApp.__new__(AyderApp)
+        app.registry = _registry(tmp_path)
         assert app._generate_diff("read_file", {"file_path": "test.py"}) is None
         assert app._generate_diff("bash", {"command": "ls"}) is None
 
@@ -260,6 +270,7 @@ class TestGenerateDiff:
         from ayder_cli.tui import AyderApp
 
         app = AyderApp.__new__(AyderApp)
+        app.registry = _registry(tmp_path)
         new_file = str(tmp_path / "new.py")
         diff = app._generate_diff("file_editor", {
             "file_path": new_file,
@@ -277,6 +288,7 @@ class TestGenerateDiff:
         existing.write_text("old content\n")
 
         app = AyderApp.__new__(AyderApp)
+        app.registry = _registry(tmp_path)
         diff = app._generate_diff("file_editor", {
             "file_path": str(existing),
             "operation": "write",
@@ -294,6 +306,7 @@ class TestGenerateDiff:
         f.write_text("def foo():\n    pass\n")
 
         app = AyderApp.__new__(AyderApp)
+        app.registry = _registry(tmp_path)
         diff = app._generate_diff("file_editor", {
             "operation": "replace",
             "file_path": str(f),
@@ -303,6 +316,64 @@ class TestGenerateDiff:
         assert diff is not None
         assert "-    pass" in diff
         assert "+    return 42" in diff
+
+    @staticmethod
+    def _changed(diff):
+        """The diff's +/- body lines, without the ---/+++ headers."""
+        return [
+            line for line in diff.splitlines()
+            if line[:1] in ("+", "-") and not line.startswith(("+++", "---"))
+        ]
+
+    def test_append_previews_only_the_chunk(self, tmp_path):
+        """2.5.11 step 4, new interface: append to a terminated file adds lines only."""
+        from ayder_cli.tui import AyderApp
+
+        f = tmp_path / "notes.md"
+        f.write_text("a\n")
+        app = AyderApp.__new__(AyderApp)
+        app.registry = _registry(tmp_path)
+        diff = app._generate_diff("file_editor", {
+            "operation": "append", "file_path": str(f), "content": "b\nc\n",
+        })
+        assert self._changed(diff or "") == ["+b", "+c"]
+
+    def test_append_preview_follows_the_separator_rule(self, tmp_path):
+        """An unterminated last line gains its newline, then the chunk follows."""
+        from ayder_cli.tui import AyderApp
+
+        f = tmp_path / "notes.md"
+        f.write_text("one\ntwo")
+        app = AyderApp.__new__(AyderApp)
+        app.registry = _registry(tmp_path)
+        diff = app._generate_diff("file_editor", {
+            "operation": "append", "file_path": str(f), "content": "three\n",
+        })
+        assert self._changed(diff or "") == ["-two", "+two", "+three"]
+
+    def test_append_to_missing_file_previews_added_lines(self, tmp_path):
+        from ayder_cli.tui import AyderApp
+
+        app = AyderApp.__new__(AyderApp)
+        app.registry = _registry(tmp_path)
+        diff = app._generate_diff("file_editor", {
+            "operation": "append", "file_path": str(tmp_path / "new.md"), "content": "x\ny\n",
+        })
+        assert self._changed(diff or "") == ["+x", "+y"]
+
+    @pytest.mark.parametrize("arguments", [{"content": ""}, {}], ids=["empty", "omitted"])
+    def test_append_without_content_has_no_preview(self, tmp_path, arguments):
+        """The tool appends nothing for an empty chunk, so the dialog shows no change."""
+        from ayder_cli.tui import AyderApp
+
+        f = tmp_path / "notes.md"
+        f.write_text("one\ntwo")
+        app = AyderApp.__new__(AyderApp)
+        app.registry = _registry(tmp_path)
+        diff = app._generate_diff("file_editor", {
+            "operation": "append", "file_path": str(f), **arguments,
+        })
+        assert diff is None
 
 
 class TestRunTuiPermissions:

@@ -341,11 +341,12 @@ def describe_tool_action(fname, args):
         return desc
 
     from ayder_cli.tools.definition import TOOL_DEFINITIONS_BY_NAME
+    from ayder_cli.tools.normalization import canonicalize_arguments
 
     tool_def = TOOL_DEFINITIONS_BY_NAME.get(fname)
     if tool_def and tool_def.description_template:
         try:
-            format_args = dict(args)
+            format_args = canonicalize_arguments(fname, args)  # aliases, as the executor reads them
             if "task_id" in format_args and isinstance(format_args["task_id"], int):
                 format_args["task_id"] = f"{format_args['task_id']:03d}"
             if fname == "list_files" and "directory" not in format_args:

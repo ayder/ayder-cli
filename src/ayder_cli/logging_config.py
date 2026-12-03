@@ -338,12 +338,13 @@ class _InterceptHandler(logging.Handler):
             ).log(level, message)
 
             # The fallback protects DIAGNOSTICS, not everything unrouted. A
-            # below-WARNING record with no exception that no sink accepts was
-            # deliberately silenced - by level NONE, by the channel allowlist,
-            # or by a threshold - and surfacing it would turn the default run
-            # into stderr noise, straight through Textual in the TUI.
-            is_diagnostic = (forwarded_no >= logger.level("WARNING").no
-                             or record.exc_info is not None)
+            # below-WARNING record that no sink accepts was deliberately
+            # silenced - by level NONE, by the channel allowlist, or by a
+            # threshold - and surfacing it would turn the default run into
+            # stderr noise, straight through Textual in the TUI. A traceback
+            # does not change that here: a library's own DEBUG/INFO exception
+            # is an event it handled, not an ayder diagnostic.
+            is_diagnostic = forwarded_no >= logger.level("WARNING").no
             if is_diagnostic and not would_reach_prose(
                     "external", forwarded_no, record.exc_info is not None):
                 _stderr_fallback(_bound_label(record), _bound_token(record.name),
@@ -379,11 +380,15 @@ def _add_sink_with_fallback(sink: Any, **kwargs: Any) -> int:
 
 
 def _error_filter(record) -> bool:
-    """WARNING+ OR anything carrying an exception, at any level."""
-    return (
-        record["level"].no >= logger.level("WARNING").no
-        or record["exception"] is not None
-    )
+    """WARNING+ from any channel; below WARNING, a record carrying an exception
+    on ayder's own channels only. A third-party (external) DEBUG/INFO traceback
+    is the library's own handled event, not an ayder diagnostic."""
+    if record["level"].no >= logger.level("WARNING").no:
+        return True
+    # NEVER index directly: a raw loguru record has an empty extra, and a
+    # KeyError here makes loguru drop the record and spew to stderr.
+    return (record["exception"] is not None
+            and record["extra"].get("channel", "external") != "external")
 
 
 def _trace_filter(record) -> bool:
@@ -430,7 +435,8 @@ def would_reach_prose(channel: str, level_no: int, has_exception: bool) -> bool:
         if not handlers:
             return False
         return level_no >= min(h.levelno for h in handlers.values())
-    if spec.error_file and (level_no >= logger.level("WARNING").no or has_exception):
+    if spec.error_file and (level_no >= logger.level("WARNING").no
+                            or (has_exception and channel != "external")):
         return True
     if spec.default_no is None:
         return False                          # level NONE: no main/console sink

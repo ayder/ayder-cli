@@ -16,12 +16,13 @@ from dataclasses import dataclass
 from pathlib import Path
 from typing import cast
 import asyncio
-import difflib
+import inspect
 import uuid
 
 from ayder_cli.application.execution_policy import ExecutionPolicy, ToolRequest
 from ayder_cli.application.runtime_factory import create_runtime
 from ayder_cli.core.config import Config, load_config_for_provider
+from ayder_cli.core.context import PathOutsideSandboxError
 from ayder_cli.core.reasoning import get_effort_label
 from ayder_cli.diagnostics import install_asyncio_handler
 from ayder_cli.log import get_logger
@@ -30,6 +31,9 @@ from ayder_cli.logging_config import (
     is_logging_configured,
     setup_logging,
 )
+from ayder_cli.application.validation import ValidationAuthority
+from ayder_cli.tools.builtins.filesystem import file_editor
+from ayder_cli.tools.normalization import canonicalize_arguments, normalize_arguments
 from ayder_cli.tui.helpers import create_tui_banner
 from ayder_cli.tui.theme_manager import (
     get_theme_css,
@@ -188,6 +192,10 @@ def _enable_installed_plugin_tags(tool_tags, plugin_defs, status_names) -> froze
     extra.update(name for name in status_names if name not in ("core", "metadata"))
     return frozenset(tool_tags | extra) if extra else tool_tags
 
+
+# The arguments a call may give file_editor (dispatch refuses any other); the
+# preview forces dry_run itself.
+_FILE_EDITOR_PARAMETERS = frozenset(inspect.signature(file_editor).parameters) - {"project_ctx"}
 
 class AyderApp(App):
     """
@@ -632,58 +640,47 @@ class AyderApp(App):
         return is_tool_blocked_in_safe_mode(tool_name, self.safe_mode)
 
     def _generate_diff(self, tool_name: str, arguments: dict) -> str | None:
-        """Generate a diff preview for file-modifying tools."""
+        """The diff file_editor itself would make: its own dry run, so the preview
+        can never disagree with the edit (None when the tool would refuse or change
+        nothing)."""
         if tool_name != "file_editor":
             return None
 
-        file_path = arguments.get("file_path", "")
-        operation = arguments.get("operation", "")
-        
         try:
-            path = Path(file_path)
-            if not path.exists():
-                if operation == "write":
-                    new_content = arguments.get("content", "")
-                    return "\n".join(f"+{line}" for line in new_content.split("\n"))
+            # The executor's own normalisation (tools/execution.py): aliases, coercion, and
+            # the path resolved against the project root, inside the sandbox.
+            # dispatch's own argument checks, in its order (execution_policy.py): a call
+            # it refuses has nothing to preview
+            canonical = canonicalize_arguments(tool_name, arguments)
+            if set(canonical) - _FILE_EDITOR_PARAMETERS:
                 return None
-
-            original = path.read_text(encoding="utf-8")
-            original_lines = original.splitlines(keepends=True)
-
-            if operation == "write":
-                new_content = arguments.get("content", "")
-                new_lines = new_content.splitlines(keepends=True)
-            elif operation == "replace":
-                old_string = arguments.get("old_string", "")
-                new_string = arguments.get("new_string", "")
-                new_content = original.replace(old_string, new_string, 1)
-                new_lines = new_content.splitlines(keepends=True)
-            elif operation == "insert":
-                line_num = arguments.get("line_number", 1)
-                content = arguments.get("content", "")
-                lines = list(original_lines)
-                idx = max(0, min(line_num - 1, len(lines)))
-                lines.insert(idx, content + "\n")
-                new_lines = lines
-            elif operation == "delete":
-                line_num = arguments.get("line_number", 1)
-                lines = list(original_lines)
-                idx = line_num - 1
-                if 0 <= idx < len(lines):
-                    lines.pop(idx)
-                new_lines = lines
-            else:
+            valid, _ = ValidationAuthority().validate(ToolRequest(name=tool_name, arguments=canonical))
+            if not valid:
                 return None
+            ctx = self.registry.project_ctx
+            arguments = normalize_arguments(tool_name, canonical, ctx)
+            if not arguments.get("file_path") or not arguments.get("operation"):
+                return None
+            text = str(file_editor(ctx, **{**arguments, "dry_run": True}))
+            shown = ctx.to_relative(ctx.validate_path(arguments["file_path"]))
+            target = shown if Path(shown).is_absolute() else f"b/{shown}"
+            if text.startswith("[DRY RUN] Would create"):
+                # the tool creates an empty file: say so, without inventing a diff row
+                return f"--- /dev/null\n+++ {target}\n(new empty file)"
+            if text.startswith("[DRY RUN] Would rewrite the line endings"):
+                source = shown if Path(shown).is_absolute() else f"a/{shown}"
+                return f"--- {source}\n+++ {target}\n(line endings change; the text is unchanged)"
+            written = f"[DRY RUN] No changes written to {shown}."
+            if not text.startswith(written):
+                return None  # a refusal, a no-op, or nothing to show
+            # the known prefix first: a file name may itself hold a newline
+            note, _, diff = text[len(written):].partition("\n")
+            note = note.strip()  # what the tool adds about line endings
+            diff = diff.rstrip("\n")
+            return (f"{diff}\n{note}" if note else diff) or None
 
-            diff = difflib.unified_diff(
-                original_lines,
-                new_lines,
-                fromfile=f"a/{path.name}",
-                tofile=f"b/{path.name}",
-                lineterm="",
-            )
-            return "\n".join(diff) or None
-
+        except PathOutsideSandboxError:
+            return None  # the tool refuses this path: nothing is read, nothing is shown
         except Exception:  # noqa: BLE001 - diff preview guard: preview rendering is cosmetic and must never block a confirmation
             logger.opt(exception=True).debug(
                 "Diff preview generation failed for tool {}", tool_name
@@ -704,7 +701,13 @@ class AyderApp(App):
         result_holder: list[ConfirmResult | None] = [None]
 
         description = describe_tool_action(tool_name, arguments)
-        diff_content = self._generate_diff(tool_name, arguments)
+        # The dry run waits on the editor's path lock and reads the file: off the
+        # event loop, so the TUI keeps running while another edit holds the lock.
+        diff_content = (
+            await asyncio.to_thread(self._generate_diff, tool_name, arguments)
+            if tool_name == "file_editor"
+            else None  # no preview: never wait on a worker thread
+        )
 
         def on_result(result):
             if event.is_set():

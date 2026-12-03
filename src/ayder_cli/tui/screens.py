@@ -50,6 +50,16 @@ class CLIConfirmScreen(ModalScreen[ConfirmResult | None]):
         self.action_name = action_name
         self.selected_index = 0
         self._retired = False
+        self._answered = False
+
+    def _answer(self, result: ConfirmResult | None) -> None:
+        """Dismiss with the first answer only. Two answer keys queued together (a paste, a double
+        tap while the app is busy) reach the handler before the pop, and a second dismiss of the
+        same screen raises ScreenStackError."""
+        if self._answered:
+            return
+        self._answered = True
+        self.dismiss(result)
 
     def retire(self) -> None:
         """Close the dialog without an answer, for a waiter that ended (R14).
@@ -60,13 +70,21 @@ class CLIConfirmScreen(ModalScreen[ConfirmResult | None]):
         and nothing here may raise in place of the cancellation.
         """
         if self.is_active:
-            self.dismiss(None)
+            self._answer(None)
         else:
             self._retired = True
 
     def on_screen_resume(self) -> None:
         if self._retired:
-            self.dismiss(None)
+            self._answer(None)
+
+    def on_mount(self) -> None:
+        # Hidden by the theme CSS until "Instruct" is chosen. Textual's auto-focus does not skip a
+        # widget hidden that way, and a focused input takes the y/n keys as text.
+        input_widget = self.query_one("#instruction-input", Input)
+        input_widget.can_focus = False
+        if input_widget.has_focus:
+            self.set_focus(None)  # with a diff pane, auto-focus already chose the pane
 
     def compose(self) -> ComposeResult:
         """Compose the modal."""
@@ -113,14 +131,18 @@ class CLIConfirmScreen(ModalScreen[ConfirmResult | None]):
             return Text("No diff content available")
         lines = self.diff_content.split("\n")
         result = Text()
+        in_header = True  # ---/+++ are file headers only before the first hunk
 
         for line in lines:
             line = line.rstrip("\n")
             if line.startswith("@@"):
+                in_header = False
                 result.append(line + "\n", style="cyan")
-            elif line.startswith("-") and not line.startswith("---"):
+            elif in_header and line.startswith(("---", "+++")):
+                result.append(line + "\n", style="dim")
+            elif line.startswith("-"):
                 result.append(line + "\n", style="red")
-            elif line.startswith("+") and not line.startswith("+++"):
+            elif line.startswith("+"):
                 result.append(line + "\n", style="green")
             else:
                 result.append(line + "\n", style="dim")
@@ -131,11 +153,10 @@ class CLIConfirmScreen(ModalScreen[ConfirmResult | None]):
         """Handle instruction input submission."""
         text = event.value.strip()
         if text:
-            self.dismiss(ConfirmResult("instruct", instructions=text))
+            self._answer(ConfirmResult("instruct", instructions=text))
         else:
             # Empty input, go back to list
-            input_widget = self.query_one("#instruction-input", Input)
-            input_widget.display = False
+            self._hide_instructions()
             self._update_display()
 
     def on_key(self, event) -> None:
@@ -145,7 +166,7 @@ class CLIConfirmScreen(ModalScreen[ConfirmResult | None]):
         if input_widget.display and input_widget.has_focus:
             if event.key.lower() == "escape":
                 event.stop()
-                input_widget.display = False
+                self._hide_instructions()
                 self._update_display()
             return
 
@@ -178,22 +199,29 @@ class CLIConfirmScreen(ModalScreen[ConfirmResult | None]):
             self._select_current()
         elif key == "y":
             event.stop()
-            self.dismiss(ConfirmResult("approve"))
+            self._answer(ConfirmResult("approve"))
         elif key in ("n", "escape", "q"):
             event.stop()
-            self.dismiss(None)
+            self._answer(None)
 
     def _select_current(self) -> None:
         """Select the currently highlighted option."""
         action = self.OPTIONS[self.selected_index][0]
         if action == "approve":
-            self.dismiss(ConfirmResult("approve"))
+            self._answer(ConfirmResult("approve"))
         elif action == "deny":
-            self.dismiss(ConfirmResult("deny"))
+            self._answer(ConfirmResult("deny"))
         elif action == "instruct":
             input_widget = self.query_one("#instruction-input", Input)
+            input_widget.can_focus = True
             input_widget.display = True
             input_widget.focus()
+
+    def _hide_instructions(self) -> None:
+        """Hide the instruction input; while hidden it cannot take focus."""
+        input_widget = self.query_one("#instruction-input", Input)
+        input_widget.display = False
+        input_widget.can_focus = False
 
 
 class CLIPermissionScreen(ModalScreen[set | None]):

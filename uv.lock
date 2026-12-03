@@ -301,7 +301,7 @@ wheels = [
 
 [[package]]
 name = "ayder-cli"
-version = "2.5.10"
+version = "2.5.11"
 source = { editable = "." }
 dependencies = [
     { name = "curl-cffi" },

@@ -76,7 +76,6 @@ Overall Coverage: 84% ███████████████████�
 | `tools/impl.py` | 243 | 6 | **98%** | 🟢 |
 | `ui.py` | 180 | 3 | **98%** | 🟢 |
 | `core/config.py` | 52 | 3 | **94%** | 🟢 |
-| `tools/utils.py` | 28 | 2 | **93%** | 🟢 |
 | `console.py` | 11 | 1 | **91%** | 🟢 |
 | `commands/system.py` | 154 | 25 | **84%** | 🟢 |
 | `commands/tasks.py` | 136 | 1 | **99%** | 🟢 |
@@ -151,10 +150,9 @@ tests/
 │   ├── test_search_codebase.py     # Search codebase tests (18)
 │   ├── test_search_hardening.py    # search_codebase output contract
 │   ├── test_search_python.py       # search_codebase in-process engine
-│   ├── test_tasks.py               # Task tool tests (43)
-│   └── test_utils.py               # Tool utils tests (19)
+│   └── test_tasks.py               # Task tool tests (43)
 └── ui/
-    ├── test_diff_preview.py        # Diff preview tests (23)
+    ├── test_diff_preview.py        # Diff preview tests (18)
     ├── test_tui_helpers.py         # TUI helpers tests (8) - NEW
     ├── test_ui.py                  # UI tests (44)
     └── test_ui_coverage.py         # UI coverage tests (37)

@@ -11,8 +11,6 @@ from ayder_cli.ui import (
     truncate_diff,
     generate_diff_preview,
 )
-from ayder_cli.tools.utils import prepare_new_content
-from ayder_cli.core.context import ProjectContext
 
 
 class TestColorizeDiff(unittest.TestCase):
@@ -222,87 +220,6 @@ class TestGenerateDiffPreview(unittest.TestCase):
         self.assertIsNotNone(result)
         # Should contain truncation message
         self.assertIn("omitted", result)
-
-
-class TestPrepareNewContent(unittest.TestCase):
-    """Test prepare_new_content helper function"""
-
-    def setUp(self):
-        """Create temporary directory for test files"""
-        import tempfile
-        self.temp_dir = Path(tempfile.mkdtemp())
-
-    def tearDown(self):
-        """Clean up temporary files"""
-        import shutil
-        shutil.rmtree(self.temp_dir)
-
-    def test_write_file_content_extraction(self):
-        """Verify write_file extracts content correctly"""
-        fargs = '{"file_path": "test.txt", "content": "hello world"}'
-        result = prepare_new_content("write_file", fargs)
-        self.assertEqual(result, "hello world")
-
-    def test_write_file_dict_argument(self):
-        """Verify write_file works with dict argument (not JSON string)"""
-        fargs = {"file_path": "test.txt", "content": "hello dict"}
-        result = prepare_new_content("write_file", fargs)
-        self.assertEqual(result, "hello dict")
-
-    def test_replace_string_content_preparation(self):
-        """Verify replace_string reads file and applies replacement"""
-        file_path = self.temp_dir / "test.txt"
-        original = "hello world"
-
-        with open(file_path, 'w') as f:
-            f.write(original)
-
-        ctx = ProjectContext(str(self.temp_dir))
-        fargs = {
-            "file_path": "test.txt",
-            "old_string": "world",
-            "new_string": "universe"
-        }
-        result = prepare_new_content("replace_string", fargs, ctx)
-        self.assertEqual(result, "hello universe")
-
-    def test_replace_string_json_argument(self):
-        """Verify replace_string works with JSON string argument"""
-        file_path = self.temp_dir / "test.txt"
-
-        with open(file_path, 'w') as f:
-            f.write("foo bar")
-
-        ctx = ProjectContext(str(self.temp_dir))
-        fargs = '{"file_path": "test.txt", "old_string": "foo", "new_string": "baz"}'
-        result = prepare_new_content("replace_string", fargs, ctx)
-        self.assertEqual(result, "baz bar")
-
-    def test_replace_string_missing_file_returns_empty(self):
-        """Verify missing file returns empty string"""
-        fargs = {
-            "file_path": "/nonexistent/file.txt",
-            "old_string": "old",
-            "new_string": "new"
-        }
-        result = prepare_new_content("replace_string", fargs)
-        self.assertEqual(result, "")
-
-    def test_invalid_json_returns_empty(self):
-        """Verify invalid JSON argument returns empty string"""
-        result = prepare_new_content("write_file", "not valid json")
-        self.assertEqual(result, "")
-
-    def test_unknown_tool_returns_empty(self):
-        """Verify unknown tool returns empty string"""
-        result = prepare_new_content("unknown_tool", '{}')
-        self.assertEqual(result, "")
-
-    def test_write_file_missing_content_returns_empty(self):
-        """Verify write_file without content returns empty"""
-        fargs = '{"file_path": "test.txt"}'
-        result = prepare_new_content("write_file", fargs)
-        self.assertEqual(result, "")
 
 
 if __name__ == "__main__":
