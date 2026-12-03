@@ -239,11 +239,17 @@ def _finalize(
     new_content: str,
     success_msg: str,
     dry_run: bool,
+    creates: bool = False,
 ) -> str:
     """Write *new_content* and return *success_msg*, or, when *dry_run* is set,
-    return a unified diff and write nothing."""
+    return a unified diff and write nothing. *creates* is the caller's own record
+    that the file was absent, so an empty new file is announced, not called a no-op."""
     if dry_run:
         if old_content == new_content:
+            if creates:  # writing "" still creates the file
+                return ToolSuccess(
+                    f"[DRY RUN] Would create {rel_path} as an empty file. Nothing written."
+                )
             return ToolSuccess(f"[DRY RUN] No changes would be made to {rel_path}.")
         # A scratch-dir path stays absolute; a/ and b/ prefixes only fit relative ones.
         absolute = Path(str(rel_path)).is_absolute()
@@ -371,6 +377,7 @@ def file_editor(
                 return _finalize(
                     abs_path, rel_path, old_content, content,
                     f"Successfully wrote to {rel_path} ({detail})", dry_run,
+                    creates=not existed,
                 )
 
             elif operation == "replace":
@@ -444,6 +451,29 @@ def file_editor(
                 else:
                     msg = f"Successfully inserted content at line {line_number} in {rel_path}"
                 return _finalize(abs_path, rel_path, old_content, new_content, msg, dry_run)
+
+            elif operation == "append":
+                if content is None:
+                    return ToolError("Error: 'content' parameter is required for 'append' operation.", "validation")
+                if content == "":
+                    return ToolSuccess(f"Nothing appended to {rel_path} (content is empty)")
+                existed = abs_path.exists()
+                old_content = abs_path.read_text(encoding="utf-8") if existed else ""
+                # never glue the chunk onto an unterminated last line
+                separator = "\n" if old_content and not old_content.endswith("\n") else ""
+                new_content = old_content + separator + content
+                added = len(content.splitlines())
+                detail = (
+                    f"{len(old_content.splitlines())} → {len(new_content.splitlines())} lines"
+                    if existed
+                    else f"created, {added} lines"
+                )
+                if not dry_run:
+                    abs_path.parent.mkdir(parents=True, exist_ok=True)  # like `cat >> file`
+                return _finalize(
+                    abs_path, rel_path, old_content, new_content,
+                    f"Successfully appended {added} lines to {rel_path} ({detail})", dry_run,
+                )
 
             elif operation == "delete":
                 if line_number is None:

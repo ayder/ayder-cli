@@ -22,6 +22,7 @@ import uuid
 from ayder_cli.application.execution_policy import ExecutionPolicy, ToolRequest
 from ayder_cli.application.runtime_factory import create_runtime
 from ayder_cli.core.config import Config, load_config_for_provider
+from ayder_cli.core.context import PathOutsideSandboxError
 from ayder_cli.core.reasoning import get_effort_label
 from ayder_cli.diagnostics import install_asyncio_handler
 from ayder_cli.log import get_logger
@@ -30,6 +31,7 @@ from ayder_cli.logging_config import (
     is_logging_configured,
     setup_logging,
 )
+from ayder_cli.tools.normalization import normalize_arguments
 from ayder_cli.tui.helpers import create_tui_banner
 from ayder_cli.tui.theme_manager import (
     get_theme_css,
@@ -636,18 +638,28 @@ class AyderApp(App):
         if tool_name != "file_editor":
             return None
 
-        file_path = arguments.get("file_path", "")
-        operation = arguments.get("operation", "")
-        
         try:
-            path = Path(file_path)
-            if not path.exists():
-                if operation == "write":
-                    new_content = arguments.get("content", "")
-                    return "\n".join(f"+{line}" for line in new_content.split("\n"))
+            # The executor's own normalisation (tools/execution.py): aliases, coercion, and
+            # the path resolved against the project root, inside the sandbox.
+            arguments = normalize_arguments(tool_name, arguments, self.registry.project_ctx)
+            file_path = arguments.get("file_path")
+            operation = arguments.get("operation", "")
+            if not file_path:
                 return None
-
-            original = path.read_text(encoding="utf-8")
+            path = Path(file_path)
+            if operation == "append" and not arguments.get("content"):
+                return None  # the tool appends nothing: there is no change to show
+            if path.exists():
+                original = path.read_text(encoding="utf-8")
+            elif operation in ("write", "append"):
+                if not isinstance(arguments.get("content"), str):
+                    return None  # the tool refuses a write without content
+                if arguments["content"] == "":
+                    # the tool creates an empty file: say so, without inventing a diff row
+                    return f"--- /dev/null\n+++ b/{path.name}\n(new empty file)"
+                original = ""  # the tool creates the file: diff it against nothing
+            else:
+                return None
             original_lines = original.splitlines(keepends=True)
 
             if operation == "write":
@@ -658,6 +670,11 @@ class AyderApp(App):
                 new_string = arguments.get("new_string", "")
                 new_content = original.replace(old_string, new_string, 1)
                 new_lines = new_content.splitlines(keepends=True)
+            elif operation == "append":
+                content = arguments.get("content", "")
+                # the tool's own separator rule: never glue onto an unterminated last line
+                separator = "\n" if original and not original.endswith("\n") else ""
+                new_lines = (original + separator + content).splitlines(keepends=True)
             elif operation == "insert":
                 line_num = arguments.get("line_number", 1)
                 content = arguments.get("content", "")
@@ -682,8 +699,11 @@ class AyderApp(App):
                 tofile=f"b/{path.name}",
                 lineterm="",
             )
-            return "\n".join(diff) or None
+            # One row per diff line: body lines carry their own newline, headers do not.
+            return "\n".join(line.rstrip("\r\n") for line in diff) or None
 
+        except PathOutsideSandboxError:
+            return None  # the tool refuses this path: nothing is read, nothing is shown
         except Exception:  # noqa: BLE001 - diff preview guard: preview rendering is cosmetic and must never block a confirmation
             logger.opt(exception=True).debug(
                 "Diff preview generation failed for tool {}", tool_name
