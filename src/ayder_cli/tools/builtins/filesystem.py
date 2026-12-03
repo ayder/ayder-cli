@@ -232,6 +232,16 @@ def file_explorer(project_ctx: ProjectContext, path: str = ".") -> str:
         return ToolError(f"Error exploring path: {str(e)}", "execution")
 
 
+_NO_FINAL_NEWLINE = "\\ No newline at end of file"
+
+
+def _diff_lines(text: str) -> list[str]:
+    """Lines split on '\\n' only, each keeping it; the last has none if the file
+    lacks a final newline. (str.splitlines also splits on \\x0c and the like.)"""
+    rows = text.split("\n")
+    return [row + "\n" for row in rows[:-1]] + ([rows[-1]] if rows[-1] else [])
+
+
 def _finalize(
     abs_path,
     rel_path,
@@ -254,9 +264,12 @@ def _finalize(
         # A scratch-dir path stays absolute; a/ and b/ prefixes only fit relative ones.
         absolute = Path(str(rel_path)).is_absolute()
         diff = "".join(
-            difflib.unified_diff(
-                old_content.splitlines(keepends=True),
-                new_content.splitlines(keepends=True),
+            # a row without its newline is the file's unterminated last line: end the
+            # row and mark it, as diff -u does, so it never runs into the next row
+            row if row.endswith("\n") else f"{row}\n{_NO_FINAL_NEWLINE}\n"
+            for row in difflib.unified_diff(
+                _diff_lines(old_content),
+                _diff_lines(new_content),
                 fromfile=str(rel_path) if absolute else f"a/{rel_path}",
                 tofile=str(rel_path) if absolute else f"b/{rel_path}",
             )
