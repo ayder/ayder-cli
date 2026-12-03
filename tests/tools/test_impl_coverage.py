@@ -16,7 +16,6 @@ impl = ImplNamespace()
 impl.search_codebase = search.search_codebase
 
 impl.get_project_structure = utils_tools.get_project_structure
-impl._generate_manual_tree = utils_tools._generate_manual_tree
 impl.manage_environment_vars = utils_tools.manage_environment_vars
 
 impl.read_file = filesystem.read_file
@@ -25,80 +24,6 @@ impl.file_explorer = filesystem.file_explorer
 impl.MAX_FILE_SIZE = filesystem.MAX_FILE_SIZE
 
 impl.bash = shell.bash
-
-
-class TestGetProjectStructureEdgeCases:
-    """Test get_project_structure() edge cases."""
-
-    @patch("ayder_cli.tools.builtins.utils_tools.shutil.which")
-    @patch("ayder_cli.tools.builtins.utils_tools.subprocess.run")
-    def test_tree_fallback_on_error(self, mock_run, mock_which, tmp_path):
-        """Test fallback to manual tree when tree command fails."""
-        mock_which.return_value = "/usr/bin/tree"
-        mock_run.side_effect = Exception("Tree failed")
-        
-        ctx = ProjectContext(str(tmp_path))
-        result = impl.get_project_structure(ctx, max_depth=2)
-
-        # Should return the manual tree fallback
-        assert isinstance(result, str)
-        assert len(result) > 0
-
-    @patch("ayder_cli.tools.builtins.utils_tools.shutil.which")
-    def test_manual_tree_no_tree_command(self, mock_which, tmp_path):
-        """Test manual tree generation when tree not available."""
-        mock_which.return_value = None
-        
-        ctx = ProjectContext(str(tmp_path))
-        result = impl.get_project_structure(ctx, max_depth=2)
-
-        assert isinstance(result, str)
-
-    def test_manual_tree_max_depth_variations(self, tmp_path, monkeypatch):
-        """Test manual tree with different max_depth values."""
-        # Create nested structure
-        (tmp_path / "level1").mkdir()
-        (tmp_path / "level1" / "level2").mkdir()
-        (tmp_path / "level1" / "level2" / "level3").mkdir()
-        (tmp_path / "file1.txt").write_text("content")
-
-        monkeypatch.chdir(tmp_path)
-        ctx = ProjectContext(str(tmp_path))
-
-        # Test depth 1 - only root level
-        result_depth1 = impl._generate_manual_tree(ctx, max_depth=1)
-        lines_depth1 = result_depth1.split("\n")
-
-        # Test depth 3 - should show more levels
-        result_depth3 = impl._generate_manual_tree(ctx, max_depth=3)
-        lines_depth3 = result_depth3.split("\n")
-
-        # Depth 3 should have more lines than depth 1
-        assert len(lines_depth3) >= len(lines_depth1)
-
-    def test_manual_tree_permission_error(self, tmp_path, monkeypatch):
-        """Test manual tree with permission errors."""
-        # Skip on Windows
-        if sys.platform == 'win32':
-            pytest.skip("Permission tests not applicable on Windows")
-
-        # Create structure with restricted directory
-        (tmp_path / "restricted").mkdir()
-        (tmp_path / "public").mkdir()
-        (tmp_path / "public" / "file.txt").write_text("content")
-
-        # Restrict access
-        (tmp_path / "restricted").chmod(0o000)
-
-        try:
-            monkeypatch.chdir(tmp_path)
-            ctx = ProjectContext(str(tmp_path))
-            result = impl._generate_manual_tree(ctx, max_depth=3)
-            # Should complete without error even with permission error
-            assert isinstance(result, str)
-        finally:
-            # Restore permissions
-            (tmp_path / "restricted").chmod(0o755)
 
 
 class TestReadFileEdgeCases:

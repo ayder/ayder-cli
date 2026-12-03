@@ -370,9 +370,11 @@ def test_full_tree_census_is_frozen():
     # boundary) adds one.
     # tools/builtins/search.py (2.5.10, the in-process search engine) drops
     # its ripgrep and grep subprocess boundaries (two fewer).
+    # tools/builtins/utils_tools.py (2.5.10, get_project_structure on the search
+    # file set) drops its `tree` subprocess boundary (one fewer).
     code, out = _run()
-    assert "broad=130" in out, out
+    assert "broad=129" in out, out
     assert "files=124/124" in out, out
     code, out = _run("--expect-broad", "137")
     assert code == 1
-    assert "census: found 130" in out
+    assert "census: found 129" in out
