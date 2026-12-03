@@ -34,11 +34,14 @@ def write_plugin(
     tools: bool = True,
     raises: bool = False,
     version: str = "1.0.0",
+    dependencies: dict[str, str] | None = None,
 ) -> Path:
     """Write the plugin ``name`` under ``root`` and return its folder.
 
     ``tools`` False omits ``[tools]`` (a skills-only plugin). ``raises`` makes
     the definitions module raise on import, as a broken plugin does.
+    ``dependencies`` writes a ``[dependencies]`` table; the tool's module is
+    imported only when the tool is called, as a lazy plugin's dependency is.
     """
     plugin_dir = Path(root) / name
     plugin_dir.mkdir(parents=True)
@@ -51,6 +54,10 @@ def write_plugin(
         f'description = "{name} plugin"\n'
         'author = "test"\n'
     )
+    if dependencies:
+        toml += "\n[dependencies]\n" + "".join(
+            f'"{dist}" = "{spec}"\n' for dist, spec in dependencies.items()
+        )
     if tools:
         toml += f'\n[tools]\ndefinitions = "{stem}_defs.py"\n'
         body = "raise RuntimeError('broken plugin')\n" if raises else ""
