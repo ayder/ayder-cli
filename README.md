@@ -707,6 +707,7 @@ num_ctx = 200000
 # --- Agents ---
 
 [agents.code-reviewer]
+description = "Reviews diffs for bugs, security and style"
 system_prompt = """You are a senior code reviewer. Review the code for bugs,
 security issues, and style violations. Be concise and actionable."""
 provider = "anthropic"         # Optional: use a different provider than main
@@ -727,6 +728,7 @@ Each agent field:
 | Field | Required | Description |
 |-------|----------|-------------|
 | `system_prompt` | Yes | The agent's role and instructions |
+| `description` | No | One line shown by `agent(action="list")` (default: the start of `system_prompt`) |
 | `provider` | No | LLM provider profile name (inherits from `[app]` if omitted) |
 | `model` | No | Model name override (inherits from provider profile if omitted) |
 | `skills` | No | `"none"` or a list of skill names (inherits from the provider profile; default: the built-in skills) |
