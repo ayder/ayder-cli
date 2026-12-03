@@ -79,7 +79,8 @@ TOOL_DEFINITIONS: Tuple[ToolDefinition, ...] = (
                 "branch": {
                     "type": "string",
                     "description": (
-                        "[create] Working branch. Defaults to 'agent/<slug>'."
+                        "[create] The branch recorded in the task's Branch: line "
+                        "(default 'agent/<slug>'). Creates no git branch."
                     ),
                 },
                 "status": {
