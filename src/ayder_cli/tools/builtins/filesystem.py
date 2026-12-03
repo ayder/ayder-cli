@@ -333,6 +333,33 @@ def _closest_match_hint(file_content: str, old_string: str) -> str:
     )
 
 
+# A missing parameter whose text was sent under another operation's name:
+# missing name -> (the name that arrived instead, what to do).
+_STAND_INS = {
+    "new_string": ("content", "pass the new text as 'new_string'"),
+    "content": ("new_string", "use 'content'"),
+}
+
+
+def _missing_parameters(
+    operation: str,
+    required: dict[str, object],
+    content: str | None = None,
+    new_string: str | None = None,
+) -> ToolError:
+    """A validation error that names only the required parameters that are None,
+    in the order given, and points away from a stand-in sent in their place."""
+    missing = [name for name, value in required.items() if value is None]
+    message = f"Error: '{operation}' requires {' and '.join(repr(n) for n in missing)} (missing)."
+    supplied = {"content": content, "new_string": new_string}
+    for name in missing:
+        if name in _STAND_INS:
+            other, advice = _STAND_INS[name]
+            if supplied[other] is not None:
+                message += f" '{other}' is not used by '{operation}'; {advice}."
+    return ToolError(message, "validation")
+
+
 def file_editor(
     project_ctx: ProjectContext,
     file_path: str,
@@ -363,7 +390,7 @@ def file_editor(
         with _path_lock(abs_path):
             if operation == "write":
                 if content is None:
-                    return ToolError("Error: 'content' parameter is required for 'write' operation.", "validation")
+                    return _missing_parameters("write", {"content": content}, new_string=new_string)
                 existed = abs_path.exists()
                 old_content = abs_path.read_text(encoding="utf-8") if existed else ""
                 if not dry_run:
@@ -382,7 +409,10 @@ def file_editor(
 
             elif operation == "replace":
                 if old_string is None or new_string is None:
-                    return ToolError("Error: 'old_string' and 'new_string' are required for 'replace' operation.", "validation")
+                    return _missing_parameters(
+                        "replace", {"old_string": old_string, "new_string": new_string},
+                        content=content,
+                    )
                 if not regex and old_string == new_string:
                     return ToolError(
                         "Error: old_string and new_string are identical; nothing to replace.",
@@ -428,7 +458,10 @@ def file_editor(
 
             elif operation == "insert":
                 if line_number is None or content is None:
-                    return ToolError("Error: 'line_number' and 'content' are required for 'insert' operation.", "validation")
+                    return _missing_parameters(
+                        "insert", {"line_number": line_number, "content": content},
+                        new_string=new_string,
+                    )
                 if not abs_path.exists():
                     return ToolError(f"Error: File '{rel_path}' does not exist.")
                 with open(abs_path, "r", encoding="utf-8") as f:
@@ -454,7 +487,7 @@ def file_editor(
 
             elif operation == "append":
                 if content is None:
-                    return ToolError("Error: 'content' parameter is required for 'append' operation.", "validation")
+                    return _missing_parameters("append", {"content": content}, new_string=new_string)
                 if content == "":
                     return ToolSuccess(f"Nothing appended to {rel_path} (content is empty)")
                 existed = abs_path.exists()
@@ -477,7 +510,7 @@ def file_editor(
 
             elif operation == "delete":
                 if line_number is None:
-                    return ToolError("Error: 'line_number' is required for 'delete' operation.", "validation")
+                    return _missing_parameters("delete", {"line_number": line_number})
                 if not abs_path.exists():
                     return ToolError(f"Error: File '{rel_path}' does not exist.")
                 with open(abs_path, "r", encoding="utf-8") as f:
