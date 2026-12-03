@@ -16,6 +16,7 @@ from dataclasses import dataclass
 from pathlib import Path
 from typing import cast
 import asyncio
+import inspect
 import uuid
 
 from ayder_cli.application.execution_policy import ExecutionPolicy, ToolRequest
@@ -30,6 +31,7 @@ from ayder_cli.logging_config import (
     is_logging_configured,
     setup_logging,
 )
+from ayder_cli.application.validation import ValidationAuthority
 from ayder_cli.tools.builtins.filesystem import file_editor
 from ayder_cli.tools.normalization import normalize_arguments
 from ayder_cli.tui.helpers import create_tui_banner
@@ -191,11 +193,9 @@ def _enable_installed_plugin_tags(tool_tags, plugin_defs, status_names) -> froze
     return frozenset(tool_tags | extra) if extra else tool_tags
 
 
-# The arguments file_editor takes from a call; the preview adds dry_run itself.
-_FILE_EDITOR_PARAMETERS = (
-    "file_path", "operation", "content", "old_string", "new_string",
-    "line_number", "replace_all", "regex",
-)
+# The arguments a call may give file_editor (dispatch refuses any other); the
+# preview forces dry_run itself.
+_FILE_EDITOR_PARAMETERS = frozenset(inspect.signature(file_editor).parameters) - {"project_ctx"}
 
 class AyderApp(App):
     """
@@ -652,15 +652,29 @@ class AyderApp(App):
             arguments = normalize_arguments(tool_name, arguments, self.registry.project_ctx)
             if not arguments.get("file_path") or not arguments.get("operation"):
                 return None
-            call = {k: v for k, v in arguments.items() if k in _FILE_EDITOR_PARAMETERS}
-            text = str(file_editor(self.registry.project_ctx, **call, dry_run=True))
+            # dispatch's own argument checks: a call it refuses has nothing to preview
+            if set(arguments) - _FILE_EDITOR_PARAMETERS:
+                return None
+            valid, _ = ValidationAuthority().validate(ToolRequest(name=tool_name, arguments=arguments))
+            if not valid:
+                return None
+            ctx = self.registry.project_ctx
+            text = str(file_editor(ctx, **{**arguments, "dry_run": True}))
+            shown = ctx.to_relative(ctx.validate_path(arguments["file_path"]))
+            target = shown if Path(shown).is_absolute() else f"b/{shown}"
             if text.startswith("[DRY RUN] Would create"):
                 # the tool creates an empty file: say so, without inventing a diff row
-                return f"--- /dev/null\n+++ b/{Path(call['file_path']).name}\n(new empty file)"
+                return f"--- /dev/null\n+++ {target}\n(new empty file)"
+            if text.startswith("[DRY RUN] Would rewrite the line endings"):
+                source = shown if Path(shown).is_absolute() else f"a/{shown}"
+                return f"--- {source}\n+++ {target}\n(line endings change; the text is unchanged)"
             header, _, diff = text.partition("\n")
             if not header.startswith("[DRY RUN] No changes written"):
                 return None  # a refusal, a no-op, or nothing to show
-            return diff.rstrip("\n") or None
+            _, found, ends = header.partition(" The line endings change ")
+            note = f"line endings change {ends.rstrip('.')}" if found else ""
+            diff = diff.rstrip("\n")
+            return (f"{diff}\n({note})" if note else diff) or None
 
         except PathOutsideSandboxError:
             return None  # the tool refuses this path: nothing is read, nothing is shown
@@ -684,7 +698,9 @@ class AyderApp(App):
         result_holder: list[ConfirmResult | None] = [None]
 
         description = describe_tool_action(tool_name, arguments)
-        diff_content = self._generate_diff(tool_name, arguments)
+        # The dry run waits on the editor's path lock and reads the file: off the
+        # event loop, so the TUI keeps running while another edit holds the lock.
+        diff_content = await asyncio.to_thread(self._generate_diff, tool_name, arguments)
 
         def on_result(result):
             if event.is_set():

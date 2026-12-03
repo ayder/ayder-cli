@@ -83,3 +83,64 @@ def test_removed_line_starting_with_dashes_renders_as_a_removal(tmp_path):
     start = sum(len(r) + 1 for r in text.plain.split("\n")[:row])
     styles = {str(span.style) for span in text.spans if span.start <= start < span.end}
     assert styles == {"red"}
+
+
+def test_insert_with_newline_previews_one_row(tmp_path):
+    """Preservation, with the expected rows spelled out (Codex nit)."""
+    f = tmp_path / "f.txt"
+    f.write_text("one\ntwo\n")
+    preview = _app(tmp_path)._generate_diff("file_editor", {
+        "file_path": str(f), "operation": "insert", "line_number": 2, "content": "mid\n",
+    })
+    assert _rows(preview) == ["@@ -1,2 +1,3 @@", " one", "+mid", " two"]
+
+
+@pytest.mark.parametrize("extra", [{"bogus": 1}, {"replace_all": "sometimes"}],
+                         ids=["unknown-keyword", "bad-type"])
+def test_call_dispatch_rejects_has_no_preview(tmp_path, extra):
+    """Codex review of branch D: the preview applies dispatch's argument checks."""
+    f = tmp_path / "f.txt"
+    f.write_text("x\nx\n")
+    preview = _app(tmp_path)._generate_diff("file_editor", {
+        "file_path": str(f), "operation": "replace", "old_string": "x", "new_string": "y",
+        "replace_all": True, **extra,
+    })
+    assert preview is None
+
+
+def test_empty_new_file_header_keeps_the_directory(tmp_path):
+    preview = _app(tmp_path)._generate_diff("file_editor", {
+        "file_path": str(tmp_path / "sub" / "new.md"), "operation": "write", "content": "",
+    })
+    assert (preview or "").splitlines() == ["--- /dev/null", "+++ b/sub/new.md", "(new empty file)"]
+
+
+def test_preview_does_not_block_the_event_loop(tmp_path):
+    """Codex review of branch D: the dry run waits on the editor's path lock; it
+    runs off the event loop, so the TUI keeps ticking while another edit holds it."""
+    import asyncio
+    import threading
+    import time
+
+    from ayder_cli.tools.builtins.filesystem import _path_lock
+
+    f = tmp_path / "f.txt"
+    f.write_text("x\n")
+    app = _app(tmp_path)
+    app._pending_confirmation = None
+    app.push_screen = lambda dialog, callback: callback(None)
+    lock = _path_lock(f.resolve())
+    lock.acquire()
+    threading.Timer(0.4, lock.release).start()
+
+    async def scenario():
+        confirm = asyncio.create_task(app._request_confirmation("file_editor", {
+            "file_path": str(f), "operation": "append", "content": "y\n",
+        }))
+        start = time.monotonic()
+        await asyncio.sleep(0.02)
+        tick = time.monotonic() - start
+        await confirm
+        return tick
+
+    assert asyncio.run(scenario()) < 0.2

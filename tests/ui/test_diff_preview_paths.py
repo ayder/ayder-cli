@@ -169,7 +169,7 @@ def test_write_empty_content_to_missing_file_announces_creation(tmp_path):
     diff = _app(tmp_path)._generate_diff("file_editor", {
         "file_path": str(tmp_path / "sub" / "new.md"), "operation": "write", "content": "",
     })
-    assert (diff or "").splitlines() == ["--- /dev/null", "+++ b/new.md", "(new empty file)"]
+    assert (diff or "").splitlines() == ["--- /dev/null", "+++ b/sub/new.md", "(new empty file)"]
 
 
 @pytest.mark.parametrize("arguments", [{}, {"content": None}], ids=["omitted", "null"])

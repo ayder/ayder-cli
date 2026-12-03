@@ -57,7 +57,8 @@ class TestDryRunMarksMissingFinalNewline:
         target.write_text("a\x0cb\n")
         result = file_editor(project_context, str(target), "append",
                              content="c\n", dry_run=True)
-        assert MARKER not in str(result)
+        assert result.is_success, result
+        assert _body(result) == [" a\x0cb", "+c"]
 
 
 class TestCrlfFilesKeepCrlf:
@@ -108,3 +109,43 @@ class TestCrlfFilesKeepCrlf:
         """Preservation: write sends the complete file, so it is not converted."""
         file_editor(project_context, str(crlf), "write", content="a\nb\n")
         assert crlf.read_bytes() == b"a\nb\n"
+
+
+
+class TestLineEndingsAfterReview:
+    """Codex review of branch D. Baseline regressions unless marked."""
+
+    def test_lone_cr_makes_a_file_mixed(self, tmp_path, project_context):
+        """A lone CR next to CRLF is a mixed file, which behaves as before S5."""
+        f = tmp_path / "m.txt"
+        f.write_bytes(b"a\r\nb\rc")
+        file_editor(project_context, str(f), "append", content="d\n")
+        assert f.read_bytes() == b"a\nb\nc\nd\n"
+
+    def test_lone_cr_in_new_text_becomes_crlf_in_a_crlf_file(self, tmp_path, project_context):
+        f = tmp_path / "w.txt"
+        f.write_bytes(b"a\r\n")
+        file_editor(project_context, str(f), "append", content="b\rc\n")
+        assert f.read_bytes() == b"a\r\nb\r\nc\r\n"
+
+    def test_write_that_only_changes_line_endings_is_announced(self, tmp_path, project_context):
+        f = tmp_path / "w.txt"
+        f.write_bytes(b"a\r\nb\r\n")
+        result = file_editor(project_context, str(f), "write", content="a\nb\n", dry_run=True)
+        assert result == (
+            "[DRY RUN] Would rewrite the line endings of w.txt; the text is unchanged. "
+            "Nothing written."
+        )
+        assert f.read_bytes() == b"a\r\nb\r\n"
+
+    def test_write_of_identical_bytes_is_no_change(self, tmp_path, project_context):
+        f = tmp_path / "w.txt"
+        f.write_bytes(b"a\r\nb\r\n")
+        result = file_editor(project_context, str(f), "write", content="a\r\nb\r\n", dry_run=True)
+        assert result == "[DRY RUN] No changes would be made to w.txt."
+
+    def test_dry_run_rows_carry_no_carriage_returns(self, tmp_path, project_context):
+        f = tmp_path / "l.txt"
+        f.write_bytes(b"a\n")
+        result = file_editor(project_context, str(f), "append", content="b\r\n", dry_run=True)
+        assert _body(result) == [" a", "+b"]
