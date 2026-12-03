@@ -642,7 +642,7 @@ class AyderApp(App):
         try:
             path = Path(file_path)
             if not path.exists():
-                if operation == "write":
+                if operation in ("write", "append"):
                     new_content = arguments.get("content", "")
                     return "\n".join(f"+{line}" for line in new_content.split("\n"))
                 return None
@@ -658,6 +658,11 @@ class AyderApp(App):
                 new_string = arguments.get("new_string", "")
                 new_content = original.replace(old_string, new_string, 1)
                 new_lines = new_content.splitlines(keepends=True)
+            elif operation == "append":
+                content = arguments.get("content", "")
+                # the tool's own separator rule: never glue onto an unterminated last line
+                separator = "\n" if original and not original.endswith("\n") else ""
+                new_lines = (original + separator + content).splitlines(keepends=True)
             elif operation == "insert":
                 line_num = arguments.get("line_number", 1)
                 content = arguments.get("content", "")

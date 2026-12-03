@@ -304,6 +304,50 @@ class TestGenerateDiff:
         assert "-    pass" in diff
         assert "+    return 42" in diff
 
+    @staticmethod
+    def _changed(diff):
+        """The diff's +/- body lines, without the ---/+++ headers."""
+        return [
+            line for line in diff.splitlines()
+            if line[:1] in ("+", "-") and not line.startswith(("+++", "---"))
+        ]
+
+    def test_append_previews_only_the_chunk(self, tmp_path):
+        """2.5.11 step 4, new interface: append to a terminated file adds lines only."""
+        from ayder_cli.tui import AyderApp
+
+        f = tmp_path / "notes.md"
+        f.write_text("a\n")
+        app = AyderApp.__new__(AyderApp)
+        diff = app._generate_diff("file_editor", {
+            "operation": "append", "file_path": str(f), "content": "b\nc\n",
+        })
+        assert diff is not None
+        assert self._changed(diff) == ["+b", "+c"]
+
+    def test_append_preview_follows_the_separator_rule(self, tmp_path):
+        """An unterminated last line gains its newline, then the chunk follows."""
+        from ayder_cli.tui import AyderApp
+
+        f = tmp_path / "notes.md"
+        f.write_text("one\ntwo")
+        app = AyderApp.__new__(AyderApp)
+        diff = app._generate_diff("file_editor", {
+            "operation": "append", "file_path": str(f), "content": "three\n",
+        })
+        assert diff is not None
+        assert self._changed(diff) == ["-two", "+two", "+three"]
+
+    def test_append_to_missing_file_previews_added_lines(self, tmp_path):
+        from ayder_cli.tui import AyderApp
+
+        app = AyderApp.__new__(AyderApp)
+        diff = app._generate_diff("file_editor", {
+            "operation": "append", "file_path": str(tmp_path / "new.md"), "content": "x\ny\n",
+        })
+        assert diff is not None
+        assert "+x" in diff and "+y" in diff
+
 
 class TestRunTuiPermissions:
     """Tests for run_tui permission passthrough."""
