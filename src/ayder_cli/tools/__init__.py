@@ -19,7 +19,6 @@ from ayder_cli.tools.hooks import (
     PreExecuteCallback,
     PostExecuteCallback,
 )
-from ayder_cli.tools.utils import prepare_new_content
 from ayder_cli.core.result import ToolSuccess, ToolError, ToolResult
 
 __all__ = [
@@ -44,8 +43,6 @@ __all__ = [
     "MiddlewareFunc",
     "PreExecuteCallback",
     "PostExecuteCallback",
-    # Utils
-    "prepare_new_content",
     # Result types
     "ToolSuccess",
     "ToolError",
