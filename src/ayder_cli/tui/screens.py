@@ -113,14 +113,18 @@ class CLIConfirmScreen(ModalScreen[ConfirmResult | None]):
             return Text("No diff content available")
         lines = self.diff_content.split("\n")
         result = Text()
+        in_header = True  # ---/+++ are file headers only before the first hunk
 
         for line in lines:
             line = line.rstrip("\n")
             if line.startswith("@@"):
+                in_header = False
                 result.append(line + "\n", style="cyan")
-            elif line.startswith("-") and not line.startswith("---"):
+            elif in_header and line.startswith(("---", "+++")):
+                result.append(line + "\n", style="dim")
+            elif line.startswith("-"):
                 result.append(line + "\n", style="red")
-            elif line.startswith("+") and not line.startswith("+++"):
+            elif line.startswith("+"):
                 result.append(line + "\n", style="green")
             else:
                 result.append(line + "\n", style="dim")

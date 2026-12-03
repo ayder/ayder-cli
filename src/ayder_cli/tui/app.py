@@ -16,7 +16,6 @@ from dataclasses import dataclass
 from pathlib import Path
 from typing import cast
 import asyncio
-import difflib
 import uuid
 
 from ayder_cli.application.execution_policy import ExecutionPolicy, ToolRequest
@@ -31,6 +30,7 @@ from ayder_cli.logging_config import (
     is_logging_configured,
     setup_logging,
 )
+from ayder_cli.tools.builtins.filesystem import file_editor
 from ayder_cli.tools.normalization import normalize_arguments
 from ayder_cli.tui.helpers import create_tui_banner
 from ayder_cli.tui.theme_manager import (
@@ -190,6 +190,12 @@ def _enable_installed_plugin_tags(tool_tags, plugin_defs, status_names) -> froze
     extra.update(name for name in status_names if name not in ("core", "metadata"))
     return frozenset(tool_tags | extra) if extra else tool_tags
 
+
+# The arguments file_editor takes from a call; the preview adds dry_run itself.
+_FILE_EDITOR_PARAMETERS = (
+    "file_path", "operation", "content", "old_string", "new_string",
+    "line_number", "replace_all", "regex",
+)
 
 class AyderApp(App):
     """
@@ -634,7 +640,9 @@ class AyderApp(App):
         return is_tool_blocked_in_safe_mode(tool_name, self.safe_mode)
 
     def _generate_diff(self, tool_name: str, arguments: dict) -> str | None:
-        """Generate a diff preview for file-modifying tools."""
+        """The diff file_editor itself would make: its own dry run, so the preview
+        can never disagree with the edit (None when the tool would refuse or change
+        nothing)."""
         if tool_name != "file_editor":
             return None
 
@@ -642,65 +650,17 @@ class AyderApp(App):
             # The executor's own normalisation (tools/execution.py): aliases, coercion, and
             # the path resolved against the project root, inside the sandbox.
             arguments = normalize_arguments(tool_name, arguments, self.registry.project_ctx)
-            file_path = arguments.get("file_path")
-            operation = arguments.get("operation", "")
-            if not file_path:
+            if not arguments.get("file_path") or not arguments.get("operation"):
                 return None
-            path = Path(file_path)
-            if operation == "append" and not arguments.get("content"):
-                return None  # the tool appends nothing: there is no change to show
-            if path.exists():
-                original = path.read_text(encoding="utf-8")
-            elif operation in ("write", "append"):
-                if not isinstance(arguments.get("content"), str):
-                    return None  # the tool refuses a write without content
-                if arguments["content"] == "":
-                    # the tool creates an empty file: say so, without inventing a diff row
-                    return f"--- /dev/null\n+++ b/{path.name}\n(new empty file)"
-                original = ""  # the tool creates the file: diff it against nothing
-            else:
-                return None
-            original_lines = original.splitlines(keepends=True)
-
-            if operation == "write":
-                new_content = arguments.get("content", "")
-                new_lines = new_content.splitlines(keepends=True)
-            elif operation == "replace":
-                old_string = arguments.get("old_string", "")
-                new_string = arguments.get("new_string", "")
-                new_content = original.replace(old_string, new_string, 1)
-                new_lines = new_content.splitlines(keepends=True)
-            elif operation == "append":
-                content = arguments.get("content", "")
-                # the tool's own separator rule: never glue onto an unterminated last line
-                separator = "\n" if original and not original.endswith("\n") else ""
-                new_lines = (original + separator + content).splitlines(keepends=True)
-            elif operation == "insert":
-                line_num = arguments.get("line_number", 1)
-                content = arguments.get("content", "")
-                lines = list(original_lines)
-                idx = max(0, min(line_num - 1, len(lines)))
-                lines.insert(idx, content + "\n")
-                new_lines = lines
-            elif operation == "delete":
-                line_num = arguments.get("line_number", 1)
-                lines = list(original_lines)
-                idx = line_num - 1
-                if 0 <= idx < len(lines):
-                    lines.pop(idx)
-                new_lines = lines
-            else:
-                return None
-
-            diff = difflib.unified_diff(
-                original_lines,
-                new_lines,
-                fromfile=f"a/{path.name}",
-                tofile=f"b/{path.name}",
-                lineterm="",
-            )
-            # One row per diff line: body lines carry their own newline, headers do not.
-            return "\n".join(line.rstrip("\r\n") for line in diff) or None
+            call = {k: v for k, v in arguments.items() if k in _FILE_EDITOR_PARAMETERS}
+            text = str(file_editor(self.registry.project_ctx, **call, dry_run=True))
+            if text.startswith("[DRY RUN] Would create"):
+                # the tool creates an empty file: say so, without inventing a diff row
+                return f"--- /dev/null\n+++ b/{Path(call['file_path']).name}\n(new empty file)"
+            header, _, diff = text.partition("\n")
+            if not header.startswith("[DRY RUN] No changes written"):
+                return None  # a refusal, a no-op, or nothing to show
+            return diff.rstrip("\n") or None
 
         except PathOutsideSandboxError:
             return None  # the tool refuses this path: nothing is read, nothing is shown
