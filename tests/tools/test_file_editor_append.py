@@ -1,0 +1,77 @@
+"""file_editor 'append': add text to the end of a file (spec S1, 2.5.11)."""
+
+import pytest
+
+from ayder_cli.core.context import ProjectContext
+from ayder_cli.core.result import ToolError
+from ayder_cli.tools.builtins.filesystem import file_editor
+
+
+@pytest.fixture
+def project_context(tmp_path):
+    return ProjectContext(str(tmp_path))
+
+
+class TestAppendExistingFile:
+    """Step 1. New interface: the parent answers "Unknown operation 'append'"."""
+
+    def test_two_appends_land_in_order(self, tmp_path, project_context):
+        target = tmp_path / "notes.md"
+        target.write_text("head\n")
+        file_editor(project_context, str(target), "append", content="first\n")
+        file_editor(project_context, str(target), "append", content="second\n")
+        assert target.read_text() == "head\nfirst\nsecond\n"
+
+    def test_unterminated_last_line_gets_exactly_one_newline(self, tmp_path, project_context):
+        target = tmp_path / "notes.md"
+        target.write_text("one\ntwo")
+        file_editor(project_context, str(target), "append", content="three\n")
+        assert target.read_bytes() == b"one\ntwo\nthree\n"
+
+    def test_content_is_written_verbatim(self, tmp_path, project_context):
+        target = tmp_path / "notes.md"
+        target.write_text("one\n")
+        file_editor(project_context, str(target), "append", content="two")
+        assert target.read_bytes() == b"one\ntwo"
+
+    def test_reply_counts_lines(self, tmp_path, project_context):
+        target = tmp_path / "notes.md"
+        target.write_text("a\nb\n")
+        result = file_editor(project_context, str(target), "append", content="c\nd\ne\n")
+        assert result.is_success, result
+        assert result == "Successfully appended 3 lines to notes.md (2 → 5 lines)"
+
+    def test_total_comes_from_the_new_content(self, tmp_path, project_context):
+        # splitlines() also splits on \x0c: the total is counted, not added up.
+        target = tmp_path / "notes.md"
+        target.write_text("a\x0c")
+        result = file_editor(project_context, str(target), "append", content="b")
+        assert target.read_text() == "a\x0c\nb"
+        assert result == "Successfully appended 1 lines to notes.md (1 → 3 lines)"
+
+    def test_dry_run_returns_diff_and_keeps_bytes(self, tmp_path, project_context):
+        target = tmp_path / "notes.md"
+        target.write_text("one\n")
+        result = file_editor(
+            project_context, str(target), "append", content="two\n", dry_run=True
+        )
+        assert result.startswith("[DRY RUN]"), result
+        assert "+two\n" in result
+        assert target.read_bytes() == b"one\n"
+
+    def test_missing_content_is_a_validation_error(self, tmp_path, project_context):
+        target = tmp_path / "notes.md"
+        target.write_text("one\n")
+        result = file_editor(project_context, str(target), "append")
+        assert isinstance(result, ToolError)
+        assert result.category == "validation"
+        assert "'content'" in result
+        assert target.read_bytes() == b"one\n"
+
+    def test_missing_file_is_refused(self, tmp_path, project_context):
+        result = file_editor(
+            project_context, str(tmp_path / "absent.md"), "append", content="x\n"
+        )
+        assert isinstance(result, ToolError)
+        assert result == "Error: File 'absent.md' does not exist."
+        assert not (tmp_path / "absent.md").exists()
