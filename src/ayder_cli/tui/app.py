@@ -656,6 +656,9 @@ class AyderApp(App):
             else:
                 return None
             original_lines = original.splitlines(keepends=True)
+            if not path.exists() and operation == "write" and not arguments.get("content"):
+                # the tool creates an empty file: say so, without inventing a diff row
+                return f"--- /dev/null\n+++ b/{path.name}\n(new empty file)"
 
             if operation == "write":
                 new_content = arguments.get("content", "")

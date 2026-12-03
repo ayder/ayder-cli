@@ -56,13 +56,20 @@ def test_home_relative_path_previews_the_overwrite(tmp_path, monkeypatch):
     assert _changed(diff) == ["-one", "+new"]
 
 
-def test_path_outside_the_sandbox_is_not_read(tmp_path):
+def test_path_outside_the_sandbox_is_not_read(tmp_path, monkeypatch):
+    from pathlib import Path
+
     root = tmp_path / "proj"; root.mkdir()
     outside = tmp_path / "outside.txt"
     outside.write_text("secret\n")
+    reads = []
+    real_read_text = Path.read_text
+    monkeypatch.setattr(Path, "read_text",
+                        lambda self, *a, **k: reads.append(self) or real_read_text(self, *a, **k))
     diff = _app(root)._generate_diff("file_editor", {
         "file_path": str(outside), "operation": "write", "content": "new\n",
     })
+    assert outside not in reads and outside.resolve() not in reads
     assert diff is None
 
 
@@ -144,6 +151,7 @@ def test_scratch_dir_path_is_previewed(tmp_path):
         "file_path": str(f), "operation": "append", "content": "two\n",
     })
     assert _changed(diff) == ["+two"]
+    assert " one" in (diff or "").splitlines()  # diffed against the file, not against nothing
 
 
 def test_missing_file_has_no_preview_for_replace(tmp_path):
@@ -153,3 +161,12 @@ def test_missing_file_has_no_preview_for_replace(tmp_path):
         "old_string": "a", "new_string": "b",
     })
     assert diff is None
+
+
+def test_write_empty_content_to_missing_file_announces_creation(tmp_path):
+    """Baseline regression (Codex round 2): the tool creates an empty file; the
+    preview says so, without inventing a diff row."""
+    diff = _app(tmp_path)._generate_diff("file_editor", {
+        "file_path": str(tmp_path / "sub" / "new.md"), "operation": "write", "content": "",
+    })
+    assert (diff or "").splitlines() == ["--- /dev/null", "+++ b/new.md", "(new empty file)"]

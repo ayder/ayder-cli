@@ -244,6 +244,10 @@ def _finalize(
     return a unified diff and write nothing."""
     if dry_run:
         if old_content == new_content:
+            if not Path(abs_path).exists():  # writing "" still creates the file
+                return ToolSuccess(
+                    f"[DRY RUN] Would create {rel_path} as an empty file. Nothing written."
+                )
             return ToolSuccess(f"[DRY RUN] No changes would be made to {rel_path}.")
         # A scratch-dir path stays absolute; a/ and b/ prefixes only fit relative ones.
         absolute = Path(str(rel_path)).is_absolute()

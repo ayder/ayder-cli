@@ -153,3 +153,23 @@ class TestConcurrentSameFileEdits:
         final = test_file.read_text()
         missing = [i for i in range(n) if f"done{i}" not in final]
         assert missing == [], f"lost edits from threads {missing}:\n{final}"
+
+
+class TestDryRunEmptyNewFile:
+    """Codex round 2 on 2.5.11 branch A: write of "" to a missing file creates an
+    empty file, so its dry run must not say that nothing would change."""
+
+    def test_dry_run_announces_the_empty_file(self, tmp_path, project_context):
+        target = tmp_path / "sub" / "new.md"
+        result = file_editor(project_context, str(target), "write", content="", dry_run=True)
+        assert result == "[DRY RUN] Would create sub/new.md as an empty file. Nothing written."
+        assert not (tmp_path / "sub").exists()
+
+    def test_dry_run_of_an_unchanged_existing_file_still_says_no_changes(
+        self, tmp_path, project_context
+    ):
+        """Preservation."""
+        target = tmp_path / "same.md"
+        target.write_text("x\n")
+        result = file_editor(project_context, str(target), "write", content="x\n", dry_run=True)
+        assert result == "[DRY RUN] No changes would be made to same.md."

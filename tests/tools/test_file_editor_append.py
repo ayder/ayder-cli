@@ -39,6 +39,7 @@ class TestAppendExistingFile:
         target.write_text("a\nb\n")
         result = file_editor(project_context, str(target), "append", content="c\nd\ne\n")
         assert result == "Successfully appended 3 lines to notes.md (2 → 5 lines)"
+        assert result.is_success, result
 
     def test_total_comes_from_the_new_content(self, tmp_path, project_context):
         # splitlines() also splits on \x0c: the total is counted, not added up.
