@@ -784,6 +784,9 @@ class AyderApp(App):
         # Installed plugins with a newer version at their source: checked in a
         # thread, so startup never waits; the message follows when it is done.
         self._plugin_update_task = asyncio.create_task(self._announce_plugin_updates())
+        # Loaded plugins whose declared dependencies are missing (a reinstall of
+        # ayder drops them); a warning only, nothing is installed.
+        self._plugin_deps_task = asyncio.create_task(self._announce_missing_plugin_dependencies())
 
     async def _announce_plugin_updates(self) -> None:
         """Show one chat message naming installed plugins that can be updated."""
@@ -803,6 +806,20 @@ class AyderApp(App):
         except NoMatches:
             return  # the app closed while the check ran
         chat_view.add_system_message(plugin_updates.update_message(updates))
+
+    async def _announce_missing_plugin_dependencies(self) -> None:
+        """Show one chat message naming loaded plugins' missing dependencies."""
+        from ayder_cli.tools import plugin_manager
+
+        plugins = plugin_manager.global_plugins() + self.registry.project_plugins
+        problems = await asyncio.to_thread(plugin_manager.missing_dependencies, plugins)
+        if not problems:
+            return
+        try:
+            chat_view = self.query_one("#chat-view", ChatView)
+        except NoMatches:
+            return  # the app closed while the check ran
+        chat_view.add_system_message(plugin_manager.dependency_message(problems))
 
     def _position_banner(self) -> None:
         """Size the top spacer so the banner sits just above the input bar."""

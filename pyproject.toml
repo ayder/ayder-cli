@@ -41,6 +41,8 @@ dependencies = [
     # search_codebase: the only Python regex engine with a per-call timeout.
     # Already installed through tiktoken.
     "regex>=2024.11.6",
+    # plugin dependency check at startup: version ranges in plugin.toml.
+    "packaging>=24.0",
 ]
 
 [project.optional-dependencies]

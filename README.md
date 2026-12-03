@@ -856,6 +856,14 @@ automatically. A GitHub source is checked at most once a day; the result is
 kept in `~/.ayder/plugins/update-check.json`. When the check cannot reach a
 source, it says nothing.
 
+`install-plugin` installs a plugin's `[dependencies]` into ayder's environment,
+but `uv tool install` does not record them, so reinstalling or upgrading ayder
+drops them. When the TUI starts, ayder checks each loaded plugin's declared
+dependencies and shows one message naming any that are missing or outside
+their version range, with the fixes: `ayder install-plugin <source> --force`,
+or `--with "<requirement>"` on your `uv tool install` command so they survive
+reinstalls. Nothing is installed automatically.
+
 An installed plugin's tools are enabled at startup. `/plugin <tag>` switches a
 plugin's capability tag off and on for the session (`/plugin` alone opens a
 picker); the system prompt is rebuilt, so the plugin's tool prompts and skills
