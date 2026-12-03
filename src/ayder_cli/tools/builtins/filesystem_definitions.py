@@ -90,7 +90,9 @@ TOOL_DEFINITIONS: Tuple[ToolDefinition, ...] = (
         name="file_editor",
         description=(
             "Modify files. Operations: 'write' (replace the file's entire contents with "
-            "`content`, creating it if absent; send the complete file in one call), "
+            "`content`, creating it if absent; send the complete file in one call; to add to the "
+            "end, use 'append'), "
+            "'append' (add `content` to the end of the file, creating it if absent), "
             "'replace' (literal byte-exact substring match, never normalized: a shorter "
             "old_string matches inside a longer line and leaves the surrounding whitespace "
             "untouched, while an old_string containing whitespace the file lacks fails to "
@@ -112,7 +114,7 @@ TOOL_DEFINITIONS: Tuple[ToolDefinition, ...] = (
                 },
                 "operation": {
                     "type": "string",
-                    "enum": ["write", "replace", "insert", "delete"],
+                    "enum": ["write", "append", "replace", "insert", "delete"],
                     "description": (
                         "The edit operation. insert: content becomes the new line N "
                         "(existing line N and below shift down); line_number past EOF appends."
@@ -121,7 +123,8 @@ TOOL_DEFINITIONS: Tuple[ToolDefinition, ...] = (
                 "content": {
                     "type": "string",
                     "description": (
-                        "Required for 'write' (the complete file) and 'insert' (the line). "
+                        "Required for 'write' (the complete file), 'append' (text added at the end) "
+                        "and 'insert' (the line). "
                         "Accepted up to 10MB."
                     ),
                 },

@@ -124,3 +124,18 @@ class TestAppendEmptyContent:
         assert empty.is_success, empty
         assert isinstance(missing, ToolError) and missing.category == "validation"
         assert target.read_bytes() == b"one\n"
+
+
+class TestAppendSchema:
+    """Step 5. Presence only: the schema offers append and the description names it."""
+
+    def test_operation_enum_offers_append(self):
+        from ayder_cli.tools.definition import TOOL_DEFINITIONS_BY_NAME
+
+        props = TOOL_DEFINITIONS_BY_NAME["file_editor"].parameters["properties"]
+        assert "append" in props["operation"]["enum"]
+
+    def test_description_names_append(self):
+        from ayder_cli.tools.definition import TOOL_DEFINITIONS_BY_NAME
+
+        assert "'append'" in TOOL_DEFINITIONS_BY_NAME["file_editor"].description
