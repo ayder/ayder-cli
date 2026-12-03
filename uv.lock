@@ -301,7 +301,7 @@ wheels = [
 
 [[package]]
 name = "ayder-cli"
-version = "2.5.9"
+version = "2.5.10"
 source = { editable = "." }
 dependencies = [
     { name = "curl-cffi" },
@@ -310,7 +310,9 @@ dependencies = [
     { name = "mcp" },
     { name = "ollama" },
     { name = "openai" },
+    { name = "packaging" },
     { name = "python-dotenv" },
+    { name = "regex" },
     { name = "rich" },
     { name = "textual" },
     { name = "tiktoken" },
@@ -373,8 +375,10 @@ requires-dist = [
     { name = "mcp", specifier = ">=1.19,<2" },
     { name = "ollama", specifier = ">=0.6.2" },
     { name = "openai" },
+    { name = "packaging", specifier = ">=24.0" },
     { name = "pydantic", marker = "extra == 'glm'", specifier = "<2.14" },
     { name = "python-dotenv", specifier = ">=1.0.0" },
+    { name = "regex", specifier = ">=2024.11.6" },
     { name = "rich", specifier = ">=13.0.0" },
     { name = "textual", specifier = "==8.2.8" },
     { name = "tiktoken", specifier = ">=0.7.0" },

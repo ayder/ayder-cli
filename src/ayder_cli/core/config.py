@@ -135,6 +135,7 @@ num_ctx = {gemini_num_ctx}
 
 # Agents inherit the selected LLM profile's effort unless overridden:
 # [agents.reviewer]
+# description = "Reviews code and reports findings"
 # reasoning_effort = "high"
 # system_prompt = "Review code and report findings."
 """

@@ -74,7 +74,7 @@ def _add_common_args(parser: argparse.ArgumentParser) -> None:
     parser.add_argument(
         "-w",
         action="store_true",
-        help="Auto-approve write tools (write_file, replace_string, create_task, etc.)",
+        help="Auto-approve write tools (file_editor, note, task, etc.)",
     )
     parser.add_argument(
         "-x", action="store_true", help="Auto-approve execute tools (bash)"

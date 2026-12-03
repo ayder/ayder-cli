@@ -1391,8 +1391,14 @@ def handle_agent(app: "AyderApp", args: str, chat_view: "ChatView") -> None:
 
 # Command dispatch map: command name -> handler function
 # All handlers have signature (app, args, chat_view) -> None
+def handle_clear(app: AyderApp, args: str, chat_view: ChatView) -> None:
+    """Clear the conversation (saved first as latest-context-before-clear)."""
+    do_clear(app, chat_view)
+
+
 COMMAND_MAP: dict[str, Callable] = {
     "/help": handle_help,
+    "/clear": handle_clear,
     "/provider": handle_provider,
     "/config": handle_config,
     "/model": handle_model,

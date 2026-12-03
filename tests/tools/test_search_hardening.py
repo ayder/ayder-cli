@@ -1,20 +1,18 @@
 """Tests for search_codebase hardening.
 
-Covers, against the real rg and grep binaries (no subprocess mocking):
+Covers the in-process search engine (no subprocess, no mocking):
 - single-file targets via the `directory` parameter
 - patterns that start with '-' (e.g. '-> str')
 - context_lines output integrity (the heading-parser rewrite), across the
   full engine x target x context x format matrix
 - honest truncation reporting when max_results is hit
 - the 'locations' output format (file:line pairs, no content)
-- glob semantics (basename vs path-anchored) and the grep-fallback
-  basename approximation note
-- zero-count filtering in 'count' output on the grep fallback
+- glob semantics (basename vs path-anchored)
+- zero-count filtering in 'count' output
 - schema descriptions that teach the above
 """
 
 import re
-import shutil
 
 import pytest
 
@@ -68,17 +66,11 @@ def project(tmp_path):
     return ProjectContext(str(tmp_path))
 
 
-@pytest.fixture(params=["rg", "grep"])
-def engine(request, monkeypatch):
-    """Run each test against ripgrep and against the grep fallback."""
-    if request.param == "rg":
-        if not shutil.which("rg"):
-            pytest.skip("ripgrep not installed")
-    else:
-        monkeypatch.setattr(
-            "ayder_cli.tools.builtins.search.shutil.which", lambda name: None
-        )
-    return request.param
+@pytest.fixture
+def engine():
+    """The in-process engine. Kept as a fixture so the contract tests read
+    the same as when they ran against rg and grep."""
+    return "python"
 
 
 def _match_lines(result):
@@ -288,69 +280,17 @@ class TestLocationsFormat:
 
 class TestGlobSemantics:
     def test_basename_glob_matches_any_directory(self, project):
-        if not shutil.which("rg"):
-            pytest.skip("ripgrep not installed")
         result = search_codebase(project, "^def ", file_pattern="core.py")
         headers = _file_headers(result)
         assert set(headers) == {"src/core.py", "lib/core.py"}
 
     def test_path_anchored_glob_matches_one_path(self, project):
-        if not shutil.which("rg"):
-            pytest.skip("ripgrep not installed")
         result = search_codebase(project, "^def ", file_pattern="src/core.py")
         assert _file_headers(result) == ["src/core.py"]
 
-    def test_grep_include_precedes_excludes(self, project, monkeypatch):
-        """GNU grep >= 3.6 resolves --include/--exclude by position: a file
-        matching no glob is searched unless the FIRST such option is
-        --include. Emitting excludes first silently disables the include
-        filter on Linux (BSD grep is order-insensitive, so macOS hides it)."""
-        monkeypatch.setattr(
-            "ayder_cli.tools.builtins.search.shutil.which", lambda name: None
-        )
-        captured = {}
-
-        def fake_run(cmd, **kwargs):
-            captured["cmd"] = cmd
-
-            class R:
-                returncode = 1
-                stdout = ""
-                stderr = ""
-
-            return R()
-
-        monkeypatch.setattr(
-            "ayder_cli.tools.builtins.search.subprocess.run", fake_run
-        )
-        search_codebase(project, "^def ", file_pattern="core.py")
-        cmd = captured["cmd"]
-        include_at = cmd.index("--include")
-        exclude_ats = [
-            i for i, arg in enumerate(cmd) if str(arg).startswith("--exclude")
-        ]
-        assert exclude_ats, "expected --exclude options in grep command"
-        assert include_at < min(exclude_ats)
-
-    def test_grep_fallback_announces_basename_approximation(
-        self, project, monkeypatch
-    ):
-        monkeypatch.setattr(
-            "ayder_cli.tools.builtins.search.shutil.which", lambda name: None
-        )
-        result = search_codebase(project, "^def ", file_pattern="src/core.py")
-        assert isinstance(result, ToolSuccess)
-        assert "approximate" in str(result).lower()
-        assert "core.py" in result
-        # The approximation widens the scope — both core.py files match.
-        assert set(_file_headers(result)) == {"src/core.py", "lib/core.py"}
-
 
 class TestCountZeroFiltering:
-    def test_grep_fallback_count_omits_zero_count_files(self, project, monkeypatch):
-        monkeypatch.setattr(
-            "ayder_cli.tools.builtins.search.shutil.which", lambda name: None
-        )
+    def test_count_omits_zero_count_files(self, project):
         result = search_codebase(
             project, "alpha", directory="src", output_format="count"
         )

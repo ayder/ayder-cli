@@ -432,6 +432,7 @@ You can also manually manage context with the `context` tool and its slash-comma
 | `/skill` | Load a skill as a user message: `/skill <name> [request]`, or pick one |
 | `/verbose` | Toggle verbose mode |
 | `/logging` | Set log level for current session (NONE, ERROR, WARNING, INFO, DEBUG, TRACE) |
+| `/clear` | Clear the conversation (same as Ctrl+L); it is saved first as the `latest-context-before-clear` context slot |
 | `/compact` | Summarize conversation, save a context snapshot, clear, and reload |
 | `/save-context` | Summarize conversation and save it to a named context slot (no clear) |
 | `/load-context` | Load a saved context slot and restore it |
@@ -600,6 +601,8 @@ ayder-cli includes a built-in task system:
 
 Tasks are stored as markdown files in `.ayder/tasks/` using slug-based filenames (e.g., `TASK-001-add-auth-middleware.md`).
 
+The `task` tool holds a lock on `.ayder/tasks/.lock` while it creates or edits a task, so two ayder sessions, or a session and an agent, editing the same task do not overwrite each other. Do not delete that file while ayder is running. On Windows the lock is not available, and only edits within one ayder process are serialized.
+
 The `task` tool resolves identifiers (a path, filename, ID or slug) only to files inside `.ayder/tasks/`. An identifier that points elsewhere, including through a symlink, is not resolved. If `.ayder/tasks/`, `.ayder/context/` or `.ayder/notes/` itself resolves outside the project, those tools return a security error. An ID (`7`, `007`, `TASK-007`) matches only that task. A slug must match one task (an exact slug wins); if several match, the tool lists them and asks for the ID. `section` names a `##` heading; the `#` title is never a section.
 
 ```
@@ -707,6 +710,7 @@ num_ctx = 200000
 # --- Agents ---
 
 [agents.code-reviewer]
+description = "Reviews diffs for bugs, security and style"
 system_prompt = """You are a senior code reviewer. Review the code for bugs,
 security issues, and style violations. Be concise and actionable."""
 provider = "anthropic"         # Optional: use a different provider than main
@@ -727,6 +731,7 @@ Each agent field:
 | Field | Required | Description |
 |-------|----------|-------------|
 | `system_prompt` | Yes | The agent's role and instructions |
+| `description` | No | One line shown by `agent(action="list")` (default: the start of `system_prompt`) |
 | `provider` | No | LLM provider profile name (inherits from `[app]` if omitted) |
 | `model` | No | Model name override (inherits from provider profile if omitted) |
 | `skills` | No | `"none"` or a list of skill names (inherits from the provider profile; default: the built-in skills) |
@@ -850,6 +855,14 @@ naming them with the `ayder update-plugin` command to run. Nothing is updated
 automatically. A GitHub source is checked at most once a day; the result is
 kept in `~/.ayder/plugins/update-check.json`. When the check cannot reach a
 source, it says nothing.
+
+`install-plugin` installs a plugin's `[dependencies]` into ayder's environment,
+but `uv tool install` does not record them, so reinstalling or upgrading ayder
+drops them. When the TUI starts, ayder checks each loaded plugin's declared
+dependencies and shows one message naming any that are missing or outside
+their version range, with the fixes: `ayder install-plugin <source> --force`,
+or `--with "<requirement>"` on your `uv tool install` command so they survive
+reinstalls. Nothing is installed automatically.
 
 An installed plugin's tools are enabled at startup. `/plugin <tag>` switches a
 plugin's capability tag off and on for the session (`/plugin` alone opens a

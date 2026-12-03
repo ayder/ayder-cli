@@ -149,6 +149,8 @@ tests/
 │   ├── test_result.py              # Result type tests (28)
 │   ├── test_schemas.py             # Schema tests (6)
 │   ├── test_search_codebase.py     # Search codebase tests (18)
+│   ├── test_search_hardening.py    # search_codebase output contract
+│   ├── test_search_python.py       # search_codebase in-process engine
 │   ├── test_tasks.py               # Task tool tests (43)
 │   └── test_utils.py               # Tool utils tests (19)
 └── ui/

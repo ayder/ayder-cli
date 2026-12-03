@@ -177,6 +177,65 @@ def install_plugin_from_local(
     return manifest
 
 
+@dataclass(frozen=True)
+class DependencyProblem:
+    """A loaded plugin's declared dependency that the environment doesn't satisfy."""
+
+    plugin: str
+    requirement: str  # as declared, e.g. "zendriver>=0.18,<0.19"
+    found: str  # "not installed", "installed <version>" or "unreadable requirement"
+
+
+def missing_dependencies(plugins: list[LoadedPlugin]) -> list[DependencyProblem]:
+    """The declared dependencies of ``plugins`` that ayder's environment lacks.
+
+    Reads each plugin's ``[dependencies]`` and checks the installed version of
+    each distribution against its range. Installs nothing.
+    """
+    from importlib.metadata import PackageNotFoundError, version
+
+    from packaging.specifiers import InvalidSpecifier, SpecifierSet
+
+    problems: list[DependencyProblem] = []
+    for plugin in plugins:
+        try:
+            declared = parse_plugin_toml(plugin.root).dependencies
+        except (PluginError, OSError, tomllib.TOMLDecodeError):
+            continue  # it loaded, so its manifest was readable; nothing to check now
+        for dist, spec in declared.items():
+            requirement = f"{dist}{spec}"
+            try:
+                allowed = SpecifierSet(spec)
+            except InvalidSpecifier:
+                problems.append(DependencyProblem(plugin.name, requirement, "unreadable requirement"))
+                continue
+            try:
+                installed = version(dist)
+            except PackageNotFoundError:
+                problems.append(DependencyProblem(plugin.name, requirement, "not installed"))
+                continue
+            if not allowed.contains(installed, prereleases=True):
+                problems.append(
+                    DependencyProblem(plugin.name, requirement, f"installed {installed}")
+                )
+    return problems
+
+
+def dependency_message(problems: list[DependencyProblem]) -> str:
+    """One chat message naming each problem and the fixes."""
+    lines = [
+        "Plugin dependencies missing from ayder's environment — their tools "
+        "will fail when called:"
+    ]
+    lines += [f"- {p.plugin}: {p.requirement} ({p.found})" for p in problems]
+    lines.append(
+        "Fix: `ayder install-plugin <source> --force`, or keep them across ayder "
+        'reinstalls by adding `--with "<requirement>"` to the `uv tool install` '
+        "command you use for ayder."
+    )
+    return "\n".join(lines)
+
+
 def install_plugin_dependencies(dependencies: dict[str, str]) -> None:
     """Install a plugin's declared pip dependencies into ayder's OWN environment.
 

@@ -27,6 +27,7 @@ from ayder_cli.agents.worktree import (
     slugify_branch,
 )
 from ayder_cli.core.context import ProjectContext
+from ayder_cli.core.result import ToolError
 from ayder_cli.log import emit_event, get_logger
 from ayder_cli.tools.builtins.tasks import list_task_ids, read_task
 
@@ -93,6 +94,19 @@ def _compose_agent_prompt(
             f"## Orchestrator instructions\n{directive}" if task_meta is not None else directive
         )
     return "\n\n".join(parts)
+
+
+# Time for the event loop to answer a worker thread's registry read, beyond any
+# wait the caller asked for. A transport margin, not a limit on agent work.
+_LOOP_ANSWER_MARGIN_S = 5
+
+
+class RegistryLoopTimeout(RuntimeError):
+    """The registry's event loop did not answer a worker thread in time."""
+
+    def __init__(self, seconds: float) -> None:
+        super().__init__(f"the agent registry did not answer within {seconds} s")
+        self.seconds = seconds
 
 
 class AgentRegistry:
@@ -176,10 +190,20 @@ class AgentRegistry:
 
         Fails explicitly if the loop is unset — registry state is loop-owned, so a
         worker thread must never read/mutate it directly (single-loop invariant, §4).
+
+        Raises:
+            RegistryLoopTimeout: the loop did not answer within
+                _LOOP_ANSWER_MARGIN_S (busy or shutting down). The hand-off is
+                cancelled; fn() does not run unless the loop had already started it.
         """
         if self._loop is None:
             raise RuntimeError("AgentRegistry loop not set (call set_loop first)")
-        return asyncio.run_coroutine_threadsafe(self._on_loop_coro(fn), self._loop).result()
+        future = asyncio.run_coroutine_threadsafe(self._on_loop_coro(fn), self._loop)
+        try:
+            return future.result(timeout=_LOOP_ANSWER_MARGIN_S)
+        except TimeoutError:
+            future.cancel()
+            raise RegistryLoopTimeout(_LOOP_ANSWER_MARGIN_S) from None
 
     def get_status(self, name: str) -> str | None:
         """Get agent status: aggregate across all instances."""
@@ -203,7 +227,7 @@ class AgentRegistry:
         parent_model = getattr(self._parent_config, "model", None)
         agents: list[dict[str, Any]] = []
         for name, cfg in self.agents.items():
-            description = cfg.system_prompt[:200] if cfg.system_prompt else ""
+            description = cfg.description or (cfg.system_prompt[:200] if cfg.system_prompt else "")
             resolved_model = cfg.model or parent_model
             model = resolved_model if isinstance(resolved_model, str) else ""
             agents.append({
@@ -272,16 +296,21 @@ class AgentRegistry:
         folded into the prompt as a commit directive — the harness does not run
         git. timeout (s) overrides the configured agent_timeout for THIS run only
         (clamped to [_MIN_AGENT_TIMEOUT, _MAX_AGENT_TIMEOUT]); None uses the
-        default. Returns run_id (int) or an error string."""
+        default. Returns run_id (int) or a ToolError: `validation` for a bad
+        request, `execution` when the registry cannot dispatch now."""
         if name not in self.agents:
             available = ", ".join(sorted(self.agents))
-            return (f"Error: Agent '{name}' not found. Available: {available}. "
-                    'Use agent(action="list").'
-                    if available else
-                    "Error: Agent '{name}' not found. No agents configured.".format(name=name))
+            return ToolError(
+                f"Error: Agent '{name}' not found. Available: {available}. "
+                'Use agent(action="list").'
+                if available else
+                "Error: Agent '{name}' not found. No agents configured.".format(name=name),
+                "validation",
+            )
         if name in self._settled and self._settled[name] in ("error", "timeout"):
-            return (f"Error: Agent '{name}' failed in this cycle "
-                    f"(status: {self._settled[name]}). Handle the task directly.")
+            return ToolError(f"Error: Agent '{name}' failed in this cycle "
+                             f"(status: {self._settled[name]}). Handle the task directly.",
+                             "execution")
 
         # Resolve task_id against .ayder/tasks/. Fail fast (no dispatch) if it
         # doesn't exist — the orchestrator referenced a task that isn't there.
@@ -291,10 +320,11 @@ class AgentRegistry:
             task_meta = read_task(self._project_ctx, task_id.strip())
             if task_meta is None:
                 known = ", ".join(list_task_ids(self._project_ctx)) or "(none)"
-                return (
+                return ToolError(
                     f"Error: task_id '{task_id}' not found in .ayder/tasks/ — '{name}' was "
                     f"NOT dispatched. Existing tasks: {known}. Create the task file first "
-                    f"(or fix the id), then re-dispatch."
+                    f"(or fix the id), then re-dispatch.",
+                    "validation",
                 )
             resolved_task_id = task_meta[0]
 
@@ -303,10 +333,11 @@ class AgentRegistry:
         # resolved task_id. A blank dispatch makes the agent reply "I don't have a
         # task assigned yet" after burning a full run, so reject it here.
         if task_meta is None and (not task or not task.strip()):
-            return (
+            return ToolError(
                 f"Error: empty task — '{name}' was NOT dispatched. Pass a concrete `task` "
                 "(what to do, which files/branch, the acceptance criteria) and/or a `task_id` "
-                "that resolves to a file in .ayder/tasks/. The agent sees nothing else."
+                "that resolves to a file in .ayder/tasks/. The agent sees nothing else.",
+                "validation",
             )
 
         in_flight = sum(
@@ -314,13 +345,15 @@ class AgentRegistry:
             if r.generation == self._current_generation and r.status in ("queued", "working")
         )
         if in_flight >= _RUNAWAY_CEILING:
-            return (
+            return ToolError(
                 f"Error: agent runaway ceiling ({_RUNAWAY_CEILING}) reached — {in_flight} "
-                "runs already queued/working. Collect results before dispatching more."
+                "runs already queued/working. Collect results before dispatching more.",
+                "execution",
             )
 
         if self._loop is None:
-            return "Error: Agent registry not initialized (event loop not set)"
+            return ToolError("Error: Agent registry not initialized (event loop not set)",
+                             "execution")
 
         branch = branch_name.strip() if branch_name and branch_name.strip() else None
         prompt = _compose_agent_prompt(task, task_meta, branch)
@@ -429,6 +462,16 @@ class AgentRegistry:
                                     "no commit on branch",
                                     outcome.note_path,
                                 )
+        except asyncio.CancelledError:
+            # The parent cancelled this task: `except Exception` below does not
+            # catch that, so settle the run here or it stays `working` forever.
+            if outcome is None:
+                outcome = AgentRunOutcome(
+                    "cancelled",
+                    "Run cancelled: the parent task was cancelled before the agent finished.",
+                    "cancelled", None,
+                )
+            raise
         except Exception:
             logger.exception("agent run crashed: run_id={}", run.run_id)
             if outcome is None:

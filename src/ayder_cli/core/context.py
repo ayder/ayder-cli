@@ -125,7 +125,8 @@ class ProjectContext:
             Resolved absolute Path object
 
         Raises:
-            PathOutsideSandboxError: If path is outside the project root
+            PathOutsideSandboxError: If path is outside the project root and the
+                scratch directory; the message names every allowed root.
         """
         clean_path = os.path.expanduser(str(file_path).strip())
 
@@ -136,9 +137,10 @@ class ProjectContext:
 
         in_scratch = self.scratch_dir is not None and target_path.is_relative_to(self.scratch_dir)
         if not target_path.is_relative_to(self.root) and not in_scratch:
-            raise PathOutsideSandboxError(
-                f"Security Alert: Path '{target_path}' is outside project root '{self.root}'"
-            )
+            message = f"Security Alert: Path '{target_path}' is outside project root '{self.root}'"
+            if self.scratch_dir is not None:
+                message += f" and scratch directory '{self.scratch_dir}'"
+            raise PathOutsideSandboxError(message)
 
         return target_path
 

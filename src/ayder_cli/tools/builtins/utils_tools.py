@@ -3,96 +3,68 @@ Utility tools for ayder-cli.
 """
 
 import secrets
-import shutil
-import subprocess
+import time
 from pathlib import Path
 
 from ayder_cli.core.context import PathOutsideSandboxError, ProjectContext
 from ayder_cli.core.result import ToolSuccess, ToolError
-from ayder_cli.log import get_logger
 
-logger = get_logger("tool")
+from .search import _SEARCH_TIMEOUT_S, _SearchTimeout, _candidate_files, _git_listed
+
+_CUT_SHORT_NOTE = "[Tree cut short: time budget reached; lower max_depth.]"
 
 
 def get_project_structure(project_ctx: ProjectContext, max_depth: int = 3) -> str:
-    """Generate a tree-style project structure summary using project root."""
-    tree_path = shutil.which("tree")
+    """A tree of the project's files, as search_codebase sees them by default.
 
-    if tree_path:
-        cmd = [
-            tree_path,
-            "-L",
-            str(max_depth),
-            "-I",
-            "__pycache__|*.pyc|*.egg-info|.venv|.ayder|.claude|htmlcov|dist|build",
-            "--charset",
-            "ascii",
-            "--noreport",
-        ]
-        try:
-            result = subprocess.run(
-                cmd,
-                capture_output=True,
-                text=True,
-                timeout=5,
-                cwd=str(project_ctx.root),
-            )
-            if result.returncode == 0:
-                return ToolSuccess(result.stdout.strip())
-        except Exception:  # noqa: BLE001 - optional `tree` binary: any spawn failure must fall through to the manual walker
-            logger.opt(exception=True).debug(
-                "`tree` command failed; falling back to manual tree"
-            )
-
-    # Fallback to manual tree generation
-    return ToolSuccess(_generate_manual_tree(project_ctx, max_depth))
+    The same excluded directories, no hidden names and no gitignored files; a
+    directory is shown when it holds such a file. Entries below max_depth
+    levels are left out.
+    """
+    deadline = time.monotonic() + _SEARCH_TIMEOUT_S
+    lines, cut_short = _project_tree(project_ctx.root, max_depth, deadline)
+    if cut_short:
+        lines.append(_CUT_SHORT_NOTE)
+    return ToolSuccess("\n".join(lines))
 
 
-def _generate_manual_tree(project_ctx: ProjectContext, max_depth: int = 3) -> str:
-    """Fallback manual tree generator using project root."""
-    IGNORE_DIRS = {
-        "__pycache__",
-        ".venv",
-        ".ayder",
-        ".claude",
-        ".git",
-        "htmlcov",
-        "dist",
-        "build",
-        "node_modules",
-    }
-    IGNORE_PATTERNS = {".pyc", ".egg-info"}
+def _project_tree(root: Path, max_depth: int, deadline: float) -> tuple[list[str], bool]:
+    """The tree's lines, and whether the deadline cut the walk short."""
+    tree: dict = {}  # directory name -> subtree; file name -> None
+    cut_short = False
+    try:
+        listed = _git_listed(root, deadline)
+        for path in _candidate_files(root, False, False, {"hidden": False}):
+            if time.monotonic() > deadline:
+                raise _SearchTimeout()
+            if listed is not None and path not in listed:
+                continue
+            parts = path.relative_to(root).parts
+            node = tree
+            for depth, part in enumerate(parts):
+                if depth >= max_depth:
+                    break
+                if depth == len(parts) - 1:
+                    node[part] = None
+                else:
+                    node = node.setdefault(part, {})
+    except _SearchTimeout:
+        cut_short = True
+    lines = ["."]  # the project root, as the `tree` binary printed it
+    _render_tree(tree, "", lines)
+    return lines, cut_short
 
-    def should_ignore(name):
-        return name in IGNORE_DIRS or any(name.endswith(p) for p in IGNORE_PATTERNS)
 
-    lines = [project_ctx.root.name or "."]
-
-    def walk_dir(path, prefix="", depth=0):
-        if depth >= max_depth:
-            return
-        try:
-            entries = sorted(Path(path).iterdir())
-        except (PermissionError, FileNotFoundError):
-            return
-
-        dirs = [e.name for e in entries if e.is_dir() and not should_ignore(e.name)]
-        files = [e.name for e in entries if e.is_file() and not should_ignore(e.name)]
-
-        for i, d in enumerate(dirs):
-            is_last_dir = (i == len(dirs) - 1) and len(files) == 0
-            connector = "`-- " if is_last_dir else "|-- "
-            lines.append(f"{prefix}{connector}{d}/")
-            new_prefix = prefix + ("    " if is_last_dir else "|   ")
-            walk_dir(Path(path) / d, new_prefix, depth + 1)
-
-        for i, f in enumerate(files):
-            is_last = i == len(files) - 1
-            connector = "`-- " if is_last else "|-- "
-            lines.append(f"{prefix}{connector}{f}")
-
-    walk_dir(project_ctx.root)
-    return "\n".join(lines)
+def _render_tree(node: dict, prefix: str, lines: list[str]) -> None:
+    dirs = sorted(name for name, sub in node.items() if sub is not None)
+    files = sorted(name for name, sub in node.items() if sub is None)
+    for i, name in enumerate(dirs):
+        last = i == len(dirs) - 1 and not files
+        lines.append(f"{prefix}{'`-- ' if last else '|-- '}{name}/")
+        _render_tree(node[name], prefix + ("    " if last else "|   "), lines)
+    for i, name in enumerate(files):
+        last = i == len(files) - 1
+        lines.append(f"{prefix}{'`-- ' if last else '|-- '}{name}")
 
 
 def manage_environment_vars(
