@@ -152,7 +152,7 @@ tests/
 │   ├── test_search_python.py       # search_codebase in-process engine
 │   └── test_tasks.py               # Task tool tests (43)
 └── ui/
-    ├── test_diff_preview.py        # Diff preview tests (23)
+    ├── test_diff_preview.py        # Diff preview tests (18)
     ├── test_tui_helpers.py         # TUI helpers tests (8) - NEW
     ├── test_ui.py                  # UI tests (44)
     └── test_ui_coverage.py         # UI coverage tests (37)
