@@ -11,6 +11,7 @@ import asyncio
 import json
 from typing import TYPE_CHECKING, Callable
 
+from ayder_cli.core.result import ToolError
 from ayder_cli.tools.definition import ToolDefinition, parallel_safe_when
 
 if TYPE_CHECKING:
@@ -102,6 +103,14 @@ AGENT_TOOL_DEFINITION = ToolDefinition(
 )
 
 
+# Beyond the caller's own timeout_s: time for the loop to hand back await_run's
+# answer. A transport margin, not a limit on agent work (await_run times out first).
+_LOOP_ANSWER_MARGIN_S = 5
+
+# Terminal statuses that mean the run failed; collecting one is a ToolError.
+_FAILED_STATUSES = ("error", "timeout", "cancelled")
+
+
 def create_agent_handler(registry: AgentRegistry) -> Callable[..., str]:
     """Sync dispatcher for the consolidated `agent` tool.
 
@@ -136,9 +145,10 @@ def create_agent_handler(registry: AgentRegistry) -> Callable[..., str]:
 
         if act == "call":
             if not name:
-                return (
+                return ToolError(
                     "Error: action=call requires `name` "
-                    '(use agent(action="list") to discover names).'
+                    '(use agent(action="list") to discover names).',
+                    "validation",
                 )
             result = registry._on_loop(
                 lambda: registry.create_run(
@@ -159,24 +169,43 @@ def create_agent_handler(registry: AgentRegistry) -> Callable[..., str]:
 
         if act == "read_result":
             if run_id is None:
-                return json.dumps({"error": "action=read_result requires run_id."})
+                return ToolError(
+                    json.dumps({"error": "action=read_result requires run_id."}), "validation"
+                )
             if wait:
                 wait_s = timeout_s if timeout_s is not None else 60
-                payload = (
-                    asyncio.run_coroutine_threadsafe(
+                payload = None
+                if registry._loop is not None:
+                    future = asyncio.run_coroutine_threadsafe(
                         registry.await_run(run_id, wait_s), registry._loop
-                    ).result()
-                    if registry._loop is not None
-                    else None
-                )
+                    )
+                    limit = wait_s + _LOOP_ANSWER_MARGIN_S
+                    try:
+                        payload = future.result(timeout=limit)
+                    except TimeoutError:
+                        future.cancel()
+                        return ToolError(
+                            f"Error: the agent registry did not answer within {limit} s; "
+                            "the event loop may be busy or shutting down. Retry read_result.",
+                            "execution",
+                        )
             else:
                 payload = registry._on_loop(lambda: registry.read_result(run_id))
             if payload is None:
-                return json.dumps({"error": f"No agent run #{run_id} in this conversation."})
-            return json.dumps(payload, indent=2)
+                return ToolError(
+                    json.dumps({"error": f"No agent run #{run_id} in this conversation."}),
+                    "validation",
+                )
+            text = json.dumps(payload, indent=2)
+            if payload.get("status") in _FAILED_STATUSES:
+                return ToolError(text, "execution")
+            return text
 
-        return json.dumps(
-            {"error": f"Unknown action '{action}'. Valid: call, list, status, read_result."}
+        return ToolError(
+            json.dumps(
+                {"error": f"Unknown action '{action}'. Valid: call, list, status, read_result."}
+            ),
+            "validation",
         )
 
     return handle_agent

@@ -24,6 +24,8 @@ class AgentConfig(BaseModel):
     provider: str | None = None
     model: str | None = None
     system_prompt: str = ""
+    # One line shown by agent(action="list"); empty lists the system prompt's start.
+    description: str = ""
 
     base_url: str | None = None
     api_key: str | None = None
