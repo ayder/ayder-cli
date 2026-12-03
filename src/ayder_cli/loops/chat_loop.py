@@ -2140,10 +2140,16 @@ def _expand_concatenated_tool_calls(raw_tool_calls: list[dict]) -> list[dict]:
 
 
 def _is_escalation_result(result_text: str) -> bool:
-    """Detect escalation directive in tool result payload."""
+    """Detect escalation directive in tool result payload.
+
+    Never raises: a directive must contain "escalate", so other results are not
+    parsed at all, and deeply nested JSON (RecursionError) is not a directive.
+    """
+    if not isinstance(result_text, str) or "escalate" not in result_text:
+        return False
     try:
         payload = json.loads(result_text)
-    except (json.JSONDecodeError, TypeError, ValueError):
+    except (json.JSONDecodeError, TypeError, ValueError, RecursionError):
         return False  # Not JSON — normal for most tool results, not an error
     if not isinstance(payload, dict):
         return False

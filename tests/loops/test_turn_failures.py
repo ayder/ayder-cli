@@ -280,30 +280,30 @@ def test_a_provider_failure_after_a_tool_batch_is_still_an_llm_failure():
     assert provider.calls == 2
 
 
-# -- A failure in the loop's own result processing (E18) ----------------------
+# -- A deeply nested JSON tool result (E18, tier 1 D1) --------------------------
 
 
-@pytest.mark.allows_internal_turn_failure
-def test_a_tool_result_the_loop_cannot_process_is_an_internal_failure_with_history_settled():
-    """Baseline regression: a result the loop's own code raises on escapes ``run()`` today (E18).
+def test_a_deeply_nested_json_tool_result_does_not_fail_the_turn():
+    """Baseline regression: the turn failed as ``internal`` on this result (E18, D1).
 
-    Driven by a real input: a ``read_file`` result of JSON nested 10,000 deep. The loop parses
-    every result to look for an escalation, and ``json.loads`` raises ``RecursionError`` on it.
-    After: ``failed``/``internal``, and the call still has its one tool message.
+    Driven by a real input: a ``read_file`` result of JSON nested 100,000 deep. The loop
+    checks every result for an escalation directive, and ``json.loads`` raised
+    ``RecursionError`` there. After: the result reaches history and the next request, and
+    the turn completes.
     """
-    nested = "[" * 10_000 + "]" * 10_000
+    nested = "[" * 100_000 + "]" * 100_000
     registry = RecordingRegistry(results={"read_file": nested})
-    loop = make_loop(ScriptedProvider([_read_call()]), registry=registry)
+    provider = ScriptedProvider([_read_call()], [chunk(content="done")])
+    loop = make_loop(provider, registry=registry)
 
     escaped = escape(run_turn, loop)
 
     assert escaped is None
-    assert loop.outcome is not None
-    assert (loop.outcome.status, loop.outcome.stage) == ("failed", "internal")
-    assert loop.outcome.message is not None
-    assert loop.outcome.message.startswith("Error: internal error in the chat loop: ")
-    assert loop.outcome.reported is True
-    assert [m["tool_call_id"] for m in tool_messages(loop)] == ["c1"]
+    assert loop.outcome == TurnOutcome("completed")
+    (message,) = tool_messages(loop)
+    assert message["tool_call_id"] == "c1"
+    assert message["content"].startswith(nested)
+    assert provider.calls == 2
 
 
 # -- A callback that raises at the loop's own checks (E21) ---------------------
