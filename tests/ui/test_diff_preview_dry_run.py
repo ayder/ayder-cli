@@ -144,3 +144,50 @@ def test_preview_does_not_block_the_event_loop(tmp_path):
         return tick
 
     assert asyncio.run(scenario()) < 0.2
+
+
+def test_numeric_path_dispatch_refuses_has_no_preview(tmp_path):
+    """Codex review of branch D, round 2: schema checks run before path resolution."""
+    preview = _app(tmp_path)._generate_diff("file_editor", {
+        "file_path": 42, "operation": "write", "content": "x\n",
+    })
+    assert preview is None
+
+
+def test_file_name_is_not_read_as_a_line_ending_note(tmp_path):
+    f = tmp_path / "Notes The line endings change today.txt"
+    f.write_text("a\n")
+    preview = _app(tmp_path)._generate_diff("file_editor", {
+        "file_path": str(f), "operation": "append", "content": "b\n",
+    })
+    assert _rows(preview) == ["@@ -1 +1,2 @@", " a", "+b"]
+
+
+def test_other_tools_confirm_without_waiting_for_a_worker(tmp_path):
+    """Codex review of branch D, round 2: only file_editor previews leave the event
+    loop, so a shell confirmation opens even while every worker thread is busy."""
+    import asyncio
+    import threading
+    from concurrent.futures import ThreadPoolExecutor
+
+    app = _app(tmp_path)
+    app._pending_confirmation = None
+    pushed = []
+    app.push_screen = lambda dialog, callback: (pushed.append(dialog), callback(None))
+    release = threading.Event()
+
+    async def scenario():
+        loop = asyncio.get_running_loop()
+        loop.set_default_executor(ThreadPoolExecutor(max_workers=1))
+        busy = loop.run_in_executor(None, release.wait)
+        confirm = asyncio.create_task(
+            app._request_confirmation("run_shell_command", {"command": "ls"})
+        )
+        await asyncio.sleep(0.05)
+        opened = bool(pushed)
+        release.set()
+        await busy
+        await confirm
+        return opened
+
+    assert asyncio.run(scenario())

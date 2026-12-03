@@ -183,14 +183,15 @@ class TestDryRunEmptyNewFile:
 
         target = tmp_path / "same.md"
         target.write_text("x\n")
-        real_read_text = Path.read_text
+        real_read_bytes = Path.read_bytes
 
         def read_then_vanish(self, *a, **k):
-            text = real_read_text(self, *a, **k)
+            data = real_read_bytes(self, *a, **k)
             if self == target.resolve():  # only the fixture vanishes, never an unrelated read
                 self.unlink()
-            return text
+            return data
 
-        monkeypatch.setattr(Path, "read_text", read_then_vanish)
+        monkeypatch.setattr(Path, "read_bytes", read_then_vanish)
         result = file_editor(project_context, str(target), "write", content="x\n", dry_run=True)
+        assert not target.exists()  # the simulated deletion happened
         assert result == "[DRY RUN] No changes would be made to same.md."

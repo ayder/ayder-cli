@@ -270,6 +270,34 @@ def _line_ends(text: str) -> str:
     return ", ".join(kinds)
 
 
+def _ends(text: str) -> list[str]:
+    """Each line's end, in order ('' for an unterminated last line): one per row
+    of the text's LF-space lines."""
+    ends = re.findall(r"\r\n|\r|\n", text)
+    return ends + [""] if text and not text.endswith(("\n", "\r")) else ends
+
+
+def _line_end_notes(stored: str, written: str, old_lines: list[str], new_lines: list[str]) -> str:
+    """Name the line-end changes a diff in LF space does not show: the kinds of
+    line end in the file, and unchanged lines whose own line end changes."""
+    notes = []
+    before, after = _line_ends(stored), _line_ends(written)
+    if before and after and before != after:
+        notes.append(f"The line endings change ({before} → {after}).")
+    old_ends, new_ends = _ends(stored), _ends(written)
+    retained = sum(
+        old_ends[i1 + k] != new_ends[j1 + k]
+        for tag, i1, i2, j1, _ in difflib.SequenceMatcher(None, old_lines, new_lines).get_opcodes()
+        if tag == "equal"
+        for k in range(i2 - i1)
+    )
+    if retained == 1:
+        notes.append("1 unchanged line changes its line ending.")
+    elif retained:
+        notes.append(f"{retained} unchanged lines change their line ending.")
+    return "".join(f" {note}" for note in notes)
+
+
 def _finalize(
     abs_path,
     rel_path,
@@ -284,13 +312,12 @@ def _finalize(
     """Write *new_content* and return *success_msg*, or, when *dry_run* is set,
     return a unified diff and write nothing. *creates* is the caller's own record
     that the file was absent, so an empty new file is announced, not called a no-op.
-    *keep_crlf*: the file's line ends are all CRLF; the edit, made in LF space, is
-    written back with CRLF (a CRLF or lone CR in the new text becomes one CRLF).
+    *keep_crlf*: the file's line ends are all CRLF; the edit, made in LF space (the
+    caller has already brought the new text into it), is written back with CRLF.
+    Otherwise *new_content* is written exactly as given, on every platform.
     *old_raw* is the file as stored, when its line ends may differ from
     *old_content*'s: the diff is shown in LF space, and a change to the line ends
     is announced."""
-    if keep_crlf:
-        new_content = _to_lf(new_content)
     if dry_run:
         stored = old_content if old_raw is None else old_raw
         written = new_content.replace("\n", "\r\n") if keep_crlf else new_content
@@ -306,10 +333,8 @@ def _finalize(
                 f"[DRY RUN] Would rewrite the line endings of {rel_path}; "
                 "the text is unchanged. Nothing written."
             )
-        note = ""
-        before, after = _line_ends(stored), _line_ends(written)
-        if before and after and before != after:
-            note = f" The line endings change ({before} → {after})."
+        old_lines, new_lines = _diff_lines(old_lf), _diff_lines(new_lf)
+        note = _line_end_notes(stored, written, old_lines, new_lines)
         # A scratch-dir path stays absolute; a/ and b/ prefixes only fit relative ones.
         absolute = Path(str(rel_path)).is_absolute()
         diff = "".join(
@@ -317,14 +342,14 @@ def _finalize(
             # row and mark it, as diff -u does, so it never runs into the next row
             row if row.endswith("\n") else f"{row}\n{_NO_FINAL_NEWLINE}\n"
             for row in difflib.unified_diff(
-                _diff_lines(old_lf),
-                _diff_lines(new_lf),
+                old_lines,
+                new_lines,
                 fromfile=str(rel_path) if absolute else f"a/{rel_path}",
                 tofile=str(rel_path) if absolute else f"b/{rel_path}",
             )
         )
         return ToolSuccess(f"[DRY RUN] No changes written to {rel_path}.{note}\n{diff}")
-    _atomic_write(abs_path, new_content, newline="\r\n" if keep_crlf else None)
+    _atomic_write(abs_path, new_content, newline="\r\n" if keep_crlf else "")
     return ToolSuccess(success_msg)
 
 
@@ -453,6 +478,7 @@ def file_editor(
                 if not abs_path.exists():
                     return ToolError(f"Error: File '{rel_path}' does not exist.")
                 file_content, raw = _read_text(abs_path)
+                crlf = _is_crlf(raw)
                 if regex:
                     try:
                         pattern = re.compile(old_string)
@@ -473,19 +499,25 @@ def file_editor(
                         f"context to make it unique. No changes made.",
                         "validation",
                     )
+                # a CRLF file is edited in LF space: bring the new text there before it
+                # joins the file's text, so a CR it ends with keeps its own line break
                 if regex:
-                    new_content = pattern.sub(new_string, file_content, count=0 if replace_all else 1)
+                    repl = (
+                        (lambda m: _to_lf(m.expand(new_string))) if crlf else new_string
+                    )
+                    new_content = pattern.sub(repl, file_content, count=0 if replace_all else 1)
                 else:
+                    new = _to_lf(new_string) if crlf else new_string
                     new_content = (
-                        file_content.replace(old_string, new_string)
+                        file_content.replace(old_string, new)
                         if replace_all
-                        else file_content.replace(old_string, new_string, 1)
+                        else file_content.replace(old_string, new, 1)
                     )
                 noun = "occurrence" if count == 1 else "occurrences"
                 return _finalize(
                     abs_path, rel_path, file_content, new_content,
                     f"Successfully replaced {count} {noun} in {rel_path}", dry_run,
-                    keep_crlf=_is_crlf(raw), old_raw=raw,
+                    keep_crlf=crlf, old_raw=raw,
                 )
 
             elif operation == "insert":
@@ -499,7 +531,7 @@ def file_editor(
                     return ToolError("Error: line_number must be >= 1.", "validation")
                 old_content = "".join(lines)
                 idx = min(line_number - 1, len(lines))
-                ins = content
+                ins = _to_lf(content) if _is_crlf(raw) else content
                 if ins and not ins.endswith("\n"):
                     ins += "\n"
                 if idx == len(lines) and lines and not lines[-1].endswith("\n"):
@@ -526,7 +558,7 @@ def file_editor(
                 old_content, raw = _read_text(abs_path) if existed else ("", "")
                 # never glue the chunk onto an unterminated last line
                 separator = "\n" if old_content and not old_content.endswith("\n") else ""
-                new_content = old_content + separator + content
+                new_content = old_content + separator + (_to_lf(content) if _is_crlf(raw) else content)
                 added = len(content.splitlines())
                 detail = (
                     f"{len(old_content.splitlines())} → {len(new_content.splitlines())} lines"

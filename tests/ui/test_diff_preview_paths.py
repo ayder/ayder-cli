@@ -63,9 +63,16 @@ def test_path_outside_the_sandbox_is_not_read(tmp_path, monkeypatch):
     outside = tmp_path / "outside.txt"
     outside.write_text("secret\n")
     reads = []
-    real_read_text = Path.read_text
-    monkeypatch.setattr(Path, "read_text",
-                        lambda self, *a, **k: reads.append(self) or real_read_text(self, *a, **k))
+    for name in ("read_text", "read_bytes"):  # every way the editor may read the file
+        real = getattr(Path, name)
+        monkeypatch.setattr(Path, name,
+                            lambda self, *a, _real=real, **k: reads.append(self) or _real(self, *a, **k))
+    inside = root / "inside.txt"
+    inside.write_text("x\n")
+    _app(root)._generate_diff("file_editor", {
+        "file_path": str(inside), "operation": "write", "content": "new\n",
+    })
+    assert inside.resolve() in reads  # the spy sees the preview's reads
     diff = _app(root)._generate_diff("file_editor", {
         "file_path": str(outside), "operation": "write", "content": "new\n",
     })

@@ -33,7 +33,7 @@ from ayder_cli.logging_config import (
 )
 from ayder_cli.application.validation import ValidationAuthority
 from ayder_cli.tools.builtins.filesystem import file_editor
-from ayder_cli.tools.normalization import normalize_arguments
+from ayder_cli.tools.normalization import canonicalize_arguments, normalize_arguments
 from ayder_cli.tui.helpers import create_tui_banner
 from ayder_cli.tui.theme_manager import (
     get_theme_css,
@@ -649,16 +649,18 @@ class AyderApp(App):
         try:
             # The executor's own normalisation (tools/execution.py): aliases, coercion, and
             # the path resolved against the project root, inside the sandbox.
-            arguments = normalize_arguments(tool_name, arguments, self.registry.project_ctx)
-            if not arguments.get("file_path") or not arguments.get("operation"):
+            # dispatch's own argument checks, in its order (execution_policy.py): a call
+            # it refuses has nothing to preview
+            canonical = canonicalize_arguments(tool_name, arguments)
+            if set(canonical) - _FILE_EDITOR_PARAMETERS:
                 return None
-            # dispatch's own argument checks: a call it refuses has nothing to preview
-            if set(arguments) - _FILE_EDITOR_PARAMETERS:
-                return None
-            valid, _ = ValidationAuthority().validate(ToolRequest(name=tool_name, arguments=arguments))
+            valid, _ = ValidationAuthority().validate(ToolRequest(name=tool_name, arguments=canonical))
             if not valid:
                 return None
             ctx = self.registry.project_ctx
+            arguments = normalize_arguments(tool_name, canonical, ctx)
+            if not arguments.get("file_path") or not arguments.get("operation"):
+                return None
             text = str(file_editor(ctx, **{**arguments, "dry_run": True}))
             shown = ctx.to_relative(ctx.validate_path(arguments["file_path"]))
             target = shown if Path(shown).is_absolute() else f"b/{shown}"
@@ -669,12 +671,12 @@ class AyderApp(App):
                 source = shown if Path(shown).is_absolute() else f"a/{shown}"
                 return f"--- {source}\n+++ {target}\n(line endings change; the text is unchanged)"
             header, _, diff = text.partition("\n")
-            if not header.startswith("[DRY RUN] No changes written"):
+            written = f"[DRY RUN] No changes written to {shown}."
+            if not header.startswith(written):
                 return None  # a refusal, a no-op, or nothing to show
-            _, found, ends = header.partition(" The line endings change ")
-            note = f"line endings change {ends.rstrip('.')}" if found else ""
+            note = header[len(written):].strip()  # what the tool adds about line endings
             diff = diff.rstrip("\n")
-            return (f"{diff}\n({note})" if note else diff) or None
+            return (f"{diff}\n{note}" if note else diff) or None
 
         except PathOutsideSandboxError:
             return None  # the tool refuses this path: nothing is read, nothing is shown
@@ -700,7 +702,11 @@ class AyderApp(App):
         description = describe_tool_action(tool_name, arguments)
         # The dry run waits on the editor's path lock and reads the file: off the
         # event loop, so the TUI keeps running while another edit holds the lock.
-        diff_content = await asyncio.to_thread(self._generate_diff, tool_name, arguments)
+        diff_content = (
+            await asyncio.to_thread(self._generate_diff, tool_name, arguments)
+            if tool_name == "file_editor"
+            else None  # no preview: never wait on a worker thread
+        )
 
         def on_result(result):
             if event.is_set():

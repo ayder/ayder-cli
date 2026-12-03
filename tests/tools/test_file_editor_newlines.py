@@ -149,3 +149,34 @@ class TestLineEndingsAfterReview:
         f.write_bytes(b"a\n")
         result = file_editor(project_context, str(f), "append", content="b\r\n", dry_run=True)
         assert _body(result) == [" a", "+b"]
+
+
+class TestLineEndingsRound2:
+    """Codex review of branch D, round 2. Baseline regressions unless marked."""
+
+    def test_lone_cr_at_eof_is_a_terminated_line(self, tmp_path, project_context):
+        """Preservation, pinning the convention Codex accepted: hunks are in LF space,
+        where a final lone CR ends its line; the CR → LF change is named instead."""
+        f = tmp_path / "x.txt"
+        f.write_bytes(b"x\r")
+        result = file_editor(project_context, str(f), "write", content="y\n", dry_run=True)
+        assert result == (
+            "[DRY RUN] No changes written to x.txt. The line endings change (CR → LF).\n"
+            "--- a/x.txt\n+++ b/x.txt\n@@ -1 +1 @@\n-x\n+y\n"
+        )
+
+    @pytest.mark.parametrize("regex", [False, True], ids=["literal", "regex"])
+    def test_replacement_ending_in_cr_keeps_its_line_break(self, tmp_path, project_context, regex):
+        f = tmp_path / "w.txt"
+        f.write_bytes(b"a\r\nb\r\n")
+        file_editor(project_context, str(f), "replace", old_string="a", new_string="a\r", regex=regex)
+        assert f.read_bytes() == b"a\r\n\r\nb\r\n"
+
+    def test_retained_lines_changing_endings_are_announced(self, tmp_path, project_context):
+        f = tmp_path / "m.txt"
+        f.write_bytes(b"one\r\ntwo\r\nthree\n")
+        result = file_editor(project_context, str(f), "append", content="new\r\n", dry_run=True)
+        assert str(result).split("\n", 1)[0] == (
+            "[DRY RUN] No changes written to m.txt. "
+            "2 unchanged lines change their line ending."
+        )
