@@ -187,7 +187,8 @@ class TestDryRunEmptyNewFile:
 
         def read_then_vanish(self, *a, **k):
             text = real_read_text(self, *a, **k)
-            self.unlink()
+            if self == target.resolve():  # only the fixture vanishes, never an unrelated read
+                self.unlink()
             return text
 
         monkeypatch.setattr(Path, "read_text", read_then_vanish)
