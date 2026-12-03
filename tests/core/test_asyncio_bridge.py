@@ -15,9 +15,11 @@ belongs to someone else. With no previous handler we call CPython's default one,
 flagged, so the bridge can drop exactly that one raw copy instead of printing
 unnormalized context reprs beside our normalized record.
 
-**Last resort.** A DIAGNOSTIC record - WARNING+ or one carrying an exception -
-that no prose sink would receive goes to stderr through a fixed project
-formatter, masked. Records below that bar which nothing accepts are deliberately
+**Last resort.** A DIAGNOSTIC record - WARNING+ (asyncio diagnostics are
+always ERROR or CRITICAL) - that no prose sink would receive goes to stderr
+through a fixed project formatter, masked. A third-party record below WARNING
+is not a diagnostic even with a traceback: it is the library's own handled
+event (2.5.11). Records below that bar which nothing accepts are deliberately
 silent: level NONE, a channel allowlist and per-channel thresholds are the
 operator turning output OFF, not output going missing. That path exists because
 logging is already broken, so it is exception-total: hostile messages, hostile
@@ -594,7 +596,9 @@ def test_external_warning_exception_reaches_errors_log(tmp_path):
     _raise_and_log(lambda m: logging.getLogger("some.lib").warning(m, exc_info=True),
                    "lib degraded")
     flush()
-    assert "lib degraded" in (tmp_path / "errors.log").read_text()
+    text = (tmp_path / "errors.log").read_text()
+    assert "lib degraded" in text
+    assert "RuntimeError: lib degraded cause" in text
 
 
 def test_unbound_loguru_exception_counts_as_external(tmp_path, capsys):
