@@ -26,8 +26,11 @@ imported from ``tasks.py`` and not duplicated; the agent harness still depends
 on ``read_task`` there.
 """
 
+import os
 import re
+from contextlib import contextmanager
 from datetime import datetime
+from typing import Iterator
 
 from ayder_cli.core.context import PathOutsideSandboxError, ProjectContext
 from ayder_cli.core.result import ToolError, ToolResult, ToolSuccess
@@ -49,6 +52,13 @@ from ayder_cli.log import get_logger
 
 logger = get_logger("tool")
 
+try:
+    import fcntl
+
+    _HAS_FLOCK = True
+except ImportError:  # Windows: no flock; the lock below is a no-op there (D-C1)
+    _HAS_FLOCK = False
+
 # Status enum (D4). ``done`` is reopenable — any enum value is a legal target;
 # an off-enum value is the "illegal transition".
 VALID_STATUSES: tuple[str, ...] = ("pending", "in_progress", "done", "blocked")
@@ -59,6 +69,31 @@ _DEFAULT_SHOW_CHARS = 4000
 _MAX_SHOW_CHARS = 8000
 _DEFAULT_LIST_LIMIT = 30
 _MAX_LIST_LIMIT = 100
+
+
+@contextmanager
+def _tasks_dir_lock(project_ctx: ProjectContext) -> Iterator[None]:
+    """Hold an exclusive cross-process lock on ``.ayder/tasks/.lock``.
+
+    Thread locks serialize one process only; this keeps two ayder processes (or
+    ayder and an agent in another process) from discarding each other's task
+    edits. Take it after the thread locks. The file is created if missing, never
+    truncated and never unlinked: flock's exclusion lives on the inode, so a
+    deleted and recreated ``.lock`` would let two processes hold it at once.
+    Where flock is unavailable (Windows) this is a no-op and only the thread
+    locks apply.
+    """
+    if not _HAS_FLOCK:
+        yield
+        return
+    path = _get_tasks_dir(project_ctx) / ".lock"
+    flags = os.O_WRONLY | os.O_CREAT | os.O_APPEND | getattr(os, "O_NOFOLLOW", 0)
+    fd = os.open(path, flags, 0o600)
+    try:
+        fcntl.flock(fd, fcntl.LOCK_EX)
+        yield
+    finally:
+        os.close(fd)  # closing the last descriptor releases the lock
 
 
 # --------------------------------------------------------------------------- #
@@ -268,7 +303,7 @@ def _create(
     # Hold the shared allocation lock across allocate-then-claim so concurrent
     # creates (worker threads) serialize and each gets a unique id. The per-file
     # O_EXCL is the second line of defense (leftover same-slug files).
-    with _ID_LOCK:
+    with _ID_LOCK, _tasks_dir_lock(project_ctx):
         for _ in range(5):
             task_id = _next_id(project_ctx)
             invalid = _check_deps(project_ctx, task_id, deps)
@@ -398,7 +433,7 @@ def _update_status(
     if path is None:
         return _not_found(project_ctx, identifier)
     real = path.resolve()  # write through an in-dir symlink
-    with _path_lock(real):
+    with _path_lock(real), _tasks_dir_lock(project_ctx):
         current = _parse_status(path)
         content = path.read_text(encoding="utf-8")
         new_content, n = re.subn(
@@ -429,7 +464,7 @@ def _update_dependencies(
         if invalid is not None:
             return invalid
         real = path.resolve()  # write through an in-dir symlink
-        with _path_lock(real):
+        with _path_lock(real), _tasks_dir_lock(project_ctx):
             text = path.read_text(encoding="utf-8")
             new_text, n = _DEPS_LINE.subn(rf"\g<1>{_format_deps(deps)}", text, count=1)
             if n == 0:
@@ -459,7 +494,7 @@ def _update(
         return _not_found(project_ctx, identifier)
 
     real = path.resolve()  # write through an in-dir symlink
-    with _path_lock(real):
+    with _path_lock(real), _tasks_dir_lock(project_ctx):
         text = path.read_text(encoding="utf-8")
         lines = text.splitlines()
         block = [f"## {section.strip()}", "", content_arg.strip("\n")]
