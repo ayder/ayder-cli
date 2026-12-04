@@ -89,3 +89,48 @@ def test_every_command_has_help_text():
     from ayder_cli.tui.commands import COMMAND_HELP
 
     assert set(COMMAND_HELP) == set(COMMAND_MAP)
+
+
+@pytest.mark.anyio
+async def test_a_one_shot_reply_keeps_every_block_when_markdown_mounts_late(
+    app, monkeypatch
+):
+    """Baseline regression: in a real terminal the reply's first draw ran
+    before Textual's own Markdown mount handler, whose ``update("")`` then
+    cleared it; the redraw parsed from a stale line and kept only the last
+    paragraph ("Keyboard shortcuts: Ctrl+H."). Fake of Textual: its mount
+    handler is delayed, the order a real terminal produced."""
+    import asyncio
+
+    from textual.widgets import Markdown
+
+    original = Markdown._on_mount
+
+    async def late_mount(self, event):
+        await asyncio.sleep(0.05)
+        await original(self, event)
+
+    monkeypatch.setattr(Markdown, "_on_mount", late_mount)
+    async with app.run_test(size=(120, 80)) as pilot:
+        rows = await _help_rows_settled(app, pilot)
+    assert "Slash commands:" in rows
+    assert [row for row in rows if row.startswith("• /")]
+    assert "Keyboard shortcuts: Ctrl+H." in rows
+
+
+async def _help_rows_settled(app, pilot) -> list[str]:
+    """As _help_rows, waiting out the delayed mount."""
+    import asyncio
+
+    box = app.query_one("#chat-input", _SubmitTextArea)
+    box.focus()
+    await pilot.pause()
+    box.text = "/help"
+    await pilot.press("enter")
+    for _ in range(5):
+        await asyncio.sleep(0.05)
+        await pilot.pause()
+    rows = [strip.text.strip() for strip in app.screen._compositor.render_strips()]
+    start = rows.index("> /help") + 1
+    end = next(i for i in range(start, len(rows)) if rows[i].startswith("━"))
+    return [row for row in rows[start:end] if row]
