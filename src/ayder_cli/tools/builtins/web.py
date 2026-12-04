@@ -9,7 +9,7 @@ from html.parser import HTMLParser
 from http import HTTPStatus
 from threading import Lock
 from typing import cast
-from urllib.parse import urljoin
+from urllib.parse import urljoin, urlsplit
 
 from curl_cffi.requests import Cookies, Session
 from curl_cffi.requests.exceptions import RequestException
@@ -56,16 +56,23 @@ class _HTMLTextParser(HTMLParser):
         if "href" not in attributes:
             return
         try:
-            self._link_url = urljoin(self._base_url, attributes["href"] or "")
+            url = urljoin(self._base_url, attributes["href"] or "")
+            scheme = urlsplit(url).scheme
         except ValueError:
             # A malformed URL leaves the anchor text in the output.
-            pass
+            return
+        # A javascript: href is no link to follow: its text stays plain text.
+        # urlsplit drops tabs and newlines, so "java\tscript:" is caught too.
+        if scheme.lower() != "javascript":
+            self._link_url = url
 
     def _finish_link(self) -> None:
         if self._link_url is None:
             return
         text = " ".join("".join(self._link_parts).split())
-        self._line_parts.append(f"[{text}]({self._link_url})")
+        # A link with no text (an icon) carries nothing readable: it is dropped.
+        if text:
+            self._line_parts.append(f"[{text}]({self._link_url})")
         self._link_parts.clear()
         self._link_url = None
 

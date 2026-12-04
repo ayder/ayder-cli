@@ -277,6 +277,33 @@ def test_fetch_web_keeps_text_after_malformed_link(web_response):
     assert _body_lines(result)[1:] == ["Broken", "after"]
 
 
+def test_fetch_web_drops_a_link_with_no_text(web_response):
+    """Baseline regression (G22 step 1): an icon link rendered as `[](URL)`."""
+    web_response.text = '<p>See <a href="/x"><img src="i.png"></a> now</p>'
+
+    result = fetch_web("https://example.com", links=True)
+
+    assert _body_lines(result)[1:] == ["See now"]
+
+
+@pytest.mark.parametrize(
+    "anchor, text",
+    [
+        ('<a href="javascript:void(0)">Menu</a>', "Menu"),
+        ('<a href=" JavaScript:go()">Go</a>', "Go"),
+        ('<a href="java&#9;script:x">Tab</a>', "Tab"),
+    ],
+    ids=["plain", "case-and-space", "tab-inside-scheme"],
+)
+def test_fetch_web_keeps_javascript_links_as_text(web_response, anchor, text):
+    """Baseline regression (G22 step 1): `javascript:` hrefs were rendered as links."""
+    web_response.text = anchor
+
+    result = fetch_web("https://example.com", links=True)
+
+    assert _body_lines(result)[1:] == [text]
+
+
 def test_fetch_web_definition_declares_links():
     properties = TOOL_DEFINITIONS_BY_NAME["fetch_web"].parameters["properties"]
 
