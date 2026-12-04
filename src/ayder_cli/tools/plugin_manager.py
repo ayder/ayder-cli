@@ -11,6 +11,7 @@ import tomllib
 from dataclasses import dataclass, field
 from datetime import datetime, timezone
 from pathlib import Path
+import re
 from typing import Any, Callable
 from urllib.parse import quote
 
@@ -34,6 +35,10 @@ LEGACY_MCP_PLUGIN = "mcp-tool"
 
 class PluginError(Exception):
     """Raised for plugin-related errors."""
+
+
+class RefNotFoundError(PluginError):
+    """No branch, tag or commit matches the ref a GitHub URL names."""
 
 
 @dataclass(frozen=True)
@@ -344,8 +349,13 @@ def install_plugin_from_github(
     project_local: bool = False,
     project_path: Path | None = None,
     force: bool = False,
+    expected_version: str | None = None,
 ) -> PluginManifest:
-    """Install a plugin from a GitHub URL."""
+    """Install a plugin from a GitHub URL.
+
+    With ``expected_version``, a plugin.toml of another version is refused
+    before anything is installed.
+    """
     source = parse_github_url(url)
     plugins_dir = _get_plugins_dir(project_local, project_path)
 
@@ -355,6 +365,12 @@ def install_plugin_from_github(
         resolved = download_plugin(source, tmp_path)
         manifest = parse_plugin_toml(tmp_path)
         _validate_manifest(manifest)
+        if expected_version is not None and manifest.version != expected_version:
+            raise PluginError(
+                f"{manifest.name} at tag {resolved.ref} is version "
+                f"{manifest.version}, not {expected_version}; this repository "
+                "tags each plugin as <plugin>-v<version>"
+            )
 
         target_dir = plugins_dir / manifest.name
         if target_dir.exists() and not force:
@@ -413,6 +429,31 @@ def resolve_plugin_source(source: str) -> str:
     return f"{OFFICIAL_PLUGIN_REPO}/tree/{quote(ref)}/{name}"
 
 
+_RELEASE_REF = re.compile(r"v(\d+(?:\.\d+)*)")  # name@v1.2.0 (D9)
+
+
+def _install_release(
+    name: str,
+    ref: str,
+    version: str,
+    project_local: bool,
+    project_path: Path | None,
+    force: bool,
+) -> PluginManifest:
+    """``name@v<version>``: the per-plugin tag ``<name>-v<version>`` (R4),
+    else the tag as written; either must hold that version."""
+    try:
+        return install_plugin_from_github(
+            f"{OFFICIAL_PLUGIN_REPO}/tree/{name}-{ref}/{name}",
+            project_local, project_path, force, expected_version=version,
+        )
+    except RefNotFoundError:
+        return install_plugin_from_github(
+            f"{OFFICIAL_PLUGIN_REPO}/tree/{ref}/{name}",
+            project_local, project_path, force, expected_version=version,
+        )
+
+
 def install_plugin(
     source: str,
     project_local: bool = False,
@@ -422,7 +463,13 @@ def install_plugin(
     """Install a plugin from an official name, a GitHub URL or a local path."""
     resolved = resolve_plugin_source(source)
     if resolved != source:
+        name, _, ref = source.partition("@")
+        release = _RELEASE_REF.fullmatch(ref)
         try:
+            if release:
+                return _install_release(
+                    name, ref, release.group(1), project_local, project_path, force
+                )
             return install_plugin_from_github(
                 resolved, project_local, project_path, force
             )

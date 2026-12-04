@@ -29,6 +29,9 @@ REFS = {  # ref -> commit sha
     "v1.2.0": "e" * 40,
     "feat/status": "5" * 40,  # a last segment GitHub routes as a sub-resource
     "fix/#12": "c" * 40,  # a ref that needs percent-encoding
+    "browser-tools-v1.2.0": "b1" * 20,  # a per-plugin release tag (R4)
+    "v1.3.0": "13" * 20,  # a repo-wide tag whose plugin.toml says 1.3.0
+    "v9.0.0": "90" * 20,  # a repo-wide tag whose plugin.toml says 1.1.2
     SHA40: SHA40,
 }
 VERSIONS = {  # commit sha -> the version every plugin has there
@@ -38,6 +41,9 @@ VERSIONS = {  # commit sha -> the version every plugin has there
     "e" * 40: "1.1.5",
     "5" * 40: "1.3.0",
     "c" * 40: "1.4.0",
+    "b1" * 20: "1.2.0",
+    "13" * 20: "1.3.0",
+    "90" * 20: "1.1.2",
     SHA40: "0.9.0",
 }
 # /commits/<ref>/<one of these>, with a raw "/", is a sub-resource of <ref>

@@ -99,3 +99,32 @@ def test_name_at_nothing_says_the_ref_is_missing(github, global_dir, cwd):
     with pytest.raises(PluginError, match="Missing ref after '@'"):
         install_plugin("browser-tools@")
     assert github.urls == []
+
+
+# Step 12: name@v<version> (D9)
+
+
+def test_a_release_shorthand_installs_the_per_plugin_tag(github, global_dir, cwd):
+    """Baseline regression: 163a6f6 took the repo-wide v1.2.0 (version 1.1.5)."""
+    install_plugin("browser-tools@v1.2.0")
+    entry = _entry(global_dir)
+    assert entry["ref"] == "browser-tools-v1.2.0"
+    assert entry["source"] == f"{OFFICIAL}/tree/browser-tools-v1.2.0/browser-tools"
+    assert _installed_version(global_dir) == "1.2.0"
+
+
+def test_a_release_whose_version_differs_is_refused(github, global_dir, cwd):
+    """Baseline regression: 163a6f6 installed v9.0.0, whose plugin is 1.1.2."""
+    with pytest.raises(PluginError) as raised:
+        install_plugin("browser-tools@v9.0.0")
+    message = str(raised.value)
+    assert "1.1.2" in message and "9.0.0" in message and "<plugin>-v<version>" in message
+    assert not (global_dir / "browser-tools").exists()
+    assert not (global_dir / "plugins.json").exists()
+
+
+def test_a_release_falls_back_to_the_repo_wide_tag(github, global_dir, cwd):
+    """Preservation: with no per-plugin tag, v1.3.0 (version 1.3.0) installs."""
+    install_plugin("browser-tools@v1.3.0")
+    assert _entry(global_dir)["ref"] == "v1.3.0"
+    assert _installed_version(global_dir) == "1.3.0"
