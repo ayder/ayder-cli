@@ -1309,3 +1309,45 @@ def test_fetch_web_definition_says_a_longer_body_is_saved():
     """New interface (implementation review n6): max_content_chars no longer only cuts."""
     properties = TOOL_DEFINITIONS_BY_NAME["fetch_web"].parameters["properties"]
     assert "a longer body is saved to a file" in properties["max_content_chars"]["description"]
+
+
+# --- G22 implementation review: refusals that come before the request ---
+
+def test_a_save_to_name_too_long_for_the_disk_is_refused_with_a_hint(saver, scratch, page):
+    """Baseline regression (implementation review n4): a raw "[Errno 63] File name
+    too long" execution error, with no hint."""
+    _html(page, "body")
+
+    result = _save(saver, save_to="a" * 300 + ".txt")
+
+    assert isinstance(result, ToolError) and result.category == "validation"
+    assert "File name too long" in result and "choose another path" in result
+    page.session.request.assert_not_called()
+
+
+@pytest.mark.parametrize("value", [2.5, 63536, True], ids=["fraction", "over-room", "bool"])
+def test_a_preview_chars_that_cannot_be_shown_is_refused_before_saving(
+    saver, scratch, page, value
+):
+    """Baseline regression (implementation review n5): 2.5 saved the file and then
+    failed, so the retry was refused as "already exists"; 63,536 gave a result the
+    loop cut."""
+    _html(page, "a" * 70000)
+
+    result = _save(saver, save_to="p.txt", preview_chars=value)
+
+    assert isinstance(result, ToolError) and result.category == "validation"
+    assert "preview_chars must be a whole number from 0 to 63,535" in result
+    assert not (scratch / "p.txt").exists()
+    page.session.request.assert_not_called()
+
+
+def test_the_largest_preview_fits_in_one_result(saver, scratch, page):
+    """Preservation (implementation review n5): preview_chars=63,535 returns a result
+    under the loop's 65,535-character cap."""
+    _html(page, "a" * 70000)
+
+    result = _save(saver, save_to="p.txt", preview_chars=63535)
+
+    assert "Saved 70000 characters" in result
+    assert len(str(result)) <= 65535

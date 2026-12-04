@@ -328,6 +328,7 @@ def _is_text_media(media_type: str) -> bool:
 
 # Room kept under the loop's result cap for the header lines and the spill message.
 _RESULT_HEADROOM = 2000
+_MAX_PREVIEW_CHARS = DEFAULT_TOOL_RESULT_MAX_CHARS - _RESULT_HEADROOM
 _SPILL_EXTENSIONS = {"application/json": "json", "application/xml": "xml", "text/xml": "xml"}
 
 
@@ -440,8 +441,15 @@ def fetch_web(
                 "Error: impersonate must be one of chrome, none", "validation"
             )
 
-        if preview_chars < 0:
-            return ToolError("Error: preview_chars must be at least 0", "validation")
+        if (
+            isinstance(preview_chars, bool)
+            or not isinstance(preview_chars, int)
+            or not 0 <= preview_chars <= _MAX_PREVIEW_CHARS
+        ):
+            return ToolError(
+                f"Error: preview_chars must be a whole number from 0 to {_MAX_PREVIEW_CHARS:,}",
+                "validation",
+            )
 
         # A refused save_to never costs a request (zendriver-tools §3.1).
         save_path = None
@@ -457,6 +465,12 @@ def fetch_web(
                 save_path = _resolve_save_path(save_to, session_scratch, own_dir, overwrite)
             except _SaveRefused as e:
                 return ToolError(f"Error: {e}", "validation")
+            except OSError as e:  # e.g. a file name too long for the disk
+                return ToolError(
+                    f"Error: save_to {save_to!r} cannot be used ({e.strerror or e}); "
+                    "choose another path.",
+                    "validation",
+                )
 
         if cookies not in _COOKIE_MODES:
             return ToolError(
@@ -535,6 +549,11 @@ def fetch_web(
             def payload() -> bytes:
                 return content.encode("utf-8") if as_text else (response.content or b"")
 
+            # The loop cuts any result over its cap silently, so a body that would
+            # push the result past it is saved too (review m1).
+            result_room = max(
+                0, DEFAULT_TOOL_RESULT_MAX_CHARS - _RESULT_HEADROOM - len("\n".join(lines))
+            )
             not_saved = ""
             if save_path is not None:
                 data = payload()
@@ -549,20 +568,16 @@ def fetch_web(
                     else:
                         lines.append(f"Saved {len(data)} bytes to {save_path}.")
                     if preview_chars and (as_text or _is_utf8(data)):
-                        lines.append(content[:preview_chars])
-                        if len(content) > preview_chars:
+                        preview = content[:min(preview_chars, result_room)]
+                        lines.append(preview)
+                        if len(content) > len(preview):
                             lines.append(
-                                f"[Preview: the first {preview_chars} of {len(content)} "
+                                f"[Preview: the first {len(preview)} of {len(content)} "
                                 "characters (preview_chars).]"
                             )
                     lines.append("=== END WEB FETCH RESULT ===")
                     return ToolSuccess("\n".join(lines))
 
-            # The loop cuts any result over its cap silently, so a body that would
-            # push the result past it is saved too (review m1).
-            result_room = max(
-                0, DEFAULT_TOOL_RESULT_MAX_CHARS - _RESULT_HEADROOM - len("\n".join(lines))
-            )
             over_cap = len(content) > max_content_chars
             over_result = len(content) > result_room
             if over_cap or over_result:
