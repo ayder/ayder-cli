@@ -1,6 +1,6 @@
 """Newer versions of installed plugins at their sources (spec Part 2).
 
-Plugins are written as ``install-plugin`` leaves them: the plugin folder and
+Plugins are written as ``ayder plugin install`` leaves them: the plugin folder and
 its ``plugins.json`` entry, with the source folder or URL it came from.
 """
 
@@ -208,7 +208,7 @@ def test_the_message_for_one_update():
 
     assert update_message([UPDATE]) == (
         "Plugin updates available: zendriver-tools 1.0.0 → 1.1.0. "
-        "Run `ayder update-plugin zendriver-tools` (or `ayder update-plugin` for all)."
+        "Run `ayder plugin update zendriver-tools` (or `ayder plugin update` for all)."
     )
 
 
@@ -218,5 +218,5 @@ def test_the_message_for_several_updates():
     other = PluginUpdate("venv-tools", "1.0.0", "1.0.1", "project")
     assert update_message([UPDATE, other]) == (
         "Plugin updates available: zendriver-tools 1.0.0 → 1.1.0, venv-tools 1.0.0 → 1.0.1. "
-        "Run `ayder update-plugin <name>` (or `ayder update-plugin` for all)."
+        "Run `ayder plugin update <name>` (or `ayder plugin update` for all)."
     )

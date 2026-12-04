@@ -70,7 +70,7 @@ async def test_a_newer_plugin_is_announced_after_mount(make_app):
 
     assert notices == [
         "Plugin updates available: demo 1.0.0 → 1.1.0. "
-        "Run `ayder update-plugin demo` (or `ayder update-plugin` for all)."
+        "Run `ayder plugin update demo` (or `ayder plugin update` for all)."
     ]
 
 

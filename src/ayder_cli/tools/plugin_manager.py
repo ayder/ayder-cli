@@ -160,8 +160,8 @@ def install_plugin_from_local(
         )
 
     # Copy plugin files. When the source IS the install target — e.g. reinstalling
-    # an already-installed plugin from its own directory with --force, which is
-    # exactly what the missing-dependency warning recommends — the files are
+    # an already-installed plugin from its own directory with --force, which the
+    # missing-dependency warning recommends when no source is recorded — the files are
     # already in place. Skip the copy so we don't rmtree the source out from under
     # ourselves (the dependency reinstall + registry refresh below still run).
     if source_dir.resolve() != target_dir.resolve():
@@ -469,7 +469,7 @@ def resolve_plugin_source(source: str) -> str:
 
 
 def shadowed_folder_notice(source: str) -> str | None:
-    """The line install-plugin prints when ``name@ref`` goes to GitHub while a
+    """The line `ayder plugin install` prints when ``name@ref`` goes to GitHub while a
     folder ``name`` sits in the working directory, else None."""
     if Path(source).exists():
         return None
@@ -741,13 +741,15 @@ def discover_global_plugins() -> tuple[tuple, dict[str, Callable]]:
             logger.warning(
                 "Plugin '{}' is missing a dependency "
                 "({!r}). Reinstall it to install its declared "
-                "dependencies — e.g. `ayder install-plugin "
+                "dependencies — e.g. `ayder plugin install "
                 "{} --force` — or install the package manually.",
                 plugin_dir.name,
                 # ModuleNotFoundError.name is Optional; the fallback keeps the
                 # record readable without falling back to the exception text.
                 e.name or "<unknown>",
-                plugin_dir,
+                # The recorded source: reinstalling from the folder itself
+                # would re-record it as a local copy and lose its GitHub ref.
+                shlex.quote(recorded_source(plugin_dir) or str(plugin_dir)),
             )
         except Exception:  # noqa: BLE001 - plugin sandbox: loading a plugin executes third-party module code
             logger.opt(exception=True).warning("Skipping plugin '{}'", plugin_dir.name)

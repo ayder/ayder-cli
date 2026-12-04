@@ -3,7 +3,7 @@
 Each installed plugin (global and project-local, from ``plugins.json``) is
 compared with the version at the source it was installed from. Nothing here
 updates a plugin: the TUI shows a message and the user runs
-``ayder update-plugin``. Failures skip that plugin with a debug record.
+``ayder plugin update``. Failures skip that plugin with a debug record.
 """
 
 from __future__ import annotations
@@ -186,5 +186,5 @@ def update_message(updates: list[PluginUpdate]) -> str:
     target = updates[0].name if len(updates) == 1 else "<name>"
     return (
         f"Plugin updates available: {listed}. "
-        f"Run `ayder update-plugin {target}` (or `ayder update-plugin` for all)."
+        f"Run `ayder plugin update {target}` (or `ayder plugin update` for all)."
     )

@@ -1,6 +1,6 @@
 """Startup warns when a loaded plugin's declared dependencies are missing (tier 2, item 4).
 
-install-plugin puts a plugin's [dependencies] into ayder's environment, but
+`ayder plugin install` puts a plugin's [dependencies] into ayder's environment, but
 the uv tool receipt doesn't record them, so a reinstall of ayder drops them.
 A plugin that imports its dependency lazily still loads, and its tools fail
 only when called. At TUI startup ayder now checks each loaded plugin's

@@ -1,4 +1,4 @@
-"""install-plugin honours the ref in a /tree/<ref>/ or /blob/<ref>/ URL (spec S2).
+"""`ayder plugin install` honours the ref in a /tree/<ref>/ or /blob/<ref>/ URL (spec S2).
 
 The ref was dropped: a branch with a slash broke the path ("Plugin not found
 at …/contents/zdt-1.2-p4-tabs/zendriver-tools?ref=main") and any other ref
@@ -85,7 +85,7 @@ def test_a_tail_that_names_no_ref_is_refused(github, global_dir):
 
 
 def test_update_plugin_follows_the_branch_in_its_url(github, global_dir):
-    """Baseline regression: update-plugin re-installed the default branch."""
+    """Baseline regression: `ayder plugin update` re-installed the default branch."""
     url = f"{REPO}/tree/dev/zendriver-tools"
     (global_dir / "zendriver-tools").mkdir(parents=True)
     (global_dir / "zendriver-tools" / "plugin.toml").write_text(
