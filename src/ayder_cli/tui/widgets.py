@@ -136,9 +136,19 @@ class AssistantReply(Markdown):
         self._draining = False
         self._draw_failure_logged = False
         self._dirty = False  # set while an append runs; still set after a failed one
+        self._document_ready = False  # Markdown's own mount update has finished
 
-    def on_mount(self) -> None:
-        self._drain_soon()
+    def on_markdown_table_of_contents_updated(
+        self, event: Markdown.TableOfContentsUpdated
+    ) -> None:
+        """Markdown posts this after each update, the first time from its own
+        mount handler, which runs after this class's handlers and clears the
+        document with ``update("")``. A draw started before that is cleared,
+        and its redraw parses from a stale line: only the last block of a
+        one-shot reply such as /help was left. Draw only once it has run."""
+        if event.markdown is self:
+            self._document_ready = True
+            self._drain_soon()
 
     def set_text(self, text: str) -> None:
         """Show ``text``, the whole reply so far; the widget catches up in the background."""
@@ -147,6 +157,8 @@ class AssistantReply(Markdown):
             self._drain_soon()
 
     def _drain_soon(self) -> None:
+        if not self._document_ready:
+            return  # the first draw starts once Markdown's mount update has run
         if not self._draining and (self._dirty or self._target != self.source):
             self._draining = True
             self.run_worker(self._drain(), group="assistant-reply", exit_on_error=False)
