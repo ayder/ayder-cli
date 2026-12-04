@@ -165,7 +165,7 @@ class ExecutionPolicy:
 
         Order:
         1. Arguments that are not a JSON object are a validation error.
-        2. ``canonicalize_arguments``: aliases, integer and boolean coercion.
+        2. ``canonicalize_arguments``: aliases and type coercion.
         3. ``ValidationAuthority`` on the canonical arguments.
         4. Permission check (unless pre-approved), then ``registry.execute``
            with the canonical arguments.
