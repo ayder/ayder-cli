@@ -476,14 +476,6 @@ ChatView .assistant-message-content {
     color: #b8b8c8;
 }
 
-/* Styling for the <think> blocks (reasoning text). */
-ChatView .thinking {
-    color: #555570;
-    margin: 0;
-    padding-left: 2;
-    text-style: italic;
-}
-
 /* Tool call display ("→ write_file ..."). */
 ChatView .tool-call {
     color: #d4a043;

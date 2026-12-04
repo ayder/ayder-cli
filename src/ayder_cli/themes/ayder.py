@@ -520,14 +520,6 @@ ChatView .assistant-message-content {
     color: $foreground;
 }
 
-/* Styling for the <think> blocks (reasoning text). */
-ChatView .thinking {
-    color: $text-muted;
-    margin: 0;
-    padding-left: 2;
-    text-style: italic;
-}
-
 /* Tool call display ("→ write_file ..."). */
 ChatView .tool-call {
     color: $warning;
