@@ -7,7 +7,7 @@ import os
 from dataclasses import dataclass
 from pathlib import Path
 from urllib.error import HTTPError
-from urllib.parse import quote, urlparse
+from urllib.parse import quote, unquote, urlparse
 from urllib.request import Request, urlopen
 
 from ayder_cli.log import get_logger
@@ -22,9 +22,10 @@ class GitHubPluginSource:
     owner: str
     repo: str
     path: str  # empty string for repo root, or for a tree/blob URL
-    # Everything after /tree/ or /blob/: a ref followed by the path. Which
-    # segments are the ref is only known once GitHub resolves them.
+    # Everything after /tree/ or /blob/, decoded: a ref followed by the path.
+    # Which segments are the ref is only known once GitHub resolves them.
     tree_tail: str = ""
+    url: str = ""  # as given, for messages
 
 
 @dataclass(frozen=True)
@@ -43,7 +44,8 @@ def parse_github_url(url: str) -> GitHubPluginSource:
     owner/repo. Everything after is the subdirectory path, except in a
     /tree/... or /blob/... URL: there everything after ``tree``/``blob`` is
     kept whole as ``tree_tail`` (ref, then path) for ``download_plugin`` to
-    resolve, since a ref may itself contain ``/``.
+    resolve, since a ref may itself contain ``/``. Its segments are
+    percent-decoded, so ``tree_tail`` holds real ref and path names.
     """
     parsed = urlparse(url)
     if not parsed.hostname or "github.com" not in parsed.hostname:
@@ -61,11 +63,12 @@ def parse_github_url(url: str) -> GitHubPluginSource:
 
     if len(rest) >= 2 and rest[0] in ("tree", "blob"):
         return GitHubPluginSource(
-            owner=owner, repo=repo, path="", tree_tail="/".join(rest[1:])
+            owner=owner, repo=repo, path="",
+            tree_tail="/".join(unquote(p) for p in rest[1:]), url=url,
         )
 
-    path = "/".join(rest)
-    return GitHubPluginSource(owner=owner, repo=repo, path=path)
+    path = "/".join(unquote(p) for p in rest)
+    return GitHubPluginSource(owner=owner, repo=repo, path=path, url=url)
 
 
 def _github_api_request(endpoint: str) -> dict | list:
@@ -95,7 +98,9 @@ def _commit_sha(source: GitHubPluginSource, ref: str) -> str:
     from ayder_cli.tools.plugin_manager import PluginError
 
     commit_info = _github_api_request(
-        f"/repos/{source.owner}/{source.repo}/commits/{quote(ref, safe='/')}"
+        # Every "/" encoded: a raw one lets GitHub route /commits/<a>/status
+        # (and others) to a sub-resource of <a>.
+        f"/repos/{source.owner}/{source.repo}/commits/{quote(ref, safe='')}"
     )
     if not isinstance(commit_info, dict):
         raise PluginError(
@@ -122,9 +127,8 @@ def _resolve_tree_tail(source: GitHubPluginSource) -> ResolvedPlugin:
             continue
         return ResolvedPlugin(ref=ref, path="/".join(segments[end:]), commit_sha=sha)
     raise PluginError(
-        f"No branch, tag or commit in https://github.com/{source.owner}/"
-        f"{source.repo}/tree/{source.tree_tail} matches a ref of "
-        f"{source.owner}/{source.repo}"
+        f"No branch, tag or commit in {source.url or source.tree_tail} matches "
+        f"a ref of {source.owner}/{source.repo}"
     )
 
 
@@ -155,14 +159,14 @@ def download_plugin(source: GitHubPluginSource, dest_dir: Path) -> ResolvedPlugi
 
 def _download_directory(
     source: GitHubPluginSource,
-    branch: str,
+    ref: str,
     path: str,
     dest_dir: Path,
 ) -> None:
-    """Recursively download a directory from GitHub."""
-    endpoint = f"/repos/{source.owner}/{source.repo}/contents/{path}"
-    if branch:
-        endpoint += f"?ref={branch}"
+    """Recursively download a directory from GitHub at ``ref`` (a commit SHA)."""
+    endpoint = f"/repos/{source.owner}/{source.repo}/contents/{quote(path)}"
+    if ref:
+        endpoint += f"?ref={quote(ref, safe='')}"
 
     items = _github_api_request(endpoint)
     if not isinstance(items, list):
@@ -176,7 +180,7 @@ def _download_directory(
         if item["type"] == "file":
             _download_file(item["download_url"], dest_dir / name)
         elif item["type"] == "dir":
-            _download_directory(source, branch, item["path"], dest_dir / name)
+            _download_directory(source, ref, item["path"], dest_dir / name)
 
 
 def _download_file(url: str, dest: Path) -> None:

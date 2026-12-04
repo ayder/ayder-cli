@@ -14,6 +14,7 @@ from dataclasses import dataclass
 from datetime import datetime, timedelta
 from pathlib import Path
 from typing import Any, Callable
+from urllib.parse import quote
 from urllib.request import urlopen
 
 from ayder_cli.log import get_logger
@@ -57,8 +58,11 @@ def raw_plugin_toml_url(source: str, ref: str | None = None) -> str:
         at, subdir = "HEAD", tail.partition("/")[2]  # first segment read as the ref
     else:
         at, subdir = "HEAD", github.path
-    path = f"{subdir}/" if subdir else ""
-    return f"https://raw.githubusercontent.com/{github.owner}/{github.repo}/{at}/{path}plugin.toml"
+    path = f"{quote(subdir)}/" if subdir else ""
+    return (
+        f"https://raw.githubusercontent.com/{github.owner}/{github.repo}/"
+        f"{quote(at)}/{path}plugin.toml"
+    )
 
 
 def parse_version(text: str) -> tuple[int, ...] | None:

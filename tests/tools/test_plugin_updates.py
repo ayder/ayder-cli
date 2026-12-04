@@ -135,6 +135,20 @@ def test_a_github_source_is_read_at_its_recorded_ref(global_dir):
     assert fetch.urls == [raw]
 
 
+def test_a_ref_that_needs_encoding_is_encoded_in_the_raw_url(global_dir):
+    """Baseline regression (review B2): "#" in a ref cut the raw URL short."""
+    source = "https://github.com/ayder/ayder-plugins/tree/fix/%2312/zendriver-tools"
+    raw = ("https://raw.githubusercontent.com/ayder/ayder-plugins/"
+           "fix/%2312/zendriver-tools/plugin.toml")
+    write_plugin(global_dir, "zendriver-tools", tags=("browser",), version="1.0.0")
+    record_install(global_dir, "zendriver-tools", version="1.0.0", source=source,
+                   source_type="github", ref="fix/#12")
+    fetch = Fetch({raw: _toml("1.1.0")})
+
+    assert check_plugin_updates(None, NOW, fetch) == [UPDATE]
+    assert fetch.urls == [raw]
+
+
 def test_a_github_source_is_fetched_at_most_once_a_day(global_dir):
     _install_github(global_dir)
     fetch = Fetch({RAW: _toml("1.1.0")})

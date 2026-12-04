@@ -27,6 +27,8 @@ REFS = {  # ref -> commit sha
     "dev": "d" * 40,
     "feat/zdt-1.2-p4-tabs": "f" * 40,
     "v1.2.0": "e" * 40,
+    "feat/status": "5" * 40,  # a last segment GitHub routes as a sub-resource
+    "fix/#12": "c" * 40,  # a ref that needs percent-encoding
     SHA40: SHA40,
 }
 VERSIONS = {  # commit sha -> the version every plugin has there
@@ -34,8 +36,14 @@ VERSIONS = {  # commit sha -> the version every plugin has there
     "d" * 40: "1.1.0",
     "f" * 40: "1.2.0",
     "e" * 40: "1.1.5",
+    "5" * 40: "1.3.0",
+    "c" * 40: "1.4.0",
     SHA40: "0.9.0",
 }
+# /commits/<ref>/<one of these>, with a raw "/", is a sub-resource of <ref>
+# (probed by ayder-cli-reviewer 2026-12-04 on octocat/Hello-World): status
+# answers 404 for an unknown ref, the others 422.
+SUB_RESOURCES = ("status", "comments", "pulls", "check-runs")
 PLUGINS = ("zendriver-tools", "browser-tools")
 DEFAULT_BRANCH = "main"
 
@@ -78,7 +86,14 @@ class FakeGitHub:
         if url == API:
             return {"default_branch": DEFAULT_BRANCH}
         if url.startswith(f"{API}/commits/"):
-            sha = self._sha(unquote(parsed.path.split("/commits/", 1)[1]))
+            raw_ref = parsed.path.split("/commits/", 1)[1]
+            base, _, last = raw_ref.rpartition("/")
+            if base and last in SUB_RESOURCES:
+                sha = self._sha(unquote(base))
+                if sha is None:
+                    raise _error(url, 404 if last == "status" else 422)
+                return {"state": "success"} if last == "status" else []
+            sha = self._sha(unquote(raw_ref))
             if sha is None:
                 raise _error(url, 422)
             return {"sha": sha}

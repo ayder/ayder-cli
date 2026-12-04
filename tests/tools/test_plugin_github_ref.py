@@ -116,3 +116,25 @@ def test_the_install_record_keeps_the_ref(github, global_dir, url, ref, sha):
     entry = read_plugins_json(global_dir)["plugins"]["zendriver-tools"]
     assert entry.get("ref", "<absent>") == ref
     assert entry["commit_sha"] == sha and entry["source"] == url
+
+
+def test_a_ref_whose_last_segment_is_a_github_route_still_installs(github, global_dir):
+    """Baseline regression (review B1): a raw "/" sent feat/status to the
+    commit-status route of "feat" (404), which aborted the install."""
+    install_plugin_from_github(f"{REPO}/tree/feat/status/zendriver-tools")
+    assert _installed_version(global_dir) == "1.3.0"
+
+
+def test_a_percent_encoded_ref_is_read_once(github, global_dir):
+    """Baseline regression (review B2): %23 was encoded again as %2523."""
+    install_plugin_from_github(f"{REPO}/tree/fix/%2312/zendriver-tools")
+    assert _installed_version(global_dir) == "1.4.0"
+    assert read_plugins_json(global_dir)["plugins"]["zendriver-tools"]["ref"] == "fix/#12"
+
+
+def test_the_no_ref_error_names_the_url_as_typed(github, global_dir):
+    """Baseline regression (review B4): a blob URL was reported as /tree/."""
+    url = f"{REPO}/blob/nosuch/zendriver-tools"
+    with pytest.raises(PluginError) as raised:
+        install_plugin_from_github(url)
+    assert url in str(raised.value)
