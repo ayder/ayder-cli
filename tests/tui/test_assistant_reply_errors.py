@@ -94,3 +94,48 @@ async def test_a_draw_that_keeps_failing_is_logged_once(monkeypatch, errors):
             await _settle(app, pilot)
         assert app.is_running and not app._exit
     assert [r["message"] for r in errors] == [MESSAGE]
+
+
+# -- the next chunk redraws what a failed draw lost (G1.3, D3) ---------------------------------
+#
+# A real draw failure happens inside the awaited part of ``Markdown.append``, after the widget's
+# source already holds the new text. The next drain then saw nothing left to draw, and the block
+# being drawn when it failed ("alpha") was never shown. The reply now rebuilds after a failed draw.
+
+CHUNKS = ["alpha\n\nbeta\n\n", "alpha\n\nbeta\n\ngamma\n\ndelta"]
+BLOCKS = ["alpha", "beta", "gamma", "delta"]
+
+
+def _painted(app: App, widget) -> list[str]:
+    """The non-blank text painted in ``widget``'s rows (all of it must be on screen)."""
+    assert app.screen.region.contains_region(widget.region), "reply is not all on screen"
+    strips = app.screen._compositor.render_strips()
+    rows = ["".join(s.text for s in strips[y]).strip() for y in range(widget.region.y, widget.region.bottom)]
+    return [row for row in rows if row]
+
+
+async def _stream(app: App, pilot, reply: AssistantReply) -> None:
+    for chunk in CHUNKS:
+        reply.set_text(chunk)
+        await _settle(app, pilot)
+
+
+@pytest.mark.parametrize("name", ["mount_all", "_parse_markdown"])
+async def test_the_next_chunk_redraws_what_a_failed_draw_lost(monkeypatch, errors, name):
+    app = _Host()
+    async with app.run_test(size=(80, 24)) as pilot:
+        await pilot.pause()
+        reply = app.query_one("#reply", AssistantReply)
+        _failing(monkeypatch, name, times=1)
+        await _stream(app, pilot, reply)
+        assert _painted(app, reply) == BLOCKS
+
+
+async def test_a_reply_that_never_fails_draws_the_same_blocks():
+    """Preservation: normal streaming is unchanged."""
+    app = _Host()
+    async with app.run_test(size=(80, 24)) as pilot:
+        await pilot.pause()
+        reply = app.query_one("#reply", AssistantReply)
+        await _stream(app, pilot, reply)
+        assert _painted(app, reply) == BLOCKS

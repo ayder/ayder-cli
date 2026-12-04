@@ -119,7 +119,9 @@ class AssistantReply(Markdown):
 
     A draw that fails (an exception from Textual's Markdown) does not end the
     app: the worker runs with ``exit_on_error=False``, and the reply logs the
-    first failure. The next chunk starts a new drain.
+    first failure. A draw fails inside ``append`` after the source already
+    holds the new text, so the block it was drawing is missing; the next chunk
+    therefore clears and rebuilds the document.
 
     The first block carries the ``-first-block`` class, which the themes use
     to drop its top margin. A ``:first-child`` rule would do the same, but
@@ -134,6 +136,7 @@ class AssistantReply(Markdown):
         self._target = text
         self._draining = False
         self._draw_failure_logged = False
+        self._dirty = False  # set while an append runs; still set after a failed one
 
     def on_mount(self) -> None:
         self._drain_soon()
@@ -145,7 +148,7 @@ class AssistantReply(Markdown):
             self._drain_soon()
 
     def _drain_soon(self) -> None:
-        if not self._draining and self._target != self.source:
+        if not self._draining and (self._dirty or self._target != self.source):
             self._draining = True
             self.run_worker(self._drain(), group="assistant-reply", exit_on_error=False)
 
@@ -160,15 +163,17 @@ class AssistantReply(Markdown):
 
     async def _drain(self) -> None:
         try:
-            while self._target != self.source:
+            while self._dirty or self._target != self.source:
                 target, shown = self._target, self.source
                 # One batch: no frame shows a cleared document, or a new first
                 # block before it is marked.
                 with self.app.batch_update():
-                    if not target.startswith(shown):
+                    if self._dirty or not target.startswith(shown):
                         await self.update("")
                         shown = ""
+                    self._dirty = True
                     await self.append(target[len(shown):])
+                    self._dirty = False
                     if self.children:
                         self.children[0].add_class("-first-block")
         finally:
