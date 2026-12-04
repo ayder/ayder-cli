@@ -26,6 +26,7 @@ logger = get_logger("plugin")
 # Plugin directories
 GLOBAL_PLUGINS_DIR = Path.home() / ".ayder" / "plugins"
 PROJECT_PLUGINS_DIR_NAME = ".ayder/plugins"
+OFFICIAL_PLUGIN_REPO = "https://github.com/ayder/ayder-plugins"
 # MCP is built in; the old plugin of this name loads nothing.
 LEGACY_MCP_PLUGIN = "mcp-tool"
 
@@ -383,13 +384,41 @@ def install_plugin_from_github(
     return manifest
 
 
+def _is_bare_name(source: str) -> bool:
+    """A plugin name rather than a URL or a path: no separators, no leading
+    ``.`` or ``~``, and no existing file or folder of that name (D6)."""
+    return (
+        bool(source)
+        and not any(sep in source for sep in ("/", "\\", ":"))
+        and not source.startswith((".", "~"))
+        and not Path(source).exists()
+    )
+
+
+def resolve_plugin_source(source: str) -> str:
+    """The source to install from: a bare name means the official repo."""
+    if _is_bare_name(source):
+        return f"{OFFICIAL_PLUGIN_REPO}/{source}"
+    return source
+
+
 def install_plugin(
     source: str,
     project_local: bool = False,
     project_path: Path | None = None,
     force: bool = False,
 ) -> PluginManifest:
-    """Install a plugin from either a GitHub URL or local path."""
+    """Install a plugin from an official name, a GitHub URL or a local path."""
+    resolved = resolve_plugin_source(source)
+    if resolved != source:
+        try:
+            return install_plugin_from_github(
+                resolved, project_local, project_path, force
+            )
+        except FileNotFoundError as e:
+            raise PluginError(
+                f"No official plugin named '{source}' (looked in {resolved})"
+            ) from e
     if detect_source_type(source) == "github":
         return install_plugin_from_github(
             source, project_local, project_path, force

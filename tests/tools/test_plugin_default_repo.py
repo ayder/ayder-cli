@@ -1,0 +1,76 @@
+"""install-plugin takes an official plugin's name (spec S3).
+
+``ayder install-plugin browser-tools`` installs from the official repository
+(https://github.com/ayder/ayder-plugins); ``name@ref`` installs it at a branch,
+tag or commit. GitHub is scripted (``tests.tools.fake_github``); the version in
+each installed plugin.toml says which commit it came from.
+"""
+
+from __future__ import annotations
+
+import pytest
+
+from ayder_cli.tools.plugin_manager import PluginError, install_plugin, read_plugins_json
+from tests.tools.fake_github import FakeGitHub
+from tests.tools.plugin_fixtures import write_plugin
+
+OFFICIAL = "https://github.com/ayder/ayder-plugins"
+
+
+@pytest.fixture
+def github(monkeypatch):
+    fake = FakeGitHub()
+    monkeypatch.setattr("ayder_cli.tools.plugin_github.urlopen", fake)
+    return fake
+
+
+@pytest.fixture
+def global_dir(tmp_path, monkeypatch):
+    plugins_dir = tmp_path / "global_plugins"
+    monkeypatch.setattr("ayder_cli.tools.plugin_manager.GLOBAL_PLUGINS_DIR", plugins_dir)
+    return plugins_dir
+
+
+@pytest.fixture
+def cwd(tmp_path, monkeypatch):
+    work = tmp_path / "work"
+    work.mkdir()
+    monkeypatch.chdir(work)
+    return work
+
+
+def _entry(global_dir, name="browser-tools") -> dict:
+    return read_plugins_json(global_dir)["plugins"][name]
+
+
+def _installed_version(global_dir, name="browser-tools") -> str:
+    toml = (global_dir / name / "plugin.toml").read_text(encoding="utf-8")
+    return toml.split('version = "', 1)[1].split('"', 1)[0]
+
+
+# Step 10: a bare name
+
+
+def test_a_bare_name_installs_the_official_plugin(github, global_dir, cwd):
+    """Baseline regression: f7496e7 read the name as a missing local path."""
+    install_plugin("browser-tools")
+    entry = _entry(global_dir)
+    assert entry["source"] == f"{OFFICIAL}/browser-tools"
+    assert entry["source_type"] == "github" and entry["ref"] is None
+    assert _installed_version(global_dir) == "1.0.0"  # the default branch
+
+
+def test_an_unknown_name_names_the_url_it_looked_in(github, global_dir, cwd):
+    """Baseline regression: f7496e7 reported a missing local plugin.toml."""
+    with pytest.raises(PluginError, match=f"{OFFICIAL}/no-such-plugin"):
+        install_plugin("no-such-plugin")
+
+
+@pytest.mark.parametrize("source", ["browser-tools", "./browser-tools"])
+def test_a_folder_in_the_working_directory_wins(github, global_dir, cwd, source):
+    """Preservation (D6): an existing local folder installs as before."""
+    write_plugin(cwd, "browser-tools", version="7.0.0")
+    install_plugin(source)
+    assert _entry(global_dir)["source_type"] == "local"
+    assert _installed_version(global_dir) == "7.0.0"
+    assert github.urls == []

@@ -839,14 +839,20 @@ built-in support; your existing `.ayder/mcp.json` continues to work. The legacy
 
 ## Plugins
 
-Official plugins (venv, python, dbs) are maintained in the **[ayder/ayder-plugins](https://github.com/ayder/ayder-plugins)** repository. Install any plugin directly from GitHub:
+Official plugins (venv, python, dbs) are maintained in the **[ayder/ayder-plugins](https://github.com/ayder/ayder-plugins)** repository. Install one by its name:
 
 ```bash
-ayder install-plugin https://github.com/ayder/ayder-plugins/tree/main/venv-tools
-ayder install-plugin https://github.com/ayder/ayder-plugins/tree/main/python-tools
+ayder install-plugin venv-tools
+ayder install-plugin python-tools
 ```
 
-Plugins can also be hosted in any public GitHub repository — point `install-plugin` at any repo or subdirectory containing a `plugin.toml`.
+A name that is also a folder in the current directory installs that local folder; write `./name` or a path to be explicit.
+
+Plugins can also be hosted in any public GitHub repository — point `install-plugin` at any repo or subdirectory containing a `plugin.toml`, or at a `/tree/<branch-or-tag>/<path>` URL to install from that branch or tag:
+
+```bash
+ayder install-plugin https://github.com/<owner>/<repo>/tree/<ref>/<plugin-dir>
+```
 
 When the TUI starts, ayder checks in the background whether any installed
 plugin has a higher `version` at the source it was installed from (a local
