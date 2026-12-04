@@ -57,3 +57,16 @@ def test_without_a_record_the_warning_names_the_folder(install_global_plugins, t
 
     [message] = _warnings(loguru_caplog)
     assert f"`ayder plugin install {shlex.quote(str(folder))} --force`" in message, message
+
+
+def test_a_recorded_source_with_a_space_is_quoted(install_global_plugins, tmp_path, loguru_caplog):
+    """Preservation (review n2): a local source with a space is shell-quoted."""
+    _install_needy(install_global_plugins, tmp_path)
+    source = tmp_path / "my plugins" / "needy"
+    record_install(tmp_path / "global-plugins", "needy", version="1.0.0", source=str(source))
+    from ayder_cli.tools import plugin_manager
+
+    plugin_manager.discover_global_plugins()
+
+    [message] = _warnings(loguru_caplog)
+    assert f"`ayder plugin install {shlex.quote(str(source))} --force`" in message, message

@@ -858,6 +858,9 @@ ayder plugin uninstall <name>
 ayder plugin install <source> --project   # into this project's .ayder/plugins/
 ```
 
+ayder's own options go before `plugin`: `ayder -c x.toml plugin list`. After the
+verb, only that verb's options are accepted.
+
 The old commands `install-plugin`, `uninstall-plugin`, `update-plugin` and
 `list-plugins` still work in 2.5.x and print the new form; they are removed in 2.6.0.
 

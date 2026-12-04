@@ -37,8 +37,12 @@ def _warn_missing_plugin_dependencies(tool_registry) -> None:
     problems = plugin_manager.missing_dependencies(
         plugin_manager.global_plugins() + tool_registry.project_plugins
     )
-    if problems:
+    if not problems:
+        return
+    try:
         print(plugin_manager.dependency_message(problems), file=sys.stderr)
+    except OSError:
+        pass  # a stderr that can't take the write (a full pipe) must not stop the turn
 
 
 def _run_loop(

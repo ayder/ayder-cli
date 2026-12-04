@@ -84,7 +84,7 @@ def test_old_list_command_after_config_option(env, installed):
 
 def test_plugin_install_help(env):
     """Baseline regression: `plugin install -h` showed ayder's own help."""
-    proc = env.run("plugin", "install", "-h")
+    proc = env.run(f"--config={env.cfg}", "plugin", "install", "-h")
     assert proc.returncode == 0, proc.stderr
     assert "--project" in proc.stdout
     assert "--force" in proc.stdout
@@ -97,6 +97,7 @@ def test_plugin_without_verb_is_a_usage_error(env):
     assert proc.returncode == 2, proc.stderr
     for verb in ("install", "uninstall", "update", "list"):
         assert verb in proc.stderr, proc.stderr
+    assert "plugin_verb" not in proc.stderr, proc.stderr  # review n3: no internal name
 
 
 def test_old_list_command_after_config_equals(env, installed):
@@ -123,7 +124,7 @@ def _deprecation(old: str, verb: str) -> str:
 
 def test_old_install_command_installs_and_warns(env, source):
     """Baseline regression: install-plugin printed no deprecation line."""
-    proc = env.run("install-plugin", str(source))
+    proc = env.run(f"--config={env.cfg}", "install-plugin", str(source))
     assert proc.returncode == 0, proc.stderr
     assert "Plugin 'demo' v1.0.0 installed." in proc.stdout
     assert (env.global_plugins / "demo" / "plugin.toml").is_file()
@@ -132,7 +133,7 @@ def test_old_install_command_installs_and_warns(env, source):
 
 def test_old_list_command_lists_and_warns(env, installed):
     """Baseline regression: list-plugins printed no deprecation line."""
-    proc = env.run("list-plugins")
+    proc = env.run(f"--config={env.cfg}", "list-plugins")
     assert proc.returncode == 0, proc.stderr
     assert _lists_demo(proc.stdout), proc.stdout
     assert proc.stderr.count(_deprecation("list-plugins", "list")) == 1, proc.stderr
@@ -140,7 +141,7 @@ def test_old_list_command_lists_and_warns(env, installed):
 
 def test_old_update_command_updates_and_warns(env, installed):
     """Baseline regression: update-plugin printed no deprecation line."""
-    proc = env.run("update-plugin", "demo")
+    proc = env.run(f"--config={env.cfg}", "update-plugin", "demo")
     assert proc.returncode == 0, proc.stderr
     assert "Updated: demo" in proc.stdout
     assert proc.stderr.count(_deprecation("update-plugin", "update")) == 1, proc.stderr
@@ -148,7 +149,7 @@ def test_old_update_command_updates_and_warns(env, installed):
 
 def test_old_uninstall_command_uninstalls_and_warns(env, installed):
     """Baseline regression: uninstall-plugin printed no deprecation line."""
-    proc = env.run("uninstall-plugin", "demo")
+    proc = env.run(f"--config={env.cfg}", "uninstall-plugin", "demo")
     assert proc.returncode == 0, proc.stderr
     assert "Plugin 'demo' uninstalled." in proc.stdout
     assert not installed.exists()
@@ -160,7 +161,7 @@ OLD_COMMANDS = ("install-plugin", "uninstall-plugin", "list-plugins", "update-pl
 
 def test_help_points_to_plugin_help(env):
     """Baseline regression (D4): `ayder -h` never mentioned plugin management."""
-    proc = env.run("-h")
+    proc = env.run(f"--config={env.cfg}", "-h")
     assert proc.returncode == 0, proc.stderr
     assert "ayder plugin -h" in proc.stdout, proc.stdout
 
@@ -177,7 +178,7 @@ def test_plugin_command_usage_names_only_plugin(env, installed):
 
 def test_help_does_not_list_old_commands(env):
     """Preservation: `ayder -h` never listed the plugin commands."""
-    proc = env.run("-h")
+    proc = env.run(f"--config={env.cfg}", "-h")
     assert proc.returncode == 0, proc.stderr
     for old in OLD_COMMANDS:
         assert old not in proc.stdout, proc.stdout
@@ -185,6 +186,26 @@ def test_help_does_not_list_old_commands(env):
 
 def test_new_form_prints_no_deprecation_line(env, installed):
     """Preservation: `ayder plugin list` prints no deprecation line."""
-    proc = env.run("plugin", "list")
+    proc = env.run(f"--config={env.cfg}", "plugin", "list")
     assert proc.returncode == 0, proc.stderr
     assert "2.6.0" not in proc.stderr, proc.stderr
+
+
+# --- Step 6: code review fixes (n1) ------------------------------------------
+
+@pytest.mark.parametrize("command", [["install-plugin"], ["plugin", "install"]],
+                         ids=["old", "new"])
+def test_words_after_the_command_are_the_commands_own(env, source, installed, command):
+    """Baseline regression (review n1): detection read `--f` after the command
+    as ayder's own `--file` and exited 2; it is install's `--force`, as on 8a7d899."""
+    proc = env.run(f"--config={env.cfg}", *command, str(source), "--f")
+    assert proc.returncode == 0, proc.stderr
+    assert "Plugin 'demo' v1.0.0 installed." in proc.stdout
+
+
+def test_a_top_level_option_after_the_verb_is_not_ayders(env, installed):
+    """Baseline regression (review n1): `plugin list --version` printed ayder's
+    version; after the verb, the option belongs to `list`, which has none."""
+    proc = env.run(f"--config={env.cfg}", "plugin", "list", "--version")
+    assert proc.returncode == 2, proc.stdout
+    assert "--version" in proc.stderr, proc.stderr

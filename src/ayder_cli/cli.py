@@ -200,7 +200,7 @@ def create_parser() -> argparse.ArgumentParser:
     plugin_parser = subparsers.add_parser(
         "plugin", help="Manage plugins (install, uninstall, update, list)"
     )
-    verbs = plugin_parser.add_subparsers(dest="plugin_verb", required=True)
+    verbs = plugin_parser.add_subparsers(dest="verb", required=True)
     for verb, (help_text, add_args) in _PLUGIN_VERBS.items():
         verb_parser = verbs.add_parser(verb, help=help_text)
         if add_args is not None:
@@ -235,12 +235,23 @@ def _create_detection_parser() -> argparse.ArgumentParser:
 
 
 def _is_plugin_command(argv: list[str]) -> bool:
-    """Whether *argv*'s command, read after any options, is `plugin` or an old plugin command."""
-    try:
-        known, _ = _create_detection_parser().parse_known_args(argv)
-    except argparse.ArgumentError:
-        return False
-    return known.command == "plugin" or known.command in _OLD_PLUGIN_COMMANDS
+    """Whether *argv*'s command, read after any options, is `plugin` or an old plugin command.
+
+    Each candidate word is checked with the arguments up to it only: the words
+    after the command are the command's own (`install-plugin src --f` is
+    install's --force, not ayder's --file).
+    """
+    parser = _create_detection_parser()
+    for i, word in enumerate(argv):
+        if word != "plugin" and word not in _OLD_PLUGIN_COMMANDS:
+            continue
+        try:
+            known, _ = parser.parse_known_args(argv[: i + 1])
+        except argparse.ArgumentError:
+            return False
+        if known.command == word:
+            return True
+    return False
 
 
 def _create_base_parser() -> argparse.ArgumentParser:
@@ -319,7 +330,7 @@ def main():
         args = parser.parse_args()
         args.command = None
         plugin_verb = (
-            args.plugin_verb if args.subcommand == "plugin"
+            args.verb if args.subcommand == "plugin"
             else _OLD_PLUGIN_COMMANDS[args.subcommand]
         )
         if args.subcommand != "plugin":

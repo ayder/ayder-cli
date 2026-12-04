@@ -185,6 +185,9 @@ def install_plugin_from_local(
     return manifest
 
 
+UNREADABLE_REQUIREMENT = "unreadable requirement"
+
+
 @dataclass(frozen=True)
 class DependencyProblem:
     """A loaded plugin's declared dependency that the environment doesn't satisfy."""
@@ -217,7 +220,7 @@ def missing_dependencies(plugins: list[LoadedPlugin]) -> list[DependencyProblem]
                 allowed = SpecifierSet(spec)
             except InvalidSpecifier:
                 problems.append(
-                    DependencyProblem(plugin.name, requirement, "unreadable requirement", plugin.root)
+                    DependencyProblem(plugin.name, requirement, UNREADABLE_REQUIREMENT, plugin.root)
                 )
                 continue
             try:
@@ -273,7 +276,12 @@ def dependency_message(problems: list[DependencyProblem]) -> str:
         by_plugin.setdefault(problem.root, []).append(problem)
     for root, found in by_plugin.items():
         lines += [f"- {p.plugin}: {p.requirement} ({p.found})" for p in found]
-        requirements = " ".join(f'--with "{p.requirement}"' for p in found)
+        requirements = " ".join(
+            # uv would reject a requirement that doesn't parse: keep the placeholder
+            '--with "<requirement>"' if p.found == UNREADABLE_REQUIREMENT
+            else f'--with "{p.requirement}"'
+            for p in found
+        )
         lines.append(
             f"Fix: {reinstall_command(root)}, or keep them across ayder "
             f"reinstalls by adding `{requirements}` to the `uv tool install` "

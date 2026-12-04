@@ -212,3 +212,18 @@ def test_an_unreadable_requirement_is_reported_not_raised(install_global_plugins
     plugins = install_global_plugins(dict(name="odd", dependencies={"pytest": "not a spec"}))
     problems = missing_dependencies(plugins)
     assert [(p.plugin, p.found) for p in problems] == [("odd", "unreadable requirement")]
+
+
+@pytest.mark.anyio
+async def test_an_unreadable_requirement_keeps_the_placeholder(
+    install_global_plugins, monkeypatch, tmp_path, shown
+):
+    """Baseline regression (review n4): a requirement that doesn't parse was
+    printed as a `--with` uv would reject; it keeps the placeholder."""
+    install_global_plugins(dict(name="lazy", tags=("lazy",), dependencies={ABSENT: "not a spec"}))
+
+    message = await _startup_message(monkeypatch, tmp_path, shown)
+
+    assert "- lazy: ayder-test-absent-distnot a spec (unreadable requirement)" in message
+    assert '--with "<requirement>"' in message, message
+    assert '--with "ayder-test-absent-distnot a spec"' not in message
