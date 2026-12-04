@@ -595,14 +595,15 @@ class AyderApp(App):
         agents) this keeps the per-tick redraw cost (and the flicker that comes
         with it) down.
 
-        A tick that lands after the widgets were removed (the app torn down
-        without ``exit()``, as a headless run is) does nothing.
+        A tick that lands once the app is shutting down (torn down without
+        ``exit()``, as a headless run is) does nothing: the widgets may be gone.
+        ``is_running`` turns false before they are removed, and the id lookups
+        below keep Textual's cached fast path (a ``query()`` walks the DOM).
         """
-        bars = self.query("#activity-bar").results(ActivityBar)
-        views = self.query("#chat-view").results(ChatView)
-        activity, chat_view = next(bars, None), next(views, None)
-        if activity is None or chat_view is None:
+        if not self.is_running:
             return
+        activity = self.query_one("#activity-bar", ActivityBar)
+        chat_view = self.query_one("#chat-view", ChatView)
         with self.batch_update():
             activity.update_spinners()
             chat_view.tick_live_items()
