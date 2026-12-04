@@ -350,7 +350,7 @@ def install_plugin_from_github(
     # Download to temp directory first
     with tempfile.TemporaryDirectory() as tmp:
         tmp_path = Path(tmp) / "plugin"
-        commit_sha = download_plugin(source, tmp_path)
+        resolved = download_plugin(source, tmp_path)
         manifest = parse_plugin_toml(tmp_path)
         _validate_manifest(manifest)
 
@@ -374,7 +374,8 @@ def install_plugin_from_github(
         "source": url,
         "source_type": "github",
         "installed_at": datetime.now(timezone.utc).isoformat(),
-        "commit_sha": commit_sha,
+        "commit_sha": resolved.commit_sha,
+        "ref": resolved.ref,  # None: the default branch
     }
     _write_plugins_json(plugins_dir, data)
 

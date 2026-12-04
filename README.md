@@ -850,7 +850,8 @@ Plugins can also be hosted in any public GitHub repository — point `install-pl
 
 When the TUI starts, ayder checks in the background whether any installed
 plugin has a higher `version` at the source it was installed from (a local
-folder, or the GitHub repository's default branch), and shows one message
+folder, or on GitHub the branch, tag or commit its `/tree/<ref>/` URL names,
+else the default branch), and shows one message
 naming them with the `ayder update-plugin` command to run. Nothing is updated
 automatically. A GitHub source is checked at most once a day; the result is
 kept in `~/.ayder/plugins/update-check.json`. When the check cannot reach a

@@ -218,7 +218,7 @@ def test_detect_source_type_local():
 @patch("ayder_cli.tools.plugin_manager.download_plugin")
 @patch("ayder_cli.tools.plugin_manager.parse_github_url")
 def test_install_from_github(mock_parse, mock_download, global_plugins_dir, tmp_path):
-    from ayder_cli.tools.plugin_github import GitHubPluginSource
+    from ayder_cli.tools.plugin_github import GitHubPluginSource, ResolvedPlugin
 
     mock_parse.return_value = GitHubPluginSource(
         owner="ayder", repo="ayder-plugins", path="test-plugin"
@@ -239,7 +239,7 @@ author = "test"
 definitions = "test_defs.py"
 """)
         (dest_dir / "test_defs.py").write_text("TOOL_DEFINITIONS = ()")
-        return "abc123"
+        return ResolvedPlugin(ref=None, path="test-plugin", commit_sha="abc123")
 
     mock_download.side_effect = fake_download
 
