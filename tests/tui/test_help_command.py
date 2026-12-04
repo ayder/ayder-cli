@@ -70,7 +70,7 @@ async def test_help_lists_every_command_and_no_shortcuts(app):
     commands = {row.split()[1] for row in rows if row.startswith("• /")}
     for shortcut in ("Ctrl+Q", "Ctrl+O", "Ctrl+T", "Ctrl+L"):
         assert shortcut not in text
-    assert commands == set(COMMAND_MAP)
+    assert commands == set(COMMAND_MAP) - {"/quota"}  # the test profile is not evren
     assert "Ctrl+H" in text
 
 

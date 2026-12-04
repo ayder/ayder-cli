@@ -23,6 +23,7 @@ def _make_app() -> SimpleNamespace:
         push_screen=MagicMock(),
         query_one=MagicMock(return_value=status_bar),
         update_system_prompt_model=MagicMock(),
+        refresh_commands=MagicMock(),
         request_turn=request_turn,
         # The switch re-applies the profile's skills to the live registry.
         registry=MagicMock(excluded_tools=set()),

@@ -57,6 +57,7 @@ from ayder_cli.tui.widgets import (
 from ayder_cli.tui.commands import (
     COMMAND_MAP,
     REMOVED_COMMANDS,
+    command_offered,
     do_clear,
     open_config_wizard,
 )
@@ -494,7 +495,7 @@ class AyderApp(App):
                 self.messages[0]["content"] += cap_prompts
 
         # Initialize command list from tui.commands
-        self.commands = sorted(COMMAND_MAP.keys())
+        self.commands = sorted(name for name in COMMAND_MAP if command_offered(self, name))
         # Add TUI-only commands to autocomplete
         if "/permission" not in self.commands:
             self.commands.append("/permission")
@@ -950,6 +951,19 @@ class AyderApp(App):
             logger.opt(exception=True).debug(
                 "Could not surface the turn error in the chat view"
             )
+
+    def refresh_commands(self) -> None:
+        """Bring Tab completion in line with the active profile after a switch.
+
+        The input bar holds this same list, so it is changed in place.
+        """
+        for name in COMMAND_MAP:
+            offered = command_offered(self, name)
+            if offered and name not in self.commands:
+                self.commands.append(name)
+            elif not offered and name in self.commands:
+                self.commands.remove(name)
+        self.commands.sort()
 
     def _handle_command(self, cmd: str) -> None:
         """Handle slash commands - dispatch to tui.commands handlers."""

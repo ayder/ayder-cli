@@ -9,7 +9,7 @@ from __future__ import annotations
 import asyncio
 import json
 from pathlib import Path
-from typing import TYPE_CHECKING, Callable
+from typing import TYPE_CHECKING, Any, Callable
 
 from ayder_cli.core.config import list_provider_profiles, load_config_for_provider
 from ayder_cli.core.context import ProjectContext
@@ -40,10 +40,18 @@ if TYPE_CHECKING:
 logger = get_logger("ui")
 
 
+def command_offered(app: Any, name: str) -> bool:
+    """Whether /help and Tab completion offer ``name`` under the active
+    profile: /quota only on evren, everything else always."""
+    if name == "/quota":
+        return evren.is_evren_url(getattr(getattr(app, "config", None), "base_url", None))
+    return True
+
+
 def handle_help(app: AyderApp, args: str, chat_view: ChatView) -> None:
     """List the slash commands; Ctrl+H shows the keyboard shortcuts."""
     lines = ["**Slash commands:**", ""]
-    for cmd_name in COMMAND_MAP:
+    for cmd_name in filter(lambda name: command_offered(app, name), COMMAND_MAP):
         usage, description = COMMAND_HELP[cmd_name]
         # A code span keeps placeholders such as <name>: bare, Markdown reads them as HTML.
         lines.append(f"- `{usage}` — {description}")
@@ -132,6 +140,7 @@ def _apply_provider_switch(
         app.chat_loop.config.model = new_config.model
         app.chat_loop.config.num_ctx = new_config.num_ctx
         app.update_system_prompt_model()
+        app.refresh_commands()  # /quota is offered on evren only
         _agent_reg = getattr(app, "_agent_registry", None)
         if _agent_reg is not None:
             _agent_reg.set_parent_config(new_config)
