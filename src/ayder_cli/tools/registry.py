@@ -37,6 +37,10 @@ class ToolRegistry:
         self.context_manager = context_manager
         self.app = app
         self.skill_scope: Any = None  # SkillScope; the runtime factory sets it
+        # Imported here: loading curl_cffi with the module would slow every import of it.
+        from ayder_cli.tools.builtins.web import WebState
+
+        self.web_state = WebState()  # this agent's fetch_web cookie jar and scratch dir
         self.excluded_tools: set[str] = set()  # names hidden from the model
         self.project_plugins: list[LoadedPlugin] = []  # loaded project plugins, in order
         self._registry: Dict[str, Callable] = {}
@@ -88,6 +92,7 @@ class ToolRegistry:
             context_manager=self.context_manager,
             app=self.app,
             skill_scope=self.skill_scope,
+            web_state=self.web_state,
         )
 
     def get_system_prompts(self, tags: frozenset | None = None) -> str:

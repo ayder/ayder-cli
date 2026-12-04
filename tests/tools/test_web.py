@@ -444,6 +444,7 @@ def test_fetch_web_handles_request_errors():
 
 
 def test_fetch_web_persists_session_cookies_across_calls():
+    """cookies=session keeps cookies across calls in the process-wide jar (G22: was the default)."""
     first_response = Mock(
         status_code=200,
         reason="OK",
@@ -469,10 +470,246 @@ def test_fetch_web_persists_session_cookies_across_calls():
         "ayder_cli.tools.builtins.web.Session",
         side_effect=[first_session, second_session],
     ) as session_factory:
-        fetch_web("https://example.com/login")
-        fetch_web("https://example.com/me")
+        fetch_web("https://example.com/login", cookies="session")
+        fetch_web("https://example.com/me", cookies="session")
 
     second_call_kwargs = session_factory.call_args_list[1].kwargs
     persisted_cookies = second_call_kwargs.get("cookies")
     assert isinstance(persisted_cookies, Cookies)
     assert persisted_cookies.get("sessionid") == "abc123"
+
+
+# --- G22: a local HTTP server, so curl_cffi really sends and stores cookies ---
+
+class _LocalSite:
+    """A ThreadingHTTPServer on 127.0.0.1. Paths:
+    /set?sid=V   sets `sid=V`;  /expire  expires `sid`;
+    /echo        returns `cookie=<the request's Cookie header>`;
+    /slow        signals `slow_started`, then waits for `release` (teardown sets it);
+    /big?n=N&lines=L&type=T  returns N characters in L lines as T;
+    /bytes?n=N&type=T        returns N bytes 0..255 as T.
+    """
+
+    def __init__(self):
+        import threading
+        from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
+        from urllib.parse import parse_qs, urlsplit
+
+        site = self
+        self.slow_started = threading.Event()
+        self.release = threading.Event()
+
+        class Handler(BaseHTTPRequestHandler):
+            def log_message(self, *args):
+                pass
+
+            def _send(self, body: bytes, ctype="text/plain", cookie=None):
+                self.send_response(200)
+                self.send_header("Content-Type", ctype)
+                self.send_header("Content-Length", str(len(body)))
+                if cookie:
+                    self.send_header("Set-Cookie", cookie)
+                self.end_headers()
+                try:
+                    self.wfile.write(body)
+                except OSError:  # the client gave up (a timeout row)
+                    pass
+
+            def do_GET(self):
+                parts = urlsplit(self.path)
+                query = {k: v[0] for k, v in parse_qs(parts.query).items()}
+                if parts.path == "/set":
+                    self._send(b"set", cookie=f"sid={query['sid']}; Path=/")
+                elif parts.path == "/expire":
+                    self._send(b"expired", cookie="sid=; Max-Age=0; Path=/")
+                elif parts.path == "/echo":
+                    self._send(f"cookie={self.headers.get('Cookie') or ''}".encode())
+                elif parts.path == "/slow":
+                    site.slow_started.set()
+                    site.release.wait(float(query.get("wait", "10")))
+                    self._send(b"slow")
+                elif parts.path == "/big":
+                    n, lines = int(query["n"]), int(query.get("lines", "1"))
+                    per = n // lines
+                    rows = ["x" * (per - 1) for _ in range(lines - 1)]
+                    body = "\n".join(rows + ["y" * (n - (per * (lines - 1)))])
+                    self._send(body.encode(), query.get("type", "text/plain"))
+                elif parts.path == "/bytes":
+                    data = bytes(i % 256 for i in range(int(query["n"])))
+                    self._send(data, query["type"])
+                else:
+                    self.send_error(404)
+
+        self.server = ThreadingHTTPServer(("127.0.0.1", 0), Handler)
+        self.server.daemon_threads = True
+        self.thread = threading.Thread(target=self.server.serve_forever, daemon=True)
+        self.thread.start()
+        self.base = f"http://127.0.0.1:{self.server.server_address[1]}"
+
+    def url(self, path: str) -> str:
+        return self.base + path
+
+    def close(self):
+        self.release.set()
+        self.server.shutdown()
+        self.server.server_close()
+
+
+@pytest.fixture
+def site(monkeypatch):
+    for name in ("http_proxy", "https_proxy", "all_proxy", "HTTP_PROXY", "HTTPS_PROXY", "ALL_PROXY"):
+        monkeypatch.delenv(name, raising=False)
+    monkeypatch.setenv("NO_PROXY", "127.0.0.1,localhost")
+    monkeypatch.setenv("no_proxy", "127.0.0.1,localhost")
+    local = _LocalSite()
+    yield local
+    local.close()
+
+
+@pytest.fixture
+def registries(tmp_path):
+    """Two agents' tool registries over one project: A and B."""
+    from ayder_cli.core.context import ProjectContext
+    from ayder_cli.tools.registry import create_default_registry
+
+    project = ProjectContext(str(tmp_path))
+    return create_default_registry(project), create_default_registry(project)
+
+
+def _fetch(registry, url, **args):
+    return registry.execute("fetch_web", {"url": url, "impersonate": "none", **args})
+
+
+def _echoed_cookie(result) -> str:
+    """The Cookie header the server saw, or the whole result when there was no echo."""
+    line = next((ln for ln in str(result).splitlines() if ln.startswith("cookie=")), None)
+    return line[len("cookie="):] if line is not None else f"<no echo: {result}>"
+
+
+# cookies=private is the default, so its rows pass no argument: on the parent they
+# run against the old process-wide jar (baseline regression); session rows are new.
+_JAR_MODES = pytest.mark.parametrize(
+    "jar", [{}, {"cookies": "session"}], ids=["private", "session"])
+
+
+# --- G22 step 2: cookies = private (default), session or none ---
+
+def test_an_agents_cookies_do_not_reach_another_agent_by_default(site, registries):
+    """Baseline regression: one process-wide jar, so B got A's cookie."""
+    a, b = registries
+    _fetch(a, site.url("/set?sid=a1"))
+
+    assert _echoed_cookie(_fetch(b, site.url("/echo"))) == ""
+
+
+def test_a_sub_agent_starts_without_the_parents_cookies(site, tmp_path, monkeypatch):
+    """Baseline regression: a sub-agent runtime shared the parent's jar."""
+    from unittest.mock import MagicMock
+
+    from ayder_cli.agents.config import AgentConfig
+    from ayder_cli.application import runtime_factory
+    from ayder_cli.core.config import Config
+    from ayder_cli.core.context import ProjectContext
+    from ayder_cli.tools.registry import create_default_registry
+
+    project = ProjectContext(str(tmp_path))
+    parent = create_default_registry(project)
+    monkeypatch.setattr(runtime_factory.provider_orchestrator, "create", lambda c: MagicMock())
+    agent = runtime_factory.create_agent_runtime(
+        agent_config=AgentConfig(name="a", system_prompt="Agent base."),
+        parent_config=Config(), project_ctx=project,
+        process_manager=MagicMock(), permissions={"r", "http"},
+    )
+    _fetch(parent, site.url("/set?sid=p1"))
+
+    assert _echoed_cookie(_fetch(agent.tool_registry, site.url("/echo"))) == ""
+
+
+def test_one_agents_cookies_persist_across_its_calls(site, registries):
+    """Preservation: an agent's own cookies are sent on its next call."""
+    a, _ = registries
+    _fetch(a, site.url("/set?sid=a1"))
+
+    assert _echoed_cookie(_fetch(a, site.url("/echo"))) == "sid=a1"
+
+
+def test_session_cookies_are_shared_between_agents(site, registries):
+    """New interface: cookies=session uses one jar for every agent."""
+    a, b = registries
+    _fetch(a, site.url("/set?sid=s1"), cookies="session")
+
+    assert _echoed_cookie(_fetch(b, site.url("/echo"), cookies="session")) == "sid=s1"
+
+
+def test_a_private_cookie_never_reaches_the_session_jar(site, registries):
+    """New interface: a private cookie stays out of the shared jar."""
+    a, b = registries
+    _fetch(a, site.url("/set?sid=a1"))
+
+    assert _echoed_cookie(_fetch(b, site.url("/echo"), cookies="session")) == ""
+
+
+def test_cookies_none_sends_no_stored_cookie(site, registries):
+    """New interface: cookies=none sends nothing from the agent's jar."""
+    a, _ = registries
+    _fetch(a, site.url("/set?sid=a1"))
+
+    assert _echoed_cookie(_fetch(a, site.url("/echo"), cookies="none")) == ""
+
+
+def test_cookies_none_keeps_no_cookie(site, registries):
+    """New interface: a cookie a cookies=none response sets is dropped."""
+    a, _ = registries
+    _fetch(a, site.url("/set?sid=n1"), cookies="none")
+
+    assert _echoed_cookie(_fetch(a, site.url("/echo"))) == ""
+    assert _echoed_cookie(_fetch(a, site.url("/echo"), cookies="session")) == ""
+
+
+def test_an_unknown_cookies_value_is_refused(site, registries):
+    """New interface: the error names the three values."""
+    a, _ = registries
+    result = _fetch(a, site.url("/echo"), cookies="shared")
+
+    assert isinstance(result, ToolError)
+    assert result.category == "validation"
+    assert "cookies must be one of private, session, none" in result
+
+
+@_JAR_MODES
+def test_a_slow_call_does_not_restore_an_old_cookie(site, registries, jar):
+    """Baseline regression (review m2): a slow call wrote its whole snapshot back,
+    so sid=1 replaced the sid=2 a faster call had set meanwhile."""
+    import threading
+
+    a, _ = registries
+    _fetch(a, site.url("/set?sid=1"), **jar)
+    slow = threading.Thread(target=_fetch, args=(a, site.url("/slow")), kwargs=jar)
+    slow.start()
+    site.slow_started.wait(5)
+    _fetch(a, site.url("/set?sid=2"), **jar)
+    site.release.set()
+    slow.join(10)
+
+    assert _echoed_cookie(_fetch(a, site.url("/echo"), **jar)) == "sid=2"
+
+
+@_JAR_MODES
+def test_an_expired_cookie_is_removed(site, registries, jar):
+    """Baseline regression (review m2): `Max-Age=0` never removed the cookie."""
+    a, _ = registries
+    _fetch(a, site.url("/set?sid=1"), **jar)
+    _fetch(a, site.url("/expire"), **jar)
+
+    assert _echoed_cookie(_fetch(a, site.url("/echo"), **jar)) == ""
+
+
+def test_fetch_web_definition_states_the_cookie_modes():
+    """New interface: the model chooses, so the description says what each value does."""
+    definition = TOOL_DEFINITIONS_BY_NAME["fetch_web"]
+    cookies = definition.parameters["properties"].get("cookies", {})
+    assert cookies.get("enum") == ["private", "session", "none"]
+    assert "cookies=private (default) uses this agent's own cookie jar" in definition.description
+    assert "cookies=session uses one jar shared by the main agent and every sub-agent" in (
+        definition.description)
+    assert "cookies=none sends no stored cookies and keeps none" in definition.description

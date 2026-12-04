@@ -7,8 +7,9 @@ from __future__ import annotations
 from collections.abc import Mapping
 from html.parser import HTMLParser
 from http import HTTPStatus
+from pathlib import Path
 from threading import Lock
-from typing import cast
+from typing import Any, cast
 from urllib.parse import urljoin, urlsplit
 
 from curl_cffi.requests import Cookies, Session
@@ -22,8 +23,6 @@ from ayder_cli.version import __version__
 logger = get_logger("tool")
 
 _ALLOWED_METHODS = {"GET", "POST", "PUT", "PATCH", "DELETE", "HEAD", "OPTIONS"}
-_COOKIE_JAR = Cookies()
-_COOKIE_LOCK = Lock()
 _HTML_MEDIA_TYPES = {"text/html", "application/xhtml+xml"}
 _HIDDEN_HTML_TAGS = {"script", "style", "noscript", "template", "svg", "iframe"}
 _BLOCK_HTML_TAGS = {
@@ -149,20 +148,65 @@ def _normalize_headers(headers: Mapping[str, str] | None) -> dict[str, str] | No
     return {str(k): str(v) for k, v in headers.items()}
 
 
-def _snapshot_cookies() -> Cookies:
-    with _COOKIE_LOCK:
-        return Cookies(_COOKIE_JAR)
+_CookieKey = tuple[str, str, str]  # (domain, path, name)
 
 
-def _merge_cookies(cookies: Cookies) -> None:
-    with _COOKIE_LOCK:
-        _COOKIE_JAR.update(cookies)
+def _cookie_index(cookies: Cookies) -> dict[_CookieKey, Any]:
+    return {(c.domain, c.path, c.name): c for c in cookies.jar}
+
+
+class CookieJar:
+    """Cookies kept between fetch_web calls. Each call works on a copy in its own
+    Session and merges back only what its responses changed, so a slow call
+    cannot restore values a faster one replaced, and an expired cookie goes."""
+
+    def __init__(self) -> None:
+        self._cookies = Cookies()
+        self._lock = Lock()
+
+    def snapshot(self) -> tuple[Cookies, dict[_CookieKey, Any]]:
+        """A copy for one call's Session, and an index of it to merge against."""
+        with self._lock:
+            copy = Cookies(self._cookies)
+        return copy, _cookie_index(copy)
+
+    def merge(self, before: dict[_CookieKey, Any], after: Cookies) -> None:
+        """Apply what changed between ``before`` (the call's snapshot) and ``after``
+        (its Session's cookies once the request is done)."""
+        changed = _cookie_index(after)
+        with self._lock:
+            for key, cookie in changed.items():
+                old = before.get(key)
+                if old is None or (old.value, old.expires) != (cookie.value, cookie.expires):
+                    self._cookies.jar.set_cookie(cookie)
+            for key in before.keys() - changed.keys():
+                try:
+                    self._cookies.jar.clear(*key)
+                except KeyError:  # already gone from the jar
+                    pass
+
+    def clear(self) -> None:
+        with self._lock:
+            self._cookies.clear()
+
+
+class WebState:
+    """One agent's fetch_web state, held by its tool registry and injected as
+    ``web_state``: its private cookie jar and its own scratch directory."""
+
+    def __init__(self, scratch_dir: Path | None = None) -> None:
+        self.cookies = CookieJar()
+        self.scratch_dir = scratch_dir
+
+
+# cookies=session: one jar for the main agent and every sub-agent in the process.
+_SESSION_JAR = CookieJar()
+_COOKIE_MODES = ("private", "session", "none")
 
 
 def _reset_cookie_jar_for_tests() -> None:
-    """Reset persisted cookie jar. Test-only helper."""
-    with _COOKIE_LOCK:
-        _COOKIE_JAR.clear()
+    """Reset the session cookie jar. Test-only helper."""
+    _SESSION_JAR.clear()
 
 
 def fetch_web(
@@ -176,6 +220,8 @@ def fetch_web(
     impersonate: str = "chrome",
     parse: bool = True,
     links: bool = False,
+    cookies: str = "private",
+    web_state: WebState | None = None,
 ) -> str:
     """Fetch a URL with an HTTP request and return a text summary for the LLM."""
     try:
@@ -204,13 +250,26 @@ def fetch_web(
                 "Error: impersonate must be one of chrome, none", "validation"
             )
 
+        if cookies not in _COOKIE_MODES:
+            return ToolError(
+                "Error: cookies must be one of private, session, none", "validation"
+            )
+        if cookies == "none":
+            jar = None
+        elif cookies == "session":
+            jar = _SESSION_JAR
+        else:
+            # A direct call has no agent state: its private jar lasts one call.
+            jar = web_state.cookies if web_state is not None else CookieJar()
+
         normalized_headers = _normalize_headers(headers)
         if impersonate == "none":
             normalized_headers = normalized_headers or {}
             if not any(name.lower() == "user-agent" for name in normalized_headers):
                 normalized_headers["User-Agent"] = f"ayder-cli/{__version__}"
 
-        with Session(cookies=_snapshot_cookies()) as session:
+        start_cookies, before = jar.snapshot() if jar is not None else (None, {})
+        with Session(cookies=start_cookies) as session:
             response = session.request(
                 cast(HttpMethod, normalized_method),
                 url,
@@ -220,7 +279,8 @@ def fetch_web(
                 allow_redirects=follow_redirects,
                 impersonate=None if impersonate == "none" else impersonate,
             )
-            _merge_cookies(session.cookies)
+            if jar is not None:
+                jar.merge(before, session.cookies)
 
         status_code = response.status_code
         reason = response.reason
