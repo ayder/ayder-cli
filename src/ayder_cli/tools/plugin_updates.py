@@ -50,7 +50,9 @@ def raw_plugin_toml_url(source: str) -> str:
     the URL names.
     """
     github = parse_github_url(source)
-    path = f"{github.path}/" if github.path else ""
+    # A tree/blob URL: its first segment is read as the ref.
+    subdir = github.tree_tail.partition("/")[2] if github.tree_tail else github.path
+    path = f"{subdir}/" if subdir else ""
     return f"https://raw.githubusercontent.com/{github.owner}/{github.repo}/HEAD/{path}plugin.toml"
 
 

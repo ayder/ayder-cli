@@ -7,7 +7,7 @@ import os
 from dataclasses import dataclass
 from pathlib import Path
 from urllib.error import HTTPError
-from urllib.parse import urlparse
+from urllib.parse import quote, urlparse
 from urllib.request import Request, urlopen
 
 from ayder_cli.log import get_logger
@@ -21,15 +21,29 @@ class GitHubPluginSource:
 
     owner: str
     repo: str
-    path: str  # empty string for repo root
+    path: str  # empty string for repo root, or for a tree/blob URL
+    # Everything after /tree/ or /blob/: a ref followed by the path. Which
+    # segments are the ref is only known once GitHub resolves them.
+    tree_tail: str = ""
+
+
+@dataclass(frozen=True)
+class ResolvedPlugin:
+    """Where a download came from."""
+
+    ref: str | None  # None for the repo's default branch
+    path: str
+    commit_sha: str
 
 
 def parse_github_url(url: str) -> GitHubPluginSource:
     """Parse a GitHub URL into owner, repo, and subdirectory path.
 
     Algorithm: first two path segments after github.com are always
-    owner/repo. Everything after is the subdirectory path.
-    Strips /tree/<branch>/ and /blob/<branch>/ from the path.
+    owner/repo. Everything after is the subdirectory path, except in a
+    /tree/... or /blob/... URL: there everything after ``tree``/``blob`` is
+    kept whole as ``tree_tail`` (ref, then path) for ``download_plugin`` to
+    resolve, since a ref may itself contain ``/``.
     """
     parsed = urlparse(url)
     if not parsed.hostname or "github.com" not in parsed.hostname:
@@ -45,9 +59,10 @@ def parse_github_url(url: str) -> GitHubPluginSource:
     repo = parts[1]
     rest = parts[2:]
 
-    # Strip /tree/<branch>/ or /blob/<branch>/
     if len(rest) >= 2 and rest[0] in ("tree", "blob"):
-        rest = rest[2:]  # skip "tree"/"blob" and branch name
+        return GitHubPluginSource(
+            owner=owner, repo=repo, path="", tree_tail="/".join(rest[1:])
+        )
 
     path = "/".join(rest)
     return GitHubPluginSource(owner=owner, repo=repo, path=path)
@@ -75,34 +90,67 @@ def _github_api_request(endpoint: str) -> dict | list:
         raise
 
 
-def download_plugin(source: GitHubPluginSource, dest_dir: Path) -> str:
-    """Download a plugin from GitHub to dest_dir. Returns commit SHA."""
+def _commit_sha(source: GitHubPluginSource, ref: str) -> str:
+    """The commit ``ref`` (a branch, tag or commit) names."""
     from ayder_cli.tools.plugin_manager import PluginError
 
-    # 1. Get default branch
-    repo_info = _github_api_request(f"/repos/{source.owner}/{source.repo}")
-    if not isinstance(repo_info, dict):
-        raise PluginError(
-            f"Unexpected response type from GitHub API: {type(repo_info)}"
-        )
-    branch = repo_info["default_branch"]
-
-    # 2. Get latest commit SHA
     commit_info = _github_api_request(
-        f"/repos/{source.owner}/{source.repo}/commits/{branch}"
+        f"/repos/{source.owner}/{source.repo}/commits/{quote(ref, safe='/')}"
     )
     if not isinstance(commit_info, dict):
         raise PluginError(
             f"Unexpected response type from GitHub API: {type(commit_info)}"
         )
-    commit_sha = commit_info["sha"]
+    return commit_info["sha"]
+
+
+def _resolve_tree_tail(source: GitHubPluginSource) -> ResolvedPlugin:
+    """Split ``tree_tail`` into ref and path: the shortest prefix GitHub knows.
+
+    GitHub answers 422 for a name that is no branch, tag or commit.
+    """
+    from ayder_cli.tools.plugin_manager import PluginError
+
+    segments = source.tree_tail.split("/")
+    for end in range(1, len(segments) + 1):
+        ref = "/".join(segments[:end])
+        try:
+            sha = _commit_sha(source, ref)
+        except HTTPError as e:
+            if e.code != 422:
+                raise
+            continue
+        return ResolvedPlugin(ref=ref, path="/".join(segments[end:]), commit_sha=sha)
+    raise PluginError(
+        f"No branch, tag or commit in https://github.com/{source.owner}/"
+        f"{source.repo}/tree/{source.tree_tail} matches a ref of "
+        f"{source.owner}/{source.repo}"
+    )
+
+
+def download_plugin(source: GitHubPluginSource, dest_dir: Path) -> ResolvedPlugin:
+    """Download a plugin from GitHub to dest_dir, at a single commit.
+
+    The ref is the one a tree/blob URL names, else the default branch.
+    """
+    from ayder_cli.tools.plugin_manager import PluginError
+
+    if source.tree_tail:
+        resolved = _resolve_tree_tail(source)
+    else:
+        repo_info = _github_api_request(f"/repos/{source.owner}/{source.repo}")
+        if not isinstance(repo_info, dict):
+            raise PluginError(
+                f"Unexpected response type from GitHub API: {type(repo_info)}"
+            )
+        sha = _commit_sha(source, repo_info["default_branch"])
+        resolved = ResolvedPlugin(ref=None, path=source.path, commit_sha=sha)
+    commit_sha = resolved.commit_sha
     logger.info("Downloading '{}' at {}", source.repo, commit_sha[:7])
 
-    # 3. Download directory contents recursively
-    content_path = source.path or ""
-    _download_directory(source, branch, content_path, dest_dir)
+    _download_directory(source, commit_sha, resolved.path, dest_dir)
 
-    return commit_sha
+    return resolved
 
 
 def _download_directory(

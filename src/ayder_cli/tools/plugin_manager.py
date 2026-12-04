@@ -350,7 +350,7 @@ def install_plugin_from_github(
     # Download to temp directory first
     with tempfile.TemporaryDirectory() as tmp:
         tmp_path = Path(tmp) / "plugin"
-        commit_sha = download_plugin(source, tmp_path)
+        commit_sha = download_plugin(source, tmp_path).commit_sha
         manifest = parse_plugin_toml(tmp_path)
         _validate_manifest(manifest)
 
