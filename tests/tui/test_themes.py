@@ -119,7 +119,7 @@ def test_ayder_body_text_follows_palette_foreground():
     terminal's own fg under the ANSI palette)."""
     css = get_theme("ayder-dark").css
     for block_anchor in (
-        "ChatView .assistant-message {",
+        "ChatView > AssistantReply {",
         "CLIInputBar #chat-input {",
         "ChatView > .toolbox,",
     ):

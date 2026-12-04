@@ -159,25 +159,6 @@ CLIPermissionScreen .hint {
     margin-top: 1;
 }
 
-/* CLISafeModeScreen - The modal warning when a tool is blocked by safe mode.
-   Targets 'CLISafeModeScreen' in screens.py. */
-CLISafeModeScreen {
-    align: center bottom;
-}
-
-CLISafeModeScreen > Vertical {
-    width: 100%;
-    height: auto;
-    background: ansi_black;
-    border-top: solid ansi_red;
-    padding: 1 2;
-}
-
-CLISafeModeScreen .title {
-    text-style: bold;
-    color: ansi_red;
-}
-
 /* CLISelectScreen - A generic selection modal (used for picking tasks, etc.).
    Targets 'CLISelectScreen' in screens.py. */
 CLISelectScreen {
@@ -498,12 +479,6 @@ ProfileFormScreen > .config-modal {
     margin: 0 2;
 }
 
-/* Generic text selection highlight color. */
-.selection {
-    background: ansi_blue;
-    color: ansi_white;
-}
-
 /* ChatView - The main scrollable area displaying the chat history.
    Targets 'ChatView' widget in widgets.py. */
 ChatView {
@@ -519,77 +494,6 @@ ChatView > Static {
     margin: 0;
     padding: 0;
     background: $background;
-}
-
-/* User message text ("> Hello"). */
-ChatView .user-message {
-    color: $accent;
-    margin: 1 0 0 0;
-}
-
-/* Assistant message prefix ("<"). */
-ChatView .assistant-message {
-    color: $foreground;
-    margin: 1 0 0 0;
-}
-
-/* The actual Markdown content of the assistant's reply. */
-ChatView .assistant-message-content {
-    margin: 0 0 0 2;
-    color: $foreground;
-}
-
-/* Styling for the <think> blocks (reasoning text). */
-ChatView .thinking {
-    color: $text-muted;
-    margin: 0;
-    padding-left: 2;
-    text-style: italic;
-}
-
-/* Tool call display ("→ write_file ..."). */
-ChatView .tool-call {
-    color: $warning;
-    margin: 0;
-    padding-left: 2;
-}
-
-/* Tool result display ("✓ File written"). */
-ChatView .tool-result {
-    color: $success;
-    margin: 0;
-    padding-left: 2;
-}
-
-/* System messages ("Operation cancelled", "Error: ..."). */
-ChatView .system-message {
-    color: $text-muted;
-    margin: 1 0 0 0;
-    text-style: italic;
-}
-
-/* Separator lines (if used). */
-ChatView .separator {
-    color: $text-muted;
-    margin: 1 0 0 0;
-}
-
-/* The "Thinking..." spinner message. */
-ChatView .thinking-message {
-    color: $warning;
-    margin: 1 0 0 0;
-}
-
-ChatView .tool-running {
-    color: $warning;
-    margin: 0;
-    padding-left: 2;
-}
-
-ChatView .tool-completed {
-    color: $success;
-    margin: 0;
-    padding-left: 2;
 }
 
 /* AssistantReply - An assistant reply: Textual's Markdown widget, so its text can
@@ -681,41 +585,6 @@ ChatView > .agentbox.-expanded {
 ChatView > .toolbox.-expanded.-error,
 ChatView > .agentbox.-expanded.-error {
     border: round ansi_red;
-}
-
-/* AutoCompleteInput - The input field widget with slash command suggestions.
-   Targets 'AutoCompleteInput' in widgets.py. */
-AutoCompleteInput {
-    border: none;
-    background: $background;
-    color: $foreground;
-    padding: 0 1;
-}
-
-AutoCompleteInput:focus {
-    border: none;
-}
-
-AutoCompleteInput > .input--placeholder {
-    color: $text-muted;
-}
-
-/* The dropdown menu for slash command suggestions (a floating overlay — opaque
-   ANSI box, not tokenised, so it stays readable over content on every palette). */
-AutoCompleteInput .suggestions {
-    background: ansi_black;
-    border: solid ansi_bright_black;
-    border-top: none;
-    padding: 0 1;
-    max-height: 12;
-}
-
-AutoCompleteInput .suggestion {
-    padding: 0 1;
-}
-
-AutoCompleteInput .suggestion--highlighted {
-    background: ansi_bright_black;
 }
 
 /* ActivityBar - Status bar above input showing Thinking/Tools Working spinners.
@@ -824,34 +693,6 @@ StatusBar .key-hint {
 #banner-spacer {
     height: 0;
     background: $background;
-}
-
-/* BannerWidget - The ASCII art banner shown at startup. */
-BannerWidget {
-    height: auto;
-    background: $background;
-    padding: 1 2;
-    /* Gray separators use the literal ANSI grey: it is a concrete colour valid
-       for borders under every palette (the $text-muted token is auto-contrast
-       and rejected by border properties on RGB palettes). */
-    border-bottom: solid ansi_bright_black;
-}
-
-BannerWidget .banner-line {
-    text-align: center;
-}
-
-BannerWidget .banner-title {
-    color: $accent;
-    text-style: bold;
-}
-
-BannerWidget .banner-subtitle {
-    color: $text-muted;
-}
-
-BannerWidget .banner-version {
-    color: $success;
 }
 
 /* AyderApp - The root application screen. */

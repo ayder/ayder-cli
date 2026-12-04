@@ -18,7 +18,6 @@ from ayder_cli.loops.chat_loop import (
     ChatLoop,
     ChatLoopConfig,
     _check_required_args,
-    _parse_tool_arguments,
 )
 from ayder_cli.providers.base import _FunctionCall, _ToolCall
 from ayder_cli.tools.definition import (
@@ -164,31 +163,12 @@ def test_truncated_read_only_call_still_recovers(tmp_path):
 def test_complete_concatenated_object_is_not_flagged():
     """Preservation: a complete leading object (raw_decode) is not 'repaired'."""
     raw = '{"file_path": "a.py", "operation": "write", "content": "x"} trailing'
-    assert _parse_tool_arguments(raw) == (
-        {"file_path": "a.py", "operation": "write", "content": "x"}, "ok")
     registry = _Registry()
     _run(_loop(registry), _call("file_editor", raw))
     assert [c[0] for c in registry.calls] == ["file_editor"]
 
 
 # --- F11: non-object arguments ----------------------------------------------------
-
-
-@pytest.mark.parametrize(
-    "raw", [None, [], 1, True, "null", "[]", "1", '"s"', '[{"file_path": "a"}]']
-)
-def test_parse_tool_arguments_marks_every_non_dict_invalid(raw):
-    """New interface: every non-dict value, raw or JSON-decoded, is invalid."""
-    assert _parse_tool_arguments(raw) == ({}, "invalid")
-
-
-def test_parse_tool_arguments_ok_and_repaired_statuses():
-    """New interface: dict, empty and JSON-object input are ok; repair is flagged."""
-    assert _parse_tool_arguments({"a": 1}) == ({"a": 1}, "ok")
-    assert _parse_tool_arguments("") == ({}, "ok")
-    assert _parse_tool_arguments("   ") == ({}, "ok")
-    assert _parse_tool_arguments('{"a": 1}') == ({"a": 1}, "ok")
-    assert _parse_tool_arguments('{"a": "b') == ({"a": "b"}, "repaired")
 
 
 def test_null_arguments_return_object_error_without_crash():
@@ -200,6 +180,16 @@ def test_null_arguments_return_object_error_without_crash():
                                                        "arguments": "null"}}]})
     results = _run(loop, _call("read_file", "null"))
     assert "must be a JSON object" in results["c1"]
+
+
+@pytest.mark.parametrize("raw", [None, [], 1, True], ids=["none", "list", "int", "bool"])
+def test_non_text_arguments_get_the_object_error_and_never_run(raw):
+    """Preservation: arguments that are neither text nor a dict (a call handed to
+    the loop directly) are invalid, so the call gets the object error and doesn't run."""
+    registry = _Registry()
+    results = _run(_loop(registry), _call("read_file", raw))
+    assert "must be a JSON object" in results["c1"]
+    assert registry.calls == []
 
 
 def test_empty_arguments_still_run_no_arg_tool():

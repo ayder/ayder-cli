@@ -1,4 +1,4 @@
-"""TUI widget classes: ChatView (with its thinking, tool and agent items), ActivityBar, AutoCompleteInput, CLIInputBar, StatusBar."""
+"""TUI widget classes: ChatView (with its thinking, tool and agent items), ActivityBar, CLIInputBar, StatusBar."""
 
 import json
 import time
@@ -19,8 +19,7 @@ from textual.highlight import (
 )
 from textual.message import Message
 from textual.reactive import reactive
-from textual.suggester import SuggestFromList
-from textual.widgets import Static, Input, Label, TextArea
+from textual.widgets import Static, Label, TextArea
 from textual.widgets.markdown import Markdown, MarkdownFence
 from textual.worker import Worker, WorkerState
 from rich.cells import cell_len
@@ -466,7 +465,6 @@ class ChatView(VerticalScroll):
     def __init__(self, **kwargs):
         super().__init__(**kwargs)
         self._message_widgets: list[Static | AssistantReply] = []
-        self._thinking_visible: bool = False
         # In-chat items (see the methods below the message ones).
         self._thinking_item: ThinkingItem | None = None
         self._thinking_started = 0.0
@@ -516,68 +514,21 @@ class ChatView(VerticalScroll):
         """Follow the end again and jump to it."""
         self.anchor()
 
-    def _create_text(
-        self, content: str, msg_type: MessageType, metadata: dict | None = None
-    ) -> Text | None:
-        """Create styled text for a message."""
+    def _create_text(self, content: str, msg_type: MessageType) -> Text:
+        """Create styled text for a user or system message."""
+        text = Text()
         if msg_type == MessageType.USER:
-            text = Text()
             text.append("> ", style="bold cyan")
             text.append(content, style="cyan")
-            return text
-
-        elif msg_type == MessageType.ASSISTANT:
-            return None
-
-        elif msg_type == MessageType.THINKING:
-            text = Text()
-            text.append("  ... ", style="dim italic")
-            # Tail the last N lines so streaming tokens stay pinned at the bottom.
-            lines = content.strip().splitlines()
-            if len(lines) > 4:
-                preview = f"    ({len(lines) - 4} more lines)\n" + "\n".join(lines[-4:])
-            else:
-                preview = content.strip()
-            text.append(preview, style="dim italic")
-            return text
-
-        elif msg_type == MessageType.TOOL_CALL:
-            tool_name = metadata.get("tool_name", "unknown") if metadata else "unknown"
-            text = Text()
-            text.append("  → ", style="dim")
-            text.append(f"{tool_name}", style="bold yellow")
-            if content:
-                text.append(f"({content})", style="yellow")
-            return text
-
-        elif msg_type == MessageType.TOOL_RESULT:
-            text = Text()
-            text.append("  ✓ ", style="bold green")
-            result = content
-            if len(result) > 200:
-                result = result[:200] + "..."
-            text.append(result, style="dim")
-            return text
-
         else:
-            text = Text()
             text.append("# ", style="dim")
             text.append(content, style="dim italic")
-            return text
+        return text
 
-    def set_thinking_visible(self, visible: bool) -> None:
-        """Toggle visibility of all thinking message widgets."""
-        self._thinking_visible = visible
-        for msg, widget in zip(self.messages, self._message_widgets):
-            if msg["type"] == MessageType.THINKING:
-                widget.display = visible
-
-    def add_message(
-        self, content: str, msg_type: MessageType, metadata: dict | None = None
-    ) -> None:
+    def add_message(self, content: str, msg_type: MessageType) -> None:
         """Add a message to the chat view."""
         # Merge consecutive streaming messages
-        if msg_type in (MessageType.ASSISTANT, MessageType.THINKING):
+        if msg_type == MessageType.ASSISTANT:
             if self.messages and self.messages[-1]["type"] == msg_type:
                 self.messages[-1]["content"] += content
                 full_content = self.messages[-1]["content"]
@@ -587,15 +538,9 @@ class ChatView(VerticalScroll):
                     last_widget.set_text(
                         _sanitize_for_assistant_render(full_content).strip()
                     )
-                else:
-                    text = self._create_text(full_content, msg_type, metadata)
-                    if text:
-                        last_widget.update(text)
                 return
 
-        self.messages.append(
-            {"content": content, "type": msg_type, "metadata": metadata}
-        )
+        self.messages.append({"content": content, "type": msg_type})
 
         if msg_type == MessageType.ASSISTANT:
             reply = AssistantReply(
@@ -605,21 +550,18 @@ class ChatView(VerticalScroll):
             self._message_widgets.append(reply)
             self.mount(reply)
         else:
-            text = self._create_text(content, msg_type, metadata)
-            if text:
-                msg_widget = Static(text, classes=f"message {msg_type.value}")
-                self._message_widgets.append(msg_widget)
-                self.mount(msg_widget)
-                # Hide thinking blocks by default
-                if msg_type == MessageType.THINKING and not self._thinking_visible:
-                    msg_widget.display = False
+            msg_widget = Static(
+                self._create_text(content, msg_type), classes=f"message {msg_type.value}"
+            )
+            self._message_widgets.append(msg_widget)
+            self.mount(msg_widget)
 
     # ── Thinking, tool calls and agent runs, drawn in the chat in order ──
 
     def _add_item(self, item: Static, msg_type: MessageType) -> None:
         """Mount an in-chat item in order. Registering it in ``messages`` also
         stops the next assistant chunk from merging into a reply above it."""
-        self.messages.append({"content": "", "type": msg_type, "metadata": {"inchat": True}})
+        self.messages.append({"content": "", "type": msg_type})
         self._message_widgets.append(item)
         self.mount(item)
 
@@ -727,10 +669,6 @@ class ChatView(VerticalScroll):
     def add_assistant_message(self, content: str) -> None:
         """Add an assistant message."""
         self.add_message(content, MessageType.ASSISTANT)
-
-    def add_thinking_message(self, content: str) -> None:
-        """Add a thinking/reasoning message."""
-        self.add_message(content, MessageType.THINKING)
 
     def add_system_message(self, content: str) -> None:
         """Add a system message."""
@@ -857,29 +795,6 @@ class ActivityBar(Horizontal):
         self._generating = False
         self._tools_working = False
         self._refresh_display()
-
-
-class AutoCompleteInput(Input):
-    """
-    Input widget with slash command auto-completion.
-    Shows inline suggestions when user types '/'.
-    Tab accepts the current suggestion.
-    """
-
-    def __init__(self, commands: list[str], **kwargs):
-        self._commands = commands
-        suggester = SuggestFromList(commands, case_sensitive=False)
-        super().__init__(suggester=suggester, **kwargs)
-
-    def on_key(self, event) -> None:
-        """Handle tab to accept suggestion."""
-        if event.key == "tab" and self.value.startswith("/"):  # type: ignore[has-type]
-            event.prevent_default()
-            event.stop()
-            suggestion = self._suggestion
-            if suggestion:
-                self.value = suggestion
-                self.cursor_position = len(self.value)
 
 
 class _SubmitTextArea(TextArea):
