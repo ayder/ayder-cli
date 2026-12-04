@@ -314,9 +314,13 @@ def main():
         from ayder_cli.tools.plugin_manager import (
             install_plugin,
             install_plugin_dependencies,
+            shadowed_folder_notice,
             uninstall_plugin,
             PluginError,
         )
+        notice = shadowed_folder_notice(args.source)
+        if notice:
+            print(notice)
         try:
             manifest = install_plugin(
                 args.source,

@@ -429,6 +429,17 @@ def resolve_plugin_source(source: str) -> str:
     return f"{OFFICIAL_PLUGIN_REPO}/tree/{quote(ref)}/{quote(name)}"
 
 
+def shadowed_folder_notice(source: str) -> str | None:
+    """The line install-plugin prints when ``name@ref`` goes to GitHub while a
+    folder ``name`` sits in the working directory, else None."""
+    if Path(source).exists():
+        return None
+    name, at, ref = source.partition("@")
+    if not (at and ref and _is_bare_name(name) and Path(name).exists()):
+        return None
+    return f"Installing {name} from GitHub at {ref}; ./{name} is not used."
+
+
 _RELEASE_REF = re.compile(r"v(\d+(?:\.\d+)*)")  # name@v1.2.0 (D9)
 
 

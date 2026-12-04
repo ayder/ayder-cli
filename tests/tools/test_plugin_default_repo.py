@@ -15,6 +15,7 @@ from ayder_cli.tools.plugin_manager import (
     RefNotFoundError,
     install_plugin,
     read_plugins_json,
+    shadowed_folder_notice,
 )
 from tests.tools.fake_github import FakeGitHub
 from tests.tools.plugin_fixtures import write_plugin
@@ -149,7 +150,9 @@ def test_a_name_with_url_characters_is_looked_up_as_written(
     assert not (global_dir / "browser-tools").exists()
 
 
-@pytest.mark.parametrize("source", ["some/dir", "./missing", ".hidden", "~x", "c:x"])
+@pytest.mark.parametrize(
+    "source", ["some/dir", "some\\dir", "./missing", ".hidden", "~x", "c:x"]
+)
 def test_a_source_that_is_no_bare_name_stays_a_local_path(
     github, global_dir, cwd, source
 ):
@@ -181,3 +184,22 @@ def test_an_unknown_name_at_a_ref_names_the_url(github, global_dir, cwd):
         install_plugin("no-such-plugin@dev")
     assert "No official plugin named 'no-such-plugin'" in str(raised.value)
     assert f"{OFFICIAL}/tree/dev/no-such-plugin" in str(raised.value)
+
+
+# The notice beside a same-named folder (user, 2026-12-04)
+
+
+def test_name_at_ref_beside_a_folder_says_which_copy_installs(cwd):
+    """New interface: install-plugin prints this line before installing."""
+    write_plugin(cwd, "browser-tools", version="7.0.0")
+    assert shadowed_folder_notice("browser-tools@dev") == (
+        "Installing browser-tools from GitHub at dev; ./browser-tools is not used."
+    )
+
+
+@pytest.mark.parametrize("source", ["browser-tools@dev", "browser-tools", "./browser-tools"])
+def test_no_notice_without_a_shadowed_folder(cwd, source):
+    """Preservation: no folder beside name@ref, or a local install, says nothing."""
+    if source != "browser-tools@dev":
+        write_plugin(cwd, "browser-tools", version="7.0.0")
+    assert shadowed_folder_notice(source) is None
