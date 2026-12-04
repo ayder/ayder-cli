@@ -74,3 +74,28 @@ def test_a_folder_in_the_working_directory_wins(github, global_dir, cwd, source)
     assert _entry(global_dir)["source_type"] == "local"
     assert _installed_version(global_dir) == "7.0.0"
     assert github.urls == []
+
+
+# Step 11: name@ref
+
+
+@pytest.mark.parametrize(
+    "ref, version",
+    [("dev", "1.1.0"), ("feat/zdt-1.2-p4-tabs", "1.2.0")],
+)
+def test_name_at_ref_installs_the_official_plugin_at_that_ref(
+    github, global_dir, cwd, ref, version
+):
+    """Baseline regression: aa08378 read "browser-tools@<ref>" as a name or path."""
+    install_plugin(f"browser-tools@{ref}")
+    entry = _entry(global_dir)
+    assert entry["ref"] == ref
+    assert entry["source"] == f"{OFFICIAL}/tree/{ref}/browser-tools"
+    assert _installed_version(global_dir) == version
+
+
+def test_name_at_nothing_says_the_ref_is_missing(github, global_dir, cwd):
+    """Baseline regression: aa08378 looked for a plugin named "browser-tools@"."""
+    with pytest.raises(PluginError, match="Missing ref after '@'"):
+        install_plugin("browser-tools@")
+    assert github.urls == []

@@ -12,6 +12,7 @@ from dataclasses import dataclass, field
 from datetime import datetime, timezone
 from pathlib import Path
 from typing import Any, Callable
+from urllib.parse import quote
 
 from ayder_cli.core.skills import LoadedPlugin, SkillInfo, plugin_skills
 from ayder_cli.log import get_logger
@@ -384,22 +385,32 @@ def install_plugin_from_github(
     return manifest
 
 
-def _is_bare_name(source: str) -> bool:
-    """A plugin name rather than a URL or a path: no separators, no leading
-    ``.`` or ``~``, and no existing file or folder of that name (D6)."""
+def _is_bare_name(name: str) -> bool:
+    """A plugin name rather than a URL or a path: no separators and no
+    leading ``.`` or ``~``."""
     return (
-        bool(source)
-        and not any(sep in source for sep in ("/", "\\", ":"))
-        and not source.startswith((".", "~"))
-        and not Path(source).exists()
+        bool(name)
+        and not any(sep in name for sep in ("/", "\\", ":"))
+        and not name.startswith((".", "~"))
     )
 
 
 def resolve_plugin_source(source: str) -> str:
-    """The source to install from: a bare name means the official repo."""
-    if _is_bare_name(source):
-        return f"{OFFICIAL_PLUGIN_REPO}/{source}"
-    return source
+    """The source to install from: an official name, as ``name`` or
+    ``name@ref``, becomes its URL in the official repo.
+
+    An existing file or folder named ``source`` stays a local path (D6).
+    """
+    if Path(source).exists():
+        return source
+    name, at, ref = source.partition("@")
+    if not _is_bare_name(name):
+        return source
+    if not at:
+        return f"{OFFICIAL_PLUGIN_REPO}/{name}"
+    if not ref:
+        raise PluginError(f"Missing ref after '@' in '{source}'")
+    return f"{OFFICIAL_PLUGIN_REPO}/tree/{quote(ref)}/{name}"
 
 
 def install_plugin(
@@ -417,7 +428,8 @@ def install_plugin(
             )
         except FileNotFoundError as e:
             raise PluginError(
-                f"No official plugin named '{source}' (looked in {resolved})"
+                f"No official plugin named '{source.partition('@')[0]}' "
+                f"(looked in {resolved})"
             ) from e
     if detect_source_type(source) == "github":
         return install_plugin_from_github(

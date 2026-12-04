@@ -844,6 +844,7 @@ Official plugins (venv, python, dbs) are maintained in the **[ayder/ayder-plugin
 ```bash
 ayder install-plugin venv-tools
 ayder install-plugin python-tools
+ayder install-plugin zendriver-tools@dev/v1.2.0   # at a branch, tag or commit
 ```
 
 A name that is also a folder in the current directory installs that local folder; write `./name` or a path to be explicit.
