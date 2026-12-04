@@ -47,7 +47,7 @@ def handle_help(app: AyderApp, args: str, chat_view: ChatView) -> None:
         # A code span keeps placeholders such as <name>: bare, Markdown reads them as HTML.
         lines.append(f"- `{usage}` — {description}")
     lines += ["", "Keyboard shortcuts: Ctrl+H."]
-    chat_view.add_assistant_message("\n".join(lines))
+    chat_view.add_command_output("\n".join(lines))
 
 
 def handle_provider(app: AyderApp, args: str, chat_view: ChatView) -> None:
@@ -470,7 +470,7 @@ def handle_tools(app: AyderApp, args: str, chat_view: ChatView) -> None:
                 desc = desc[:100] + "..."
             tools_text += f"- `{name}` — {desc}\n"
 
-        chat_view.add_assistant_message(tools_text)
+        chat_view.add_command_output(tools_text)
     except Exception as e:  # noqa: BLE001 - slash-command guard: /tools reports listing failures in chat rather than killing the app
         logger.opt(exception=True).error("Tool listing failed")
         chat_view.add_system_message(f"Error listing tools: {e}")
