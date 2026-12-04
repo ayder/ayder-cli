@@ -81,3 +81,35 @@ def test_strings_that_fit_no_rule_are_left_alone(
 ):
     """Preservation: a string-accepting or unfitting value stays a string."""
     assert _received(tmp_path, schema, value) == value
+
+
+@pytest.mark.parametrize(
+    "schema, value, expected",
+    [
+        (BOOL_OR_OBJECT, '{"max_scrolls": 40}', {"max_scrolls": 40}),
+        ({"type": "object"}, '{"a": 1}', {"a": 1}),
+        ({"type": "array"}, "[1, 2]", [1, 2]),
+        ({"type": ["boolean", "array"]}, '["x"]', ["x"]),
+    ],
+)
+def test_json_strings_become_objects_and_arrays(
+    tmp_path, restore_tool_tables, schema, value, expected
+):
+    """Baseline regression: the handler received the JSON text as a string."""
+    assert _received(tmp_path, schema, value) == expected
+
+
+@pytest.mark.parametrize(
+    "schema, value, expected",
+    [
+        ({"type": "object"}, "[1]", "[1]"),
+        ({"type": "object"}, "{bad", "{bad"),
+        (BOOL_OR_OBJECT, "true", True),
+    ],
+)
+def test_json_that_does_not_fit_is_left_alone(
+    tmp_path, restore_tool_tables, schema, value, expected
+):
+    """Preservation: a list for an object, bad JSON, and bool-first stay as they were."""
+    got = _received(tmp_path, schema, value)
+    assert got == expected and type(got) is type(expected)

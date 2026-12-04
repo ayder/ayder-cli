@@ -4,6 +4,7 @@ Extracted from tools/registry.py. Single responsibility: transform raw LLM
 arguments into validated, absolute-path-resolved, correctly-typed dicts.
 """
 
+import json
 import math
 from typing import Any
 
@@ -35,7 +36,7 @@ def canonicalize_arguments(tool_name: str, arguments: dict) -> dict:
        Otherwise, first fit wins: ``"true"`` / ``"false"`` (case-insensitive,
        surrounding space ignored) for ``boolean``; ``"123"`` to ``123`` for
        ``integer`` or ``number``; ``"1.5"`` to ``1.5`` (finite only) for
-       ``number``.
+       ``number``; JSON text to a dict for ``object`` or a list for ``array``.
 
     Values that cannot be coerced are left as they are, for the schema
     validator to reject. Shared by the execution policy and the chat loop's
@@ -112,6 +113,15 @@ def _coerce(value: str, accepted: set[str]) -> Any:
         else:
             if math.isfinite(number):
                 return number
+    if accepted & {"object", "array"}:
+        try:
+            parsed = json.loads(value)
+        except json.JSONDecodeError:
+            return value
+        if isinstance(parsed, dict) and "object" in accepted:
+            return parsed
+        if isinstance(parsed, list) and "array" in accepted:
+            return parsed
     return value
 
 
