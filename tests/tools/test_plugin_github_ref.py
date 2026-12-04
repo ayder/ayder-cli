@@ -138,3 +138,19 @@ def test_the_no_ref_error_names_the_url_as_typed(github, global_dir):
     with pytest.raises(PluginError) as raised:
         install_plugin_from_github(url)
     assert url in str(raised.value)
+
+
+def test_the_fake_archive_holds_each_plugin_at_its_commit(github):
+    """Fixture check: the scripted tarball is what the install tests read."""
+    import io
+    import tarfile
+
+    from tests.tools.fake_github import API
+
+    body = github(f"{API}/tarball/{'d' * 40}").read()
+    with tarfile.open(fileobj=io.BytesIO(body), mode="r:gz") as tar:
+        names = tar.getnames()
+        member = tar.extractfile("ayder-ayder-plugins-ddddddd/zendriver-tools/plugin.toml")
+        assert member is not None
+        assert 'version = "1.1.0"' in member.read().decode()
+    assert "ayder-ayder-plugins-ddddddd/zendriver-tools/tests/test_defs.py" in names
