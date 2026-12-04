@@ -66,7 +66,17 @@ Shortest-first resolution is exact for normal names. Follow these rules so it al
 - **Pinned installs:** an install at a tag or a commit, such as `name@v1.2.0` or `/tree/<sha>/…`, is pinned. Its update check reads that tag or commit, so it never reports a newer version, and `update-plugin` re-installs the same release. Install the newer release by its own tag.
 - **Older records:** a record written before 2.5.12 has no `ref`. Its update check reads `HEAD`. Its next `update-plugin` installs from the branch its URL names, where older ayder installed the default branch.
 
-## 6. Access and limits
+## 6. Releasing a plugin
+
+The update check compares the `version` at the ref an install follows with the installed one (§5). Release so that this comparison tells users what you mean.
+
+- **V1. Keep the default branch at the released version.** Installs by bare name, by a plain repo URL, and every install from before 2.5.12 follow the default branch. Raising `version` there is what notifies them. Merge a release to the default branch with its new `version`.
+- **V2. Bump a development branch only for its own followers.** A `version` raised on `dev/…` or `feat/…` notifies only installs of that branch (`name@dev/…`, or `/tree/dev/…/name`). Bump there when testers should pick a build up, not on every commit.
+- **V3. Use dotted numbers only.** `1.2.0` is compared; `1.2.0-rc1`, `1.2.0+build` or `v1.2.0` in `plugin.toml` don't parse, and the update check skips that plugin without a notice. For pre-releases, use a higher patch number on the development branch (`1.2.1`) instead of a suffix.
+- **V4. Tag a release on the commit whose `plugin.toml` has that version** (R4). `name@v<version>` refuses a tag whose `plugin.toml` says otherwise.
+- **V5. A release-tag install doesn't hear about newer releases** (§5, pinned installs). Point users who want update notices at the bare name, and users who want a fixed release at the tag.
+
+## 7. Access and limits
 
 - **Unauthenticated:** requests are unauthenticated unless `GITHUB_TOKEN` is set, so GitHub's limit of 60 API calls an hour applies.
 - **Cost of a ref:** each candidate is one call, and so is each directory listing. A one-segment ref costs one call to resolve.
