@@ -159,6 +159,9 @@ async def test_model_picker_above_the_form_answers_once(config_path, models):
         pytest.param(
             lambda: ModelPickerScreen(["m1", "m2"]), ("enter", "enter"), "m1", id="model-picker-enter-enter"
         ),
+        pytest.param(
+            lambda: ModelPickerScreen(["m1", "m2"]), ("enter", "escape"), None, id="model-picker-enter-esc"
+        ),
     ],
 )
 async def test_picker_alone_answers_once(make, keys, answer):
