@@ -22,6 +22,7 @@ from textual.reactive import reactive
 from textual.suggester import SuggestFromList
 from textual.widgets import Static, Input, Label, TextArea
 from textual.widgets.markdown import Markdown, MarkdownFence
+from textual.worker import Worker, WorkerState
 from rich.cells import cell_len
 from rich.text import Text
 from rich.spinner import Spinner
@@ -116,6 +117,10 @@ class AssistantReply(Markdown):
     tool-call markup that had streamed in), the document is cleared and
     rebuilt. Links do not open on click.
 
+    A draw that fails (an exception from Textual's Markdown) does not end the
+    app: the worker runs with ``exit_on_error=False``, and the reply logs the
+    first failure. The next chunk starts a new drain.
+
     The first block carries the ``-first-block`` class, which the themes use
     to drop its top margin. A ``:first-child`` rule would do the same, but
     Textual restyles every block with an order-dependent rule on each mount,
@@ -128,6 +133,7 @@ class AssistantReply(Markdown):
         super().__init__(None, open_links=False, **kwargs)
         self._target = text
         self._draining = False
+        self._draw_failure_logged = False
 
     def on_mount(self) -> None:
         self._drain_soon()
@@ -141,7 +147,16 @@ class AssistantReply(Markdown):
     def _drain_soon(self) -> None:
         if not self._draining and self._target != self.source:
             self._draining = True
-            self.run_worker(self._drain(), group="assistant-reply")
+            self.run_worker(self._drain(), group="assistant-reply", exit_on_error=False)
+
+    def on_worker_state_changed(self, event: Worker.StateChanged) -> None:
+        if event.worker.group != "assistant-reply" or event.state is not WorkerState.ERROR:
+            return
+        if self._draw_failure_logged:
+            return
+        self._draw_failure_logged = True
+        exc = event.worker.error
+        logger.opt(exception=exc).error("Assistant reply could not be drawn")
 
     async def _drain(self) -> None:
         try:
