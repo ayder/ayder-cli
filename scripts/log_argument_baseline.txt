@@ -38,7 +38,6 @@
 {"class":"R-path","site":{"arg_index":"pos:0","expr":"config_path","message":"Failed to parse config at {}; treating as unreadable and regenerating from defaults","method":"warning","path":"core/config_migration.py","qualname":"ensure_latest_config"}}
 {"class":"R-count","site":{"arg_index":"pos:0","expr":"configured","message":"Context budget: {} tokens (explicit max_context_tokens; num_ctx={})","method":"info","path":"core/default_context_manager.py","qualname":"DefaultContextManager.__init__"}}
 {"class":"R-count","site":{"arg_index":"pos:0","expr":"delay","message":"Empty response from provider; retrying in {:.2f}s ({} attempts left)","method":"info","path":"providers/retry.py","qualname":"RetryingProvider.stream_with_tools"}}
-{"class":"R-path","site":{"arg_index":"pos:0","expr":"dest.name","message":"Downloading {}","method":"trace","path":"tools/plugin_github.py","qualname":"_download_file"}}
 {"class":"R-name","site":{"arg_index":"pos:0","expr":"driver.name","message":"Driver {} self-claimed {!r}","method":"debug","path":"providers/impl/ollama_drivers/registry.py","qualname":"DriverRegistry.resolve"}}
 {"class":"R-name","site":{"arg_index":"pos:0","expr":"driver.name","message":"Ollama driver={} mode={} for {!r}","method":"info","path":"providers/impl/ollama.py","qualname":"OllamaProvider.stream_with_tools"}}
 {"class":"R-name","site":{"arg_index":"pos:0","expr":"driver.name","message":"{} ({}) failed mid-stream (error_type={}); transparently retrying with {} ({})","method":"info","path":"providers/impl/ollama.py","qualname":"OllamaProvider.stream_with_tools"}}
@@ -114,6 +113,7 @@
 {"class":"R-status","site":{"arg_index":"pos:0","expr":"reason","message":"Tool call id {} in one response; generated a new id for '{}'","method":"warning","path":"loops/chat_loop.py","qualname":"_ToolCallAssembler.settle_ids"}}
 {"class":"R-count","site":{"arg_index":"pos:0","expr":"reasoning_only","message":"Turn stopped: the model returned only reasoning {} times in a row","method":"error","path":"loops/chat_loop.py","qualname":"ChatLoop.run"}}
 {"class":"R-path","site":{"arg_index":"pos:0","expr":"rel_path","message":"Line count failed for {}","method":"debug","path":"tools/builtins/filesystem.py","qualname":"file_explorer"}}
+{"class":"R-path","site":{"arg_index":"pos:0","expr":"relative","message":"Extracting {}","method":"trace","path":"tools/plugin_github.py","qualname":"_plugin_members"}}
 {"class":"R-status","site":{"arg_index":"pos:0","expr":"response.status_code","message":"Qwen streaming error: status={} message_chars={}","method":"error","path":"providers/impl/qwen.py","qualname":"QwenNativeProvider.stream_with_tools"}}
 {"class":"R-status","site":{"arg_index":"pos:0","expr":"result.category","message":"Recovery snapshot save returned error: category={} chars={}","method":"warning","path":"tools/builtins/context.py","qualname":"snapshot_conversation_for_clear"}}
 {"class":"R-name","site":{"arg_index":"pos:0","expr":"result.tool_name","message":"Post-execute callback failed for {}","method":"warning","path":"tools/hooks.py","qualname":"HookManager.run_post_callbacks"}}

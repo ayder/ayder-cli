@@ -6,13 +6,17 @@ and answers the way github.com did when probed on 2026-12-04:
 raw or as ``%2F``) and 422 for anything else; a missing path is a 404.
 
 Every commit holds the plugins in ``PLUGINS``; the version in each plugin's
-``plugin.toml`` says which commit it came from.
+``plugin.toml`` says which commit it came from. ``/tarball/<sha>`` answers a
+gzipped tar of the commit under ``ayder-ayder-plugins-<sha7>/``, as GitHub's
+archive does once its redirect to codeload is followed; each plugin there
+also holds tests and caches, which an install leaves out.
 """
 
 from __future__ import annotations
 
 import io
 import json
+import tarfile
 from urllib.error import HTTPError
 from urllib.parse import parse_qs, unquote, urlparse
 from urllib.request import Request
@@ -58,6 +62,15 @@ def _error(url: str, code: int) -> HTTPError:
     return HTTPError(url, code, "scripted", {}, None)  # type: ignore[arg-type]
 
 
+# Files every plugin holds in the archive besides plugin.toml.
+ARCHIVE_FILES = {
+    "defs.py": b"TOOL_DEFINITIONS = ()\n",
+    "pytest.ini": b"[pytest]\n",
+    "tests/test_defs.py": b"def test_nothing():\n    pass\n",
+    "__pycache__/defs.cpython-312.pyc": b"\x00pyc",
+}
+
+
 def plugin_toml(name: str, version: str) -> str:
     return (
         f'[plugin]\nname = "{name}"\nversion = "{version}"\napi_version = 1\n'
@@ -71,6 +84,8 @@ class FakeGitHub:
 
     def __init__(self) -> None:
         self.urls: list[str] = []
+        # Extra archive members, appended after the plugins: (TarInfo, data).
+        self.extra_members: list[tuple[tarfile.TarInfo, bytes]] = []
 
     def __call__(self, request, timeout=None):
         url = request.full_url if isinstance(request, Request) else request
@@ -91,6 +106,11 @@ class FakeGitHub:
             return b"TOOL_DEFINITIONS = ()\n"
         if url == API:
             return {"default_branch": DEFAULT_BRANCH}
+        if url.startswith(f"{API}/tarball/"):
+            sha = parsed.path.split("/tarball/", 1)[1]
+            if sha not in VERSIONS:
+                raise _error(url, 404)
+            return self.archive(sha)
         if url.startswith(f"{API}/commits/"):
             raw_ref = parsed.path.split("/commits/", 1)[1]
             base, _, last = raw_ref.rpartition("/")
@@ -115,3 +135,21 @@ class FakeGitHub:
                 for f in ("plugin.toml", "defs.py")
             ]
         raise _error(url, 404)
+
+    def archive(self, sha: str) -> bytes:
+        """The gzipped tar GitHub serves for commit ``sha``."""
+        top = f"ayder-ayder-plugins-{sha[:7]}"
+        buffer = io.BytesIO()
+        with tarfile.open(fileobj=buffer, mode="w:gz") as tar:
+            for name in PLUGINS:
+                files = {"plugin.toml": plugin_toml(name, VERSIONS[sha]).encode(),
+                         **ARCHIVE_FILES}
+                for path, data in files.items():
+                    info = tarfile.TarInfo(f"{top}/{name}/{path}")
+                    info.size = len(data)
+                    tar.addfile(info, io.BytesIO(data))
+            for info, data in self.extra_members:
+                info.name = f"{top}/{info.name}"
+                info.size = len(data)
+                tar.addfile(info, io.BytesIO(data))
+        return buffer.getvalue()
