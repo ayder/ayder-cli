@@ -487,7 +487,7 @@ def test_fetch_web_persists_session_cookies_across_calls():
 
 class _LocalSite:
     """A ThreadingHTTPServer on 127.0.0.1. Paths:
-    /set?sid=V   sets `sid=V`;  /expire  expires `sid`;
+    /set?sid=V[&age=S]  sets `sid=V` (for S seconds);  /expire  expires `sid`;
     /echo        returns `cookie=<the request's Cookie header>`;
     /slow        signals `slow_started`, then waits for `release` (teardown sets it);
     /big?n=N&lines=L&type=T  returns N characters in L lines as T;
@@ -523,7 +523,8 @@ class _LocalSite:
                 parts = urlsplit(self.path)
                 query = {k: v[0] for k, v in parse_qs(parts.query).items()}
                 if parts.path == "/set":
-                    self._send(b"set", cookie=f"sid={query['sid']}; Path=/")
+                    age = f"; Max-Age={query['age']}" if "age" in query else ""
+                    self._send(b"set", cookie=f"sid={query['sid']}; Path=/{age}")
                 elif parts.path == "/expire":
                     self._send(b"expired", cookie="sid=; Max-Age=0; Path=/")
                 elif parts.path == "/echo":
@@ -696,6 +697,36 @@ def test_a_slow_call_does_not_restore_an_old_cookie(site, registries, jar):
     slow.join(10)
 
     assert _echoed_cookie(_fetch(a, site.url("/echo"), **jar)) == "sid=2"
+
+
+@_JAR_MODES
+def test_a_slow_call_does_not_delete_a_cookie_refreshed_meanwhile(site, registries, jar):
+    """Baseline regression (implementation review m1): the slow call's copy of sid=1
+    expired, so its merge deleted the sid=2 a faster call had set meanwhile."""
+    import threading
+    import time
+
+    a, _ = registries
+    _fetch(a, site.url("/set?sid=1&age=1"), **jar)
+    slow = threading.Thread(target=_fetch, args=(a, site.url("/slow")), kwargs=jar)
+    slow.start()
+    site.slow_started.wait(5)
+    _fetch(a, site.url("/set?sid=2&age=600"), **jar)
+    time.sleep(2.2)  # the slow call's sid=1 is now past its expiry
+    site.release.set()
+    slow.join(10)
+
+    assert _echoed_cookie(_fetch(a, site.url("/echo"), **jar)) == "sid=2"
+
+
+def test_a_call_to_another_host_keeps_the_jars_cookies(site, registries):
+    """Preservation (implementation review n8): a call to localhost deletes nothing
+    the jar holds for 127.0.0.1."""
+    a, _ = registries
+    _fetch(a, site.url("/set?sid=a1"))
+    _fetch(a, site.url("/echo").replace("127.0.0.1", "localhost"))
+
+    assert _echoed_cookie(_fetch(a, site.url("/echo"))) == "sid=a1"
 
 
 @_JAR_MODES

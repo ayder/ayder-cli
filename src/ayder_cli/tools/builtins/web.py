@@ -186,11 +186,13 @@ class CookieJar:
                 old = before.get(key)
                 if old is None or (old.value, old.expires) != (cookie.value, cookie.expires):
                     self._cookies.jar.set_cookie(cookie)
+            current = _cookie_index(self._cookies)
             for key in before.keys() - changed.keys():
-                try:
+                # Delete only the cookie this call started with: another call may
+                # have set a newer one meanwhile (curl drops expired copies).
+                held, old = current.get(key), before[key]
+                if held is not None and (held.value, held.expires) == (old.value, old.expires):
                     self._cookies.jar.clear(*key)
-                except KeyError:  # already gone from the jar
-                    pass
 
     def clear(self) -> None:
         with self._lock:
