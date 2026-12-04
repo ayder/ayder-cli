@@ -295,10 +295,10 @@ def _write_replace(path: Path, data: bytes) -> None:
     try:
         _create(tmp, data)
         os.replace(tmp, path)
-    except BaseException:
+    except OSError:
         try:
             os.unlink(tmp)
-        except OSError:
+        except OSError:  # the temp file was never created
             pass
         raise
 
