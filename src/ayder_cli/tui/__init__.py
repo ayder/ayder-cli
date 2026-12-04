@@ -22,7 +22,6 @@ from ayder_cli.tui.screens import (
 )
 from ayder_cli.tui.widgets import (
     ChatView,
-    AutoCompleteInput,
     CLIInputBar,
     StatusBar,
 )
@@ -207,7 +206,6 @@ __all__ = [
     "CLISelectScreen",
     "TaskEditScreen",
     "ChatView",
-    "AutoCompleteInput",
     "CLIInputBar",
     "StatusBar",
     "AyderApp",

@@ -619,40 +619,6 @@ ChatView > .agentbox.-expanded.-error {
     border: round #ff5555;
 }
 
-/* AutoCompleteInput - The input field widget with slash command suggestions.
-   Targets 'AutoCompleteInput' in widgets.py. */
-AutoCompleteInput {
-    border: none;
-    background: transparent;
-    color: #e0e0e8;
-    padding: 0 1;
-}
-
-AutoCompleteInput:focus {
-    border: none;
-}
-
-AutoCompleteInput > .input--placeholder {
-    color: #666680;
-}
-
-/* The dropdown menu for slash command suggestions. */
-AutoCompleteInput .suggestions {
-    background: #12122a;
-    border: solid #333350;
-    border-top: none;
-    padding: 0 1;
-    max-height: 12;
-}
-
-AutoCompleteInput .suggestion {
-    padding: 0 1;
-}
-
-AutoCompleteInput .suggestion--highlighted {
-    background: #333350;
-}
-
 /* ActivityBar - Status bar above input showing Thinking/Tools Working spinners.
    Targets 'ActivityBar' in widgets.py. */
 ActivityBar {

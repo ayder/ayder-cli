@@ -1,4 +1,4 @@
-"""TUI widget classes: ChatView (with its thinking, tool and agent items), ActivityBar, AutoCompleteInput, CLIInputBar, StatusBar."""
+"""TUI widget classes: ChatView (with its thinking, tool and agent items), ActivityBar, CLIInputBar, StatusBar."""
 
 import json
 import time
@@ -19,8 +19,7 @@ from textual.highlight import (
 )
 from textual.message import Message
 from textual.reactive import reactive
-from textual.suggester import SuggestFromList
-from textual.widgets import Static, Input, Label, TextArea
+from textual.widgets import Static, Label, TextArea
 from textual.widgets.markdown import Markdown, MarkdownFence
 from textual.worker import Worker, WorkerState
 from rich.cells import cell_len
@@ -857,29 +856,6 @@ class ActivityBar(Horizontal):
         self._generating = False
         self._tools_working = False
         self._refresh_display()
-
-
-class AutoCompleteInput(Input):
-    """
-    Input widget with slash command auto-completion.
-    Shows inline suggestions when user types '/'.
-    Tab accepts the current suggestion.
-    """
-
-    def __init__(self, commands: list[str], **kwargs):
-        self._commands = commands
-        suggester = SuggestFromList(commands, case_sensitive=False)
-        super().__init__(suggester=suggester, **kwargs)
-
-    def on_key(self, event) -> None:
-        """Handle tab to accept suggestion."""
-        if event.key == "tab" and self.value.startswith("/"):  # type: ignore[has-type]
-            event.prevent_default()
-            event.stop()
-            suggestion = self._suggestion
-            if suggestion:
-                self.value = suggestion
-                self.cursor_position = len(self.value)
 
 
 class _SubmitTextArea(TextArea):
