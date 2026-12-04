@@ -1,0 +1,83 @@
+"""Run ayder's ``main()`` in a fresh interpreter, isolated under a temp folder.
+
+Tool discovery runs once per interpreter, and ``main()`` reads ``sys.argv``,
+the home folder and the working directory, so CLI tests run it in a
+subprocess. HOME, the working directory, the config and the log files all live
+under the given folder: the real ~/.ayder and the repo's .ayder/log are never
+touched.
+
+The config points the LLM at a dead local port with retries off, so a run that
+strays onto the one-shot path fails in under a second with a connection error
+instead of reaching a model. No network (environment: local-faked).
+"""
+from __future__ import annotations
+
+import os
+import subprocess
+import sys
+from dataclasses import dataclass
+from pathlib import Path
+
+MAIN = (
+    "import sys; sys.argv = ['ayder', *sys.argv[1:]]\n"
+    "from ayder_cli.cli import main\n"
+    "main()\n"
+    "import json, ayder_cli.core.skills as s\n"
+    "print(json.dumps([str(s.USER_SKILLS_DIR), str(s.BUILTIN_HOME)]))\n"
+)
+
+
+@dataclass(frozen=True)
+class CliEnv:
+    """The temp home, working directory, log folder and config of one test."""
+
+    home: Path
+    work: Path
+    logs: Path
+    cfg: Path
+
+    @property
+    def global_plugins(self) -> Path:
+        return self.home / ".ayder" / "plugins"
+
+    @property
+    def log_text(self) -> str:
+        main_log = self.logs / "ayder.log"
+        return main_log.read_text() if main_log.exists() else ""
+
+    def run(self, *argv: str, timeout: float = 60) -> subprocess.CompletedProcess[str]:
+        """Run ``ayder *argv`` (no config option added) and return the process."""
+        return subprocess.run(
+            [sys.executable, "-c", MAIN, *argv],
+            cwd=self.work, env={**os.environ, "HOME": str(self.home)},
+            stdin=subprocess.DEVNULL, capture_output=True, text=True,
+            timeout=timeout,
+        )
+
+
+def make_cli_env(tmp_path: Path) -> CliEnv:
+    """Create the temp folders and a config logging at DEBUG under ``tmp_path``."""
+    home, work, logs = tmp_path / "home", tmp_path / "work", tmp_path / "log"
+    home.mkdir()
+    work.mkdir()
+    cfg = tmp_path / "config.toml"
+    cfg.write_text(
+        'config_version = "2.0"\n\n[app]\nprovider = "openai"\n\n[logging]\n'
+        f'level = "DEBUG"\nfile_path = "{logs / "ayder.log"}"\n'
+        f'error_path = "{logs / "errors.log"}"\n\n'
+        # No retries: a stray one-shot run would otherwise back off for ~100 s.
+        "[retry]\nenabled = false\n\n"
+        # A dead local port: a run that strays onto the LLM path fails fast
+        # instead of reaching a real model (e.g. a local Ollama on 11434).
+        '[llm.openai]\ndriver = "openai"\nbase_url = "http://127.0.0.1:9/v1"\n'
+        'api_key = "none"\nmodel = "none"\n',
+        encoding="utf-8",
+    )
+    return CliEnv(home=home, work=work, logs=logs, cfg=cfg)
+
+
+def run_ayder(tmp_path: Path, *argv: str):
+    """Run ``ayder --config=<tmp config> *argv`` once; return (process, ayder.log text, home)."""
+    env = make_cli_env(tmp_path)
+    proc = env.run(f"--config={env.cfg}", *argv)
+    return proc, env.log_text, env.home
