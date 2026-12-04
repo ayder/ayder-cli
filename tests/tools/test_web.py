@@ -933,7 +933,7 @@ def test_parse_false_saves_the_raw_html_bytes(saver, scratch, page):
 
     result = _save(saver, save_to="raw.html", parse=False)
 
-    assert f"Saved 12 bytes to {scratch / 'raw.html'}." in result
+    assert f"Saved 12 characters (12 bytes) to {scratch / 'raw.html'}." in result
     assert (scratch / "raw.html").read_bytes() == b"<p>hello</p>"
 
 
@@ -1040,9 +1040,8 @@ def test_a_body_over_the_loops_result_limit_is_saved(saver, scratch, site):
     65,535-character cap, the loop cut the result and nothing was saved."""
     result = _save(saver, url=site.url("/big?n=200000&lines=200"), max_content_chars=200000)
 
-    assert ("Body: 200000 characters, more than the 65,535-character result limit. "
-            "Saved in full to ") in result
-    assert "Results over 65,535 characters are always saved to a file." in result
+    assert "Body: 200000 characters, more than the room left in this result (" in result
+    assert "It is too long to return inline at any max_content_chars." in result
     assert "raise max_content_chars" not in result
     assert _spill_path(result).stat().st_size == 200000
     assert len(str(result)) < 65535
@@ -1198,3 +1197,115 @@ def test_fetch_web_definition_says_the_timeout_default_is_60():
     """Baseline regression: the default was 30 seconds."""
     properties = TOOL_DEFINITIONS_BY_NAME["fetch_web"].parameters["properties"]
     assert "(default: 60)" in properties["timeout_seconds"]["description"]
+
+
+# --- G22 implementation review: what a saved body holds and what the result says ---
+
+_LATIN1 = "\n".join(["é" * 99] * 300)
+
+
+def _latin1(page):
+    page.headers = {"content-type": "text/plain; charset=iso-8859-1"}
+    page.text = _LATIN1
+    page.content = _LATIN1.encode("latin-1")
+
+
+def test_a_binary_spill_points_to_bash_not_read_file(saver, scratch, site):
+    """Baseline regression (implementation review m2): a PDF's hint said read_file,
+    which refuses it, and raising max_content_chars, which returns U+FFFD."""
+    result = _save(saver, url=site.url("/bytes?n=30000&type=application/pdf"),
+                   max_content_chars=20000)
+
+    assert "Body: 30000 bytes of application/pdf, which is not UTF-8 text." in result
+    assert "read_file cannot open it; inspect it with bash (e.g. file, xxd)." in result
+    assert "Read it with read_file" not in result
+    assert "raise max_content_chars" not in result
+    _spill_path(result)
+
+
+def test_a_spill_of_text_in_another_charset_is_utf8(saver, scratch, page):
+    """Baseline regression (implementation review m2): an iso-8859-1 body was spilled
+    as received, and read_file refused the file."""
+    _latin1(page)
+
+    result = _save(saver, max_content_chars=20000)
+
+    path = _spill_path(result)
+    assert path.read_bytes().decode("utf-8") == _LATIN1
+    assert f"Body: {len(_LATIN1)} characters, more than max_content_chars (20000)." in result
+    read = saver.execute("read_file", {"file_path": str(path)})
+    assert isinstance(read, ToolSuccess) and "é" * 99 in str(read)
+
+
+def test_save_to_writes_text_in_another_charset_as_utf8(saver, scratch, page):
+    """Baseline regression (implementation review m2): save_to kept the iso-8859-1
+    bytes, so read_file refused the saved file."""
+    _latin1(page)
+
+    result = _save(saver, save_to="l.txt")
+
+    data = (scratch / "l.txt").read_bytes()
+    assert data.decode("utf-8") == _LATIN1
+    assert f"Saved {len(_LATIN1)} characters ({len(data)} bytes) to {scratch / 'l.txt'}." in result
+
+
+def test_a_body_just_under_65535_names_the_room_left(saver, scratch, site):
+    """Baseline regression (implementation review n1): a 64,000-character body was
+    said to be over the 65,535-character result limit."""
+    result = _save(saver, url=site.url("/big?n=64000&lines=64"), max_content_chars=1000000)
+
+    assert "Body: 64000 characters, more than the room left in this result (" in result
+    assert "65,535" not in result
+    _spill_path(result)
+
+
+def test_without_a_scratch_dir_a_long_body_says_raising_the_cap_helps(tmp_path, page):
+    """Baseline regression (implementation review n2): nested parentheses, and no
+    "raise max_content_chars" though raising it returns more."""
+    from ayder_cli.core.context import ProjectContext
+    from ayder_cli.tools.registry import create_default_registry
+
+    registry = create_default_registry(ProjectContext(str(tmp_path)))
+    _html(page, "a" * 100000)
+
+    result = _save(registry)
+
+    assert ("[Truncated: the body is 100000 characters; showing the first 20000 "
+            "(max_content_chars). The rest was not saved (no session scratch directory); "
+            "raise max_content_chars to get more.]") in result
+
+
+def test_the_hint_counts_lines_as_read_file_does(saver, scratch, page):
+    """Baseline regression (implementation review n3): form feeds split lines for the
+    hint but not for read_file, so the hint said read_file for a 57,000-character line."""
+    page.headers = {"content-type": "text/plain"}
+    page.text = ("a" * 1899 + "\x0c") * 30
+    page.content = page.text.encode()
+
+    result = _save(saver, max_content_chars=20000)
+
+    assert "Its longest line is 57000 characters" in result
+    assert "Read it with read_file" not in result
+
+
+def test_a_failed_save_of_a_long_body_truncates_and_names_the_failure(saver, scratch, page):
+    """Preservation (implementation review n8): save_to fails, so the body is cut to
+    max_content_chars and both messages give the reason."""
+    folder = scratch / "ro"
+    folder.mkdir()
+    folder.chmod(0o500)
+    _html(page, "a" * 30000)
+    try:
+        result = _save(saver, save_to="ro/out.txt", max_content_chars=20000)
+    finally:
+        folder.chmod(0o700)
+
+    assert "Not saved: [Errno 13] Permission denied" in result
+    assert "The rest was not saved ([Errno 13] Permission denied" in result
+    assert "a" * 20000 in result and "a" * 20001 not in result
+
+
+def test_fetch_web_definition_says_a_longer_body_is_saved():
+    """New interface (implementation review n6): max_content_chars no longer only cuts."""
+    properties = TOOL_DEFINITIONS_BY_NAME["fetch_web"].parameters["properties"]
+    assert "a longer body is saved to a file" in properties["max_content_chars"]["description"]

@@ -308,6 +308,15 @@ def _write_replace(path: Path, data: bytes) -> None:
 _TEXT_MEDIA_TYPES = {"application/json", "application/xml", "application/javascript", "unknown", ""}
 
 
+def _is_utf8(data: bytes) -> bool:
+    """Whether read_file can open a file holding ``data``."""
+    try:
+        data.decode("utf-8")
+    except UnicodeDecodeError:
+        return False
+    return True
+
+
 def _is_text_media(media_type: str) -> bool:
     return (
         media_type.startswith("text/")
@@ -364,8 +373,10 @@ def _write_spill(base: Path, session_scratch: Path, ext: str, data: bytes) -> Pa
 
 def _read_hint(content: str, can_raise: bool) -> str:
     """How the model reads a spill file: read_file shows the first
-    READ_FILE_MAX_LINE_CHARS characters of each line."""
-    longest = max((len(line) for line in content.splitlines()), default=0)
+    READ_FILE_MAX_LINE_CHARS characters of each line. Its lines end at \\n, \\r\\n
+    or \\r only (str.splitlines also splits on \\x0c and the like)."""
+    rows = content.replace("\r\n", "\n").replace("\r", "\n").split("\n")
+    longest = max((len(line) for line in rows), default=0)
     if longest <= READ_FILE_MAX_LINE_CHARS:
         hint = "Read it with read_file"
     else:
@@ -376,10 +387,7 @@ def _read_hint(content: str, can_raise: bool) -> str:
     if can_raise:
         joiner = ", or" if longest <= READ_FILE_MAX_LINE_CHARS else " or"
         return f"{hint}{joiner} raise max_content_chars to get it inline."
-    return (
-        f"{hint}. Results over {DEFAULT_TOOL_RESULT_MAX_CHARS:,} characters are always "
-        "saved to a file."
-    )
+    return f"{hint}. It is too long to return inline at any max_content_chars."
 
 
 def _reset_cookie_jar_for_tests() -> None:
@@ -518,9 +526,14 @@ def fetch_web(
                 content = _html_to_text(content, response.url, links=links)
                 extraction_note = f", text extracted from {raw_length} chars of HTML"
 
-            # Extracted text is written as UTF-8; anything else as the bytes received.
+            # Text is written as UTF-8, whatever charset the server sent, so read_file
+            # opens it; a body of any other type as the bytes received.
+            as_text = extracted or (
+                _is_text_media(media_type) and media_type not in ("", "unknown")
+            )
+
             def payload() -> bytes:
-                return content.encode("utf-8") if extracted else (response.content or b"")
+                return content.encode("utf-8") if as_text else (response.content or b"")
 
             not_saved = ""
             if save_path is not None:
@@ -531,11 +544,11 @@ def fetch_web(
                     lines.append(f"Not saved: {e}.")
                     not_saved = str(e)
                 else:
-                    if extracted:
+                    if as_text:
                         lines.append(f"Saved {len(content)} characters ({len(data)} bytes) to {save_path}.")
                     else:
                         lines.append(f"Saved {len(data)} bytes to {save_path}.")
-                    if preview_chars and (extracted or _is_text_media(media_type)):
+                    if preview_chars and (as_text or _is_utf8(data)):
                         lines.append(content[:preview_chars])
                         if len(content) > preview_chars:
                             lines.append(
@@ -547,15 +560,18 @@ def fetch_web(
 
             # The loop cuts any result over its cap silently, so a body that would
             # push the result past it is saved too (review m1).
-            result_room = DEFAULT_TOOL_RESULT_MAX_CHARS - _RESULT_HEADROOM - len("\n".join(lines))
+            result_room = max(
+                0, DEFAULT_TOOL_RESULT_MAX_CHARS - _RESULT_HEADROOM - len("\n".join(lines))
+            )
             over_cap = len(content) > max_content_chars
             over_result = len(content) > result_room
             if over_cap or over_result:
                 inline_limit = min(max_content_chars, result_room)
+                cap_binds = max_content_chars <= result_room
                 limit_name = (
                     f"max_content_chars ({max_content_chars})"
-                    if max_content_chars <= result_room
-                    else f"the {DEFAULT_TOOL_RESULT_MAX_CHARS:,}-character result limit"
+                    if cap_binds
+                    else f"the room left in this result ({result_room} characters)"
                 )
                 can_raise = len(content) <= result_room
                 session_scratch = getattr(project_ctx, "scratch_dir", None)
@@ -579,20 +595,32 @@ def fetch_web(
                         except OSError as e:
                             not_saved = f"the write failed: {e}"
                         else:
-                            lines.append(
-                                f"Body: {len(content)} characters, more than {limit_name}. "
-                                f"Saved in full to {spill} ({len(data)} bytes). "
-                                + _read_hint(content, can_raise)
-                            )
+                            if _is_utf8(data):
+                                lines.append(
+                                    f"Body: {len(content)} characters, more than {limit_name}. "
+                                    f"Saved in full to {spill} ({len(data)} bytes). "
+                                    + _read_hint(content, can_raise)
+                                )
+                            else:
+                                kind = media_type if media_type not in ("", "unknown") else "an undeclared type"
+                                lines.append(
+                                    f"Body: {len(data)} bytes of {kind}, which is not UTF-8 text. "
+                                    f"Saved in full to {spill} ({len(data)} bytes). read_file "
+                                    "cannot open it; inspect it with bash (e.g. file, xxd)."
+                                )
                             lines.append("=== END WEB FETCH RESULT ===")
                             return ToolSuccess("\n".join(lines))
                 shown = content[:inline_limit]
                 lines.extend([f"Body ({len(content)} chars{extraction_note}):", shown])
-                raise_part = "; raise max_content_chars to get more" if can_raise else ""
+                shown_by = "max_content_chars" if cap_binds else "the room left in this result"
+                raise_part = (
+                    "; raise max_content_chars to get more"
+                    if max_content_chars < result_room
+                    else ""
+                )
                 lines.append(
                     f"\n[Truncated: the body is {len(content)} characters; showing the first "
-                    f"{len(shown)} ({limit_name if not can_raise else 'max_content_chars'}). "
-                    f"The rest was not saved ({not_saved}){raise_part}.]"
+                    f"{len(shown)} ({shown_by}). The rest was not saved ({not_saved}){raise_part}.]"
                 )
             else:
                 lines.extend([f"Body ({len(content)} chars{extraction_note}):", content])

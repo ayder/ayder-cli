@@ -55,7 +55,11 @@ TOOL_DEFINITIONS: Tuple[ToolDefinition, ...] = (
                 },
                 "max_content_chars": {
                     "type": "integer",
-                    "description": "Maximum number of response body characters to return (default: 20000)",
+                    "description": (
+                        "Maximum number of response body characters to return inline; a "
+                        "longer body is saved to a file in the scratch directory and the "
+                        "result gives its path (default: 20000)"
+                    ),
                 },
                 "follow_redirects": {
                     "type": "boolean",
