@@ -479,12 +479,6 @@ ProfileFormScreen > .config-modal {
     margin: 0 2;
 }
 
-/* Generic text selection highlight color. */
-.selection {
-    background: ansi_blue;
-    color: ansi_white;
-}
-
 /* ChatView - The main scrollable area displaying the chat history.
    Targets 'ChatView' widget in widgets.py. */
 ChatView {
@@ -500,69 +494,6 @@ ChatView > Static {
     margin: 0;
     padding: 0;
     background: $background;
-}
-
-/* User message text ("> Hello"). */
-ChatView .user-message {
-    color: $accent;
-    margin: 1 0 0 0;
-}
-
-/* Assistant message prefix ("<"). */
-ChatView .assistant-message {
-    color: $foreground;
-    margin: 1 0 0 0;
-}
-
-/* The actual Markdown content of the assistant's reply. */
-ChatView .assistant-message-content {
-    margin: 0 0 0 2;
-    color: $foreground;
-}
-
-/* Tool call display ("→ write_file ..."). */
-ChatView .tool-call {
-    color: $warning;
-    margin: 0;
-    padding-left: 2;
-}
-
-/* Tool result display ("✓ File written"). */
-ChatView .tool-result {
-    color: $success;
-    margin: 0;
-    padding-left: 2;
-}
-
-/* System messages ("Operation cancelled", "Error: ..."). */
-ChatView .system-message {
-    color: $text-muted;
-    margin: 1 0 0 0;
-    text-style: italic;
-}
-
-/* Separator lines (if used). */
-ChatView .separator {
-    color: $text-muted;
-    margin: 1 0 0 0;
-}
-
-/* The "Thinking..." spinner message. */
-ChatView .thinking-message {
-    color: $warning;
-    margin: 1 0 0 0;
-}
-
-ChatView .tool-running {
-    color: $warning;
-    margin: 0;
-    padding-left: 2;
-}
-
-ChatView .tool-completed {
-    color: $success;
-    margin: 0;
-    padding-left: 2;
 }
 
 /* AssistantReply - An assistant reply: Textual's Markdown widget, so its text can
@@ -762,34 +693,6 @@ StatusBar .key-hint {
 #banner-spacer {
     height: 0;
     background: $background;
-}
-
-/* BannerWidget - The ASCII art banner shown at startup. */
-BannerWidget {
-    height: auto;
-    background: $background;
-    padding: 1 2;
-    /* Gray separators use the literal ANSI grey: it is a concrete colour valid
-       for borders under every palette (the $text-muted token is auto-contrast
-       and rejected by border properties on RGB palettes). */
-    border-bottom: solid ansi_bright_black;
-}
-
-BannerWidget .banner-line {
-    text-align: center;
-}
-
-BannerWidget .banner-title {
-    color: $accent;
-    text-style: bold;
-}
-
-BannerWidget .banner-subtitle {
-    color: $text-muted;
-}
-
-BannerWidget .banner-version {
-    color: $success;
 }
 
 /* AyderApp - The root application screen. */
