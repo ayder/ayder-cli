@@ -88,8 +88,9 @@ def _toml_version(text: str) -> str:
 def _installed(project_path: Path | None) -> list[tuple[str, str, dict]]:
     """(scope, name, plugins.json entry) per installed plugin, global first."""
     dirs = [("global", plugin_manager.GLOBAL_PLUGINS_DIR)]
-    if project_path is not None:
-        dirs.append(("project", Path(project_path) / plugin_manager.PROJECT_PLUGINS_DIR_NAME))
+    project = plugin_manager.project_plugins_dir(project_path)
+    if project is not None:
+        dirs.append(("project", project))
     found: list[tuple[str, str, dict]] = []
     for scope, plugins_dir in dirs:
         try:
