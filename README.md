@@ -845,7 +845,10 @@ Official plugins (venv, python, dbs) are maintained in the **[ayder/ayder-plugin
 ayder install-plugin venv-tools
 ayder install-plugin python-tools
 ayder install-plugin zendriver-tools@dev/v1.2.0   # at a branch, tag or commit
+ayder install-plugin zendriver-tools@v1.2.0       # a release: tag zendriver-tools-v1.2.0
 ```
+
+How sources, refs and tags are resolved, and the naming rules a plugin repository should follow, are in [docs/PLUGIN_GITHUB_SOURCES.md](docs/PLUGIN_GITHUB_SOURCES.md).
 
 A name that is also a folder in the current directory installs that local folder; write `./name` or a path to be explicit.
 

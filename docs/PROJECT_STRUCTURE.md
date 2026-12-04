@@ -289,7 +289,7 @@ drivers, the registry, or `OllamaProvider` are required.
 | `tools/hooks.py` | Pre/post execution callback scaffolding | hook registration + invocation |
 | `tools/schemas.py` | Generated OpenAI schemas | `tools_schema`, `TOOL_PERMISSIONS` |
 | `tools/plugin_api.py` | Public plugin entry-point contract | Plugin protocol |
-| `tools/plugin_manager.py` | Plugin discovery + lifecycle; records loaded global plugins and rejects skill-name clashes | `discover_global_plugins()`, `global_plugins()`, `skill_clash()`, `loaded_plugin()`, `load_plugin_definitions()`, `install_plugin()` |
+| `tools/plugin_manager.py` | Plugin discovery + lifecycle; records loaded global plugins and rejects skill-name clashes | `discover_global_plugins()`, `global_plugins()`, `skill_clash()`, `loaded_plugin()`, `load_plugin_definitions()`, `install_plugin()`, `resolve_plugin_source()` (official names, `name@ref`) |
 | `tools/plugin_updates.py` | Startup check for newer versions of installed plugins at their sources (local folder, or GitHub at the recorded ref, else the default branch), cached 24 h | `check_plugin_updates()`, `update_message()`, `PluginUpdate`, `raw_plugin_toml_url()` |
 | `tools/plugin_github.py` | GitHub-sourced plugin fetcher; resolves the ref in a `/tree/<ref>/` URL and downloads at one commit | `parse_github_url()`, `download_plugin()`, `ResolvedPlugin` |
 | `tools/builtins/filesystem.py` | File system tool impls | `file_explorer()`, `read_file()`, `file_editor()` |
