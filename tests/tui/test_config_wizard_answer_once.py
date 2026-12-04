@@ -6,7 +6,8 @@ reached them before the pop. Opened above the wizard or the profile form, the se
 popped the screen underneath: the wizard vanished without its close callback, or the profile form
 went with the unsaved profile in it. Opened alone, it raised ScreenStackError.
 
-Kind: baseline regression. Environment: local (no network). Layer: tui, under ``App.run_test()``
+Kind: baseline regression, except the ``model-picker-enter-esc`` row: a preservation pin of "Esc beats
+a queued Enter", which the picker alone already gave before the fix. Environment: local (no network). Layer: tui, under ``App.run_test()``
 with the ayder theme, the real wizard screens reached as ``/config`` reaches them, a temp config
 file, and the model list scripted at ``provider_orchestrator.create``. Every assertion is made
 after the UI queue has drained.
