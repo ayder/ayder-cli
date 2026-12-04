@@ -55,7 +55,7 @@ from ayder_cli.core.config_editor import (
 from ayder_cli.core.reasoning import OLLAMA_EFFORTS, OPENAI_EFFORTS
 from ayder_cli.providers import evren, provider_orchestrator
 from ayder_cli.providers.evren import EvrenTerms
-from ayder_cli.tui.screens import EvrenTermsScreen
+from ayder_cli.tui.screens import AnswerOnceScreen, EvrenTermsScreen
 
 _THINK_CHOICES = ("true", "false", "low", "medium", "high")
 _ADVANCED_LABELS = {
@@ -460,7 +460,7 @@ class ProfileFormScreen(ModalScreen[SaveResult | None]):
 _PICKER_CHROME_ROWS = 11
 
 
-class ModelPickerScreen(ModalScreen[str | None]):
+class ModelPickerScreen(AnswerOnceScreen[str | None]):
     """Picks one of the fetched models; typing in the filter narrows the list.
 
     The arrow and page keys move the list while the filter keeps focus, Enter
@@ -546,18 +546,18 @@ class ModelPickerScreen(ModalScreen[str | None]):
         event.stop()
         option = self.query_one("#model-options", OptionList).highlighted_option
         if option is not None:
-            self.dismiss(option.id)
+            self._answer(option.id)
 
     @on(OptionList.OptionSelected, "#model-options")
     def _selected(self, event: OptionList.OptionSelected) -> None:
         event.stop()
-        self.dismiss(event.option.id)
+        self._answer(event.option.id)
 
     def action_cancel(self) -> None:
-        self.dismiss(None)
+        self._answer(None)
 
 
-class ProviderTypeScreen(ModalScreen[str | None]):
+class ProviderTypeScreen(AnswerOnceScreen[str | None]):
     """Picks the preset for a new profile; a preset whose SDK is missing is disabled."""
 
     BINDINGS = [Binding("escape", "cancel", "Cancel")]
@@ -587,10 +587,10 @@ class ProviderTypeScreen(ModalScreen[str | None]):
     @on(OptionList.OptionSelected, "#presets")
     def _picked(self, event: OptionList.OptionSelected) -> None:
         event.stop()
-        self.dismiss(event.option.id)
+        self._answer(event.option.id)
 
     def action_cancel(self) -> None:
-        self.dismiss(None)
+        self._answer(None)
 
 
 class ConfirmDeleteScreen(ModalScreen[bool]):
