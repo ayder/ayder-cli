@@ -113,3 +113,78 @@ def test_quoted_prompt_after_options_runs_the_prompt(env, installed):
     assert proc.returncode == 1
     assert "Connection error" in proc.stderr, proc.stderr
     assert not _lists_demo(proc.stdout), proc.stdout
+
+
+# --- Step 2: the old commands are deprecated aliases (D3, D4) ---------------
+
+def _deprecation(old: str, verb: str) -> str:
+    return f"{old} is now `ayder plugin {verb}`; the old form goes in 2.6.0"
+
+
+def test_old_install_command_installs_and_warns(env, source):
+    """Baseline regression: install-plugin printed no deprecation line."""
+    proc = env.run("install-plugin", str(source))
+    assert proc.returncode == 0, proc.stderr
+    assert "Plugin 'demo' v1.0.0 installed." in proc.stdout
+    assert (env.global_plugins / "demo" / "plugin.toml").is_file()
+    assert proc.stderr.count(_deprecation("install-plugin", "install")) == 1, proc.stderr
+
+
+def test_old_list_command_lists_and_warns(env, installed):
+    """Baseline regression: list-plugins printed no deprecation line."""
+    proc = env.run("list-plugins")
+    assert proc.returncode == 0, proc.stderr
+    assert _lists_demo(proc.stdout), proc.stdout
+    assert proc.stderr.count(_deprecation("list-plugins", "list")) == 1, proc.stderr
+
+
+def test_old_update_command_updates_and_warns(env, installed):
+    """Baseline regression: update-plugin printed no deprecation line."""
+    proc = env.run("update-plugin", "demo")
+    assert proc.returncode == 0, proc.stderr
+    assert "Updated: demo" in proc.stdout
+    assert proc.stderr.count(_deprecation("update-plugin", "update")) == 1, proc.stderr
+
+
+def test_old_uninstall_command_uninstalls_and_warns(env, installed):
+    """Baseline regression: uninstall-plugin printed no deprecation line."""
+    proc = env.run("uninstall-plugin", "demo")
+    assert proc.returncode == 0, proc.stderr
+    assert "Plugin 'demo' uninstalled." in proc.stdout
+    assert not installed.exists()
+    assert proc.stderr.count(_deprecation("uninstall-plugin", "uninstall")) == 1, proc.stderr
+
+
+OLD_COMMANDS = ("install-plugin", "uninstall-plugin", "list-plugins", "update-plugin")
+
+
+def test_help_points_to_plugin_help(env):
+    """Baseline regression (D4): `ayder -h` never mentioned plugin management."""
+    proc = env.run("-h")
+    assert proc.returncode == 0, proc.stderr
+    assert "ayder plugin -h" in proc.stdout, proc.stdout
+
+
+def test_plugin_command_usage_names_only_plugin(env, installed):
+    """Baseline regression: a usage error on a plugin command printed a usage
+    line listing the four old commands."""
+    proc = env.run("-c", str(env.cfg), "plugin", "list", "--bogus")
+    assert proc.returncode == 2
+    assert "plugin" in proc.stderr, proc.stderr
+    for old in OLD_COMMANDS:
+        assert old not in proc.stderr, proc.stderr
+
+
+def test_help_does_not_list_old_commands(env):
+    """Preservation: `ayder -h` never listed the plugin commands."""
+    proc = env.run("-h")
+    assert proc.returncode == 0, proc.stderr
+    for old in OLD_COMMANDS:
+        assert old not in proc.stdout, proc.stdout
+
+
+def test_new_form_prints_no_deprecation_line(env, installed):
+    """Preservation: `ayder plugin list` prints no deprecation line."""
+    proc = env.run("plugin", "list")
+    assert proc.returncode == 0, proc.stderr
+    assert "2.6.0" not in proc.stderr, proc.stderr

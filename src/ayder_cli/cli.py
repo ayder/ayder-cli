@@ -147,6 +147,9 @@ _OLD_PLUGIN_COMMANDS = {
 }
 
 
+_HELP_EPILOG = "Plugins: `ayder plugin -h` (install, uninstall, update, list)"
+
+
 def _add_install_args(parser: argparse.ArgumentParser) -> None:
     parser.add_argument(
         "source", help="Plugin name[@ref], GitHub URL or local path"
@@ -187,10 +190,11 @@ _PLUGIN_VERBS = {
 def create_parser() -> argparse.ArgumentParser:
     """Create and configure the argument parser (includes plugin subcommands)."""
     parser = argparse.ArgumentParser(
-        prog="ayder", description="AI-powered CLI assistant"
+        prog="ayder", description="AI-powered CLI assistant", epilog=_HELP_EPILOG
     )
 
-    subparsers = parser.add_subparsers(dest="subcommand")
+    # The metavar keeps the old commands out of usage lines and help.
+    subparsers = parser.add_subparsers(dest="subcommand", metavar="{plugin}")
 
     # `ayder plugin <verb>`: plugin management
     plugin_parser = subparsers.add_parser(
@@ -202,10 +206,11 @@ def create_parser() -> argparse.ArgumentParser:
         if add_args is not None:
             add_args(verb_parser)
 
-    # The old top-level commands, with the same arguments as their verbs
+    # The old top-level commands, deprecated until 2.6.0: same arguments as
+    # their verbs, and no help= so the command list doesn't show them.
     for old, verb in _OLD_PLUGIN_COMMANDS.items():
-        help_text, add_args = _PLUGIN_VERBS[verb]
-        old_parser = subparsers.add_parser(old, help=help_text)
+        _, add_args = _PLUGIN_VERBS[verb]
+        old_parser = subparsers.add_parser(old)
         if add_args is not None:
             add_args(old_parser)
 
@@ -246,7 +251,7 @@ def _create_base_parser() -> argparse.ArgumentParser:
     positionals without being validated against subcommand choices.
     """
     parser = argparse.ArgumentParser(
-        prog="ayder", description="AI-powered CLI assistant"
+        prog="ayder", description="AI-powered CLI assistant", epilog=_HELP_EPILOG
     )
     _add_common_args(parser)
 
@@ -317,6 +322,12 @@ def main():
             args.plugin_verb if args.subcommand == "plugin"
             else _OLD_PLUGIN_COMMANDS[args.subcommand]
         )
+        if args.subcommand != "plugin":
+            print(
+                f"{args.subcommand} is now `ayder plugin {plugin_verb}`; "
+                "the old form goes in 2.6.0",
+                file=sys.stderr,
+            )
     else:
         # Build the parser without subparsers so a free-form `ayder -w "do X"`
         # command string is accepted as a plain positional.
