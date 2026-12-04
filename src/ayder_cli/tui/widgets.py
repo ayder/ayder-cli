@@ -514,26 +514,18 @@ class ChatView(VerticalScroll):
         """Follow the end again and jump to it."""
         self.anchor()
 
-    def _create_text(self, content: str, msg_type: MessageType) -> Text | None:
-        """Create styled text for a message."""
+    def _create_text(self, content: str, msg_type: MessageType) -> Text:
+        """Create styled text for a user or system message."""
+        text = Text()
         if msg_type == MessageType.USER:
-            text = Text()
             text.append("> ", style="bold cyan")
             text.append(content, style="cyan")
-            return text
-
-        elif msg_type == MessageType.ASSISTANT:
-            return None
-
         else:
-            text = Text()
             text.append("# ", style="dim")
             text.append(content, style="dim italic")
-            return text
+        return text
 
-    def add_message(
-        self, content: str, msg_type: MessageType, metadata: dict | None = None
-    ) -> None:
+    def add_message(self, content: str, msg_type: MessageType) -> None:
         """Add a message to the chat view."""
         # Merge consecutive streaming messages
         if msg_type == MessageType.ASSISTANT:
@@ -548,9 +540,7 @@ class ChatView(VerticalScroll):
                     )
                 return
 
-        self.messages.append(
-            {"content": content, "type": msg_type, "metadata": metadata}
-        )
+        self.messages.append({"content": content, "type": msg_type})
 
         if msg_type == MessageType.ASSISTANT:
             reply = AssistantReply(
@@ -560,18 +550,18 @@ class ChatView(VerticalScroll):
             self._message_widgets.append(reply)
             self.mount(reply)
         else:
-            text = self._create_text(content, msg_type)
-            if text:
-                msg_widget = Static(text, classes=f"message {msg_type.value}")
-                self._message_widgets.append(msg_widget)
-                self.mount(msg_widget)
+            msg_widget = Static(
+                self._create_text(content, msg_type), classes=f"message {msg_type.value}"
+            )
+            self._message_widgets.append(msg_widget)
+            self.mount(msg_widget)
 
     # ── Thinking, tool calls and agent runs, drawn in the chat in order ──
 
     def _add_item(self, item: Static, msg_type: MessageType) -> None:
         """Mount an in-chat item in order. Registering it in ``messages`` also
         stops the next assistant chunk from merging into a reply above it."""
-        self.messages.append({"content": "", "type": msg_type, "metadata": {"inchat": True}})
+        self.messages.append({"content": "", "type": msg_type})
         self._message_widgets.append(item)
         self.mount(item)
 

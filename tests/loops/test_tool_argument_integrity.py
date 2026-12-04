@@ -182,6 +182,16 @@ def test_null_arguments_return_object_error_without_crash():
     assert "must be a JSON object" in results["c1"]
 
 
+@pytest.mark.parametrize("raw", [None, [], 1, True], ids=["none", "list", "int", "bool"])
+def test_non_text_arguments_get_the_object_error_and_never_run(raw):
+    """Preservation: arguments that are neither text nor a dict (a call handed to
+    the loop directly) are invalid, so the call gets the object error and doesn't run."""
+    registry = _Registry()
+    results = _run(_loop(registry), _call("read_file", raw))
+    assert "must be a JSON object" in results["c1"]
+    assert registry.calls == []
+
+
 def test_empty_arguments_still_run_no_arg_tool():
     """Preservation: providers send "" for a call with no arguments."""
     registry = _Registry()
