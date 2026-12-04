@@ -11,7 +11,9 @@ import tomllib
 from dataclasses import dataclass, field
 from datetime import datetime, timezone
 from pathlib import Path
+import re
 from typing import Any, Callable
+from urllib.parse import quote
 
 from ayder_cli.core.skills import LoadedPlugin, SkillInfo, plugin_skills
 from ayder_cli.log import get_logger
@@ -26,12 +28,17 @@ logger = get_logger("plugin")
 # Plugin directories
 GLOBAL_PLUGINS_DIR = Path.home() / ".ayder" / "plugins"
 PROJECT_PLUGINS_DIR_NAME = ".ayder/plugins"
+OFFICIAL_PLUGIN_REPO = "https://github.com/ayder/ayder-plugins"
 # MCP is built in; the old plugin of this name loads nothing.
 LEGACY_MCP_PLUGIN = "mcp-tool"
 
 
 class PluginError(Exception):
     """Raised for plugin-related errors."""
+
+
+class RefNotFoundError(PluginError):
+    """No branch, tag or commit matches the ref a GitHub URL names."""
 
 
 @dataclass(frozen=True)
@@ -342,8 +349,13 @@ def install_plugin_from_github(
     project_local: bool = False,
     project_path: Path | None = None,
     force: bool = False,
+    expected_version: str | None = None,
 ) -> PluginManifest:
-    """Install a plugin from a GitHub URL."""
+    """Install a plugin from a GitHub URL.
+
+    With ``expected_version``, a plugin.toml of another version is refused
+    before anything is installed.
+    """
     source = parse_github_url(url)
     plugins_dir = _get_plugins_dir(project_local, project_path)
 
@@ -353,6 +365,12 @@ def install_plugin_from_github(
         resolved = download_plugin(source, tmp_path)
         manifest = parse_plugin_toml(tmp_path)
         _validate_manifest(manifest)
+        if expected_version is not None and manifest.version != expected_version:
+            raise PluginError(
+                f"{manifest.name} at tag {resolved.ref} is version "
+                f"{manifest.version}, not {expected_version}; this repository "
+                "tags each plugin as <plugin>-v<version>"
+            )
 
         target_dir = plugins_dir / manifest.name
         if target_dir.exists() and not force:
@@ -383,13 +401,94 @@ def install_plugin_from_github(
     return manifest
 
 
+def _is_bare_name(name: str) -> bool:
+    """A plugin name rather than a URL or a path: no separators and no
+    leading ``.`` or ``~``."""
+    return (
+        bool(name)
+        and not any(sep in name for sep in ("/", "\\", ":"))
+        and not name.startswith((".", "~"))
+    )
+
+
+def resolve_plugin_source(source: str) -> str:
+    """The source to install from: an official name, as ``name`` or
+    ``name@ref``, becomes its URL in the official repo.
+
+    An existing file or folder named ``source`` stays a local path (D6).
+    """
+    if Path(source).exists():
+        return source
+    name, at, ref = source.partition("@")
+    if not _is_bare_name(name):
+        return source
+    if not at:
+        return f"{OFFICIAL_PLUGIN_REPO}/{quote(name)}"
+    if not ref:
+        raise PluginError(f"Missing ref after '@' in '{source}'")
+    return f"{OFFICIAL_PLUGIN_REPO}/tree/{quote(ref)}/{quote(name)}"
+
+
+def shadowed_folder_notice(source: str) -> str | None:
+    """The line install-plugin prints when ``name@ref`` goes to GitHub while a
+    folder ``name`` sits in the working directory, else None."""
+    if Path(source).exists():
+        return None
+    name, at, ref = source.partition("@")
+    if not (at and ref and _is_bare_name(name) and Path(name).exists()):
+        return None
+    return f"Installing {name} from GitHub at {ref}; ./{name} is not used."
+
+
+_RELEASE_REF = re.compile(r"v(\d+(?:\.\d+)*)")  # name@v1.2.0 (D9)
+
+
+def _install_release(
+    name: str,
+    ref: str,
+    version: str,
+    project_local: bool,
+    project_path: Path | None,
+    force: bool,
+) -> PluginManifest:
+    """``name@v<version>``: the per-plugin tag ``<name>-v<version>`` (R4),
+    else the tag as written; either must hold that version."""
+    try:
+        return install_plugin_from_github(
+            f"{OFFICIAL_PLUGIN_REPO}/tree/{quote(name)}-{ref}/{quote(name)}",
+            project_local, project_path, force, expected_version=version,
+        )
+    except RefNotFoundError:
+        return install_plugin_from_github(
+            f"{OFFICIAL_PLUGIN_REPO}/tree/{ref}/{quote(name)}",
+            project_local, project_path, force, expected_version=version,
+        )
+
+
 def install_plugin(
     source: str,
     project_local: bool = False,
     project_path: Path | None = None,
     force: bool = False,
 ) -> PluginManifest:
-    """Install a plugin from either a GitHub URL or local path."""
+    """Install a plugin from an official name, a GitHub URL or a local path."""
+    resolved = resolve_plugin_source(source)
+    if resolved != source:
+        name, _, ref = source.partition("@")
+        release = _RELEASE_REF.fullmatch(ref)
+        try:
+            if release:
+                return _install_release(
+                    name, ref, release.group(1), project_local, project_path, force
+                )
+            return install_plugin_from_github(
+                resolved, project_local, project_path, force
+            )
+        except FileNotFoundError as e:
+            raise PluginError(
+                f"No official plugin named '{source.partition('@')[0]}' "
+                f"(looked in {resolved})"
+            ) from e
     if detect_source_type(source) == "github":
         return install_plugin_from_github(
             source, project_local, project_path, force

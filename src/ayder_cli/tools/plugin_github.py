@@ -114,7 +114,7 @@ def _resolve_tree_tail(source: GitHubPluginSource) -> ResolvedPlugin:
 
     GitHub answers 422 for a name that is no branch, tag or commit.
     """
-    from ayder_cli.tools.plugin_manager import PluginError
+    from ayder_cli.tools.plugin_manager import RefNotFoundError
 
     segments = source.tree_tail.split("/")
     for end in range(1, len(segments) + 1):
@@ -126,7 +126,7 @@ def _resolve_tree_tail(source: GitHubPluginSource) -> ResolvedPlugin:
                 raise
             continue
         return ResolvedPlugin(ref=ref, path="/".join(segments[end:]), commit_sha=sha)
-    raise PluginError(
+    raise RefNotFoundError(
         f"No branch, tag or commit in {source.url or source.tree_tail} matches "
         f"a ref of {source.owner}/{source.repo}"
     )

@@ -148,9 +148,12 @@ def create_parser() -> argparse.ArgumentParser:
 
     # Plugin management subcommands
     install_parser = subparsers.add_parser(
-        "install-plugin", help="Install a plugin from GitHub or local path"
+        "install-plugin",
+        help="Install a plugin by name (from ayder/ayder-plugins), GitHub URL or local path",
     )
-    install_parser.add_argument("source", help="GitHub URL or local path")
+    install_parser.add_argument(
+        "source", help="Plugin name[@ref], GitHub URL or local path"
+    )
     install_parser.add_argument(
         "--project", action="store_true",
         help="Install to project-local .ayder/plugins/ instead of global",
@@ -311,9 +314,13 @@ def main():
         from ayder_cli.tools.plugin_manager import (
             install_plugin,
             install_plugin_dependencies,
+            shadowed_folder_notice,
             uninstall_plugin,
             PluginError,
         )
+        notice = shadowed_folder_notice(args.source)
+        if notice:
+            print(notice)
         try:
             manifest = install_plugin(
                 args.source,
