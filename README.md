@@ -839,7 +839,7 @@ built-in support; your existing `.ayder/mcp.json` continues to work. The legacy
 
 ## Plugins
 
-Official plugins (venv, python, dbs) are maintained in the **[ayder/ayder-plugins](https://github.com/ayder/ayder-plugins)** repository. Install one by its name:
+Official plugins (venv-tools, python-tools, zendriver-tools) are maintained in the **[ayder/ayder-plugins](https://github.com/ayder/ayder-plugins)** repository. Install one by its name:
 
 ```bash
 ayder plugin install venv-tools
