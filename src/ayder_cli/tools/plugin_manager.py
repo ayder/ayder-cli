@@ -4,6 +4,7 @@ from __future__ import annotations
 
 import importlib
 import json
+import os
 import shutil
 import sys
 import tempfile
@@ -30,11 +31,13 @@ logger = get_logger("plugin")
 GLOBAL_PLUGINS_DIR = Path.home() / ".ayder" / "plugins"
 PROJECT_PLUGINS_DIR_NAME = ".ayder/plugins"
 OFFICIAL_PLUGIN_REPO = "https://github.com/ayder/ayder-plugins"
-# Left out of every install, at any depth: ayder loads only the definitions
-# module plugin.toml names and skills/.
-PLUGIN_INSTALL_EXCLUDES = (
-    "tests", ".git", ".venv", "__pycache__", "*.pyc", ".pytest_cache", ".ruff_cache",
+# Left out of every install: ayder loads only the definitions module
+# plugin.toml names, what it imports, and skills/. Links are left out too:
+# a plugin holds none (docs/PLUGIN_GITHUB_SOURCES.md §1).
+PLUGIN_INSTALL_EXCLUDES = (  # at any depth
+    ".git", ".venv", "__pycache__", "*.pyc", ".pytest_cache", ".ruff_cache",
 )
+PLUGIN_INSTALL_TOP_EXCLUDES = ("tests",)  # in the plugin's own folder only
 # MCP is built in; the old plugin of this name loads nothing.
 LEGACY_MCP_PLUGIN = "mcp-tool"
 
@@ -145,7 +148,34 @@ def _validate_manifest(manifest: PluginManifest) -> None:
         )
 
 
-_install_ignore = shutil.ignore_patterns(*PLUGIN_INSTALL_EXCLUDES)
+def _copy_plugin(source_dir: Path, target_dir: Path) -> None:
+    """Copy a plugin folder to ``target_dir``, replacing what is there, without
+    the excluded names and links.
+
+    The copy goes to ``.installing/<name>`` beside it first, so a copy that
+    fails leaves the installed version as it was. Discovery skips that folder:
+    it holds no plugin.toml of its own.
+    """
+    any_depth = shutil.ignore_patterns(*PLUGIN_INSTALL_EXCLUDES)
+    top = os.fspath(source_dir)
+
+    def ignore(directory: str, names: list[str]) -> set[str]:
+        ignored = set(any_depth(directory, names))
+        if directory == top:
+            ignored.update(n for n in names if n in PLUGIN_INSTALL_TOP_EXCLUDES)
+        ignored.update(n for n in names if os.path.islink(os.path.join(directory, n)))
+        return ignored
+
+    staging = target_dir.parent / ".installing" / target_dir.name
+    shutil.rmtree(staging, ignore_errors=True)
+    try:
+        shutil.copytree(source_dir, staging, ignore=ignore)
+    except OSError:  # shutil.Error too; a leftover from anything else is cleared above next time
+        shutil.rmtree(staging, ignore_errors=True)
+        raise
+    if target_dir.exists():
+        shutil.rmtree(target_dir)
+    staging.rename(target_dir)
 
 
 def install_plugin_from_local(
@@ -173,9 +203,7 @@ def install_plugin_from_local(
     # already in place. Skip the copy so we don't rmtree the source out from under
     # ourselves (the dependency reinstall + registry refresh below still run).
     if source_dir.resolve() != target_dir.resolve():
-        if target_dir.exists():
-            shutil.rmtree(target_dir)
-        shutil.copytree(source_dir, target_dir, ignore=_install_ignore)
+        _copy_plugin(source_dir, target_dir)
 
     # Update plugins.json
     data = read_plugins_json(plugins_dir)
@@ -434,10 +462,7 @@ def install_plugin_from_github(
                 "Use --force to overwrite."
             )
 
-        # Copy to final location
-        if target_dir.exists():
-            shutil.rmtree(target_dir)
-        shutil.copytree(tmp_path, target_dir, ignore=_install_ignore)
+        _copy_plugin(tmp_path, target_dir)
 
     # Update plugins.json
     data = read_plugins_json(plugins_dir)

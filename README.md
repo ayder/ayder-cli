@@ -877,7 +877,7 @@ Plugins can also be hosted in any public GitHub repository — point `ayder plug
 ayder plugin install https://github.com/<owner>/<repo>/tree/<ref>/<plugin-dir>
 ```
 
-An install copies the plugin's folder without its `tests/`, `.git/`, `.venv/` and Python or tool caches; a GitHub install downloads one archive of the commit.
+An install copies the plugin's folder without links, its top-level `tests/`, `.git/`, `.venv/` and Python or tool caches; a GitHub install downloads one archive of the commit. A plugin holds no links (see [docs/PLUGIN_GITHUB_SOURCES.md](docs/PLUGIN_GITHUB_SOURCES.md)).
 
 When the TUI starts, ayder checks in the background whether any installed
 plugin has a higher `version` at the source it was installed from (a local

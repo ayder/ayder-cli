@@ -7,6 +7,7 @@ How ayder (2.5.12 and later) finds, installs and updates a plugin hosted on GitH
 - A plugin is a directory containing `plugin.toml`. It can be the repository root or any subdirectory.
 - `[plugin] name` is the installed name, and `version` is what update checks compare. Use dotted non-negative integers such as `1.2.0`. A version that doesn't parse is skipped by the update check.
 - Raise `version` on every change you want installed copies to see. The update check compares versions, not commits.
+- **No links.** A plugin holds only regular files and folders: no symbolic or hard links. An install leaves out any link it finds, so a plugin that keeps a file behind a link (a shared `LICENSE`, shared helper code) installs without it. Put a copy in the plugin's folder instead.
 
 ## 2. Source forms accepted by `ayder plugin install <source>`
 
@@ -49,7 +50,13 @@ Shortest-first resolution is exact for normal names. Follow these rules so it al
 
 ## 4. What an install leaves out
 
-Only the plugin's folder is extracted from the archive, with Python's `tarfile` `data` filter: a member with an absolute path, a `..` path, a link out of the folder or a device fails the install. Every install, from GitHub or a local folder, leaves out these at any depth: `tests/`, `.git/`, `.venv/`, `__pycache__/`, `*.pyc`, `.pytest_cache/` and `.ruff_cache/`. ayder loads only the definitions module `plugin.toml` names and `skills/`.
+Only the plugin's folder is extracted from the archive, with Python's `tarfile` `data` filter: a member with an absolute path, a `..` path or a device fails the install. Every install, from GitHub or a local folder, leaves out:
+
+- links, symbolic or hard (§1);
+- `tests/` in the plugin's own folder (a `tests` folder deeper down, such as a skill or a package named `tests`, is kept);
+- at any depth: `.git/`, `.venv/`, `__pycache__/`, `*.pyc`, `.pytest_cache/` and `.ruff_cache/`.
+
+The copy is made beside the installed plugin first (`.installing/<name>` in the plugins folder) and replaces it only once complete, so a copy that fails leaves the installed version and its record as they were.
 
 ## 5. What an install records
 

@@ -166,6 +166,9 @@ def _plugin_members(tar: tarfile.TarFile, path: str) -> list[tarfile.TarInfo]:
     GitHub's archive holds the commit under one top folder
     (``<owner>-<repo>-<sha7>/``); ``path`` is the plugin's folder below it,
     empty for a plugin at the repository root.
+
+    A plugin holds no links (docs/PLUGIN_GITHUB_SOURCES.md §1): symbolic and
+    hard links are left out, as the per-file download before 2.5.13 left them.
     """
     prefix = f"{path.strip('/')}/" if path.strip("/") else ""
     members = []
@@ -173,13 +176,11 @@ def _plugin_members(tar: tarfile.TarFile, path: str) -> list[tarfile.TarInfo]:
         _, _, name = member.name.partition("/")
         if not name.startswith(prefix) or not name[len(prefix):].strip("/"):
             continue
+        if member.issym() or member.islnk():
+            continue
         relative = name[len(prefix):]
         logger.trace("Extracting {}", relative)
-        renamed = member.replace(name=relative, deep=False)
-        if member.islnk():  # a hard link names another member of the archive
-            _, _, target = member.linkname.partition("/")
-            renamed = renamed.replace(linkname=target.removeprefix(prefix), deep=False)
-        members.append(renamed)
+        members.append(member.replace(name=relative, deep=False))
     return members
 
 
