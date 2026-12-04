@@ -101,3 +101,18 @@ def test_update_plugin_follows_the_branch_in_its_url(github, global_dir):
     assert update_plugin("zendriver-tools") == ["zendriver-tools"]
     assert _installed_version(global_dir) == "1.1.0"
     assert read_plugins_json(global_dir)["plugins"]["zendriver-tools"]["version"] == "1.1.0"
+
+
+@pytest.mark.parametrize(
+    "url, ref, sha",
+    [
+        (f"{REPO}/tree/feat/zdt-1.2-p4-tabs/zendriver-tools", "feat/zdt-1.2-p4-tabs", "f" * 40),
+        (f"{REPO}/zendriver-tools", None, "a" * 40),
+    ],
+)
+def test_the_install_record_keeps_the_ref(github, global_dir, url, ref, sha):
+    """Baseline regression: plugins.json had no ref before step 4."""
+    install_plugin_from_github(url)
+    entry = read_plugins_json(global_dir)["plugins"]["zendriver-tools"]
+    assert entry.get("ref", "<absent>") == ref
+    assert entry["commit_sha"] == sha and entry["source"] == url
