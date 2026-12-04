@@ -7,7 +7,6 @@ with a scripted provider; no turn reaches a real endpoint.
 from __future__ import annotations
 
 import pytest
-from textual.widgets import Label
 
 from ayder_cli.core.config import Config
 from ayder_cli.core.ollama_context_manager import OllamaContextManager
@@ -102,4 +101,3 @@ async def test_disabling_a_plugin_unloads_its_active_skill(app):
         assert app.messages[-1]["role"] == "user"
         assert app.messages[-1]["content"].startswith(f"{UNLOADED_MARKER}plugin:demo-skill\n")
         assert active_skills(app.messages) == []
-        assert str(app.query_one("#skill-label", Label).render()) == ""

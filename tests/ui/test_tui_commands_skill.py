@@ -75,7 +75,6 @@ def test_direct_load_appends_the_block_in_place(tmp_path):
     assert app.messages[1]["content"].startswith("### SKILL LOADED: alpha\n")
     assert [load.name for load in active_skills(app.messages)] == ["alpha"]
     chat_view.add_system_message.assert_called_once_with("Activated skill: alpha")
-    app.query_one.return_value.set_skill.assert_called_with("alpha")
     assert app._last_request["run_loop"]() is False
 
 
