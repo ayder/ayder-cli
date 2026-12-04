@@ -54,7 +54,12 @@ from ayder_cli.tui.widgets import (
     CLIInputBar,
     StatusBar,
 )
-from ayder_cli.tui.commands import COMMAND_MAP, do_clear, open_config_wizard
+from ayder_cli.tui.commands import (
+    COMMAND_MAP,
+    REMOVED_COMMANDS,
+    do_clear,
+    open_config_wizard,
+)
 from ayder_cli.loops.chat_loop import ChatLoop, ChatLoopConfig, new_session_id
 from ayder_cli.services.messaging_inbox import MessagingInbox
 from ayder_cli import __version__ as ayder_version
@@ -959,6 +964,10 @@ class AyderApp(App):
             handler = COMMAND_MAP.get(cmd_name)
             if handler:
                 handler(self, cmd_args, chat_view)
+            elif cmd_name in REMOVED_COMMANDS:
+                chat_view.add_system_message(
+                    f"Unknown command: {cmd_name}. Use {REMOVED_COMMANDS[cmd_name]}."
+                )
             else:
                 chat_view.add_system_message(
                     f"Unknown command: {cmd_name}. Type /help for available commands."

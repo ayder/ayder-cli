@@ -56,7 +56,7 @@ async def test_help_shows_placeholders_as_typed(app):
     """Baseline regression: `<name>` was read as HTML and dropped."""
     async with app.run_test(size=(120, 80)) as pilot:
         text = "\n".join(await _help_rows(app, pilot))
-    for usage in ("/load-context <name>", "/save-context <name>",
+    for usage in ("/context [stats | list | save <name> | load <name>]",
                   "/skill <name> [request]", "/rename <name>"):
         assert usage in text
 

@@ -1057,7 +1057,7 @@ def do_clear(app: AyderApp, chat_view: ChatView) -> None:
 
 
 def handle_save_context(app: AyderApp, args: str, chat_view: ChatView) -> None:
-    """Handle /save-context <name>. Triggers the LLM to summarize and save."""
+    """/context save <name>: the model summarizes the conversation into a slot."""
     from ayder_cli.application.message_contract import (
         get_message_content,
         get_message_role,
@@ -1090,10 +1090,10 @@ def handle_save_context(app: AyderApp, args: str, chat_view: ChatView) -> None:
 
 
 def handle_load_context(app: AyderApp, args: str, chat_view: ChatView) -> None:
-    """Handle /load-context <name>. Load a context slot into the conversation."""
+    """/context load <name>: load a context slot into the conversation."""
     name = args.strip()
     if not name:
-        chat_view.add_system_message("Usage: /load-context <name>")
+        chat_view.add_system_message("Usage: /context load <name>")
         return
 
     result = app.registry.execute("context", {"action": "load", "name": name})
@@ -1111,15 +1111,34 @@ def handle_load_context(app: AyderApp, args: str, chat_view: ChatView) -> None:
 
 
 def handle_list_contexts(app: AyderApp, args: str, chat_view: ChatView) -> None:
-    """Handle /list-contexts. Print available context slots."""
+    """/context list: the saved context slots."""
     result = app.registry.execute("context", {"action": "list"})
     chat_view.add_system_message(f"Saved contexts:\n{str(result)}")
 
 
 def handle_context_stats(app: AyderApp, args: str, chat_view: ChatView) -> None:
-    """Handle /context-stats. Print current token and cache usage."""
+    """/context stats: token and cache usage."""
     result = app.registry.execute("context", {"action": "stats"})
     chat_view.add_system_message(f"Context stats:\n{str(result)}")
+
+
+CONTEXT_USAGE = "Usage: /context [stats | list | save <name> | load <name>]"
+
+
+def handle_context(app: AyderApp, args: str, chat_view: ChatView) -> None:
+    """/context stats | list | save <name> | load <name>; alone, stats."""
+    word, _, rest = args.strip().partition(" ")
+    handler = {
+        "": handle_context_stats,
+        "stats": handle_context_stats,
+        "list": handle_list_contexts,
+        "save": handle_save_context,
+        "load": handle_load_context,
+    }.get(word.lower())
+    if handler is None:
+        chat_view.add_system_message(CONTEXT_USAGE)
+        return
+    handler(app, rest, chat_view)
 
 
 
@@ -1396,10 +1415,7 @@ COMMAND_MAP: dict[str, Callable] = {
     "/verbose": handle_verbose,
     "/logging": handle_logging,
     "/compact": handle_compact,
-    "/save-context": handle_save_context,
-    "/load-context": handle_load_context,
-    "/list-contexts": handle_list_contexts,
-    "/context-stats": handle_context_stats,
+    "/context": handle_context,
     "/quota": handle_quota,
     "/plan": handle_plan,
     "/ask": handle_ask,
@@ -1430,12 +1446,8 @@ COMMAND_HELP: dict[str, tuple[str, str]] = {
     "/logging": ("/logging [level]", "Set the log level for this session, or pick one"),
     "/compact": ("/compact", "Summarize the conversation, save a context snapshot, "
                  "clear and reload"),
-    "/save-context": ("/save-context <name>", "Summarize the conversation into a "
-                      "named context slot (no clear)"),
-    "/load-context": ("/load-context <name>", "Load a saved context slot into the "
-                      "conversation"),
-    "/list-contexts": ("/list-contexts", "List the saved context slots"),
-    "/context-stats": ("/context-stats", "Show the current token and cache usage"),
+    "/context": ("/context [stats | list | save <name> | load <name>]",
+                 "Show context usage, or list, save or load context slots"),
     "/quota": ("/quota", "evren profile: show concurrent requests and the token quota"),
     "/plan": ("/plan <request>", "Analyze a request and create implementation tasks"),
     "/ask": ("/ask <question>", "Ask a general question"),
@@ -1451,4 +1463,12 @@ COMMAND_HELP: dict[str, tuple[str, str]] = {
     "/agent": ("/agent list | <name> <task> | cancel <name>", "List agents, "
                "dispatch one to a task, or cancel one"),
     "/rename": ("/rename <name>", "Rename this session's messaging handle"),
+}
+
+# Commands removed in 2.5.13 (user, 2026-12-05) -> the form that replaced them.
+REMOVED_COMMANDS: dict[str, str] = {
+    "/save-context": "/context save <name>",
+    "/load-context": "/context load <name>",
+    "/list-contexts": "/context list",
+    "/context-stats": "/context stats",
 }
