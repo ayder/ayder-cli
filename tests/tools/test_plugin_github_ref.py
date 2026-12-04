@@ -9,6 +9,8 @@ which commit it came from.
 
 from __future__ import annotations
 
+import tarfile
+
 import pytest
 
 from ayder_cli.tools.plugin_manager import (
@@ -17,7 +19,7 @@ from ayder_cli.tools.plugin_manager import (
     read_plugins_json,
     update_plugin,
 )
-from tests.tools.fake_github import SHA40, FakeGitHub, plugin_toml
+from tests.tools.fake_github import API, RAW, SHA40, FakeGitHub, plugin_toml
 
 REPO = "https://github.com/ayder/ayder-plugins"
 
@@ -63,10 +65,43 @@ def test_a_blob_url_names_its_ref_the_same_way(github, global_dir):
 
 
 def test_files_come_from_the_resolved_commit(github, global_dir):
-    """Baseline regression: contents were read by branch name, not by commit."""
+    """Baseline regression: files came from the contents API, one request each
+    (2.5.13); before 2.5.12 they were read by branch name, not by commit."""
     install_plugin_from_github(f"{REPO}/tree/dev/zendriver-tools")
-    contents = [u for u in github.urls if "/contents/" in u]
-    assert contents and all(u.endswith("?ref=" + "d" * 40) for u in contents)
+    assert f"{API}/tarball/{'d' * 40}" in github.urls
+    assert not [u for u in github.urls if "/contents/" in u or u.startswith(RAW)]
+
+
+def test_an_install_makes_one_archive_request(github, global_dir):
+    """Baseline regression: a request per file and folder used up GitHub's
+    60 an hour; now the ref lookup and one archive."""
+    install_plugin_from_github(f"{REPO}/tree/dev/zendriver-tools")
+    assert github.urls == [f"{API}/commits/dev", f"{API}/tarball/{'d' * 40}"]
+
+
+def _member(name: str, *, link: str | None = None) -> tarfile.TarInfo:
+    info = tarfile.TarInfo(name)
+    if link is not None:
+        info.type, info.linkname = tarfile.SYMTYPE, link
+    return info
+
+
+@pytest.mark.parametrize(
+    "member",
+    [
+        _member("zendriver-tools/../evil"),  # a path out of the folder
+        _member("zendriver-tools/link", link="/etc/passwd"),  # an absolute link
+    ],
+    ids=["dotdot", "absolute-link"],
+)
+def test_an_unsafe_archive_member_fails_the_install(github, global_dir, member):
+    """Baseline regression: the archive is extracted with tarfile's data
+    filter; a member it refuses installs nothing."""
+    github.extra_members.append((member, b"x"))
+    with pytest.raises(PluginError, match="unsafe"):
+        install_plugin_from_github(f"{REPO}/tree/dev/zendriver-tools")
+    assert not (global_dir / "zendriver-tools").exists()
+    assert "zendriver-tools" not in read_plugins_json(global_dir)["plugins"]
 
 
 def test_a_url_without_a_ref_installs_the_default_branch(github, global_dir):

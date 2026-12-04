@@ -1,9 +1,12 @@
-"""GitHub URL parsing and plugin download via GitHub API."""
+"""GitHub URL parsing and plugin download: one archive of the resolved commit."""
 
 from __future__ import annotations
 
 import json
 import os
+import shutil
+import tarfile
+import tempfile
 from dataclasses import dataclass
 from pathlib import Path
 from urllib.error import HTTPError
@@ -152,48 +155,83 @@ def download_plugin(source: GitHubPluginSource, dest_dir: Path) -> ResolvedPlugi
     commit_sha = resolved.commit_sha
     logger.info("Downloading '{}' at {}", source.repo, commit_sha[:7])
 
-    _download_directory(source, commit_sha, resolved.path, dest_dir)
+    _download_archive(source, commit_sha, resolved.path, dest_dir)
 
     return resolved
 
 
-def _download_directory(
+def _plugin_members(tar: tarfile.TarFile, path: str) -> list[tarfile.TarInfo]:
+    """The archive's members under ``path``, renamed relative to it.
+
+    GitHub's archive holds the commit under one top folder
+    (``<owner>-<repo>-<sha7>/``); ``path`` is the plugin's folder below it,
+    empty for a plugin at the repository root.
+    """
+    prefix = f"{path.strip('/')}/" if path.strip("/") else ""
+    members = []
+    for member in tar.getmembers():
+        _, _, name = member.name.partition("/")
+        if not name.startswith(prefix) or not name[len(prefix):].strip("/"):
+            continue
+        relative = name[len(prefix):]
+        logger.trace("Extracting {}", relative)
+        renamed = member.replace(name=relative, deep=False)
+        if member.islnk():  # a hard link names another member of the archive
+            _, _, target = member.linkname.partition("/")
+            renamed = renamed.replace(linkname=target.removeprefix(prefix), deep=False)
+        members.append(renamed)
+    return members
+
+
+def _download_archive(
     source: GitHubPluginSource,
-    ref: str,
+    commit_sha: str,
     path: str,
     dest_dir: Path,
 ) -> None:
-    """Recursively download a directory from GitHub at ``ref`` (a commit SHA)."""
-    endpoint = f"/repos/{source.owner}/{source.repo}/contents/{quote(path)}"
-    if ref:
-        endpoint += f"?ref={quote(ref, safe='')}"
+    """Download the archive of ``commit_sha`` and extract ``path`` into ``dest_dir``.
 
-    items = _github_api_request(endpoint)
-    if not isinstance(items, list):
-        # Single file, not a directory
-        items = [items]
+    One request, whatever the plugin's file count. Extraction uses tarfile's
+    ``data`` filter: a member it refuses (a path or link out of the folder, an
+    absolute path, a device) fails the install before anything is copied.
+    """
+    from ayder_cli.tools.plugin_manager import PluginError
 
-    dest_dir.mkdir(parents=True, exist_ok=True)
-
-    for item in items:
-        name = item["name"]
-        if item["type"] == "file":
-            _download_file(item["download_url"], dest_dir / name)
-        elif item["type"] == "dir":
-            _download_directory(source, ref, item["path"], dest_dir / name)
-
-
-def _download_file(url: str, dest: Path) -> None:
-    """Download a single file from a URL."""
-    logger.trace("Downloading {}", dest.name)
+    url = (
+        f"https://api.github.com/repos/{source.owner}/{source.repo}"
+        f"/tarball/{commit_sha}"
+    )
     headers = {}
     token = os.environ.get("GITHUB_TOKEN")
     if token:
         headers["Authorization"] = f"Bearer {token}"
 
-    req = Request(url, headers=headers)
-    try:
-        with urlopen(req, timeout=30) as resp:
-            dest.write_bytes(resp.read())
-    except HTTPError as e:
-        raise FileNotFoundError(f"Failed to download file at {url}") from e
+    with tempfile.TemporaryFile() as archive:
+        try:
+            # urllib follows GitHub's redirect to codeload.github.com
+            with urlopen(Request(url, headers=headers), timeout=30) as resp:
+                shutil.copyfileobj(resp, archive)
+        except HTTPError as e:
+            if e.code == 404:
+                raise FileNotFoundError(f"Plugin not found at {url}") from e
+            if e.code == 403:
+                raise PermissionError(
+                    "GitHub API rate limited. Set GITHUB_TOKEN for higher limits."
+                ) from e
+            raise
+        archive.seek(0)
+        with tarfile.open(fileobj=archive, mode="r:gz") as tar:
+            members = _plugin_members(tar, path)
+            if not members:
+                raise FileNotFoundError(
+                    f"Plugin not found: no folder '{path}' in "
+                    f"{source.owner}/{source.repo} at {commit_sha[:7]}"
+                )
+            dest_dir.mkdir(parents=True, exist_ok=True)
+            try:
+                tar.extractall(dest_dir, members=members, filter="data")
+            except tarfile.FilterError as e:
+                member = e.tarinfo.name if e.tarinfo is not None else "?"
+                raise PluginError(
+                    f"The plugin archive holds an unsafe member '{member}': {e}"
+                ) from e

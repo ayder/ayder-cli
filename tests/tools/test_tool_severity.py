@@ -1,5 +1,4 @@
 """Tool severity, asserted on the production call path."""
-from unittest.mock import MagicMock, patch
 
 import pytest
 
@@ -7,24 +6,19 @@ import pytest
 from logging_gates import BATCHES, collect, resolve  # noqa: E402
 
 
-def test_download_file_is_trace_on_the_production_path(tmp_path, loguru_caplog):
-    """`Downloading <name>` fires once per file -> TRACE, not DEBUG."""
-    from ayder_cli.tools.plugin_github import _download_file
+def test_extracting_is_trace_on_the_production_path(tmp_path, monkeypatch, loguru_caplog):
+    """`Extracting <name>` fires once per installed file -> TRACE, not DEBUG."""
+    from ayder_cli.tools.plugin_github import download_plugin, parse_github_url
+    from tests.tools.fake_github import FakeGitHub
 
-    payload = b"print('x')\n"
-    response = MagicMock()
-    response.read.return_value = payload
-    response.__enter__ = lambda s: s
-    response.__exit__ = lambda s, *a: False
+    monkeypatch.setattr("ayder_cli.tools.plugin_github.urlopen", FakeGitHub())
+    source = parse_github_url("https://github.com/ayder/ayder-plugins/tree/dev/zendriver-tools")
+    download_plugin(source, tmp_path / "plugin")
 
-    dest = tmp_path / "defs.py"
-    with patch("ayder_cli.tools.plugin_github.urlopen", return_value=response):
-        _download_file("https://example.invalid/defs.py", dest)
-
-    assert dest.read_bytes() == payload
-    hits = [r for r in loguru_caplog.records if r["message"].startswith("Downloading ")]
-    assert hits, "download record never emitted"
-    assert hits[0]["level"].name == "TRACE"
+    assert (tmp_path / "plugin" / "plugin.toml").is_file()
+    hits = [r for r in loguru_caplog.records if r["message"].startswith("Extracting ")]
+    assert hits, "extract record never emitted"
+    assert {h["level"].name for h in hits} == {"TRACE"}
     assert hits[0]["extra"]["channel"] == "plugin"
 
 
@@ -95,7 +89,7 @@ def test_no_warnings_on_the_happy_path(tmp_path, loguru_caplog):
 # --- AST assertion: supplements the production tests, never replaces them ---
 
 EXPECTED = {
-    "tools/plugin_github.py :: _download_file :: Downloading {}": "trace",
+    "tools/plugin_github.py :: _plugin_members :: Extracting {}": "trace",
     "tools/plugin_github.py :: download_plugin :: Downloading '{}' at": "info",
     "tools/execution.py :: execute_tool :: Tool call:": "debug",
     "tools/plugin_manager.py :: discover_global_plugins :: Loaded global plugin": "info",
