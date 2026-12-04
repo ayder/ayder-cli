@@ -1,5 +1,6 @@
 """Tests for web fetching tool."""
 
+from pathlib import Path
 from unittest.mock import MagicMock, Mock, patch
 
 import pytest
@@ -195,7 +196,10 @@ def test_fetch_web_truncates_after_html_extraction(web_response):
 
     _, *body_and_note = _body_lines(result)
     assert body_and_note[:-2] == [text[:100]]
-    assert body_and_note[-1] == "[Content truncated to 100 characters.]"
+    assert body_and_note[-1] == (
+        "[Truncated: the body is 300 characters; showing the first 100 (max_content_chars). "
+        "The rest was not saved (no session scratch directory); raise max_content_chars "
+        "to get more.]")
 
 
 def test_fetch_web_preserves_html_when_parse_is_false(web_response):
@@ -956,3 +960,178 @@ def test_fetch_web_definition_declares_the_save_parameters():
     assert properties.get("save_to", {}).get("type") == "string"
     assert properties.get("overwrite", {}).get("type") == "boolean"
     assert properties.get("preview_chars", {}).get("type") == "integer"
+
+
+# --- G22 step 4: an over-cap body is saved to scratch, not truncated ---
+
+def _spill_path(result) -> Path:
+    import re
+
+    match = re.search(r"Saved in full to (\S+) \(\d+ bytes\)\.", str(result))
+    assert match, f"no spill in: {str(result)[:300]}"
+    return Path(match.group(1))
+
+
+def _spilled(scratch):
+    folder = scratch / "fetch_web"
+    return sorted(folder.iterdir()) if folder.is_dir() else []
+
+
+def test_an_over_cap_body_is_saved_and_read_back_with_read_file(saver, scratch, site):
+    """Baseline regression: the body was cut to max_content_chars and the rest lost.
+    Lines within read_file's 2,000-character cut: read_file returns them whole."""
+    result = _save(saver, url=site.url("/big?n=50000&lines=500"), max_content_chars=20000)
+
+    assert "Body: 50000 characters, more than max_content_chars (20000). Saved in full to " in result
+    assert "Read it with read_file, or raise max_content_chars to get it inline." in result
+    assert "x" * 100 not in result
+    path = _spill_path(result)
+    assert path.parent == scratch / "fetch_web" and path.suffix == ".txt"
+    assert f"({path.stat().st_size} bytes)" in result
+    read = saver.execute("read_file", {"file_path": str(path)})
+    assert str(read).count("x" * 99) == 499 and "chars]" not in str(read)
+
+
+def test_a_spilled_single_line_body_points_past_read_files_line_cut(saver, scratch, site):
+    """Baseline regression (review M1): read_file shows 2,000 characters of a line, so
+    a one-line body's hint names its longest line and bash."""
+    result = _save(saver, url=site.url("/big?n=50000&type=application/json"),
+                   max_content_chars=20000)
+
+    assert ("Its longest line is 50000 characters, and read_file shows the first 2,000 of "
+            "each line; read it with bash (e.g. head -c, jq) or raise max_content_chars "
+            "to get it inline.") in result
+    assert _spill_path(result).suffix == ".json"
+
+
+def test_a_body_over_the_loops_result_limit_is_saved(saver, scratch, site):
+    """Baseline regression (review m1): under max_content_chars but over the loop's
+    65,535-character cap, the loop cut the result and nothing was saved."""
+    result = _save(saver, url=site.url("/big?n=200000&lines=200"), max_content_chars=200000)
+
+    assert ("Body: 200000 characters, more than the 65,535-character result limit. "
+            "Saved in full to ") in result
+    assert "Results over 65,535 characters are always saved to a file." in result
+    assert "raise max_content_chars" not in result
+    assert _spill_path(result).stat().st_size == 200000
+    assert len(str(result)) < 65535
+
+
+def test_a_spilled_binary_body_keeps_its_bytes(saver, scratch, site):
+    """Baseline regression (review m3): a PDF over the cap is spilled as received."""
+    result = _save(saver, url=site.url("/bytes?n=30000&type=application/pdf"),
+                   max_content_chars=20000)
+
+    path = _spill_path(result)
+    assert path.suffix == ".pdf"
+    assert path.read_bytes() == bytes(i % 256 for i in range(30000))
+
+
+@pytest.mark.parametrize(
+    "content_type, parse, suffix, saved",
+    [("application/json", True, ".json", "raw"),
+     ("text/html", True, ".txt", "text"),
+     ("text/html", False, ".html", "raw")],
+    ids=["json", "html-extracted", "html-raw"],
+)
+def test_the_spill_file_type_follows_the_body(saver, scratch, page, content_type, parse,
+                                              suffix, saved):
+    """Baseline regression: extracted text spills as .txt, a raw body as its type."""
+    page.headers = {"content-type": content_type}
+    page.text = "<p>" + "a" * 30000 + "</p>"
+    page.content = page.text.encode()
+
+    result = _save(saver, parse=parse, max_content_chars=20000)
+
+    path = _spill_path(result)
+    assert path.suffix == suffix
+    assert path.read_text() == ("a" * 30000 if saved == "text" else page.text)
+
+
+def test_two_spills_in_one_second_get_distinct_names(saver, scratch, page, monkeypatch):
+    """Baseline regression: the second spill in the same second ends in -2."""
+    from datetime import datetime
+
+    # The spill names come from web._now; fixing the clock puts both in one second.
+    monkeypatch.setattr(web, "_now", lambda: datetime(2026, 12, 4, 15, 30, 12), raising=False)
+    _html(page, "a" * 30000)
+
+    first = _spill_path(_save(saver, max_content_chars=20000))
+    second = _spill_path(_save(saver, max_content_chars=20000))
+
+    assert (first.name, second.name) == ("20261204-153012.txt", "20261204-153012-2.txt")
+
+
+def test_a_spill_folder_leading_out_of_scratch_is_not_used(saver, scratch, page, tmp_path):
+    """Baseline regression (review n5): <scratch>/fetch_web as a symlink out of scratch."""
+    (tmp_path / "elsewhere").mkdir()
+    (scratch / "fetch_web").symlink_to(tmp_path / "elsewhere")
+    _html(page, "a" * 30000)
+
+    result = _save(saver, max_content_chars=20000)
+
+    assert "The rest was not saved (" in result and "resolves outside" in result
+    assert list((tmp_path / "elsewhere").iterdir()) == []
+
+
+def test_without_a_scratch_dir_the_body_is_truncated_and_says_so(tmp_path, page):
+    """Baseline regression: no scratch dir, so the first max_content_chars inline and a
+    message naming the limit, its parameter and why the rest wasn't saved."""
+    from ayder_cli.core.context import ProjectContext
+    from ayder_cli.tools.registry import create_default_registry
+
+    registry = create_default_registry(ProjectContext(str(tmp_path)))
+    _html(page, "a" * 30000)
+
+    result = _save(registry, max_content_chars=20000)
+
+    assert "a" * 20000 in result and "a" * 20001 not in result
+    assert ("[Truncated: the body is 30000 characters; showing the first 20000 "
+            "(max_content_chars). The rest was not saved (no session scratch directory); "
+            "raise max_content_chars to get more.]") in result
+
+
+def test_a_spill_holds_the_extracted_text(saver, scratch, page):
+    """Baseline regression: the spill file holds the text, not the HTML around it."""
+    text = "a" * 300
+    page.text = f"<script>{'x' * 5000}</script><p>{text}</p>"
+    page.content = page.text.encode()
+
+    result = _save(saver, max_content_chars=100)
+
+    assert _spill_path(result).read_text() == text
+
+
+def test_a_sub_agent_spills_into_its_own_scratch_dir(tmp_path, page, monkeypatch):
+    """Baseline regression (review m4): an agent's spill goes to <its dir>/fetch_web."""
+    from unittest.mock import MagicMock
+
+    from ayder_cli.agents.config import AgentConfig
+    from ayder_cli.application import runtime_factory
+    from ayder_cli.core.config import Config
+    from ayder_cli.core.context import ProjectContext, new_scratch_dir
+
+    session = new_scratch_dir(tmp_path).resolve()
+    project = ProjectContext(str(tmp_path), scratch_dir=session)
+    monkeypatch.setattr(runtime_factory.provider_orchestrator, "create", lambda c: MagicMock())
+    agent = runtime_factory.create_agent_runtime(
+        agent_config=AgentConfig(name="a", system_prompt="Agent base."),
+        parent_config=Config(), project_ctx=project,
+        process_manager=MagicMock(), permissions={"r", "http"},
+    ).tool_registry
+    _html(page, "a" * 30000)
+
+    path = _spill_path(_save(agent, max_content_chars=20000))
+
+    assert path.parent.name == "fetch_web"
+    assert path.parent.parent.parent == session and path.parent.parent.name.startswith("agent-a-")
+
+
+def test_a_body_under_the_cap_is_inline_and_saves_nothing(saver, scratch, page):
+    """Preservation: under the cap, the body is inline and no file is written."""
+    _html(page, "short body")
+
+    result = _save(saver)
+
+    assert "short body" in result and "Saved" not in result and "Truncated" not in result
+    assert _spilled(scratch) == []

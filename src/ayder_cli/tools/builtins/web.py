@@ -4,9 +4,11 @@ Web fetching tools for ayder-cli.
 
 from __future__ import annotations
 
+import mimetypes
 import os
 import secrets
 from collections.abc import Mapping
+from datetime import datetime
 from html.parser import HTMLParser
 from http import HTTPStatus
 from pathlib import Path
@@ -18,8 +20,10 @@ from curl_cffi.requests import Cookies, Session
 from curl_cffi.requests.exceptions import RequestException
 from curl_cffi.requests.session import HttpMethod
 
+from ayder_cli.core.context_manager import DEFAULT_TOOL_RESULT_MAX_CHARS
 from ayder_cli.core.result import ToolError, ToolSuccess
 from ayder_cli.log import get_logger
+from ayder_cli.tools.builtins.filesystem import READ_FILE_MAX_LINE_CHARS
 from ayder_cli.version import __version__
 
 logger = get_logger("tool")
@@ -310,6 +314,71 @@ def _is_text_media(media_type: str) -> bool:
     )
 
 
+# Room kept under the loop's result cap for the header lines and the spill message.
+_RESULT_HEADROOM = 2000
+_SPILL_EXTENSIONS = {"application/json": "json", "application/xml": "xml", "text/xml": "xml"}
+
+
+def _now() -> datetime:
+    return datetime.now()
+
+
+def _spill_extension(media_type: str, extracted: bool) -> str:
+    if extracted:
+        return "txt"
+    if media_type in _SPILL_EXTENSIONS:
+        return _SPILL_EXTENSIONS[media_type]
+    if media_type.endswith("+json"):
+        return "json"
+    if media_type.endswith("+xml"):
+        return "xml"
+    guessed = mimetypes.guess_extension(media_type) if media_type else None
+    if guessed:
+        return guessed.lstrip(".")
+    return "txt" if _is_text_media(media_type) else "bin"
+
+
+def _write_spill(base: Path, session_scratch: Path, ext: str, data: bytes) -> Path:
+    """Write ``data`` to a new <base>/fetch_web/<YYYYmmdd-HHMMSS>.<ext>, then -2, -3, ...
+    when the name is taken. Raises _SaveRefused when the folder leads out of the
+    session scratch directory, OSError when the write fails."""
+    folder = base / "fetch_web"
+    if not _real(folder).is_relative_to(_real(session_scratch)):
+        raise _SaveRefused(f"{folder} resolves outside the scratch directory {session_scratch}")
+    folder.mkdir(parents=True, exist_ok=True)
+    stem = f"{_now():%Y%m%d-%H%M%S}"
+    n = 1
+    while True:
+        path = folder / (f"{stem}.{ext}" if n == 1 else f"{stem}-{n}.{ext}")
+        try:
+            # Exclusive: parallel calls and other agents may pick the same name.
+            _create(path, data)
+        except FileExistsError:
+            n += 1
+            continue
+        return path
+
+
+def _read_hint(content: str, can_raise: bool) -> str:
+    """How the model reads a spill file: read_file shows the first
+    READ_FILE_MAX_LINE_CHARS characters of each line."""
+    longest = max((len(line) for line in content.splitlines()), default=0)
+    if longest <= READ_FILE_MAX_LINE_CHARS:
+        hint = "Read it with read_file"
+    else:
+        hint = (
+            f"Its longest line is {longest} characters, and read_file shows the first "
+            f"{READ_FILE_MAX_LINE_CHARS:,} of each line; read it with bash (e.g. head -c, jq)"
+        )
+    if can_raise:
+        joiner = ", or" if longest <= READ_FILE_MAX_LINE_CHARS else " or"
+        return f"{hint}{joiner} raise max_content_chars to get it inline."
+    return (
+        f"{hint}. Results over {DEFAULT_TOOL_RESULT_MAX_CHARS:,} characters are always "
+        "saved to a file."
+    )
+
+
 def _reset_cookie_jar_for_tests() -> None:
     """Reset the session cookie jar. Test-only helper."""
     _SESSION_JAR.clear()
@@ -443,13 +512,18 @@ def fetch_web(
                 content = _html_to_text(content, response.url, links=links)
                 extraction_note = f", text extracted from {raw_length} chars of HTML"
 
+            # Extracted text is written as UTF-8; anything else as the bytes received.
+            def payload() -> bytes:
+                return content.encode("utf-8") if extracted else (response.content or b"")
+
+            not_saved = ""
             if save_path is not None:
-                # Extracted text is saved as UTF-8; anything else as the bytes received.
-                data = content.encode("utf-8") if extracted else (response.content or b"")
+                data = payload()
                 try:
                     (_write_replace if overwrite else _write_new)(save_path, data)
                 except OSError as e:
                     lines.append(f"Not saved: {e}.")
+                    not_saved = str(e)
                 else:
                     if extracted:
                         lines.append(f"Saved {len(content)} characters ({len(data)} bytes) to {save_path}.")
@@ -465,17 +539,57 @@ def fetch_web(
                     lines.append("=== END WEB FETCH RESULT ===")
                     return ToolSuccess("\n".join(lines))
 
-            truncated = content[:max_content_chars]
-            lines.extend(
-                [
-                    f"Body ({len(content)} chars{extraction_note}):",
-                    truncated,
-                ]
-            )
-            if len(content) > max_content_chars:
-                lines.append(
-                    f"\n[Content truncated to {max_content_chars} characters.]"
+            # The loop cuts any result over its cap silently, so a body that would
+            # push the result past it is saved too (review m1).
+            result_room = DEFAULT_TOOL_RESULT_MAX_CHARS - _RESULT_HEADROOM - len("\n".join(lines))
+            over_cap = len(content) > max_content_chars
+            over_result = len(content) > result_room
+            if over_cap or over_result:
+                inline_limit = min(max_content_chars, result_room)
+                limit_name = (
+                    f"max_content_chars ({max_content_chars})"
+                    if max_content_chars <= result_room
+                    else f"the {DEFAULT_TOOL_RESULT_MAX_CHARS:,}-character result limit"
                 )
+                can_raise = len(content) <= result_room
+                session_scratch = getattr(project_ctx, "scratch_dir", None)
+                if not not_saved:
+                    if session_scratch is None:
+                        not_saved = "no session scratch directory"
+                    else:
+                        base = (
+                            web_state.scratch_dir
+                            if web_state is not None and web_state.scratch_dir is not None
+                            else session_scratch
+                        )
+                        data = payload()
+                        try:
+                            spill = _write_spill(
+                                Path(base), Path(session_scratch),
+                                _spill_extension(media_type, extracted), data,
+                            )
+                        except _SaveRefused as e:
+                            not_saved = str(e)
+                        except OSError as e:
+                            not_saved = f"the write failed: {e}"
+                        else:
+                            lines.append(
+                                f"Body: {len(content)} characters, more than {limit_name}. "
+                                f"Saved in full to {spill} ({len(data)} bytes). "
+                                + _read_hint(content, can_raise)
+                            )
+                            lines.append("=== END WEB FETCH RESULT ===")
+                            return ToolSuccess("\n".join(lines))
+                shown = content[:inline_limit]
+                lines.extend([f"Body ({len(content)} chars{extraction_note}):", shown])
+                raise_part = "; raise max_content_chars to get more" if can_raise else ""
+                lines.append(
+                    f"\n[Truncated: the body is {len(content)} characters; showing the first "
+                    f"{len(shown)} ({limit_name if not can_raise else 'max_content_chars'}). "
+                    f"The rest was not saved ({not_saved}){raise_part}.]"
+                )
+            else:
+                lines.extend([f"Body ({len(content)} chars{extraction_note}):", content])
 
         lines.append("=== END WEB FETCH RESULT ===")
         return ToolSuccess("\n".join(lines))
