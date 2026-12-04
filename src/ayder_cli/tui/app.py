@@ -594,9 +594,15 @@ class AyderApp(App):
         produces one repaint instead of two — under load (streaming + tools +
         agents) this keeps the per-tick redraw cost (and the flicker that comes
         with it) down.
+
+        A tick that lands after the widgets were removed (the app torn down
+        without ``exit()``, as a headless run is) does nothing.
         """
-        activity = self.query_one("#activity-bar", ActivityBar)
-        chat_view = self.query_one("#chat-view", ChatView)
+        bars = self.query("#activity-bar").results(ActivityBar)
+        views = self.query("#chat-view").results(ChatView)
+        activity, chat_view = next(bars, None), next(views, None)
+        if activity is None or chat_view is None:
+            return
         with self.batch_update():
             activity.update_spinners()
             chat_view.tick_live_items()
