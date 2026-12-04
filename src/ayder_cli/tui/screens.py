@@ -325,25 +325,6 @@ class CLIPermissionScreen(AnswerOnceScreen[set | None]):
             self._answer(self._permissions)
 
 
-class CLISafeModeScreen(ModalScreen):
-    """
-    CLI-style safe mode block screen.
-    """
-
-    def __init__(self, tool_name: str):
-        super().__init__()
-        self.tool_name = tool_name
-
-    def compose(self) -> ComposeResult:
-        with Vertical():
-            yield Label(f"⛔ Safe Mode: '{self.tool_name}' blocked", classes="title", markup=False)
-            yield Label("Restart without --safe to enable this tool.")
-            yield Label("Press any key to continue...", classes="dim")
-
-    def on_key(self, event) -> None:
-        self.dismiss()
-
-
 class CLISelectScreen(AnswerOnceScreen[str | None]):
     """
     CLI-style selection screen with up/down navigation.

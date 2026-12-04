@@ -17,7 +17,6 @@ from ayder_cli.tui.screens import (
     CLIConfirmScreen,
     CLIHelpScreen,
     CLIPermissionScreen,
-    CLISafeModeScreen,
     CLISelectScreen,
     TaskEditScreen,
 )
@@ -205,7 +204,6 @@ __all__ = [
     "CLIConfirmScreen",
     "CLIHelpScreen",
     "CLIPermissionScreen",
-    "CLISafeModeScreen",
     "CLISelectScreen",
     "TaskEditScreen",
     "ChatView",

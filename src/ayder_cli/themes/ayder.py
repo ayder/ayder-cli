@@ -159,25 +159,6 @@ CLIPermissionScreen .hint {
     margin-top: 1;
 }
 
-/* CLISafeModeScreen - The modal warning when a tool is blocked by safe mode.
-   Targets 'CLISafeModeScreen' in screens.py. */
-CLISafeModeScreen {
-    align: center bottom;
-}
-
-CLISafeModeScreen > Vertical {
-    width: 100%;
-    height: auto;
-    background: ansi_black;
-    border-top: solid ansi_red;
-    padding: 1 2;
-}
-
-CLISafeModeScreen .title {
-    text-style: bold;
-    color: ansi_red;
-}
-
 /* CLISelectScreen - A generic selection modal (used for picking tasks, etc.).
    Targets 'CLISelectScreen' in screens.py. */
 CLISelectScreen {

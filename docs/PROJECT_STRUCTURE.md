@@ -225,7 +225,7 @@ cli.py:main()
 | `tui/commands.py` | Slash command handlers | `COMMAND_MAP`, `handle_*()`, `open_config_wizard()` |
 | `tui/config_wizard.py` | Config wizard (`/config`, first run) | `ConfigWizardScreen`, `ProviderTypeScreen`, `ModelPickerScreen`, `ProfileFormScreen`, `ConfirmDeleteScreen` |
 | `tui/widgets.py` | Custom widgets | `ChatView` (with `ThinkingItem`, `ToolBox`, `AgentBox`), `ActivityBar`, `CLIInputBar`, `StatusBar`, `AutoCompleteInput` |
-| `tui/screens.py` | Modal screens | `AnswerOnceScreen` (base: dismisses with the first answer only), `AgentListScreen`, `CLIConfirmScreen`, `CLIHelpScreen`, `CLIMultiSelectScreen`, `CLIPermissionScreen`, `CLISafeModeScreen`, `CLISelectScreen`, `EvrenTermsScreen`, `TaskEditScreen` |
+| `tui/screens.py` | Modal screens | `AnswerOnceScreen` (base: dismisses with the first answer only), `AgentListScreen`, `CLIConfirmScreen`, `CLIHelpScreen`, `CLIMultiSelectScreen`, `CLIPermissionScreen`, `CLISelectScreen`, `EvrenTermsScreen`, `TaskEditScreen` |
 | `tui/parser.py` | TUI-specific parsing | `content_processor()` |
 | `tui/helpers.py` | UI helpers | `create_tui_banner()` |
 | `tui/keybindings.py` | Keybinding declarations | `BINDINGS` |
