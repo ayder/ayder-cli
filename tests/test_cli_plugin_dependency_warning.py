@@ -12,7 +12,7 @@ import sys
 from unittest.mock import patch
 
 from ayder_cli.application.runtime_factory import create_runtime
-from ayder_cli.cli_runner import _run_loop
+from ayder_cli.cli_runner import _run_loop, run_command
 from ayder_cli.core.config import Config
 from tests.loops.turn_fakes import ScriptedProvider, chunk
 from tests.test_cli_exit_codes import _FullPipe
@@ -22,11 +22,11 @@ ABSENT = "ayder-test-absent-dist"
 SOURCE = "https://github.com/ayder/ayder-plugins/lazy"
 
 
-def _run(tmp_path) -> int:
+def _run(tmp_path, entry=_run_loop) -> int:
     rt = create_runtime(config=Config(tool_tags=["core", "lazy"]), project_root=str(tmp_path))
     rt.llm_provider = ScriptedProvider([chunk(content="done")])
     with patch("ayder_cli.cli_runner.create_runtime", return_value=rt):
-        return _run_loop("hi", permissions={"r"})
+        return entry("hi", permissions={"r"})
 
 
 def test_a_missing_dependency_is_named_on_stderr(install_global_plugins, tmp_path, capsys):
@@ -61,13 +61,13 @@ def test_a_stderr_that_refuses_the_warning_does_not_stop_the_turn(
     install_global_plugins, tmp_path, capsys, monkeypatch
 ):
     """Baseline regression (review m1): a stderr write failing as a full pipe
-    does stopped the run before the turn (exit 1, no answer). The warning
+    does stopped `ayder "hi"` before the turn (exit 1, no answer). The warning
     blocks nothing."""
     install_global_plugins(dict(name="lazy", tags=("lazy",), dependencies={ABSENT: ">=1"}))
     pipe = _FullPipe()
     monkeypatch.setattr(sys, "stderr", pipe)
 
-    assert _run(tmp_path) == 0
+    assert _run(tmp_path, entry=run_command) == 0
 
     assert pipe.failed
     assert "done" in capsys.readouterr().out
