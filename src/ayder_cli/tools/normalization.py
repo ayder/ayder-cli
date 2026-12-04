@@ -115,8 +115,10 @@ def _coerce(value: str, accepted: set[str]) -> Any:
                 return number
     if accepted & {"object", "array"}:
         try:
-            parsed = json.loads(value)
-        except json.JSONDecodeError:
+            parsed = json.loads(value, parse_constant=_reject_constant)
+        except (ValueError, RecursionError):
+            # JSONDecodeError is a ValueError, and so are NaN/Infinity and
+            # integers past int()'s digit limit; deep nesting recurses out.
             return value
         if isinstance(parsed, dict) and "object" in accepted:
             return parsed
@@ -125,12 +127,17 @@ def _coerce(value: str, accepted: set[str]) -> Any:
     return value
 
 
+def _reject_constant(name: str) -> Any:
+    """NaN and Infinity are not JSON numbers: refuse them, as rule 3 does."""
+    raise ValueError(f"not a JSON number: {name}")
+
+
 def normalize_arguments(
     tool_name: str, arguments: dict, project_ctx: ProjectContext
 ) -> dict:
     """Canonicalize tool arguments, then resolve path parameters.
 
-    1. ``canonicalize_arguments``: aliases, integer and boolean coercion.
+    1. ``canonicalize_arguments``: aliases and type coercion.
     2. Resolve path parameters to absolute paths via ProjectContext
        (also validates the path is inside the project sandbox).
 

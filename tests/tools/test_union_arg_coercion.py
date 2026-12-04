@@ -53,6 +53,7 @@ BOOL_OR_OBJECT = {"anyOf": [{"type": "boolean"}, {"type": "object"}]}
         (BOOL_OR_OBJECT, "true", True),
         ({"oneOf": [{"type": "boolean"}, {"type": "object"}]}, " FALSE ", False),
         ({"type": ["boolean", "object"]}, "true", True),
+        ({"anyOf": [{"type": ["boolean", "null"]}, {"type": "object"}]}, "true", True),
         ({"anyOf": [{"type": "integer"}, {"type": "object"}]}, "40", 40),
         ({"type": "number"}, "1.5", 1.5),
         ({"type": "number"}, "2", 2),
@@ -113,3 +114,20 @@ def test_json_that_does_not_fit_is_left_alone(
     """Preservation: a list for an object, bad JSON, and bool-first stay as they were."""
     got = _received(tmp_path, schema, value)
     assert got == expected and type(got) is type(expected)
+
+
+@pytest.mark.parametrize(
+    "schema, value",
+    [
+        ({"type": "array"}, "[" * 10000),  # nesting past the recursion limit
+        ({"type": "array"}, "[" + "1" * 5000 + "]"),  # past int()'s digit limit
+        ({"type": "object"}, '{"a": NaN}'),  # not JSON's numbers
+        ({"type": "array"}, "[Infinity]"),
+    ],
+)
+def test_json_the_parser_cannot_take_is_left_alone(
+    tmp_path, restore_tool_tables, schema, value
+):
+    """Baseline regression (review A1, A4): 6dc1e69 raised out of the policy,
+    or passed NaN/Infinity on; the string goes to the tool as sent."""
+    assert _received(tmp_path, schema, value) == value
