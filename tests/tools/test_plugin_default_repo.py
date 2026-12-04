@@ -10,7 +10,12 @@ from __future__ import annotations
 
 import pytest
 
-from ayder_cli.tools.plugin_manager import PluginError, install_plugin, read_plugins_json
+from ayder_cli.tools.plugin_manager import (
+    PluginError,
+    RefNotFoundError,
+    install_plugin,
+    read_plugins_json,
+)
 from tests.tools.fake_github import FakeGitHub
 from tests.tools.plugin_fixtures import write_plugin
 
@@ -128,3 +133,51 @@ def test_a_release_falls_back_to_the_repo_wide_tag(github, global_dir, cwd):
     install_plugin("browser-tools@v1.3.0")
     assert _entry(global_dir)["ref"] == "v1.3.0"
     assert _installed_version(global_dir) == "1.3.0"
+
+
+# Review round 1 (ayder-cli-reviewer): C1, C2
+
+
+@pytest.mark.parametrize("source", ["browser-tools#dev", "browser-tools?x=1"])
+def test_a_name_with_url_characters_is_looked_up_as_written(
+    github, global_dir, cwd, source
+):
+    """Baseline regression (C1): 0bcb1cb cut the name at "#" or "?" and
+    installed browser-tools from the default branch."""
+    with pytest.raises(PluginError, match="No official plugin named"):
+        install_plugin(source)
+    assert not (global_dir / "browser-tools").exists()
+
+
+@pytest.mark.parametrize("source", ["some/dir", "./missing", ".hidden", "~x", "c:x"])
+def test_a_source_that_is_no_bare_name_stays_a_local_path(
+    github, global_dir, cwd, source
+):
+    """Preservation (C2): separators and a leading . or ~ mean a path."""
+    with pytest.raises(PluginError, match="plugin.toml not found"):
+        install_plugin(source)
+    assert github.urls == []
+
+
+def test_name_at_ref_goes_to_github_even_beside_a_folder_of_that_name(
+    github, global_dir, cwd
+):
+    """Preservation (C2, C4): D6 compares the whole source with the files."""
+    write_plugin(cwd, "browser-tools", version="7.0.0")
+    install_plugin("browser-tools@dev")
+    assert _entry(global_dir)["ref"] == "dev"
+    assert _installed_version(global_dir) == "1.1.0"
+
+
+def test_name_at_an_unknown_ref_is_refused(github, global_dir, cwd):
+    """Preservation (C2): S2's error for a ref that matches nothing."""
+    with pytest.raises(RefNotFoundError, match="No branch, tag or commit"):
+        install_plugin("browser-tools@nosuch")
+
+
+def test_an_unknown_name_at_a_ref_names_the_url(github, global_dir, cwd):
+    """Preservation (C2): a name missing at that ref says where it looked."""
+    with pytest.raises(PluginError) as raised:
+        install_plugin("no-such-plugin@dev")
+    assert "No official plugin named 'no-such-plugin'" in str(raised.value)
+    assert f"{OFFICIAL}/tree/dev/no-such-plugin" in str(raised.value)

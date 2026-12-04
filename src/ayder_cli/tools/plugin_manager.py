@@ -423,10 +423,10 @@ def resolve_plugin_source(source: str) -> str:
     if not _is_bare_name(name):
         return source
     if not at:
-        return f"{OFFICIAL_PLUGIN_REPO}/{name}"
+        return f"{OFFICIAL_PLUGIN_REPO}/{quote(name)}"
     if not ref:
         raise PluginError(f"Missing ref after '@' in '{source}'")
-    return f"{OFFICIAL_PLUGIN_REPO}/tree/{quote(ref)}/{name}"
+    return f"{OFFICIAL_PLUGIN_REPO}/tree/{quote(ref)}/{quote(name)}"
 
 
 _RELEASE_REF = re.compile(r"v(\d+(?:\.\d+)*)")  # name@v1.2.0 (D9)
@@ -444,12 +444,12 @@ def _install_release(
     else the tag as written; either must hold that version."""
     try:
         return install_plugin_from_github(
-            f"{OFFICIAL_PLUGIN_REPO}/tree/{name}-{ref}/{name}",
+            f"{OFFICIAL_PLUGIN_REPO}/tree/{quote(name)}-{ref}/{quote(name)}",
             project_local, project_path, force, expected_version=version,
         )
     except RefNotFoundError:
         return install_plugin_from_github(
-            f"{OFFICIAL_PLUGIN_REPO}/tree/{ref}/{name}",
+            f"{OFFICIAL_PLUGIN_REPO}/tree/{ref}/{quote(name)}",
             project_local, project_path, force, expected_version=version,
         )
 

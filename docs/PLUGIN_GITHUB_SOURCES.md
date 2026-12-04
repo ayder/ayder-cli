@@ -40,10 +40,10 @@ Shortest-first resolution is exact for normal names. Follow these rules so it al
 
 - **R1. Don't start a slash branch name with 4 or more hex characters.** Examples are `2026/release`, `cafe/x`, `dead/beef`, and `1234/fix`. The first segment may match an abbreviated commit SHA, and the install then reads the rest of the name as the path and fails. Use a non-hex prefix such as `release/2026`, `feat/…` or `fix/…`. ayder leaves this case as is; it is a naming rule, not something ayder works around.
 - **R2. Don't let a tag's name sit on top of a branch's, or the other way round.** For example, don't have a tag `v1` and a branch `v1/fix`. The shorter name wins. (Git already forbids branches `a` and `a/b` existing together.)
-- **R3. Don't name a ref so that a prefix of the plugin path looks like a ref.** In `/tree/<ref>/<path>`, the first prefix that resolves is the ref. Keep plugin directory names distinct from branch and tag names.
+- **R3. Don't name a top-level plugin directory `tree` or `blob`.** In `https://github.com/<o>/<r>/tree/<x>`, ayder reads `<x>` as a ref, so such a directory can't be given as a repo path. (A plugin directory named like a branch or tag is harmless. Candidates grow from the start of the tail, so every one tried before the true ref is a prefix of that ref. Only R1 or R2 can make a wrong prefix resolve.)
 - **R4. Release tags.** A repository that holds one plugin tags releases `v<version>` (`v1.2.0`). A repository that holds several plugins tags each one `<plugin>-v<version>` (`zendriver-tools-v1.2.0`), because a repo-wide `v1.2.0` would collide between plugins.
   - Install a tagged release with `zendriver-tools@zendriver-tools-v1.2.0`, or with `/tree/zendriver-tools-v1.2.0/zendriver-tools`.
-  - The tag is the first segment and resolves in one call, so it never meets R3.
+  - The tag has no `/`, so it is the first candidate tried and resolves in one call.
   - Don't use a slash form such as `zendriver-tools/v1.2.0`; it would clash with a branch named `zendriver-tools` (R2).
   - **Shorthand:** `zendriver-tools@v1.2.0` tries `zendriver-tools-v1.2.0` first and then `v1.2.0`. It accepts the result only if that commit's `plugin.toml` says version 1.2.0, and otherwise refuses with both versions named. It applies only to `v` followed by dotted digits. The resolved tag is what gets recorded.
 
@@ -63,6 +63,7 @@ Shortest-first resolution is exact for normal names. Follow these rules so it al
 
 - **Startup check:** at most once a day per source, the TUI reads `https://raw.githubusercontent.com/<o>/<r>/<ref>/<path>/plugin.toml`. It reads `HEAD` when there is no `ref`. If the version there is higher, the TUI suggests `ayder update-plugin <name>`.
 - **`ayder update-plugin`:** re-installs from the recorded `source`, so it follows the same branch or tag.
+- **Pinned installs:** an install at a tag or a commit, such as `name@v1.2.0` or `/tree/<sha>/…`, is pinned. Its update check reads that tag or commit, so it never reports a newer version, and `update-plugin` re-installs the same release. Install the newer release by its own tag.
 - **Older records:** a record written before 2.5.12 has no `ref`. Its update check reads `HEAD`. Its next `update-plugin` installs from the branch its URL names, where older ayder installed the default branch.
 
 ## 6. Access and limits

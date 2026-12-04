@@ -844,7 +844,7 @@ Official plugins (venv, python, dbs) are maintained in the **[ayder/ayder-plugin
 ```bash
 ayder install-plugin venv-tools
 ayder install-plugin python-tools
-ayder install-plugin zendriver-tools@dev/v1.2.0   # at a branch, tag or commit
+ayder install-plugin zendriver-tools@<branch>     # at a branch, tag or commit
 ayder install-plugin zendriver-tools@v1.2.0       # a release: tag zendriver-tools-v1.2.0
 ```
 
