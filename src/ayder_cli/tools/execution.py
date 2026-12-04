@@ -27,7 +27,7 @@ logger = get_logger("tool")
 
 
 _INJECTED_PARAMS = frozenset(
-    {"project_ctx", "process_manager", "context_manager", "app", "skill_scope"}
+    {"project_ctx", "process_manager", "context_manager", "app", "skill_scope", "web_state"}
 )
 
 
@@ -41,6 +41,7 @@ def execute_tool(
     context_manager: Any = None,
     app: Any = None,
     skill_scope: Any = None,
+    web_state: Any = None,
 ) -> ToolResult:
     """Execute a tool through the full pipeline.
 
@@ -67,6 +68,7 @@ def execute_tool(
         process_manager: Optional process manager injected for shell tools.
         context_manager: Optional context manager injected for context tools.
         app: Optional TUI app handle injected for context tools.
+        web_state: Optional per-agent fetch_web state (cookie jar, scratch dir).
 
     Returns:
         ``ToolSuccess`` or ``ToolError``.
@@ -115,6 +117,8 @@ def execute_tool(
         call_args["app"] = app
     if "skill_scope" in sig.parameters and skill_scope is not None:
         call_args["skill_scope"] = skill_scope
+    if "web_state" in sig.parameters and web_state is not None:
+        call_args["web_state"] = web_state
 
     # Step 6b: Reject arguments the tool cannot accept.
     # Models improvise parameter names. Without this they reach

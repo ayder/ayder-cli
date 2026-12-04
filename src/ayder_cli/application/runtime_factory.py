@@ -310,6 +310,9 @@ def create_agent_runtime(
     if project_ctx.scratch_dir is not None:
         label = "agent-" + re.sub(r"[^A-Za-z0-9_-]", "-", agent_config.name)
         agent_scratch = new_scratch_dir(project_ctx.root, parent=project_ctx.scratch_dir, label=label)
+        if agent_scratch is not None:
+            # fetch_web's relative save_to and spill files go to the agent's own directory.
+            tool_registry.web_state.scratch_dir = agent_scratch.resolve()
     environment_prompt = build_environment_prompt(
         project_ctx.root, datetime.now().astimezone(), agent_scratch
     )
