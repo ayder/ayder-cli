@@ -4,6 +4,8 @@ Web fetching tools for ayder-cli.
 
 from __future__ import annotations
 
+import os
+import secrets
 from collections.abc import Mapping
 from html.parser import HTMLParser
 from http import HTTPStatus
@@ -204,6 +206,110 @@ _SESSION_JAR = CookieJar()
 _COOKIE_MODES = ("private", "session", "none")
 
 
+class _SaveRefused(Exception):
+    """A save_to path that may not be written; the message says what to do instead."""
+
+
+def _real(path: Path | str) -> Path:
+    return Path(os.path.realpath(path))
+
+
+def _resolve_save_path(
+    save_to: Any, session_scratch: Path | None, own_dir: Path | None, overwrite: bool
+) -> Path:
+    """Check ``save_to`` and return the absolute path to write; writes nothing, so a
+    refusal comes before the request. A relative path resolves against the agent's
+    own scratch directory (``own_dir``, else the session's); any path must stay
+    inside the session scratch directory, symlinks resolved."""
+    if session_scratch is None:
+        raise _SaveRefused(
+            "save_to needs the session scratch directory, and this session has none. "
+            "Call again without save_to to get the body inline."
+        )
+    scratch = _real(session_scratch)
+    base = Path(own_dir) if own_dir is not None else scratch
+    if not isinstance(save_to, str) or not save_to.strip():
+        raise _SaveRefused(f"save_to must be a file path inside the session scratch directory {scratch}.")
+    if save_to.startswith("~"):
+        raise _SaveRefused(
+            f"save_to must not start with ~; give a path relative to {base}, "
+            f"or an absolute path inside {scratch}."
+        )
+    if save_to.endswith(("/", os.sep)):
+        raise _SaveRefused(f"save_to {save_to!r} names a folder, not a file; add a file name.")
+    target = Path(save_to) if os.path.isabs(save_to) else base / save_to
+    real = _real(target)
+    if not real.is_relative_to(scratch):
+        raise _SaveRefused(
+            f"save_to writes only inside the session scratch directory {scratch}. Use a path "
+            "inside it; to keep the file in the project, copy it there with file_editor afterwards."
+        )
+    if real == scratch or real.is_dir():
+        raise _SaveRefused(f"save_to {save_to!r} names a folder, not a file; add a file name.")
+    for parent in reversed(real.parents):
+        if parent.is_relative_to(scratch) and os.path.lexists(parent) and not parent.is_dir():
+            raise _SaveRefused(
+                f"save_to {save_to!r} runs through {parent}, which is a file, not a folder; "
+                "choose another path."
+            )
+    if overwrite:
+        if os.path.lexists(real) and not real.is_file():
+            raise _SaveRefused(f"save_to {real} exists and is not a regular file; choose another path.")
+        return real
+    if os.path.lexists(target) or os.path.lexists(real):
+        raise _SaveRefused(
+            f"save_to {real} already exists; pass overwrite=true to replace it, "
+            "or choose another path."
+        )
+    return real
+
+
+def _create(path: Path, data: bytes) -> None:
+    """Create ``path`` exclusively, never through a final symlink, and write ``data``."""
+    flags = os.O_WRONLY | os.O_CREAT | os.O_EXCL | getattr(os, "O_NOFOLLOW", 0)
+    fd = os.open(path, flags, 0o600)
+    try:
+        view = memoryview(data)
+        while view:
+            view = view[os.write(fd, view):]
+    finally:
+        os.close(fd)
+
+
+def _write_new(path: Path, data: bytes) -> None:
+    """Write a new file; a file that appeared since the check is not replaced."""
+    path.parent.mkdir(parents=True, exist_ok=True)
+    _create(path, data)
+
+
+def _write_replace(path: Path, data: bytes) -> None:
+    """Replace ``path`` through a temporary file renamed over it, so a failure
+    leaves the old file as it was."""
+    path.parent.mkdir(parents=True, exist_ok=True)
+    tmp = path.parent / f".{path.name}.{secrets.token_hex(6)}.tmp"
+    try:
+        _create(tmp, data)
+        os.replace(tmp, path)
+    except BaseException:
+        try:
+            os.unlink(tmp)
+        except OSError:
+            pass
+        raise
+
+
+_TEXT_MEDIA_TYPES = {"application/json", "application/xml", "application/javascript", "unknown", ""}
+
+
+def _is_text_media(media_type: str) -> bool:
+    return (
+        media_type.startswith("text/")
+        or media_type in _TEXT_MEDIA_TYPES
+        or media_type in _HTML_MEDIA_TYPES
+        or media_type.endswith(("+json", "+xml"))
+    )
+
+
 def _reset_cookie_jar_for_tests() -> None:
     """Reset the session cookie jar. Test-only helper."""
     _SESSION_JAR.clear()
@@ -221,6 +327,10 @@ def fetch_web(
     parse: bool = True,
     links: bool = False,
     cookies: str = "private",
+    save_to: str | None = None,
+    overwrite: bool = False,
+    preview_chars: int = 500,
+    project_ctx: Any = None,
     web_state: WebState | None = None,
 ) -> str:
     """Fetch a URL with an HTTP request and return a text summary for the LLM."""
@@ -249,6 +359,24 @@ def fetch_web(
             return ToolError(
                 "Error: impersonate must be one of chrome, none", "validation"
             )
+
+        if preview_chars < 0:
+            return ToolError("Error: preview_chars must be at least 0", "validation")
+
+        # A refused save_to never costs a request (zendriver-tools §3.1).
+        save_path = None
+        if save_to is not None:
+            if normalized_method == "HEAD":
+                return ToolError(
+                    "Error: save_to needs a response body, and HEAD has no body; use GET.",
+                    "validation",
+                )
+            session_scratch = getattr(project_ctx, "scratch_dir", None)
+            own_dir = web_state.scratch_dir if web_state is not None else None
+            try:
+                save_path = _resolve_save_path(save_to, session_scratch, own_dir, overwrite)
+            except _SaveRefused as e:
+                return ToolError(f"Error: {e}", "validation")
 
         if cookies not in _COOKIE_MODES:
             return ToolError(
@@ -309,10 +437,33 @@ def fetch_web(
             content = response.text or ""
             extraction_note = ""
             media_type = content_type.partition(";")[0].strip().lower()
-            if parse and media_type in _HTML_MEDIA_TYPES:
+            extracted = parse and media_type in _HTML_MEDIA_TYPES
+            if extracted:
                 raw_length = len(content)
                 content = _html_to_text(content, response.url, links=links)
                 extraction_note = f", text extracted from {raw_length} chars of HTML"
+
+            if save_path is not None:
+                # Extracted text is saved as UTF-8; anything else as the bytes received.
+                data = content.encode("utf-8") if extracted else (response.content or b"")
+                try:
+                    (_write_replace if overwrite else _write_new)(save_path, data)
+                except OSError as e:
+                    lines.append(f"Not saved: {e}.")
+                else:
+                    if extracted:
+                        lines.append(f"Saved {len(content)} characters ({len(data)} bytes) to {save_path}.")
+                    else:
+                        lines.append(f"Saved {len(data)} bytes to {save_path}.")
+                    if preview_chars and (extracted or _is_text_media(media_type)):
+                        lines.append(content[:preview_chars])
+                        if len(content) > preview_chars:
+                            lines.append(
+                                f"[Preview: the first {preview_chars} of {len(content)} "
+                                "characters (preview_chars).]"
+                            )
+                    lines.append("=== END WEB FETCH RESULT ===")
+                    return ToolSuccess("\n".join(lines))
 
             truncated = content[:max_content_chars]
             lines.extend(

@@ -713,3 +713,246 @@ def test_fetch_web_definition_states_the_cookie_modes():
     assert "cookies=session uses one jar shared by the main agent and every sub-agent" in (
         definition.description)
     assert "cookies=none sends no stored cookies and keeps none" in definition.description
+
+
+# --- G22 step 3: save_to writes the body to a file in the scratch directory ---
+
+@pytest.fixture
+def scratch(tmp_path):
+    folder = tmp_path / "scratch"
+    folder.mkdir()
+    return folder.resolve()
+
+
+@pytest.fixture
+def saver(tmp_path, scratch):
+    """The main agent's registry over a project with a session scratch dir."""
+    from ayder_cli.core.context import ProjectContext
+    from ayder_cli.tools.registry import create_default_registry
+
+    return create_default_registry(ProjectContext(str(tmp_path / "project"), scratch_dir=scratch))
+
+
+@pytest.fixture
+def page():
+    """A faked response: set .headers / .text / .content; .session.request records calls."""
+    response = Mock(status_code=200, reason="OK", url="https://example.com/p",
+                    headers={"content-type": "text/html"}, cookies=Cookies())
+    session = _mock_session(response=response)
+    response.session = session
+    with patch("ayder_cli.tools.builtins.web.Session", return_value=session):
+        yield response
+
+
+def _html(page, text):
+    page.headers = {"content-type": "text/html"}
+    page.text = f"<p>{text}</p>"
+    page.content = page.text.encode()
+
+
+def _save(registry, **args):
+    return registry.execute("fetch_web", {"url": "https://example.com/p", **args})
+
+
+def test_save_to_writes_the_whole_body_and_returns_a_preview(saver, scratch, page):
+    """New interface: the body is saved, the result names path, size and a preview."""
+    _html(page, "a" * 30000)
+
+    result = _save(saver, save_to="docs/page.txt")
+
+    target = scratch / "docs" / "page.txt"
+    assert f"Saved 30000 characters (30000 bytes) to {target}." in result
+    assert target.read_text() == "a" * 30000
+    assert "a" * 500 + "\n[Preview: the first 500 of 30000 characters (preview_chars).]" in result
+    assert "a" * 501 not in result
+
+
+def test_save_to_accepts_an_absolute_path_inside_scratch(saver, scratch, page):
+    """New interface: agents see the scratch path, so they may pass it whole."""
+    _html(page, "hello")
+
+    result = _save(saver, save_to=str(scratch / "abs.txt"))
+
+    assert f"Saved 5 characters (5 bytes) to {scratch / 'abs.txt'}." in result
+    assert (scratch / "abs.txt").read_text() == "hello"
+
+
+def _refusal_cases(tmp_path, scratch):
+    (scratch / "dir").mkdir()
+    (scratch / "f.txt").write_text("file")
+    (tmp_path / "out").mkdir()
+    (scratch / "link").symlink_to(tmp_path / "out")
+    (scratch / "old.txt").write_text("old")
+    outside = f"save_to writes only inside the session scratch directory {scratch}"
+    return {
+        "dotdot": ({"save_to": "../x.txt"}, outside),
+        "absolute-outside": ({"save_to": str(tmp_path / "x.txt")}, outside),
+        "symlink-out": ({"save_to": "link/x.txt"}, outside),
+        "tilde": ({"save_to": "~/x.txt"}, "save_to must not start with ~"),
+        "empty": ({"save_to": "  "}, "save_to must be a file path"),
+        "trailing-slash": ({"save_to": "docs/"}, "names a folder, not a file"),
+        "existing-dir": ({"save_to": "dir"}, "names a folder, not a file"),
+        "file-as-parent": ({"save_to": "f.txt/x.txt"}, "which is a file, not a folder"),
+        "exists": ({"save_to": "old.txt"},
+                   f"save_to {scratch / 'old.txt'} already exists; pass overwrite=true"),
+        "head": ({"save_to": "h.txt", "method": "HEAD"}, "HEAD has no body"),
+    }
+
+
+@pytest.mark.parametrize("case", ["dotdot", "absolute-outside", "symlink-out", "tilde", "empty",
+                                  "trailing-slash", "existing-dir", "file-as-parent", "exists",
+                                  "head"])
+def test_a_refused_save_to_makes_no_request(saver, scratch, page, tmp_path, case):
+    """New interface: each refusal names its reason, before any request is sent."""
+    args, reason = _refusal_cases(tmp_path, scratch)[case]
+    _html(page, "body")
+
+    result = _save(saver, **args)
+
+    assert isinstance(result, ToolError) and result.category == "validation"
+    assert reason in result
+    page.session.request.assert_not_called()
+    assert (scratch / "old.txt").read_text() == "old"
+    assert not (tmp_path / "x.txt").exists() and not (tmp_path / "out" / "x.txt").exists()
+
+
+def test_save_to_outside_scratch_hints_how_to_keep_the_file(saver, scratch, page, tmp_path):
+    """New interface (user): the refusal says what to do instead."""
+    _html(page, "body")
+
+    result = _save(saver, save_to=str(tmp_path / "project" / "keep.txt"))
+
+    assert ("Use a path inside it; to keep the file in the project, copy it there "
+            "with file_editor afterwards.") in result
+    page.session.request.assert_not_called()
+
+
+def test_save_to_without_a_scratch_dir_is_refused_with_a_hint(tmp_path, page):
+    """New interface (user): no scratch dir, no save, and the hint names the inline way."""
+    from ayder_cli.core.context import ProjectContext
+    from ayder_cli.tools.registry import create_default_registry
+
+    registry = create_default_registry(ProjectContext(str(tmp_path)))
+    _html(page, "body")
+
+    result = _save(registry, save_to="x.txt")
+
+    assert ("save_to needs the session scratch directory, and this session has none. "
+            "Call again without save_to to get the body inline.") in result
+    page.session.request.assert_not_called()
+
+
+def test_overwrite_replaces_an_existing_file(saver, scratch, page):
+    """New interface: overwrite=true replaces the file."""
+    (scratch / "old.txt").write_text("old")
+    _html(page, "new")
+
+    result = _save(saver, save_to="old.txt", overwrite=True)
+
+    assert (scratch / "old.txt").read_text() == "new"
+    assert "Saved 3 characters" in result
+
+
+def test_a_failed_overwrite_leaves_the_old_file(saver, scratch, page):
+    """New interface: the temp file can't be created, so the old file stays and the
+    body comes back inline with the error."""
+    (scratch / "ro").mkdir()
+    (scratch / "ro" / "old.txt").write_text("old")
+    (scratch / "ro").chmod(0o500)
+    _html(page, "new body")
+    try:
+        result = _save(saver, save_to="ro/old.txt", overwrite=True)
+    finally:
+        (scratch / "ro").chmod(0o700)
+
+    assert (scratch / "ro" / "old.txt").read_text() == "old"
+    assert "Not saved:" in result and "new body" in result
+
+
+def test_a_file_that_appears_before_the_write_is_not_overwritten(saver, scratch, page):
+    """New interface: the write is exclusive, so a file created during the request
+    survives, and the body comes back inline with the error."""
+    _html(page, "fetched")
+    page.session.request.side_effect = lambda *a, **k: (
+        (scratch / "race.txt").write_text("theirs"), page)[1]
+
+    result = _save(saver, save_to="race.txt")
+
+    assert "Not saved:" in result and "fetched" in result
+    assert (scratch / "race.txt").read_text() == "theirs"
+
+
+def test_preview_chars_zero_shows_no_preview(saver, scratch, page):
+    """New interface: preview_chars=0 leaves only the saved line."""
+    _html(page, "secret text")
+
+    result = _save(saver, save_to="p.txt", preview_chars=0)
+
+    assert "Saved 11 characters" in result
+    assert "secret text" not in result
+
+
+def test_parse_false_saves_the_raw_html_bytes(saver, scratch, page):
+    """New interface: with no extraction the file holds the response's bytes."""
+    _html(page, "hello")
+
+    result = _save(saver, save_to="raw.html", parse=False)
+
+    assert f"Saved 12 bytes to {scratch / 'raw.html'}." in result
+    assert (scratch / "raw.html").read_bytes() == b"<p>hello</p>"
+
+
+def test_a_binary_body_is_saved_byte_for_byte(saver, scratch, page):
+    """New interface (review m3): an image is saved as received, with no preview."""
+    data = bytes(i % 256 for i in range(1024))
+    page.headers = {"content-type": "image/png"}
+    page.content = data
+    page.text = data.decode("utf-8", errors="replace")
+
+    result = _save(saver, save_to="i.png")
+
+    assert f"Saved 1024 bytes to {scratch / 'i.png'}." in result
+    assert (scratch / "i.png").read_bytes() == data
+    assert "�" not in result
+
+
+def test_a_sub_agent_saves_into_its_own_scratch_dir(tmp_path, page, monkeypatch):
+    """New interface (review m4): a relative save_to resolves against the agent's own
+    directory, so it doesn't collide with the main agent's; an absolute path into
+    the session scratch is still accepted."""
+    from unittest.mock import MagicMock
+
+    from ayder_cli.agents.config import AgentConfig
+    from ayder_cli.application import runtime_factory
+    from ayder_cli.core.config import Config
+    from ayder_cli.core.context import ProjectContext, new_scratch_dir
+    from ayder_cli.tools.registry import create_default_registry
+
+    session = new_scratch_dir(tmp_path).resolve()
+    project = ProjectContext(str(tmp_path), scratch_dir=session)
+    main = create_default_registry(project)
+    monkeypatch.setattr(runtime_factory.provider_orchestrator, "create", lambda c: MagicMock())
+    agent = runtime_factory.create_agent_runtime(
+        agent_config=AgentConfig(name="a", system_prompt="Agent base."),
+        parent_config=Config(), project_ctx=project,
+        process_manager=MagicMock(), permissions={"r", "http"},
+    ).tool_registry
+    _html(page, "body")
+
+    main_result = _save(main, save_to="a.txt")
+    agent_result = _save(agent, save_to="a.txt")
+    shared_result = _save(agent, save_to=str(session / "shared.txt"))
+
+    assert "Saved" in main_result and "Saved" in agent_result and "Saved" in shared_result
+    assert (session / "a.txt").read_text() == "body"
+    agent_dirs = [d for d in session.iterdir() if d.name.startswith("agent-a-")]
+    assert len(agent_dirs) == 1 and (agent_dirs[0] / "a.txt").read_text() == "body"
+    assert (session / "shared.txt").read_text() == "body"
+
+
+def test_fetch_web_definition_declares_the_save_parameters():
+    """New interface: the model sees save_to, overwrite and preview_chars."""
+    properties = TOOL_DEFINITIONS_BY_NAME["fetch_web"].parameters["properties"]
+    assert properties.get("save_to", {}).get("type") == "string"
+    assert properties.get("overwrite", {}).get("type") == "boolean"
+    assert properties.get("preview_chars", {}).get("type") == "integer"

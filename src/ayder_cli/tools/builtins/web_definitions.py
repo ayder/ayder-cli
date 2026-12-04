@@ -21,7 +21,9 @@ TOOL_DEFINITIONS: Tuple[ToolDefinition, ...] = (
             "other agents. cookies=session uses one jar shared by the main agent "
             "and every sub-agent in this ayder process; use it to reuse cookies "
             "another agent obtained, such as a login. cookies=none sends no stored "
-            "cookies and keeps none."
+            "cookies and keeps none. save_to writes the body to a file in your scratch "
+            "directory (a relative path, or an absolute one inside the session scratch "
+            "directory) and returns a preview; overwrite=true replaces an existing file."
         ),
         description_template="Web URL '{url}' will be fetched with method '{method}'",
         tags=("http",),
@@ -76,6 +78,18 @@ TOOL_DEFINITIONS: Tuple[ToolDefinition, ...] = (
                     "type": "string",
                     "enum": ["private", "session", "none"],
                     "description": "Cookie jar: private (default), session or none.",
+                },
+                "save_to": {
+                    "type": "string",
+                    "description": "File to write the body to, in your scratch directory.",
+                },
+                "overwrite": {
+                    "type": "boolean",
+                    "description": "Replace an existing save_to file (default: false).",
+                },
+                "preview_chars": {
+                    "type": "integer",
+                    "description": "Characters of a saved body to show (default: 500).",
                 },
             },
             "required": ["url"],
