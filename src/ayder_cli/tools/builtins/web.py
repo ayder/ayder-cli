@@ -188,10 +188,14 @@ class CookieJar:
                     self._cookies.jar.set_cookie(cookie)
             current = _cookie_index(self._cookies)
             for key in before.keys() - changed.keys():
-                # Delete only the cookie this call started with: another call may
-                # have set a newer one meanwhile (curl drops expired copies).
                 held, old = current.get(key), before[key]
-                if held is not None and (held.value, held.expires) == (old.value, old.expires):
+                if held is None:
+                    continue
+                # A cookie still unexpired can only have gone because the server
+                # deleted it: that applies in arrival order. An expired copy, which
+                # curl drops itself, deletes only the cookie this call started with;
+                # another call may have set a newer one meanwhile.
+                if not old.is_expired() or (held.value, held.expires) == (old.value, old.expires):
                     self._cookies.jar.clear(*key)
 
     def clear(self) -> None:
@@ -317,6 +321,15 @@ def _is_utf8(data: bytes) -> bool:
     return True
 
 
+def _decodes_cleanly(response: Any) -> bool:
+    """Whether the body decodes in its charset with no character replaced."""
+    try:
+        (response.content or b"").decode(response.encoding or "utf-8")
+    except (UnicodeDecodeError, LookupError):
+        return False
+    return True
+
+
 def _is_text_media(media_type: str) -> bool:
     return (
         media_type.startswith("text/")
@@ -336,9 +349,11 @@ def _now() -> datetime:
     return datetime.now()
 
 
-def _spill_extension(media_type: str, extracted: bool) -> str:
+def _spill_extension(media_type: str, extracted: bool, utf8: bool) -> str:
     if extracted:
         return "txt"
+    if media_type in ("", "unknown"):
+        return "txt" if utf8 else "bin"
     if media_type in _SPILL_EXTENSIONS:
         return _SPILL_EXTENSIONS[media_type]
     if media_type.endswith("+json"):
@@ -541,13 +556,17 @@ def fetch_web(
                 extraction_note = f", text extracted from {raw_length} chars of HTML"
 
             # Text is written as UTF-8, whatever charset the server sent, so read_file
-            # opens it; a body of any other type as the bytes received.
-            as_text = extracted or (
-                _is_text_media(media_type) and media_type not in ("", "unknown")
-            )
+            # opens it. A body of any other type, or text that does not decode in its
+            # charset (replacement characters would lose bytes), as the bytes received.
+            def as_text() -> bool:
+                return extracted or (
+                    _is_text_media(media_type)
+                    and media_type not in ("", "unknown")
+                    and _decodes_cleanly(response)
+                )
 
             def payload() -> bytes:
-                return content.encode("utf-8") if as_text else (response.content or b"")
+                return content.encode("utf-8") if as_text() else (response.content or b"")
 
             # The loop cuts any result over its cap silently, so a body that would
             # push the result past it is saved too (review m1).
@@ -563,11 +582,11 @@ def fetch_web(
                     lines.append(f"Not saved: {e}.")
                     not_saved = str(e)
                 else:
-                    if as_text:
+                    if as_text():
                         lines.append(f"Saved {len(content)} characters ({len(data)} bytes) to {save_path}.")
                     else:
                         lines.append(f"Saved {len(data)} bytes to {save_path}.")
-                    if preview_chars and (as_text or _is_utf8(data)):
+                    if preview_chars and (as_text() or _is_utf8(data)):
                         preview = content[:min(preview_chars, result_room)]
                         lines.append(preview)
                         if len(content) > len(preview):
@@ -603,7 +622,7 @@ def fetch_web(
                         try:
                             spill = _write_spill(
                                 Path(base), Path(session_scratch),
-                                _spill_extension(media_type, extracted), data,
+                                _spill_extension(media_type, extracted, _is_utf8(data)), data,
                             )
                         except _SaveRefused as e:
                             not_saved = str(e)

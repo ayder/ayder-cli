@@ -489,7 +489,8 @@ class _LocalSite:
     """A ThreadingHTTPServer on 127.0.0.1. Paths:
     /set?sid=V[&age=S]  sets `sid=V` (for S seconds);  /expire  expires `sid`;
     /echo        returns `cookie=<the request's Cookie header>`;
-    /slow        signals `slow_started`, then waits for `release` (teardown sets it);
+    /slow[?expire=1]  signals `slow_started`, then waits for `release` (teardown sets
+                 it); with expire=1 its response expires `sid`;
     /big?n=N&lines=L&type=T  returns N characters in L lines as T;
     /bytes?n=N&type=T        returns N bytes 0..255 as T.
     """
@@ -532,7 +533,8 @@ class _LocalSite:
                 elif parts.path == "/slow":
                     site.slow_started.set()
                     site.release.wait(float(query.get("wait", "10")))
-                    self._send(b"slow")
+                    expire = "sid=; Max-Age=0; Path=/" if query.get("expire") else None
+                    self._send(b"slow", cookie=expire)
                 elif parts.path == "/big":
                     n, lines = int(query["n"]), int(query.get("lines", "1"))
                     per = n // lines
@@ -719,6 +721,24 @@ def test_a_slow_call_does_not_delete_a_cookie_refreshed_meanwhile(site, registri
     assert _echoed_cookie(_fetch(a, site.url("/echo"), **jar)) == "sid=2"
 
 
+@_JAR_MODES
+def test_a_deletion_a_slow_call_receives_applies_after_a_refresh(site, registries, jar):
+    """Baseline regression (follow-up review n1): the slow call's response deleted
+    sid, and the merge kept the sid=2 a faster call had set before it arrived."""
+    import threading
+
+    a, _ = registries
+    _fetch(a, site.url("/set?sid=1"), **jar)
+    slow = threading.Thread(target=_fetch, args=(a, site.url("/slow?expire=1")), kwargs=jar)
+    slow.start()
+    site.slow_started.wait(5)
+    _fetch(a, site.url("/set?sid=2"), **jar)
+    site.release.set()
+    slow.join(10)
+
+    assert _echoed_cookie(_fetch(a, site.url("/echo"), **jar)) == ""
+
+
 def test_a_call_to_another_host_keeps_the_jars_cookies(site, registries):
     """Preservation (implementation review n8): a call to localhost deletes nothing
     the jar holds for 127.0.0.1."""
@@ -772,7 +792,7 @@ def saver(tmp_path, scratch):
 def page():
     """A faked response: set .headers / .text / .content; .session.request records calls."""
     response = Mock(status_code=200, reason="OK", url="https://example.com/p",
-                    headers={"content-type": "text/html"}, cookies=Cookies())
+                    headers={"content-type": "text/html"}, cookies=Cookies(), encoding="utf-8")
     session = _mock_session(response=response)
     response.session = session
     with patch("ayder_cli.tools.builtins.web.Session", return_value=session):
@@ -1208,6 +1228,7 @@ def _latin1(page):
     page.headers = {"content-type": "text/plain; charset=iso-8859-1"}
     page.text = _LATIN1
     page.content = _LATIN1.encode("latin-1")
+    page.encoding = "iso-8859-1"
 
 
 def test_a_binary_spill_points_to_bash_not_read_file(saver, scratch, site):
@@ -1231,7 +1252,7 @@ def test_a_spill_of_text_in_another_charset_is_utf8(saver, scratch, page):
     result = _save(saver, max_content_chars=20000)
 
     path = _spill_path(result)
-    assert path.read_bytes().decode("utf-8") == _LATIN1
+    assert path.read_bytes().decode("utf-8", errors="replace") == _LATIN1
     assert f"Body: {len(_LATIN1)} characters, more than max_content_chars (20000)." in result
     read = saver.execute("read_file", {"file_path": str(path)})
     assert isinstance(read, ToolSuccess) and "é" * 99 in str(read)
@@ -1245,7 +1266,7 @@ def test_save_to_writes_text_in_another_charset_as_utf8(saver, scratch, page):
     result = _save(saver, save_to="l.txt")
 
     data = (scratch / "l.txt").read_bytes()
-    assert data.decode("utf-8") == _LATIN1
+    assert data.decode("utf-8", errors="replace") == _LATIN1
     assert f"Saved {len(_LATIN1)} characters ({len(data)} bytes) to {scratch / 'l.txt'}." in result
 
 
@@ -1351,3 +1372,44 @@ def test_the_largest_preview_fits_in_one_result(saver, scratch, page):
 
     assert "Saved 70000 characters" in result
     assert len(str(result)) <= 65535
+
+
+
+# --- G22 follow-up review: text that does not decode in its charset keeps its bytes ---
+
+_BYTES = bytes(i % 256 for i in range(30000))
+
+
+@pytest.mark.parametrize("ctype", ["text/csv", "text/plain; charset=utf-8"],
+                         ids=["no-charset", "wrong-charset"])
+def test_save_to_keeps_the_bytes_of_text_that_does_not_decode(saver, scratch, site, ctype):
+    """Baseline regression (follow-up review m1): every byte that did not decode was
+    saved as U+FFFD, and the bytes received were lost."""
+    from urllib.parse import quote
+
+    result = _save(saver, url=site.url(f"/bytes?n=30000&type={quote(ctype)}"), save_to="t.csv")
+
+    assert (scratch / "t.csv").read_bytes() == _BYTES
+    assert f"Saved 30000 bytes to {scratch / 't.csv'}." in result
+
+
+def test_a_spill_keeps_the_bytes_of_text_that_does_not_decode(saver, scratch, site):
+    """Baseline regression (follow-up review m1): the spill held U+FFFD and said
+    read_file."""
+    result = _save(saver, url=site.url("/bytes?n=30000&type=text/plain"), max_content_chars=20000)
+
+    assert _spill_path(result).read_bytes() == _BYTES
+    assert "Body: 30000 bytes of text/plain, which is not UTF-8 text." in result
+
+
+def test_an_undeclared_body_that_is_not_utf8_spills_as_bin(saver, scratch, page):
+    """Baseline regression (follow-up review n2): it spilled as .txt while the result
+    said it was not UTF-8 text."""
+    page.headers = {}
+    page.content = _BYTES
+    page.text = _BYTES.decode("utf-8", errors="replace")
+
+    result = _save(saver, max_content_chars=20000)
+
+    path = _spill_path(result)
+    assert path.suffix == ".bin" and path.read_bytes() == _BYTES
