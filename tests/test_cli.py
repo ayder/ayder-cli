@@ -1140,12 +1140,12 @@ class TestLoggingIsConfiguredEarly:
             setattr(cfg, k, v)
         return cfg
 
-    def test_list_plugins_configures_logging_before_listing(self):
+    def test_plugin_list_configures_logging_before_listing(self):
         """The plugin subcommands return before load_config at line 404 today."""
         from ayder_cli.cli import main
 
         order = []
-        with patch.object(sys, "argv", ["ayder", "list-plugins"]), \
+        with patch.object(sys, "argv", ["ayder", "plugin", "list"]), \
              patch("ayder_cli.core.config.load_config",
                    side_effect=lambda *a, **k: (order.append("config"),
                                                 self._config())[1]), \
@@ -1153,10 +1153,10 @@ class TestLoggingIsConfiguredEarly:
                    side_effect=lambda s: order.append("log")), \
              patch("ayder_cli.tools.plugin_manager.list_installed_plugins",
                    side_effect=lambda **k: (order.append("plugins"), [])[1]):
-            main()          # `list-plugins` ends in `return`, not sys.exit —
+            main()          # `plugin list` ends in `return`, not sys.exit —
                             # wrapping this in pytest.raises(SystemExit) fails
 
-        assert "log" in order, "setup_logging never ran on the list-plugins path"
+        assert "log" in order, "setup_logging never ran on the plugin list path"
         assert order.index("log") < order.index("plugins"), \
             f"logging configured after the subcommand ran: {order}"
 

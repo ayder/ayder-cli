@@ -12,6 +12,7 @@ from dataclasses import dataclass, field
 from datetime import datetime, timezone
 from pathlib import Path
 import re
+import shlex
 from typing import Any, Callable
 from urllib.parse import quote
 
@@ -159,8 +160,8 @@ def install_plugin_from_local(
         )
 
     # Copy plugin files. When the source IS the install target — e.g. reinstalling
-    # an already-installed plugin from its own directory with --force, which is
-    # exactly what the missing-dependency warning recommends — the files are
+    # an already-installed plugin from its own directory with --force, which the
+    # missing-dependency warning recommends when no source is recorded — the files are
     # already in place. Skip the copy so we don't rmtree the source out from under
     # ourselves (the dependency reinstall + registry refresh below still run).
     if source_dir.resolve() != target_dir.resolve():
@@ -184,6 +185,9 @@ def install_plugin_from_local(
     return manifest
 
 
+UNREADABLE_REQUIREMENT = "unreadable requirement"
+
+
 @dataclass(frozen=True)
 class DependencyProblem:
     """A loaded plugin's declared dependency that the environment doesn't satisfy."""
@@ -191,6 +195,7 @@ class DependencyProblem:
     plugin: str
     requirement: str  # as declared, e.g. "zendriver>=0.18,<0.19"
     found: str  # "not installed", "installed <version>" or "unreadable requirement"
+    root: Path  # the plugin's installed folder
 
 
 def missing_dependencies(plugins: list[LoadedPlugin]) -> list[DependencyProblem]:
@@ -214,32 +219,74 @@ def missing_dependencies(plugins: list[LoadedPlugin]) -> list[DependencyProblem]
             try:
                 allowed = SpecifierSet(spec)
             except InvalidSpecifier:
-                problems.append(DependencyProblem(plugin.name, requirement, "unreadable requirement"))
+                problems.append(
+                    DependencyProblem(plugin.name, requirement, UNREADABLE_REQUIREMENT, plugin.root)
+                )
                 continue
             try:
                 installed = version(dist)
             except PackageNotFoundError:
-                problems.append(DependencyProblem(plugin.name, requirement, "not installed"))
+                problems.append(
+                    DependencyProblem(plugin.name, requirement, "not installed", plugin.root)
+                )
                 continue
             if not allowed.contains(installed, prereleases=True):
                 problems.append(
-                    DependencyProblem(plugin.name, requirement, f"installed {installed}")
+                    DependencyProblem(
+                        plugin.name, requirement, f"installed {installed}", plugin.root
+                    )
                 )
     return problems
 
 
+def recorded_source(plugin_dir: Path) -> str | None:
+    """The source ``plugin_dir`` was installed from, as the ``plugins.json``
+    beside it records; None when there's no readable record."""
+    try:
+        entry = read_plugins_json(plugin_dir.parent)["plugins"][plugin_dir.name]
+        source = entry["source"]
+    except (OSError, ValueError, KeyError, TypeError):
+        return None  # no record, or a file that isn't the manifest's shape
+    return source if isinstance(source, str) and source else None
+
+
+def reinstall_command(plugin_dir: Path) -> str:
+    """The command that reinstalls ``plugin_dir`` from its recorded source.
+
+    A project plugin's command takes ``--project`` and names the folder to run
+    it in. Without a record the source is the placeholder ``<source>``.
+    """
+    source = recorded_source(plugin_dir)
+    command = f"ayder plugin install {shlex.quote(source) if source else '<source>'} --force"
+    plugins_dir = plugin_dir.parent
+    if plugins_dir.resolve() == GLOBAL_PLUGINS_DIR.resolve():
+        return f"`{command}`"
+    project = plugins_dir.parent.parent  # <project>/.ayder/plugins
+    return f"`{command} --project` (run in {shlex.quote(str(project))})"
+
+
 def dependency_message(problems: list[DependencyProblem]) -> str:
-    """One chat message naming each problem and the fixes."""
+    """One chat message naming each problem and, per plugin, the fixes."""
     lines = [
         "Plugin dependencies missing from ayder's environment — their tools "
         "will fail when called:"
     ]
-    lines += [f"- {p.plugin}: {p.requirement} ({p.found})" for p in problems]
-    lines.append(
-        "Fix: `ayder install-plugin <source> --force`, or keep them across ayder "
-        'reinstalls by adding `--with "<requirement>"` to the `uv tool install` '
-        "command you use for ayder."
-    )
+    by_plugin: dict[Path, list[DependencyProblem]] = {}
+    for problem in problems:
+        by_plugin.setdefault(problem.root, []).append(problem)
+    for root, found in by_plugin.items():
+        lines += [f"- {p.plugin}: {p.requirement} ({p.found})" for p in found]
+        requirements = " ".join(
+            # uv would reject a requirement that doesn't parse: keep the placeholder
+            '--with "<requirement>"' if p.found == UNREADABLE_REQUIREMENT
+            else f'--with "{p.requirement}"'
+            for p in found
+        )
+        lines.append(
+            f"Fix: {reinstall_command(root)}, or keep them across ayder "
+            f"reinstalls by adding `{requirements}` to the `uv tool install` "
+            "command you use for ayder."
+        )
     return "\n".join(lines)
 
 
@@ -430,7 +477,7 @@ def resolve_plugin_source(source: str) -> str:
 
 
 def shadowed_folder_notice(source: str) -> str | None:
-    """The line install-plugin prints when ``name@ref`` goes to GitHub while a
+    """The line `ayder plugin install` prints when ``name@ref`` goes to GitHub while a
     folder ``name`` sits in the working directory, else None."""
     if Path(source).exists():
         return None
@@ -702,13 +749,15 @@ def discover_global_plugins() -> tuple[tuple, dict[str, Callable]]:
             logger.warning(
                 "Plugin '{}' is missing a dependency "
                 "({!r}). Reinstall it to install its declared "
-                "dependencies — e.g. `ayder install-plugin "
+                "dependencies — e.g. `ayder plugin install "
                 "{} --force` — or install the package manually.",
                 plugin_dir.name,
                 # ModuleNotFoundError.name is Optional; the fallback keeps the
                 # record readable without falling back to the exception text.
                 e.name or "<unknown>",
-                plugin_dir,
+                # The recorded source: reinstalling from the folder itself
+                # would re-record it as a local copy and lose its GitHub ref.
+                shlex.quote(recorded_source(plugin_dir) or str(plugin_dir)),
             )
         except Exception:  # noqa: BLE001 - plugin sandbox: loading a plugin executes third-party module code
             logger.opt(exception=True).warning("Skipping plugin '{}'", plugin_dir.name)

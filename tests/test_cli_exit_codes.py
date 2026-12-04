@@ -40,6 +40,7 @@ def _runtime(provider) -> MagicMock:
     rt.system_prompt = "system"
     rt.llm_provider = provider
     rt.tool_registry = _Registry()
+    rt.tool_registry.project_plugins = []  # as the real registry has
     rt.context_manager = _Context()
     return rt
 

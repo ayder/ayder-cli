@@ -1,6 +1,6 @@
-"""install-plugin takes an official plugin's name (spec S3).
+"""`ayder plugin install` takes an official plugin's name (spec S3).
 
-``ayder install-plugin browser-tools`` installs from the official repository
+``ayder plugin install browser-tools`` installs from the official repository
 (https://github.com/ayder/ayder-plugins); ``name@ref`` installs it at a branch,
 tag or commit. GitHub is scripted (``tests.tools.fake_github``); the version in
 each installed plugin.toml says which commit it came from.
@@ -190,7 +190,7 @@ def test_an_unknown_name_at_a_ref_names_the_url(github, global_dir, cwd):
 
 
 def test_name_at_ref_beside_a_folder_says_which_copy_installs(cwd):
-    """New interface: install-plugin prints this line before installing."""
+    """New interface: `ayder plugin install` prints this line before installing."""
     write_plugin(cwd, "browser-tools", version="7.0.0")
     assert shadowed_folder_notice("browser-tools@dev") == (
         "Installing browser-tools from GitHub at dev; ./browser-tools is not used."

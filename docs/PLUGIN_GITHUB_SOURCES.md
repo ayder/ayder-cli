@@ -8,7 +8,7 @@ How ayder (2.5.12 and later) finds, installs and updates a plugin hosted on GitH
 - `[plugin] name` is the installed name, and `version` is what update checks compare. Use dotted non-negative integers such as `1.2.0`. A version that doesn't parse is skipped by the update check.
 - Raise `version` on every change you want installed copies to see. The update check compares versions, not commits.
 
-## 2. Source forms accepted by `ayder install-plugin <source>`
+## 2. Source forms accepted by `ayder plugin install <source>`
 
 | Form | Example | Installs |
 |---|---|---|
@@ -20,7 +20,7 @@ How ayder (2.5.12 and later) finds, installs and updates a plugin hosted on GitH
 | Official name at a release | `zendriver-tools@v1.2.0` | tag `zendriver-tools-v1.2.0`, else `v1.2.0`; version-checked (R4) |
 | Local path | `./browser-tools`, `/abs/dir`, `some/dir` | that folder, copied |
 
-- **Local folders:** a bare name that is also an existing folder in the current directory installs that local folder. `name@ref` always installs from GitHub. When a folder `name` exists, install-plugin says so: "Installing name from GitHub at ref; ./name is not used."
+- **Local folders:** a bare name that is also an existing folder in the current directory installs that local folder. `name@ref` always installs from GitHub. When a folder `name` exists, `ayder plugin install` says so: "Installing name from GitHub at ref; ./name is not used."
 - **Encoding:** a URL may percent-encode a ref or a path (`fix/%2312` for `fix/#12`). It is decoded once, and the install records the real name.
 
 ## 3. How a ref in a URL is resolved
@@ -61,10 +61,10 @@ Shortest-first resolution is exact for normal names. Follow these rules so it al
 
 ## 5. Updates
 
-- **Startup check:** at most once a day per source, the TUI reads `https://raw.githubusercontent.com/<o>/<r>/<ref>/<path>/plugin.toml`. It reads `HEAD` when there is no `ref`. If the version there is higher, the TUI suggests `ayder update-plugin <name>`.
-- **`ayder update-plugin`:** re-installs from the recorded `source`, so it follows the same branch or tag.
-- **Pinned installs:** an install at a tag or a commit, such as `name@v1.2.0` or `/tree/<sha>/…`, is pinned. Its update check reads that tag or commit, so it never reports a newer version, and `update-plugin` re-installs the same release. Install the newer release by its own tag.
-- **Older records:** a record written before 2.5.12 has no `ref`. Its update check reads `HEAD`. Its next `update-plugin` installs from the branch its URL names, where older ayder installed the default branch.
+- **Startup check:** at most once a day per source, the TUI reads `https://raw.githubusercontent.com/<o>/<r>/<ref>/<path>/plugin.toml`. It reads `HEAD` when there is no `ref`. If the version there is higher, the TUI suggests `ayder plugin update <name>`.
+- **`ayder plugin update`:** re-installs from the recorded `source`, so it follows the same branch or tag.
+- **Pinned installs:** an install at a tag or a commit, such as `name@v1.2.0` or `/tree/<sha>/…`, is pinned. Its update check reads that tag or commit, so it never reports a newer version, and `ayder plugin update` re-installs the same release. Install the newer release by its own tag.
+- **Older records:** a record written before 2.5.12 has no `ref`. Its update check reads `HEAD`. Its next `ayder plugin update` installs from the branch its URL names, where older ayder installed the default branch.
 
 ## 6. Releasing a plugin
 

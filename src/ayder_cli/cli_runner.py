@@ -27,6 +27,24 @@ from ayder_cli.log import get_logger
 logger = get_logger("core")
 
 
+def _warn_missing_plugin_dependencies(tool_registry) -> None:
+    """Print the loaded plugins' missing dependencies, with their fixes, to stderr.
+
+    stdout carries only the answer. Nothing is installed, and the turn runs.
+    """
+    from ayder_cli.tools import plugin_manager
+
+    problems = plugin_manager.missing_dependencies(
+        plugin_manager.global_plugins() + tool_registry.project_plugins
+    )
+    if not problems:
+        return
+    try:
+        print(plugin_manager.dependency_message(problems), file=sys.stderr)
+    except OSError:
+        pass  # a stderr that can't take the write (a full pipe) must not stop the turn
+
+
 def _run_loop(
     prompt: str,
     permissions: set | None = None,
@@ -54,6 +72,7 @@ def _run_loop(
         prompt_tier="AGENTIC" if agent_mode else None,
         system_prompt_override=system_prompt_override,
     )
+    _warn_missing_plugin_dependencies(rt.tool_registry)
 
     messages: list[dict] = [
         {"role": "system", "content": rt.system_prompt},
