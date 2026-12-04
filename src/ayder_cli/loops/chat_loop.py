@@ -270,7 +270,7 @@ class _ParsedCall:
 
     ``raw`` is the argument text as the provider streamed it, which execution keeps, never the
     repaired JSON that history stores. ``args`` is the parse and ``status`` says how far to trust it
-    (``ok``, ``repaired`` or ``invalid``, see ``_parse_tool_arguments``). ``strict`` is True when
+    (``ok``, ``repaired`` or ``invalid``, see ``_parse_arguments``). ``strict`` is True when
     ``raw`` was JSON text that decodes to an object as it stands.
 
     ``args`` stays private: a consumer that may mutate what it is given (the parallel-safe
@@ -1667,27 +1667,6 @@ def _failure_text(tool_name: str, exc: BaseException | None) -> str:
     return _truncate_for_tool(tool_name, f"Error: {exc}")
 
 
-def _parse_tool_arguments(arguments) -> tuple[dict, str]:
-    """Parse tool call arguments and say how trustworthy the result is.
-
-    Returns ``(args, status)``:
-
-    - ``"ok"``: a dict; empty or whitespace text (providers send ``""`` for a
-      call with no arguments); JSON text that decodes to an object; a complete
-      leading object recovered with ``raw_decode`` (``'{...}{...}'``); or
-      unrecoverable text, which yields ``{}`` as before.
-    - ``"repaired"``: the text was cut off, typically at the output token
-      limit, and ``_repair_truncated_json`` closed it. The values may be
-      partial, so only explicitly read-only tools may run on them.
-    - ``"invalid"``: any value that is not an object, whether a raw non-text
-      value (``None``, a list, a number) or JSON text that decodes to one
-      (``"null"``, ``"[]"``, ``"1"``). The call must not run.
-    """
-    status: list[str] = []
-    args = _parse_arguments(arguments, status)
-    return args, status[0]
-
-
 def _parse_arguments(
     arguments, status: list[str] | None = None, strict: list[bool] | None = None
 ) -> dict:
@@ -1698,9 +1677,21 @@ def _parse_arguments(
     We attempt ``json.loads`` first; on failure we try to repair the
     truncated JSON by closing open strings/braces before giving up.
 
-    When ``status`` is given, the parse status (see ``_parse_tool_arguments``)
-    is appended to it. When ``strict`` is given, True is appended if the text was
-    JSON that decodes to an object as it stands. Non-object values yield ``{}``.
+    When ``status`` is given, the parse status is appended to it:
+
+    - ``"ok"``: a dict; empty or whitespace text (providers send ``""`` for a
+      call with no arguments); JSON text that decodes to an object; a complete
+      leading object recovered with ``raw_decode`` (``'{...}{...}'``); or
+      unrecoverable text, which yields ``{}``.
+    - ``"repaired"``: the text was cut off, typically at the output token
+      limit, and ``_repair_truncated_json`` closed it. The values may be
+      partial, so only explicitly read-only tools may run on them.
+    - ``"invalid"``: any value that is not an object, whether a raw non-text
+      value (``None``, a list, a number) or JSON text that decodes to one
+      (``"null"``, ``"[]"``, ``"1"``). The call must not run.
+
+    When ``strict`` is given, True is appended if the text was JSON that decodes
+    to an object as it stands. Non-object values yield ``{}``.
     """
     def _done(args: dict, outcome: str) -> dict:
         if status is not None:
