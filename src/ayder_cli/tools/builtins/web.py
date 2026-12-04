@@ -7,6 +7,7 @@ from __future__ import annotations
 import mimetypes
 import os
 import secrets
+import time
 from collections.abc import Mapping
 from datetime import datetime
 from html.parser import HTMLParser
@@ -17,7 +18,7 @@ from typing import Any, cast
 from urllib.parse import urljoin, urlsplit
 
 from curl_cffi.requests import Cookies, Session
-from curl_cffi.requests.exceptions import RequestException
+from curl_cffi.requests.exceptions import RequestException, Timeout
 from curl_cffi.requests.session import HttpMethod
 
 from ayder_cli.core.context_manager import DEFAULT_TOOL_RESULT_MAX_CHARS
@@ -389,7 +390,7 @@ def fetch_web(
     method: str = "GET",
     headers: Mapping[str, str] | None = None,
     body: str | None = None,
-    timeout_seconds: int = 30,
+    timeout_seconds: int = 60,
     max_content_chars: int = 20000,
     follow_redirects: bool = True,
     impersonate: str = "chrome",
@@ -467,6 +468,7 @@ def fetch_web(
 
         start_cookies, before = jar.snapshot() if jar is not None else (None, {})
         with Session(cookies=start_cookies) as session:
+            started = time.monotonic()
             response = session.request(
                 cast(HttpMethod, normalized_method),
                 url,
@@ -476,6 +478,7 @@ def fetch_web(
                 allow_redirects=follow_redirects,
                 impersonate=None if impersonate == "none" else impersonate,
             )
+            elapsed = time.monotonic() - started
             if jar is not None:
                 jar.merge(before, session.cookies)
 
@@ -495,6 +498,7 @@ def fetch_web(
             f"URL: {url}",
             f"Final URL: {response.url}",
             f"Status: {status}",
+            f"Elapsed: {elapsed:.2f} s",
             f"Content-Type: {content_type}",
             f"Impersonate: {impersonate}",
             "",
@@ -595,6 +599,13 @@ def fetch_web(
         return ToolSuccess("\n".join(lines))
     except ValueError as e:
         return ToolError(f"Error: {e}", "validation")
+    except Timeout:
+        # curl's timeout covers the whole transfer, not only the first byte.
+        return ToolError(
+            f"Error fetching URL: the request did not finish within {timeout_seconds} "
+            "seconds (timeout_seconds). Raise timeout_seconds to wait longer.",
+            "execution",
+        )
     except RequestException as e:
         return ToolError(f"Error fetching URL: {e}", "execution")
     except Exception as e:  # noqa: BLE001 - tool boundary: residual after ValueError and RequestException; any fetch or parse failure becomes a ToolError

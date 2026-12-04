@@ -51,7 +51,7 @@ TOOL_DEFINITIONS: Tuple[ToolDefinition, ...] = (
                 },
                 "timeout_seconds": {
                     "type": "integer",
-                    "description": "Request timeout in seconds (default: 30)",
+                    "description": "Request timeout in seconds (default: 60)",
                 },
                 "max_content_chars": {
                     "type": "integer",

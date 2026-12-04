@@ -338,7 +338,7 @@ def test_fetch_web_defaults_to_get():
         "https://example.com",
         headers=None,
         data=None,
-        timeout=30,
+        timeout=60,
         allow_redirects=True,
         impersonate="chrome",
     )
@@ -405,7 +405,7 @@ def test_fetch_web_supports_post_with_body_and_headers():
         "https://example.com/api",
         headers={"Authorization": "Bearer token"},
         data='{"name":"ayder"}',
-        timeout=30,
+        timeout=60,
         allow_redirects=True,
         impersonate="chrome",
     )
@@ -508,15 +508,15 @@ class _LocalSite:
                 pass
 
             def _send(self, body: bytes, ctype="text/plain", cookie=None):
-                self.send_response(200)
-                self.send_header("Content-Type", ctype)
-                self.send_header("Content-Length", str(len(body)))
-                if cookie:
-                    self.send_header("Set-Cookie", cookie)
-                self.end_headers()
                 try:
+                    self.send_response(200)
+                    self.send_header("Content-Type", ctype)
+                    self.send_header("Content-Length", str(len(body)))
+                    if cookie:
+                        self.send_header("Set-Cookie", cookie)
+                    self.end_headers()
                     self.wfile.write(body)
-                except OSError:  # the client gave up (a timeout row)
+                except OSError:  # the client gave up (a timeout row): no traceback
                     pass
 
             def do_GET(self):
@@ -1135,3 +1135,35 @@ def test_a_body_under_the_cap_is_inline_and_saves_nothing(saver, scratch, page):
 
     assert "short body" in result and "Saved" not in result and "Truncated" not in result
     assert _spilled(scratch) == []
+
+
+# --- G22 step 5: timeout default 60 s, its message names the limit, Elapsed line ---
+
+def test_a_timeout_names_its_limit_and_parameter(site, registries):
+    """Baseline regression: the timeout came back as curl's own text."""
+    a, _ = registries
+
+    result = _fetch(a, site.url("/slow?wait=5"), timeout_seconds=1)
+
+    assert isinstance(result, ToolError) and result.category == "execution"
+    assert result == ("Error fetching URL: the request did not finish within 1 seconds "
+                      "(timeout_seconds). Raise timeout_seconds to wait longer.")
+
+
+def test_the_result_shows_the_elapsed_time(site, registries):
+    """Baseline regression: the result said nothing about how long the fetch took."""
+    a, _ = registries
+
+    result = _fetch(a, site.url("/slow?wait=1"), timeout_seconds=5)
+
+    elapsed = next((ln for ln in str(result).splitlines() if ln.startswith("Elapsed: ")), None)
+    assert elapsed is not None and elapsed.endswith(" s"), result
+    assert float(elapsed.split()[1]) >= 1.0
+    lines = str(result).splitlines()
+    assert lines.index(elapsed) == next(i for i, ln in enumerate(lines) if ln.startswith("Status:")) + 1
+
+
+def test_fetch_web_definition_says_the_timeout_default_is_60():
+    """Baseline regression: the default was 30 seconds."""
+    properties = TOOL_DEFINITIONS_BY_NAME["fetch_web"].parameters["properties"]
+    assert "(default: 60)" in properties["timeout_seconds"]["description"]
