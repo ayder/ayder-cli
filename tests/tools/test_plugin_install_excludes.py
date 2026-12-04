@@ -66,3 +66,49 @@ def test_a_github_install_leaves_out_tests_and_caches(global_dir, monkeypatch):
     left = {p.name for p in (global_dir / "zendriver-tools").iterdir()}
     assert "tests" not in left and "__pycache__" not in left
     assert left == {"plugin.toml", "defs.py", "pytest.ini"}
+
+
+def test_tests_folders_below_the_top_level_are_kept(global_dir, source):
+    """Baseline regression (review m1): "tests" at any depth dropped a skill
+    named tests and a package's tests module the plugin imports."""
+    (source / "skills" / "tests").mkdir()
+    (source / "skills" / "tests" / "SKILL.md").write_text("---\nname: tests\n---\nRun them.\n")
+    (source / "helpers" / "tests").mkdir(parents=True)
+    (source / "helpers" / "tests" / "fixtures.py").write_text("DATA = 1\n")
+    install_plugin_from_local(source)
+    installed = global_dir / "demo-tools"
+    assert (installed / "skills" / "tests" / "SKILL.md").is_file()
+    assert (installed / "helpers" / "tests" / "fixtures.py").is_file()
+    assert not (installed / "tests").exists()
+
+
+def test_links_in_a_local_plugin_are_not_installed(global_dir, source):
+    """Baseline regression (review M1): copytree followed links, and a
+    dangling one failed the copy halfway. A plugin holds no links."""
+    (source / "current").symlink_to("build/out.txt")  # dangling
+    (source / "LICENSE").symlink_to(source.parent / "LICENSE-shared")
+    (source.parent / "LICENSE-shared").write_text("MIT\n")
+    install_plugin_from_local(source)
+    installed = global_dir / "demo-tools"
+    assert not (installed / "current").exists() and not (installed / "current").is_symlink()
+    assert not (installed / "LICENSE").exists()
+    assert (installed / "plugin.toml").is_file()
+
+
+def test_a_failed_copy_keeps_the_installed_version(global_dir, source):
+    """Baseline regression (review M1a): --force removed the installed copy
+    before copying, so a copy that failed left new files under the old record
+    or nothing at all."""
+    install_plugin_from_local(source)
+    before = sorted(p.name for p in (global_dir / "demo-tools").iterdir())
+    unreadable = source / "secret.py"
+    unreadable.write_text("x = 1\n")
+    unreadable.chmod(0)
+    try:
+        with pytest.raises(OSError):
+            install_plugin_from_local(source, force=True)
+    finally:
+        unreadable.chmod(0o644)
+    assert sorted(p.name for p in (global_dir / "demo-tools").iterdir()) == before
+    assert [p.name for p in global_dir.iterdir() if p.name.startswith(".")] in ([], [".installing"])
+    assert not any((global_dir / ".installing").glob("*"))

@@ -86,22 +86,42 @@ def _member(name: str, *, link: str | None = None) -> tarfile.TarInfo:
     return info
 
 
-@pytest.mark.parametrize(
-    "member",
-    [
-        _member("zendriver-tools/../evil"),  # a path out of the folder
-        _member("zendriver-tools/link", link="/etc/passwd"),  # an absolute link
-    ],
-    ids=["dotdot", "absolute-link"],
-)
-def test_an_unsafe_archive_member_fails_the_install(github, global_dir, member):
+def test_an_unsafe_archive_member_fails_the_install(github, global_dir):
     """Baseline regression: the archive is extracted with tarfile's data
     filter; a member it refuses installs nothing."""
-    github.extra_members.append((member, b"x"))
+    github.extra_members.append((_member("zendriver-tools/../evil"), b"x"))
     with pytest.raises(PluginError, match="unsafe"):
         install_plugin_from_github(f"{REPO}/tree/dev/zendriver-tools")
     assert not (global_dir / "zendriver-tools").exists()
     assert "zendriver-tools" not in read_plugins_json(global_dir)["plugins"]
+
+
+def _hard_link(name: str, target: str) -> tarfile.TarInfo:
+    info = tarfile.TarInfo(name)
+    info.type, info.linkname = tarfile.LNKTYPE, target
+    return info
+
+
+@pytest.mark.parametrize(
+    "member",
+    [
+        _member("zendriver-tools/current", link="build/out.txt"),  # dangling
+        _member("zendriver-tools/LICENSE", link="../LICENSE"),  # out of the folder
+        _member("zendriver-tools/passwd", link="/etc/passwd"),  # absolute
+        _hard_link("zendriver-tools/hosts",  # a hard link out of the folder
+                   "ayder-ayder-plugins-ddddddd/browser-tools/plugin.toml"),
+    ],
+    ids=["dangling", "out-of-folder", "absolute", "hard-link"],
+)
+def test_links_in_the_archive_are_not_installed(github, global_dir, member):
+    """Baseline regression (review M1, n1, n2): a dangling link broke the copy
+    and left a half-installed folder; a link out of the folder or a hard link
+    failed the install. A plugin holds no links: they are left out."""
+    github.extra_members.append((member, b""))
+    install_plugin_from_github(f"{REPO}/tree/dev/zendriver-tools")
+    installed = global_dir / "zendriver-tools"
+    assert sorted(p.name for p in installed.iterdir()) == ["defs.py", "plugin.toml", "pytest.ini"]
+    assert read_plugins_json(global_dir)["plugins"]["zendriver-tools"]["version"] == "1.1.0"
 
 
 def test_a_url_without_a_ref_installs_the_default_branch(github, global_dir):
