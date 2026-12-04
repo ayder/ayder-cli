@@ -686,6 +686,18 @@ class ChatView(VerticalScroll):
         """Add a system message."""
         self.add_message(content, MessageType.SYSTEM)
 
+    def add_command_output(self, markdown: str) -> None:
+        """A slash command's output, drawn as Markdown in its own item.
+
+        Recorded as a system entry, so no assistant chunk merges into it, and
+        never merged into a reply above it (an answer that arrives late, such
+        as /quota's, may follow a streaming reply). Not part of the conversation.
+        """
+        self.messages.append({"content": markdown, "type": MessageType.SYSTEM})
+        reply = AssistantReply(markdown.strip(), classes="message assistant")
+        self._message_widgets.append(reply)
+        self.mount(reply)
+
     def clear_messages(self) -> None:
         """Clear all messages from the chat view."""
         for widget in self._message_widgets:

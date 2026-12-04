@@ -102,7 +102,7 @@ def test_handle_agent_list_subcommand_unchanged():
     app, _input = _make_app(registry=reg)
     chat_view = MagicMock()
     handle_agent(app, "list", chat_view)
-    chat_view.add_system_message.assert_called_once()
-    msg = chat_view.add_system_message.call_args[0][0]
-    assert "Configured agents" in msg
-    assert "reviewer" in msg
+    chat_view.add_command_output.assert_called_once()
+    msg = chat_view.add_command_output.call_args[0][0]
+    assert "**Agents**" in msg
+    assert "- `reviewer` — idle" in msg

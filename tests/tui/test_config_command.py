@@ -26,7 +26,7 @@ def test_config_is_a_slash_command():
 
 def test_help_lists_config():
     shown = []
-    chat_view = SimpleNamespace(add_assistant_message=shown.append)
+    chat_view = SimpleNamespace(add_command_output=shown.append)
 
     commands.handle_help(SimpleNamespace(), "", chat_view)
 
