@@ -643,6 +643,8 @@ The tool system:
 
 By default, `fetch_web` uses the Chrome profile via `curl_cffi` and accepts `impersonate=none` to opt out.
 HTML is returned as text by default, with `parse=false` for the raw body and `links=true` to include link URLs.
+Cookies: `cookies=private` (the default) keeps a cookie jar per agent, `cookies=session` shares one jar between the main agent and its sub-agents, and `cookies=none` sends no stored cookies and keeps none.
+A body over `max_content_chars` (or over the 65,535-character result limit) is saved to the session's scratch directory instead of being cut: the result gives the file and its size. `save_to` writes any body to a file there (relative to the agent's own scratch directory, or an absolute path inside the session's), with `overwrite` and `preview_chars`. Extracted text is saved as UTF-8 and other bodies as their bytes. `timeout_seconds` defaults to 60, and results show the elapsed time.
 Pages rendered by JavaScript require a browser MCP server.
 
 When agents are configured, the `agent` tool is also registered so the main LLM can dispatch them (see [Multi-Agent System](#multi-agent-system)).
