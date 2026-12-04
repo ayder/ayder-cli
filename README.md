@@ -416,7 +416,7 @@ You can also manually manage context with the `context` tool and its slash-comma
 
 | Command | Description |
 | ------- | ----------- |
-| `/help` | Show available commands and keyboard shortcuts |
+| `/help` | List the slash commands (Ctrl+H for keyboard shortcuts) |
 | `/provider` | Switch LLM provider (interactive selector or direct name) |
 | `/config` | Config wizard: add, edit or delete provider profiles and set the default |
 | `/model` | List available models or switch model (e.g., `/model qwen3-coder`) |
@@ -443,6 +443,7 @@ You can also manually manage context with the `context` tool and its slash-comma
 | `/agent list` | List configured agents and their current status |
 | `/agent <name> <task>` | Dispatch an agent to run a task in the background |
 | `/agent cancel <name>` | Cancel a running agent |
+| `/rename <name>` | Rename this session's messaging handle |
 
 ### Skills
 
