@@ -43,17 +43,22 @@ def fetch_text(url: str) -> str:
         return response.read().decode("utf-8")
 
 
-def raw_plugin_toml_url(source: str) -> str:
-    """The plugin.toml of a GitHub source on its default branch (``HEAD``).
+def raw_plugin_toml_url(source: str, ref: str | None = None) -> str:
+    """The plugin.toml of a GitHub source, at the ref it was installed from.
 
-    ``download_plugin`` installs from the default branch too, whatever branch
-    the URL names.
+    ``ref`` is the one recorded at install. Without it (the default branch, or
+    an install from before refs were recorded) the file is read at ``HEAD``.
     """
     github = parse_github_url(source)
-    # A tree/blob URL: its first segment is read as the ref.
-    subdir = github.tree_tail.partition("/")[2] if github.tree_tail else github.path
+    tail = github.tree_tail
+    if ref and tail and (tail == ref or tail.startswith(f"{ref}/")):
+        at, subdir = ref, tail[len(ref) + 1:]
+    elif tail:
+        at, subdir = "HEAD", tail.partition("/")[2]  # first segment read as the ref
+    else:
+        at, subdir = "HEAD", github.path
     path = f"{subdir}/" if subdir else ""
-    return f"https://raw.githubusercontent.com/{github.owner}/{github.repo}/HEAD/{path}plugin.toml"
+    return f"https://raw.githubusercontent.com/{github.owner}/{github.repo}/{at}/{path}plugin.toml"
 
 
 def parse_version(text: str) -> tuple[int, ...] | None:
@@ -133,7 +138,7 @@ def _latest(
         return _toml_version(text), False
     if entry["source_type"] != "github":
         return None, False
-    url = raw_plugin_toml_url(entry["source"])
+    url = raw_plugin_toml_url(entry["source"], entry.get("ref"))
     cached = _cached_version(sources, url, now)
     if cached is not None:
         return cached, False

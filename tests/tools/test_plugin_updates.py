@@ -121,6 +121,20 @@ def test_a_github_source_is_read_from_its_default_branch(global_dir):
     assert cache["sources"][RAW]["version"] == "1.1.0"
 
 
+def test_a_github_source_is_read_at_its_recorded_ref(global_dir):
+    """Baseline regression: fba679a read HEAD/zdt-1.2-p4-tabs/zendriver-tools."""
+    source = "https://github.com/ayder/ayder-plugins/tree/feat/zdt-1.2-p4-tabs/zendriver-tools"
+    raw = ("https://raw.githubusercontent.com/ayder/ayder-plugins/"
+           "feat/zdt-1.2-p4-tabs/zendriver-tools/plugin.toml")
+    write_plugin(global_dir, "zendriver-tools", tags=("browser",), version="1.0.0")
+    record_install(global_dir, "zendriver-tools", version="1.0.0", source=source,
+                   source_type="github", ref="feat/zdt-1.2-p4-tabs")
+    fetch = Fetch({raw: _toml("1.1.0")})
+
+    assert check_plugin_updates(None, NOW, fetch) == [UPDATE]
+    assert fetch.urls == [raw]
+
+
 def test_a_github_source_is_fetched_at_most_once_a_day(global_dir):
     _install_github(global_dir)
     fetch = Fetch({RAW: _toml("1.1.0")})
