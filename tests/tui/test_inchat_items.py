@@ -480,17 +480,9 @@ async def test_rendered_items_have_a_transparent_background(themed_app, theme_na
 # -- Discoverability ---------------------------------------------------------
 
 
-def test_help_and_the_registry_name_the_expand_shortcuts():
-    from unittest.mock import MagicMock
-
-    from ayder_cli.tui.commands import handle_help
+def test_the_registry_names_the_expand_shortcuts():
+    """The Ctrl+H help lists them; /help lists only slash commands (2.5.13)."""
     from ayder_cli.tui.keybindings import get_keybindings_by_category
-
-    view = MagicMock()
-    handle_help(None, "", view)
-    text = view.add_assistant_message.call_args.args[0]
-    for key in ("`Ctrl+O`", "`Ctrl+T`", "`Ctrl+G`"):
-        assert key in text
 
     items = dict(get_keybindings_by_category()["Items"])
     assert items == {

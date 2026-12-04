@@ -30,7 +30,7 @@ def test_help_lists_config():
 
     commands.handle_help(SimpleNamespace(), "", chat_view)
 
-    assert "`/config` — Add, edit or delete provider profiles" in shown[0]
+    assert "`/config` — Config wizard: add, edit or delete provider profiles" in shown[0]
 
 
 def test_autocomplete_offers_config(config_path):

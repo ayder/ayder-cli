@@ -40,26 +40,14 @@ logger = get_logger("ui")
 
 
 def handle_help(app: AyderApp, args: str, chat_view: ChatView) -> None:
-    """Show help message in TUI."""
-    help_text = "**Available Commands:**\n\n"
-    for cmd_name in sorted(COMMAND_MAP):
-        handler = COMMAND_MAP[cmd_name]
-        desc = handler.__doc__ or ""
-        # Use just the first line of the docstring
-        desc = desc.strip().split("\n")[0]
-        help_text += f"- `{cmd_name}` — {desc}\n"
-
-    help_text += "\n**Keyboard Shortcuts:**\n"
-    help_text += "- `Ctrl+Q` — Quit\n"
-    help_text += "- `Ctrl+C` — Copy selected text; cancel when nothing is selected\n"
-    help_text += "- `Ctrl+X` — Cancel operation\n"
-    help_text += "- `Ctrl+O` — Expand tool and agent items in the chat\n"
-    help_text += "- `Ctrl+T` — Expand thinking\n"
-    help_text += "- `Ctrl+G` — Expand agent items\n"
-    help_text += "- `Ctrl+P` — Command palette; **Theme** sets the colours for the session\n"
-    help_text += "- `Ctrl+L` — Clear chat\n"
-
-    chat_view.add_assistant_message(help_text)
+    """List the slash commands; Ctrl+H shows the keyboard shortcuts."""
+    lines = ["**Slash commands:**", ""]
+    for cmd_name in COMMAND_MAP:
+        usage, description = COMMAND_HELP[cmd_name]
+        # A code span keeps placeholders such as <name>: bare, Markdown reads them as HTML.
+        lines.append(f"- `{usage}` — {description}")
+    lines += ["", "Keyboard shortcuts: Ctrl+H."]
+    chat_view.add_assistant_message("\n".join(lines))
 
 
 def handle_provider(app: AyderApp, args: str, chat_view: ChatView) -> None:
@@ -1423,4 +1411,44 @@ COMMAND_MAP: dict[str, Callable] = {
     "/plugin": handle_plugin,
     "/agent": handle_agent,
     "/rename": handle_rename,
+}
+
+# What /help shows for each command: (usage, description). Every COMMAND_MAP
+# key has an entry; the wording follows the README's command table.
+COMMAND_HELP: dict[str, tuple[str, str]] = {
+    "/help": ("/help", "List the slash commands"),
+    "/clear": ("/clear", "Clear the conversation; it is saved first as the "
+               "latest-context-before-clear slot"),
+    "/provider": ("/provider [name]", "Switch the LLM provider profile, or pick one"),
+    "/config": ("/config", "Config wizard: add, edit or delete provider profiles "
+                "and set the default"),
+    "/model": ("/model [name]", "Switch the model, or list the available ones"),
+    "/effort": ("/effort [level]", "Set the reasoning effort, or pick one"),
+    "/tasks": ("/tasks [id]", "Browse tasks in .ayder/tasks/, or open one by ID"),
+    "/tools": ("/tools", "List the enabled tools and their descriptions"),
+    "/verbose": ("/verbose", "Toggle verbose mode"),
+    "/logging": ("/logging [level]", "Set the log level for this session, or pick one"),
+    "/compact": ("/compact", "Summarize the conversation, save a context snapshot, "
+                 "clear and reload"),
+    "/save-context": ("/save-context <name>", "Summarize the conversation into a "
+                      "named context slot (no clear)"),
+    "/load-context": ("/load-context <name>", "Load a saved context slot into the "
+                      "conversation"),
+    "/list-contexts": ("/list-contexts", "List the saved context slots"),
+    "/context-stats": ("/context-stats", "Show the current token and cache usage"),
+    "/quota": ("/quota", "evren profile: show concurrent requests and the token quota"),
+    "/plan": ("/plan <request>", "Analyze a request and create implementation tasks"),
+    "/ask": ("/ask <question>", "Ask a general question"),
+    "/implement": ("/implement [id]", "Pick a task to implement, or implement one by ID"),
+    "/notes": ("/notes [file]", "Browse and edit notes in .ayder/notes/, or open one"),
+    "/archive-completed-tasks": ("/archive-completed-tasks", "Move completed tasks "
+                                 "to .ayder/task_archive/"),
+    "/permission": ("/permission", "Toggle the permission levels (r/w/x/http)"),
+    "/skill": ("/skill <name> [request]", "Load a skill as a user message, "
+               "or pick one"),
+    "/plugin": ("/plugin [tag]", "Toggle tool plugins by tag (e.g. venv, http, "
+                "background)"),
+    "/agent": ("/agent list | <name> <task> | cancel <name>", "List agents, "
+               "dispatch one to a task, or cancel one"),
+    "/rename": ("/rename <name>", "Rename this session's messaging handle"),
 }
