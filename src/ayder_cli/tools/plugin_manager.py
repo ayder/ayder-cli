@@ -30,6 +30,11 @@ logger = get_logger("plugin")
 GLOBAL_PLUGINS_DIR = Path.home() / ".ayder" / "plugins"
 PROJECT_PLUGINS_DIR_NAME = ".ayder/plugins"
 OFFICIAL_PLUGIN_REPO = "https://github.com/ayder/ayder-plugins"
+# Left out of every install, at any depth: ayder loads only the definitions
+# module plugin.toml names and skills/.
+PLUGIN_INSTALL_EXCLUDES = (
+    "tests", ".git", ".venv", "__pycache__", "*.pyc", ".pytest_cache", ".ruff_cache",
+)
 # MCP is built in; the old plugin of this name loads nothing.
 LEGACY_MCP_PLUGIN = "mcp-tool"
 
@@ -140,6 +145,9 @@ def _validate_manifest(manifest: PluginManifest) -> None:
         )
 
 
+_install_ignore = shutil.ignore_patterns(*PLUGIN_INSTALL_EXCLUDES)
+
+
 def install_plugin_from_local(
     source_dir: Path,
     project_local: bool = False,
@@ -167,7 +175,7 @@ def install_plugin_from_local(
     if source_dir.resolve() != target_dir.resolve():
         if target_dir.exists():
             shutil.rmtree(target_dir)
-        shutil.copytree(source_dir, target_dir)
+        shutil.copytree(source_dir, target_dir, ignore=_install_ignore)
 
     # Update plugins.json
     data = read_plugins_json(plugins_dir)
@@ -429,7 +437,7 @@ def install_plugin_from_github(
         # Copy to final location
         if target_dir.exists():
             shutil.rmtree(target_dir)
-        shutil.copytree(tmp_path, target_dir)
+        shutil.copytree(tmp_path, target_dir, ignore=_install_ignore)
 
     # Update plugins.json
     data = read_plugins_json(plugins_dir)

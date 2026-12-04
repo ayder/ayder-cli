@@ -1,0 +1,68 @@
+"""A plugin install leaves out tests and caches (2.5.13 plan, step 3).
+
+Both installs copied the plugin's whole folder: a local install brought
+``.git``, ``.venv`` and ``__pycache__`` along, and a GitHub install the
+plugin's ``tests/``. ayder loads only the definitions module plugin.toml
+names and ``skills/``.
+"""
+
+from __future__ import annotations
+
+import pytest
+
+from ayder_cli.tools.plugin_manager import (
+    install_plugin_from_github,
+    install_plugin_from_local,
+    load_plugin_definitions,
+)
+from tests.tools.fake_github import FakeGitHub
+from tests.tools.plugin_fixtures import write_plugin
+
+EXCLUDED = ("tests", ".git", ".venv", "__pycache__", ".pytest_cache", ".ruff_cache")
+
+
+@pytest.fixture
+def global_dir(tmp_path, monkeypatch):
+    plugins_dir = tmp_path / "global_plugins"
+    monkeypatch.setattr("ayder_cli.tools.plugin_manager.GLOBAL_PLUGINS_DIR", plugins_dir)
+    return plugins_dir
+
+
+@pytest.fixture
+def source(tmp_path):
+    """A working plugin folder as a developer has it: tests, a venv, caches."""
+    folder = write_plugin(tmp_path / "src", "demo-tools", skills=("demo",))
+    for name in EXCLUDED:
+        (folder / name).mkdir()
+        (folder / name / "x.txt").write_text("x")
+    (folder / "__pycache__" / "demo.cpython-312.pyc").write_bytes(b"\x00")
+    (folder / "stale.pyc").write_bytes(b"\x00")
+    (folder / "pytest.ini").write_text("[pytest]\n")
+    return folder
+
+
+def test_a_local_install_leaves_out_tests_and_caches(global_dir, source):
+    """Baseline regression: copytree had no ignore list."""
+    install_plugin_from_local(source)
+    installed = global_dir / "demo-tools"
+    left = sorted(p.name for p in installed.iterdir())
+    assert not [name for name in EXCLUDED if name in left]
+    assert "stale.pyc" not in left
+    assert {"plugin.toml", "skills", "pytest.ini"} <= set(left)
+
+
+def test_a_plugin_installed_without_them_still_loads(global_dir, source):
+    """Preservation: the definitions module and its tools come through."""
+    install_plugin_from_local(source)
+    definitions, handlers = load_plugin_definitions(global_dir / "demo-tools")
+    assert definitions and handlers
+    assert (global_dir / "demo-tools" / "skills" / "demo" / "SKILL.md").is_file()
+
+
+def test_a_github_install_leaves_out_tests_and_caches(global_dir, monkeypatch):
+    """Baseline regression: the plugin's tests/ came along from GitHub."""
+    monkeypatch.setattr("ayder_cli.tools.plugin_github.urlopen", FakeGitHub())
+    install_plugin_from_github("https://github.com/ayder/ayder-plugins/tree/dev/zendriver-tools")
+    left = {p.name for p in (global_dir / "zendriver-tools").iterdir()}
+    assert "tests" not in left and "__pycache__" not in left
+    assert left == {"plugin.toml", "defs.py", "pytest.ini"}
