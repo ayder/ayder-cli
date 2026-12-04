@@ -138,58 +138,131 @@ def _add_common_args(parser: argparse.ArgumentParser) -> None:
     parser.add_argument("--version", action="version", version=get_app_version())
 
 
-def create_parser() -> argparse.ArgumentParser:
-    """Create and configure the argument parser (includes plugin subcommands)."""
-    parser = argparse.ArgumentParser(
-        prog="ayder", description="AI-powered CLI assistant"
-    )
+# The verbs of `ayder plugin`, and the old top-level commands that name them.
+_OLD_PLUGIN_COMMANDS = {
+    "install-plugin": "install",
+    "uninstall-plugin": "uninstall",
+    "update-plugin": "update",
+    "list-plugins": "list",
+}
 
-    subparsers = parser.add_subparsers(dest="subcommand")
 
-    # Plugin management subcommands
-    install_parser = subparsers.add_parser(
-        "install-plugin", help="Install a plugin from GitHub or local path"
+_HELP_EPILOG = "Plugins: `ayder plugin -h` (install, uninstall, update, list)"
+
+
+def _add_install_args(parser: argparse.ArgumentParser) -> None:
+    parser.add_argument(
+        "source", help="Plugin name[@ref], GitHub URL or local path"
     )
-    install_parser.add_argument("source", help="GitHub URL or local path")
-    install_parser.add_argument(
+    parser.add_argument(
         "--project", action="store_true",
         help="Install to project-local .ayder/plugins/ instead of global",
     )
-    install_parser.add_argument(
+    parser.add_argument(
         "--force", action="store_true", help="Overwrite if already installed"
     )
-    install_parser.add_argument(
+    parser.add_argument(
         "--yes", "-y", action="store_true", help="Auto-confirm dependency installation"
     )
 
-    uninstall_parser = subparsers.add_parser(
-        "uninstall-plugin", help="Uninstall a plugin by name"
-    )
-    uninstall_parser.add_argument("name", help="Plugin name to uninstall")
 
-    subparsers.add_parser("list-plugins", help="List installed plugins")
+def _add_uninstall_args(parser: argparse.ArgumentParser) -> None:
+    parser.add_argument("name", help="Plugin name to uninstall")
 
-    update_parser = subparsers.add_parser(
-        "update-plugin", help="Update one or all plugins"
-    )
-    update_parser.add_argument(
+
+def _add_update_args(parser: argparse.ArgumentParser) -> None:
+    parser.add_argument(
         "name", nargs="?", default=None, help="Plugin name (omit for all)"
     )
+
+
+_PLUGIN_VERBS = {
+    "install": (
+        "Install a plugin by name (from ayder/ayder-plugins), GitHub URL or local path",
+        _add_install_args,
+    ),
+    "uninstall": ("Uninstall a plugin by name", _add_uninstall_args),
+    "update": ("Update one or all plugins", _add_update_args),
+    "list": ("List installed plugins", None),
+}
+
+
+def create_parser() -> argparse.ArgumentParser:
+    """Create and configure the argument parser (includes plugin subcommands)."""
+    parser = argparse.ArgumentParser(
+        prog="ayder", description="AI-powered CLI assistant", epilog=_HELP_EPILOG
+    )
+
+    # The metavar keeps the old commands out of usage lines and help.
+    subparsers = parser.add_subparsers(dest="subcommand", metavar="{plugin}")
+
+    # `ayder plugin <verb>`: plugin management
+    plugin_parser = subparsers.add_parser(
+        "plugin", help="Manage plugins (install, uninstall, update, list)"
+    )
+    verbs = plugin_parser.add_subparsers(dest="verb", required=True)
+    for verb, (help_text, add_args) in _PLUGIN_VERBS.items():
+        verb_parser = verbs.add_parser(verb, help=help_text)
+        if add_args is not None:
+            add_args(verb_parser)
+
+    # The old top-level commands, deprecated until 2.6.0: same arguments as
+    # their verbs, and no help= so the command list doesn't show them.
+    for old, verb in _OLD_PLUGIN_COMMANDS.items():
+        _, add_args = _PLUGIN_VERBS[verb]
+        old_parser = subparsers.add_parser(old)
+        if add_args is not None:
+            add_args(old_parser)
 
     _add_common_args(parser)
 
     return parser
 
 
+def _create_detection_parser() -> argparse.ArgumentParser:
+    """Read the arguments as the base parser does, silently, to find the command.
+
+    No -h and no subcommands, so `ayder plugin install -h` reaches the full
+    parser. An argument error means "no plugin command": the base parser then
+    reports it as usual.
+    """
+    parser = argparse.ArgumentParser(
+        prog="ayder", add_help=False, exit_on_error=False
+    )
+    _add_common_args(parser)
+    parser.add_argument("command", nargs="?", default=None)
+    return parser
+
+
+def _is_plugin_command(argv: list[str]) -> bool:
+    """Whether *argv*'s command, read after any options, is `plugin` or an old plugin command.
+
+    Each candidate word is checked with the arguments up to it only: the words
+    after the command are the command's own (`install-plugin src --f` is
+    install's --force, not ayder's --file).
+    """
+    parser = _create_detection_parser()
+    for i, word in enumerate(argv):
+        if word != "plugin" and word not in _OLD_PLUGIN_COMMANDS:
+            continue
+        try:
+            known, _ = parser.parse_known_args(argv[: i + 1])
+        except argparse.ArgumentError:
+            return False
+        if known.command == word:
+            return True
+    return False
+
+
 def _create_base_parser() -> argparse.ArgumentParser:
     """Create a parser without plugin subcommands but with the positional command arg.
 
     Used by main() when no plugin subcommand is detected, so that free-form
-    command strings (e.g. "ayder -w do something") are accepted as plain
+    command strings (e.g. `ayder -w "do something"`) are accepted as plain
     positionals without being validated against subcommand choices.
     """
     parser = argparse.ArgumentParser(
-        prog="ayder", description="AI-powered CLI assistant"
+        prog="ayder", description="AI-powered CLI assistant", epilog=_HELP_EPILOG
     )
     _add_common_args(parser)
 
@@ -247,31 +320,32 @@ def build_logging_settings(args, cfg) -> LoggingSettings:
 
 def main():
     """Main entry point for the CLI."""
-    _PLUGIN_SUBCOMMANDS = {
-        "install-plugin", "uninstall-plugin", "list-plugins", "update-plugin"
-    }
-    # Detect plugin subcommands before building the parser.  When argparse
-    # has subparsers configured, any unrecognised positional string is
-    # validated against the subcommand choices and raises an error — even
-    # through parse_known_args.  We avoid this by only engaging the
-    # subcommand parser when the invocation actually starts with a known
-    # plugin subcommand name.
-    raw_args = sys.argv[1:]
-    non_option_args = [a for a in raw_args if not a.startswith("-")]
-    _is_plugin_subcommand = bool(
-        non_option_args and non_option_args[0] in _PLUGIN_SUBCOMMANDS
-    )
+    # Find the command the way the parser reads the arguments, so options that
+    # take a value (`-c x.toml plugin list`) don't hide it. The full parser,
+    # whose subcommands reject any other word, is used only for plugin commands.
+    _is_plugin_subcommand = _is_plugin_command(sys.argv[1:])
 
     if _is_plugin_subcommand:
         parser = create_parser()
         args = parser.parse_args()
         args.command = None
+        plugin_verb = (
+            args.verb if args.subcommand == "plugin"
+            else _OLD_PLUGIN_COMMANDS[args.subcommand]
+        )
+        if args.subcommand != "plugin":
+            print(
+                f"{args.subcommand} is now `ayder plugin {plugin_verb}`; "
+                "the old form goes in 2.6.0",
+                file=sys.stderr,
+            )
     else:
-        # Build the parser without subparsers so a free-form "ayder -w do X"
+        # Build the parser without subparsers so a free-form `ayder -w "do X"`
         # command string is accepted as a plain positional.
         parser = _create_base_parser()
         args = parser.parse_args()
         args.subcommand = None
+        plugin_verb = None
 
     # Apply the -c/--config override before anything reads the config file.
     if getattr(args, "config", None):
@@ -306,14 +380,18 @@ def main():
         _run_implement_all_cli,
     )
 
-    # Handle plugin subcommands
-    if args.subcommand == "install-plugin":
+    # Handle `ayder plugin <verb>` and the old plugin commands
+    if plugin_verb == "install":
         from ayder_cli.tools.plugin_manager import (
             install_plugin,
             install_plugin_dependencies,
+            shadowed_folder_notice,
             uninstall_plugin,
             PluginError,
         )
+        notice = shadowed_folder_notice(args.source)
+        if notice:
+            print(notice)
         try:
             manifest = install_plugin(
                 args.source,
@@ -352,7 +430,7 @@ def main():
             sys.exit(1)
         return
 
-    if args.subcommand == "uninstall-plugin":
+    if plugin_verb == "uninstall":
         from ayder_cli.tools.plugin_manager import uninstall_plugin, PluginError
         try:
             uninstall_plugin(args.name, project_path=Path.cwd())
@@ -362,7 +440,7 @@ def main():
             sys.exit(1)
         return
 
-    if args.subcommand == "list-plugins":
+    if plugin_verb == "list":
         from ayder_cli.tools.plugin_manager import list_installed_plugins
         plugins = list_installed_plugins(project_path=Path.cwd())
         if not plugins:
@@ -375,7 +453,7 @@ def main():
                 print(f"  {p['name']:20s} v{p['version']:10s} ({scope}: {source_info})")
         return
 
-    if args.subcommand == "update-plugin":
+    if plugin_verb == "update":
         from ayder_cli.tools.plugin_manager import update_plugin, PluginError
         try:
             updated = update_plugin(args.name, project_path=Path.cwd())

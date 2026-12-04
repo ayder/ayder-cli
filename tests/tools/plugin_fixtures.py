@@ -1,6 +1,6 @@
 """Real plugin folders for plugin-skill tests (GitHub #20).
 
-``write_plugin`` writes what ``ayder install-plugin`` leaves on disk: a
+``write_plugin`` writes what ``ayder plugin install`` leaves on disk: a
 ``plugin.toml``, a definitions module with one tool (or none), an
 implementation module and ``skills/<name>/SKILL.md`` folders.
 """
@@ -95,8 +95,12 @@ def write_plugin(
 
 
 def record_install(plugins_dir: Path, name: str, *, version: str, source: str,
-                   source_type: str = "local") -> None:
-    """Add ``name`` to ``plugins_dir/plugins.json`` as ``install-plugin`` does."""
+                   source_type: str = "local", **extra) -> None:
+    """Add ``name`` to ``plugins_dir/plugins.json`` as ``ayder plugin install`` does.
+
+    ``extra`` adds fields such as ``ref``; without it the entry has the shape
+    installs had before 2.5.12.
+    """
     import json
 
     manifest = Path(plugins_dir) / "plugins.json"
@@ -108,6 +112,7 @@ def record_install(plugins_dir: Path, name: str, *, version: str, source: str,
         "source_type": source_type,
         "installed_at": "2026-12-01T00:00:00+00:00",
         "commit_sha": None,
+        **extra,
     }
     Path(plugins_dir).mkdir(parents=True, exist_ok=True)
     manifest.write_text(json.dumps(data, indent=2), encoding="utf-8")

@@ -3,7 +3,7 @@
 Each installed plugin (global and project-local, from ``plugins.json``) is
 compared with the version at the source it was installed from. Nothing here
 updates a plugin: the TUI shows a message and the user runs
-``ayder update-plugin``. Failures skip that plugin with a debug record.
+``ayder plugin update``. Failures skip that plugin with a debug record.
 """
 
 from __future__ import annotations
@@ -14,6 +14,7 @@ from dataclasses import dataclass
 from datetime import datetime, timedelta
 from pathlib import Path
 from typing import Any, Callable
+from urllib.parse import quote
 from urllib.request import urlopen
 
 from ayder_cli.log import get_logger
@@ -43,15 +44,25 @@ def fetch_text(url: str) -> str:
         return response.read().decode("utf-8")
 
 
-def raw_plugin_toml_url(source: str) -> str:
-    """The plugin.toml of a GitHub source on its default branch (``HEAD``).
+def raw_plugin_toml_url(source: str, ref: str | None = None) -> str:
+    """The plugin.toml of a GitHub source, at the ref it was installed from.
 
-    ``download_plugin`` installs from the default branch too, whatever branch
-    the URL names.
+    ``ref`` is the one recorded at install. Without it (the default branch, or
+    an install from before refs were recorded) the file is read at ``HEAD``.
     """
     github = parse_github_url(source)
-    path = f"{github.path}/" if github.path else ""
-    return f"https://raw.githubusercontent.com/{github.owner}/{github.repo}/HEAD/{path}plugin.toml"
+    tail = github.tree_tail
+    if ref and tail and (tail == ref or tail.startswith(f"{ref}/")):
+        at, subdir = ref, tail[len(ref) + 1:]
+    elif tail:
+        at, subdir = "HEAD", tail.partition("/")[2]  # first segment read as the ref
+    else:
+        at, subdir = "HEAD", github.path
+    path = f"{quote(subdir)}/" if subdir else ""
+    return (
+        f"https://raw.githubusercontent.com/{github.owner}/{github.repo}/"
+        f"{quote(at)}/{path}plugin.toml"
+    )
 
 
 def parse_version(text: str) -> tuple[int, ...] | None:
@@ -131,7 +142,7 @@ def _latest(
         return _toml_version(text), False
     if entry["source_type"] != "github":
         return None, False
-    url = raw_plugin_toml_url(entry["source"])
+    url = raw_plugin_toml_url(entry["source"], entry.get("ref"))
     cached = _cached_version(sources, url, now)
     if cached is not None:
         return cached, False
@@ -175,5 +186,5 @@ def update_message(updates: list[PluginUpdate]) -> str:
     target = updates[0].name if len(updates) == 1 else "<name>"
     return (
         f"Plugin updates available: {listed}. "
-        f"Run `ayder update-plugin {target}` (or `ayder update-plugin` for all)."
+        f"Run `ayder plugin update {target}` (or `ayder plugin update` for all)."
     )

@@ -189,6 +189,8 @@ FROZEN_CHAIN_SITES: dict[tuple[str, str, str, str], tuple[str, int]] = {
         "Name(id='tb', ctx=Load())], ctx=Load())", 1),
     ("diagnostics.py", "_handle_asyncio", "opt", "exception"): (
         "Name(id='exc', ctx=Load())", 1),
+    ("tui/widgets.py", "AssistantReply.on_worker_state_changed", "opt", "exception"): (
+        "Name(id='exc', ctx=Load())", 1),
     ("logging_config.py", "_InterceptHandler.emit", "opt", "exception"): (
         "Attribute(value=Name(id='record', ctx=Load()), attr='exc_info', ctx=Load())",
         1),
@@ -209,7 +211,7 @@ FROZEN_CHAIN_SITES: dict[tuple[str, str, str, str], tuple[str, int]] = {
 FROZEN_EXCEPTION_TRUE = 97
 
 # Live chain inputs, counted per method. Printed on every run.
-CHAIN_TALLY: dict[str, int] = {"bind": 6, "opt": 101, "patch": 0}
+CHAIN_TALLY: dict[str, int] = {"bind": 6, "opt": 102, "patch": 0}
 
 # The reviewed composition of THE COMMITTED baseline, frozen by the Phase 5
 # census: 252 retained non-path + 22 paths + 2 deferred interpolated rows, plus

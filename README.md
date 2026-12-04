@@ -643,6 +643,8 @@ The tool system:
 
 By default, `fetch_web` uses the Chrome profile via `curl_cffi` and accepts `impersonate=none` to opt out.
 HTML is returned as text by default, with `parse=false` for the raw body and `links=true` to include link URLs.
+Cookies: `cookies=private` (the default) keeps a cookie jar per agent, `cookies=session` shares one jar between the main agent and its sub-agents, and `cookies=none` sends no stored cookies and keeps none.
+A body over `max_content_chars` (or over the 65,535-character result limit) is saved to the session's scratch directory instead of being cut: the result gives the file and its size. `save_to` writes any body to a file there (relative to the agent's own scratch directory, or an absolute path inside the session's), with `overwrite` and `preview_chars`. Extracted text is saved as UTF-8 and other bodies as their bytes. `timeout_seconds` defaults to 60, and results show the elapsed time.
 Pages rendered by JavaScript require a browser MCP server.
 
 When agents are configured, the `agent` tool is also registered so the main LLM can dispatch them (see [Multi-Agent System](#multi-agent-system)).
@@ -839,30 +841,60 @@ built-in support; your existing `.ayder/mcp.json` continues to work. The legacy
 
 ## Plugins
 
-Official plugins (venv, python, dbs) are maintained in the **[ayder/ayder-plugins](https://github.com/ayder/ayder-plugins)** repository. Install any plugin directly from GitHub:
+Official plugins (venv-tools, python-tools, zendriver-tools) are maintained in the **[ayder/ayder-plugins](https://github.com/ayder/ayder-plugins)** repository. Install one by its name:
 
 ```bash
-ayder install-plugin https://github.com/ayder/ayder-plugins/tree/main/venv-tools
-ayder install-plugin https://github.com/ayder/ayder-plugins/tree/main/python-tools
+ayder plugin install venv-tools
+ayder plugin install python-tools
+ayder plugin install zendriver-tools@<branch>     # at a branch, tag or commit
+ayder plugin install zendriver-tools@v1.2.0       # a release: tag zendriver-tools-v1.2.0
 ```
 
-Plugins can also be hosted in any public GitHub repository — point `install-plugin` at any repo or subdirectory containing a `plugin.toml`.
+Manage installed plugins with the other `ayder plugin` verbs (`ayder plugin -h`
+lists them):
+
+```bash
+ayder plugin list                  # installed plugins, global and project
+ayder plugin update [<name>]       # re-install from the recorded source (all when no name)
+ayder plugin uninstall <name>
+ayder plugin install <source> --project   # into this project's .ayder/plugins/
+```
+
+ayder's own options go before `plugin`: `ayder -c x.toml plugin list`. After the
+verb, only that verb's options are accepted.
+
+The old commands `install-plugin`, `uninstall-plugin`, `update-plugin` and
+`list-plugins` still work in 2.5.x and print the new form; they are removed in 2.6.0.
+
+How sources, refs and tags are resolved, and the naming rules a plugin repository should follow, are in [docs/PLUGIN_GITHUB_SOURCES.md](docs/PLUGIN_GITHUB_SOURCES.md).
+
+A name that is also a folder in the current directory installs that local folder; write `./name` or a path to be explicit.
+
+Plugins can also be hosted in any public GitHub repository — point `ayder plugin install` at any repo or subdirectory containing a `plugin.toml`, or at a `/tree/<branch-or-tag>/<path>` URL to install from that branch or tag:
+
+```bash
+ayder plugin install https://github.com/<owner>/<repo>/tree/<ref>/<plugin-dir>
+```
 
 When the TUI starts, ayder checks in the background whether any installed
 plugin has a higher `version` at the source it was installed from (a local
-folder, or the GitHub repository's default branch), and shows one message
-naming them with the `ayder update-plugin` command to run. Nothing is updated
+folder, or on GitHub the branch, tag or commit its `/tree/<ref>/` URL names,
+else the default branch), and shows one message
+naming them with the `ayder plugin update` command to run. Nothing is updated
 automatically. A GitHub source is checked at most once a day; the result is
 kept in `~/.ayder/plugins/update-check.json`. When the check cannot reach a
 source, it says nothing.
 
-`install-plugin` installs a plugin's `[dependencies]` into ayder's environment,
-but `uv tool install` does not record them, so reinstalling or upgrading ayder
-drops them. When the TUI starts, ayder checks each loaded plugin's declared
-dependencies and shows one message naming any that are missing or outside
-their version range, with the fixes: `ayder install-plugin <source> --force`,
-or `--with "<requirement>"` on your `uv tool install` command so they survive
-reinstalls. Nothing is installed automatically.
+`ayder plugin install` installs a plugin's `[dependencies]` into ayder's
+environment, but `uv tool install` does not record them, so reinstalling or
+upgrading ayder drops them. When ayder starts, it checks each loaded plugin's
+declared dependencies and names any that are missing or outside their version
+range: in the TUI as one message, and in a one-shot run on stderr. For each
+plugin it gives the fixes: the command that reinstalls it from the source it
+was installed from (`ayder plugin install <source> --force`, with `--project`
+and the folder to run it in for a project plugin), or `--with "<requirement>"`
+on your `uv tool install` command so they survive reinstalls. Nothing is
+installed automatically.
 
 An installed plugin's tools are enabled at startup. `/plugin <tag>` switches a
 plugin's capability tag off and on for the session (`/plugin` alone opens a

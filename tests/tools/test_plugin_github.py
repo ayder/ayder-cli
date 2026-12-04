@@ -37,21 +37,21 @@ class TestParseGitHubUrl:
         assert result.repo == "my-single-plugin"
         assert result.path == ""
 
-    def test_tree_url_stripped(self):
+    def test_tree_url_keeps_ref_and_path(self):
         result = parse_github_url(
             "https://github.com/ayder/ayder-plugins/tree/main/dbs-tools"
         )
         assert result.owner == "ayder"
         assert result.repo == "ayder-plugins"
-        assert result.path == "dbs-tools"
+        assert result.tree_tail == "main/dbs-tools"  # resolved by download_plugin
 
-    def test_blob_url_stripped(self):
+    def test_blob_url_keeps_ref_and_path(self):
         result = parse_github_url(
             "https://github.com/ayder/ayder-plugins/blob/v2/tools/dbs"
         )
         assert result.owner == "ayder"
         assert result.repo == "ayder-plugins"
-        assert result.path == "tools/dbs"
+        assert result.tree_tail == "v2/tools/dbs"
 
     def test_invalid_url_not_github(self):
         with pytest.raises(ValueError, match="GitHub"):

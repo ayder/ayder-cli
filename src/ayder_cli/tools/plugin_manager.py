@@ -11,7 +11,10 @@ import tomllib
 from dataclasses import dataclass, field
 from datetime import datetime, timezone
 from pathlib import Path
+import re
+import shlex
 from typing import Any, Callable
+from urllib.parse import quote
 
 from ayder_cli.core.skills import LoadedPlugin, SkillInfo, plugin_skills
 from ayder_cli.log import get_logger
@@ -26,12 +29,17 @@ logger = get_logger("plugin")
 # Plugin directories
 GLOBAL_PLUGINS_DIR = Path.home() / ".ayder" / "plugins"
 PROJECT_PLUGINS_DIR_NAME = ".ayder/plugins"
+OFFICIAL_PLUGIN_REPO = "https://github.com/ayder/ayder-plugins"
 # MCP is built in; the old plugin of this name loads nothing.
 LEGACY_MCP_PLUGIN = "mcp-tool"
 
 
 class PluginError(Exception):
     """Raised for plugin-related errors."""
+
+
+class RefNotFoundError(PluginError):
+    """No branch, tag or commit matches the ref a GitHub URL names."""
 
 
 @dataclass(frozen=True)
@@ -152,8 +160,8 @@ def install_plugin_from_local(
         )
 
     # Copy plugin files. When the source IS the install target — e.g. reinstalling
-    # an already-installed plugin from its own directory with --force, which is
-    # exactly what the missing-dependency warning recommends — the files are
+    # an already-installed plugin from its own directory with --force, which the
+    # missing-dependency warning recommends when no source is recorded — the files are
     # already in place. Skip the copy so we don't rmtree the source out from under
     # ourselves (the dependency reinstall + registry refresh below still run).
     if source_dir.resolve() != target_dir.resolve():
@@ -177,6 +185,9 @@ def install_plugin_from_local(
     return manifest
 
 
+UNREADABLE_REQUIREMENT = "unreadable requirement"
+
+
 @dataclass(frozen=True)
 class DependencyProblem:
     """A loaded plugin's declared dependency that the environment doesn't satisfy."""
@@ -184,6 +195,7 @@ class DependencyProblem:
     plugin: str
     requirement: str  # as declared, e.g. "zendriver>=0.18,<0.19"
     found: str  # "not installed", "installed <version>" or "unreadable requirement"
+    root: Path  # the plugin's installed folder
 
 
 def missing_dependencies(plugins: list[LoadedPlugin]) -> list[DependencyProblem]:
@@ -207,32 +219,74 @@ def missing_dependencies(plugins: list[LoadedPlugin]) -> list[DependencyProblem]
             try:
                 allowed = SpecifierSet(spec)
             except InvalidSpecifier:
-                problems.append(DependencyProblem(plugin.name, requirement, "unreadable requirement"))
+                problems.append(
+                    DependencyProblem(plugin.name, requirement, UNREADABLE_REQUIREMENT, plugin.root)
+                )
                 continue
             try:
                 installed = version(dist)
             except PackageNotFoundError:
-                problems.append(DependencyProblem(plugin.name, requirement, "not installed"))
+                problems.append(
+                    DependencyProblem(plugin.name, requirement, "not installed", plugin.root)
+                )
                 continue
             if not allowed.contains(installed, prereleases=True):
                 problems.append(
-                    DependencyProblem(plugin.name, requirement, f"installed {installed}")
+                    DependencyProblem(
+                        plugin.name, requirement, f"installed {installed}", plugin.root
+                    )
                 )
     return problems
 
 
+def recorded_source(plugin_dir: Path) -> str | None:
+    """The source ``plugin_dir`` was installed from, as the ``plugins.json``
+    beside it records; None when there's no readable record."""
+    try:
+        entry = read_plugins_json(plugin_dir.parent)["plugins"][plugin_dir.name]
+        source = entry["source"]
+    except (OSError, ValueError, KeyError, TypeError):
+        return None  # no record, or a file that isn't the manifest's shape
+    return source if isinstance(source, str) and source else None
+
+
+def reinstall_command(plugin_dir: Path) -> str:
+    """The command that reinstalls ``plugin_dir`` from its recorded source.
+
+    A project plugin's command takes ``--project`` and names the folder to run
+    it in. Without a record the source is the placeholder ``<source>``.
+    """
+    source = recorded_source(plugin_dir)
+    command = f"ayder plugin install {shlex.quote(source) if source else '<source>'} --force"
+    plugins_dir = plugin_dir.parent
+    if plugins_dir.resolve() == GLOBAL_PLUGINS_DIR.resolve():
+        return f"`{command}`"
+    project = plugins_dir.parent.parent  # <project>/.ayder/plugins
+    return f"`{command} --project` (run in {shlex.quote(str(project))})"
+
+
 def dependency_message(problems: list[DependencyProblem]) -> str:
-    """One chat message naming each problem and the fixes."""
+    """One chat message naming each problem and, per plugin, the fixes."""
     lines = [
         "Plugin dependencies missing from ayder's environment — their tools "
         "will fail when called:"
     ]
-    lines += [f"- {p.plugin}: {p.requirement} ({p.found})" for p in problems]
-    lines.append(
-        "Fix: `ayder install-plugin <source> --force`, or keep them across ayder "
-        'reinstalls by adding `--with "<requirement>"` to the `uv tool install` '
-        "command you use for ayder."
-    )
+    by_plugin: dict[Path, list[DependencyProblem]] = {}
+    for problem in problems:
+        by_plugin.setdefault(problem.root, []).append(problem)
+    for root, found in by_plugin.items():
+        lines += [f"- {p.plugin}: {p.requirement} ({p.found})" for p in found]
+        requirements = " ".join(
+            # uv would reject a requirement that doesn't parse: keep the placeholder
+            '--with "<requirement>"' if p.found == UNREADABLE_REQUIREMENT
+            else f'--with "{p.requirement}"'
+            for p in found
+        )
+        lines.append(
+            f"Fix: {reinstall_command(root)}, or keep them across ayder "
+            f"reinstalls by adding `{requirements}` to the `uv tool install` "
+            "command you use for ayder."
+        )
     return "\n".join(lines)
 
 
@@ -342,17 +396,28 @@ def install_plugin_from_github(
     project_local: bool = False,
     project_path: Path | None = None,
     force: bool = False,
+    expected_version: str | None = None,
 ) -> PluginManifest:
-    """Install a plugin from a GitHub URL."""
+    """Install a plugin from a GitHub URL.
+
+    With ``expected_version``, a plugin.toml of another version is refused
+    before anything is installed.
+    """
     source = parse_github_url(url)
     plugins_dir = _get_plugins_dir(project_local, project_path)
 
     # Download to temp directory first
     with tempfile.TemporaryDirectory() as tmp:
         tmp_path = Path(tmp) / "plugin"
-        commit_sha = download_plugin(source, tmp_path)
+        resolved = download_plugin(source, tmp_path)
         manifest = parse_plugin_toml(tmp_path)
         _validate_manifest(manifest)
+        if expected_version is not None and manifest.version != expected_version:
+            raise PluginError(
+                f"{manifest.name} at tag {resolved.ref} is version "
+                f"{manifest.version}, not {expected_version}; this repository "
+                "tags each plugin as <plugin>-v<version>"
+            )
 
         target_dir = plugins_dir / manifest.name
         if target_dir.exists() and not force:
@@ -374,12 +439,77 @@ def install_plugin_from_github(
         "source": url,
         "source_type": "github",
         "installed_at": datetime.now(timezone.utc).isoformat(),
-        "commit_sha": commit_sha,
+        "commit_sha": resolved.commit_sha,
+        "ref": resolved.ref,  # None: the default branch
     }
     _write_plugins_json(plugins_dir, data)
 
     logger.info("Installed plugin '{}' v{}", manifest.name, manifest.version)
     return manifest
+
+
+def _is_bare_name(name: str) -> bool:
+    """A plugin name rather than a URL or a path: no separators and no
+    leading ``.`` or ``~``."""
+    return (
+        bool(name)
+        and not any(sep in name for sep in ("/", "\\", ":"))
+        and not name.startswith((".", "~"))
+    )
+
+
+def resolve_plugin_source(source: str) -> str:
+    """The source to install from: an official name, as ``name`` or
+    ``name@ref``, becomes its URL in the official repo.
+
+    An existing file or folder named ``source`` stays a local path (D6).
+    """
+    if Path(source).exists():
+        return source
+    name, at, ref = source.partition("@")
+    if not _is_bare_name(name):
+        return source
+    if not at:
+        return f"{OFFICIAL_PLUGIN_REPO}/{quote(name)}"
+    if not ref:
+        raise PluginError(f"Missing ref after '@' in '{source}'")
+    return f"{OFFICIAL_PLUGIN_REPO}/tree/{quote(ref)}/{quote(name)}"
+
+
+def shadowed_folder_notice(source: str) -> str | None:
+    """The line `ayder plugin install` prints when ``name@ref`` goes to GitHub while a
+    folder ``name`` sits in the working directory, else None."""
+    if Path(source).exists():
+        return None
+    name, at, ref = source.partition("@")
+    if not (at and ref and _is_bare_name(name) and Path(name).exists()):
+        return None
+    return f"Installing {name} from GitHub at {ref}; ./{name} is not used."
+
+
+_RELEASE_REF = re.compile(r"v(\d+(?:\.\d+)*)")  # name@v1.2.0 (D9)
+
+
+def _install_release(
+    name: str,
+    ref: str,
+    version: str,
+    project_local: bool,
+    project_path: Path | None,
+    force: bool,
+) -> PluginManifest:
+    """``name@v<version>``: the per-plugin tag ``<name>-v<version>`` (R4),
+    else the tag as written; either must hold that version."""
+    try:
+        return install_plugin_from_github(
+            f"{OFFICIAL_PLUGIN_REPO}/tree/{quote(name)}-{ref}/{quote(name)}",
+            project_local, project_path, force, expected_version=version,
+        )
+    except RefNotFoundError:
+        return install_plugin_from_github(
+            f"{OFFICIAL_PLUGIN_REPO}/tree/{ref}/{quote(name)}",
+            project_local, project_path, force, expected_version=version,
+        )
 
 
 def install_plugin(
@@ -388,7 +518,24 @@ def install_plugin(
     project_path: Path | None = None,
     force: bool = False,
 ) -> PluginManifest:
-    """Install a plugin from either a GitHub URL or local path."""
+    """Install a plugin from an official name, a GitHub URL or a local path."""
+    resolved = resolve_plugin_source(source)
+    if resolved != source:
+        name, _, ref = source.partition("@")
+        release = _RELEASE_REF.fullmatch(ref)
+        try:
+            if release:
+                return _install_release(
+                    name, ref, release.group(1), project_local, project_path, force
+                )
+            return install_plugin_from_github(
+                resolved, project_local, project_path, force
+            )
+        except FileNotFoundError as e:
+            raise PluginError(
+                f"No official plugin named '{source.partition('@')[0]}' "
+                f"(looked in {resolved})"
+            ) from e
     if detect_source_type(source) == "github":
         return install_plugin_from_github(
             source, project_local, project_path, force
@@ -602,13 +749,15 @@ def discover_global_plugins() -> tuple[tuple, dict[str, Callable]]:
             logger.warning(
                 "Plugin '{}' is missing a dependency "
                 "({!r}). Reinstall it to install its declared "
-                "dependencies — e.g. `ayder install-plugin "
+                "dependencies — e.g. `ayder plugin install "
                 "{} --force` — or install the package manually.",
                 plugin_dir.name,
                 # ModuleNotFoundError.name is Optional; the fallback keeps the
                 # record readable without falling back to the exception text.
                 e.name or "<unknown>",
-                plugin_dir,
+                # The recorded source: reinstalling from the folder itself
+                # would re-record it as a local copy and lose its GitHub ref.
+                shlex.quote(recorded_source(plugin_dir) or str(plugin_dir)),
             )
         except Exception:  # noqa: BLE001 - plugin sandbox: loading a plugin executes third-party module code
             logger.opt(exception=True).warning("Skipping plugin '{}'", plugin_dir.name)

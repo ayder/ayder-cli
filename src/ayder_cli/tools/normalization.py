@@ -4,6 +4,10 @@ Extracted from tools/registry.py. Single responsibility: transform raw LLM
 arguments into validated, absolute-path-resolved, correctly-typed dicts.
 """
 
+import json
+import math
+from typing import Any
+
 from ayder_cli.tools.definition import TOOL_DEFINITIONS, TOOL_DEFINITIONS_BY_NAME
 from ayder_cli.core.context import ProjectContext
 
@@ -26,9 +30,13 @@ def canonicalize_arguments(tool_name: str, arguments: dict) -> dict:
 
     1. Apply parameter aliases (e.g. ``path`` -> ``file_path``); a canonical key
        already present wins, and aliases apply in declaration order.
-    2. Coerce ``"123"`` to ``123`` for ``integer`` parameters.
-    3. Coerce ``"true"`` / ``"false"`` (case-insensitive, surrounding space
-       ignored) to ``True`` / ``False`` for ``boolean`` parameters.
+    2. Coerce a string argument against the types its parameter accepts: its
+       ``type`` (a name or a list) and the ``type`` of each ``anyOf`` /
+       ``oneOf`` branch. A parameter that accepts ``string`` keeps the string.
+       Otherwise, first fit wins: ``"true"`` / ``"false"`` (case-insensitive,
+       surrounding space ignored) for ``boolean``; ``"123"`` to ``123`` for
+       ``integer`` or ``number``; ``"1.5"`` to ``1.5`` (finite only) for
+       ``number``; JSON text to a dict for ``object`` or a list for ``array``.
 
     Values that cannot be coerced are left as they are, for the schema
     validator to reject. Shared by the execution policy and the chat loop's
@@ -51,18 +59,77 @@ def canonicalize_arguments(tool_name: str, arguments: dict) -> dict:
         for key, schema in props.items():
             if key not in canonical or not isinstance(canonical[key], str):
                 continue
-            expected = schema.get("type")
-            if expected == "integer":
-                try:
-                    canonical[key] = int(canonical[key])
-                except ValueError:
-                    pass  # keep as string; validation will catch it later
-            elif expected == "boolean":
-                word = canonical[key].strip().lower()
-                if word in ("true", "false"):
-                    canonical[key] = word == "true"
+            accepted = _accepted_types(schema)
+            if accepted:
+                canonical[key] = _coerce(canonical[key], accepted)
 
     return canonical
+
+
+def _type_names(declared: object) -> set[str]:
+    """``type`` as declared: a name, a list of names, or absent."""
+    if isinstance(declared, str):
+        return {declared}
+    if isinstance(declared, list):
+        return {name for name in declared if isinstance(name, str)}
+    return set()
+
+
+def _accepted_types(schema: object) -> set[str]:
+    """The types a property schema accepts: its ``type`` and its union branches'."""
+    if not isinstance(schema, dict):
+        return set()
+    accepted = _type_names(schema.get("type"))
+    for union in ("anyOf", "oneOf"):
+        branches = schema.get(union)
+        if isinstance(branches, list):
+            for branch in branches:
+                if isinstance(branch, dict):
+                    accepted |= _type_names(branch.get("type"))
+    return accepted
+
+
+def _coerce(value: str, accepted: set[str]) -> Any:
+    """``value`` converted to the first accepted type it fits, else unchanged.
+
+    A parameter that accepts strings keeps the string as sent.
+    """
+    if "string" in accepted:
+        return value
+    if "boolean" in accepted:
+        word = value.strip().lower()
+        if word in ("true", "false"):
+            return word == "true"
+    if accepted & {"integer", "number"}:
+        try:
+            return int(value)
+        except ValueError:
+            pass
+    if "number" in accepted:
+        try:
+            number = float(value)
+        except ValueError:
+            pass
+        else:
+            if math.isfinite(number):
+                return number
+    if accepted & {"object", "array"}:
+        try:
+            parsed = json.loads(value, parse_constant=_reject_constant)
+        except (ValueError, RecursionError):
+            # JSONDecodeError is a ValueError, and so are NaN/Infinity and
+            # integers past int()'s digit limit; deep nesting recurses out.
+            return value
+        if isinstance(parsed, dict) and "object" in accepted:
+            return parsed
+        if isinstance(parsed, list) and "array" in accepted:
+            return parsed
+    return value
+
+
+def _reject_constant(name: str) -> Any:
+    """NaN and Infinity are not JSON numbers: refuse them, as rule 3 does."""
+    raise ValueError(f"not a JSON number: {name}")
 
 
 def normalize_arguments(
@@ -70,7 +137,7 @@ def normalize_arguments(
 ) -> dict:
     """Canonicalize tool arguments, then resolve path parameters.
 
-    1. ``canonicalize_arguments``: aliases, integer and boolean coercion.
+    1. ``canonicalize_arguments``: aliases and type coercion.
     2. Resolve path parameters to absolute paths via ProjectContext
        (also validates the path is inside the project sandbox).
 

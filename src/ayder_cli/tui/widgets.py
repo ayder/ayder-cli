@@ -1,4 +1,4 @@
-"""TUI widget classes: ChatView (with its thinking, tool and agent items), ActivityBar, AutoCompleteInput, CLIInputBar, StatusBar."""
+"""TUI widget classes: ChatView (with its thinking, tool and agent items), ActivityBar, CLIInputBar, StatusBar."""
 
 import json
 import time
@@ -19,9 +19,9 @@ from textual.highlight import (
 )
 from textual.message import Message
 from textual.reactive import reactive
-from textual.suggester import SuggestFromList
-from textual.widgets import Static, Input, Label, TextArea
+from textual.widgets import Static, Label, TextArea
 from textual.widgets.markdown import Markdown, MarkdownFence
+from textual.worker import Worker, WorkerState
 from rich.cells import cell_len
 from rich.text import Text
 from rich.spinner import Spinner
@@ -116,6 +116,12 @@ class AssistantReply(Markdown):
     tool-call markup that had streamed in), the document is cleared and
     rebuilt. Links do not open on click.
 
+    A draw that fails (an exception from Textual's Markdown) does not end the
+    app: the worker runs with ``exit_on_error=False``, and the reply logs the
+    first failure. A draw fails inside ``append`` after the source already
+    holds the new text, so the block it was drawing is missing; the next chunk
+    therefore clears and rebuilds the document.
+
     The first block carries the ``-first-block`` class, which the themes use
     to drop its top margin. A ``:first-child`` rule would do the same, but
     Textual restyles every block with an order-dependent rule on each mount,
@@ -128,6 +134,8 @@ class AssistantReply(Markdown):
         super().__init__(None, open_links=False, **kwargs)
         self._target = text
         self._draining = False
+        self._draw_failure_logged = False
+        self._dirty = False  # set while an append runs; still set after a failed one
 
     def on_mount(self) -> None:
         self._drain_soon()
@@ -139,21 +147,32 @@ class AssistantReply(Markdown):
             self._drain_soon()
 
     def _drain_soon(self) -> None:
-        if not self._draining and self._target != self.source:
+        if not self._draining and (self._dirty or self._target != self.source):
             self._draining = True
-            self.run_worker(self._drain(), group="assistant-reply")
+            self.run_worker(self._drain(), group="assistant-reply", exit_on_error=False)
+
+    def on_worker_state_changed(self, event: Worker.StateChanged) -> None:
+        if event.worker.group != "assistant-reply" or event.state is not WorkerState.ERROR:
+            return
+        if self._draw_failure_logged:
+            return
+        self._draw_failure_logged = True
+        exc = event.worker.error
+        logger.opt(exception=exc).error("Assistant reply could not be drawn")
 
     async def _drain(self) -> None:
         try:
-            while self._target != self.source:
+            while self._dirty or self._target != self.source:
                 target, shown = self._target, self.source
                 # One batch: no frame shows a cleared document, or a new first
                 # block before it is marked.
                 with self.app.batch_update():
-                    if not target.startswith(shown):
+                    if self._dirty or not target.startswith(shown):
                         await self.update("")
                         shown = ""
+                    self._dirty = True
                     await self.append(target[len(shown):])
+                    self._dirty = False
                     if self.children:
                         self.children[0].add_class("-first-block")
         finally:
@@ -446,7 +465,6 @@ class ChatView(VerticalScroll):
     def __init__(self, **kwargs):
         super().__init__(**kwargs)
         self._message_widgets: list[Static | AssistantReply] = []
-        self._thinking_visible: bool = False
         # In-chat items (see the methods below the message ones).
         self._thinking_item: ThinkingItem | None = None
         self._thinking_started = 0.0
@@ -496,68 +514,21 @@ class ChatView(VerticalScroll):
         """Follow the end again and jump to it."""
         self.anchor()
 
-    def _create_text(
-        self, content: str, msg_type: MessageType, metadata: dict | None = None
-    ) -> Text | None:
-        """Create styled text for a message."""
+    def _create_text(self, content: str, msg_type: MessageType) -> Text:
+        """Create styled text for a user or system message."""
+        text = Text()
         if msg_type == MessageType.USER:
-            text = Text()
             text.append("> ", style="bold cyan")
             text.append(content, style="cyan")
-            return text
-
-        elif msg_type == MessageType.ASSISTANT:
-            return None
-
-        elif msg_type == MessageType.THINKING:
-            text = Text()
-            text.append("  ... ", style="dim italic")
-            # Tail the last N lines so streaming tokens stay pinned at the bottom.
-            lines = content.strip().splitlines()
-            if len(lines) > 4:
-                preview = f"    ({len(lines) - 4} more lines)\n" + "\n".join(lines[-4:])
-            else:
-                preview = content.strip()
-            text.append(preview, style="dim italic")
-            return text
-
-        elif msg_type == MessageType.TOOL_CALL:
-            tool_name = metadata.get("tool_name", "unknown") if metadata else "unknown"
-            text = Text()
-            text.append("  → ", style="dim")
-            text.append(f"{tool_name}", style="bold yellow")
-            if content:
-                text.append(f"({content})", style="yellow")
-            return text
-
-        elif msg_type == MessageType.TOOL_RESULT:
-            text = Text()
-            text.append("  ✓ ", style="bold green")
-            result = content
-            if len(result) > 200:
-                result = result[:200] + "..."
-            text.append(result, style="dim")
-            return text
-
         else:
-            text = Text()
             text.append("# ", style="dim")
             text.append(content, style="dim italic")
-            return text
+        return text
 
-    def set_thinking_visible(self, visible: bool) -> None:
-        """Toggle visibility of all thinking message widgets."""
-        self._thinking_visible = visible
-        for msg, widget in zip(self.messages, self._message_widgets):
-            if msg["type"] == MessageType.THINKING:
-                widget.display = visible
-
-    def add_message(
-        self, content: str, msg_type: MessageType, metadata: dict | None = None
-    ) -> None:
+    def add_message(self, content: str, msg_type: MessageType) -> None:
         """Add a message to the chat view."""
         # Merge consecutive streaming messages
-        if msg_type in (MessageType.ASSISTANT, MessageType.THINKING):
+        if msg_type == MessageType.ASSISTANT:
             if self.messages and self.messages[-1]["type"] == msg_type:
                 self.messages[-1]["content"] += content
                 full_content = self.messages[-1]["content"]
@@ -567,15 +538,9 @@ class ChatView(VerticalScroll):
                     last_widget.set_text(
                         _sanitize_for_assistant_render(full_content).strip()
                     )
-                else:
-                    text = self._create_text(full_content, msg_type, metadata)
-                    if text:
-                        last_widget.update(text)
                 return
 
-        self.messages.append(
-            {"content": content, "type": msg_type, "metadata": metadata}
-        )
+        self.messages.append({"content": content, "type": msg_type})
 
         if msg_type == MessageType.ASSISTANT:
             reply = AssistantReply(
@@ -585,21 +550,18 @@ class ChatView(VerticalScroll):
             self._message_widgets.append(reply)
             self.mount(reply)
         else:
-            text = self._create_text(content, msg_type, metadata)
-            if text:
-                msg_widget = Static(text, classes=f"message {msg_type.value}")
-                self._message_widgets.append(msg_widget)
-                self.mount(msg_widget)
-                # Hide thinking blocks by default
-                if msg_type == MessageType.THINKING and not self._thinking_visible:
-                    msg_widget.display = False
+            msg_widget = Static(
+                self._create_text(content, msg_type), classes=f"message {msg_type.value}"
+            )
+            self._message_widgets.append(msg_widget)
+            self.mount(msg_widget)
 
     # ── Thinking, tool calls and agent runs, drawn in the chat in order ──
 
     def _add_item(self, item: Static, msg_type: MessageType) -> None:
         """Mount an in-chat item in order. Registering it in ``messages`` also
         stops the next assistant chunk from merging into a reply above it."""
-        self.messages.append({"content": "", "type": msg_type, "metadata": {"inchat": True}})
+        self.messages.append({"content": "", "type": msg_type})
         self._message_widgets.append(item)
         self.mount(item)
 
@@ -707,10 +669,6 @@ class ChatView(VerticalScroll):
     def add_assistant_message(self, content: str) -> None:
         """Add an assistant message."""
         self.add_message(content, MessageType.ASSISTANT)
-
-    def add_thinking_message(self, content: str) -> None:
-        """Add a thinking/reasoning message."""
-        self.add_message(content, MessageType.THINKING)
 
     def add_system_message(self, content: str) -> None:
         """Add a system message."""
@@ -837,29 +795,6 @@ class ActivityBar(Horizontal):
         self._generating = False
         self._tools_working = False
         self._refresh_display()
-
-
-class AutoCompleteInput(Input):
-    """
-    Input widget with slash command auto-completion.
-    Shows inline suggestions when user types '/'.
-    Tab accepts the current suggestion.
-    """
-
-    def __init__(self, commands: list[str], **kwargs):
-        self._commands = commands
-        suggester = SuggestFromList(commands, case_sensitive=False)
-        super().__init__(suggester=suggester, **kwargs)
-
-    def on_key(self, event) -> None:
-        """Handle tab to accept suggestion."""
-        if event.key == "tab" and self.value.startswith("/"):  # type: ignore[has-type]
-            event.prevent_default()
-            event.stop()
-            suggestion = self._suggestion
-            if suggestion:
-                self.value = suggestion
-                self.cursor_position = len(self.value)
 
 
 class _SubmitTextArea(TextArea):

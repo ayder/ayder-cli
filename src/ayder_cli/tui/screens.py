@@ -1,5 +1,7 @@
 """Modal screens for the TUI: confirm, permission, safe mode, select, task edit, help, evren terms."""
 
+from typing import TypeVar
+
 from textual.app import ComposeResult
 from textual.binding import Binding
 from textual.containers import Horizontal, Vertical, VerticalScroll
@@ -15,8 +17,27 @@ from ayder_cli.log import get_logger
 
 logger = get_logger("ui")
 
+_R = TypeVar("_R")
 
-class CLIConfirmScreen(ModalScreen[ConfirmResult | None]):
+
+class AnswerOnceScreen(ModalScreen[_R]):
+    """A modal screen that dismisses with its first answer only.
+
+    Two answer keys queued together (a paste, a double tap while the app is busy) reach the
+    handler before the screen is popped. A second dismiss of the same screen raises
+    ScreenStackError, or, when the screen sits above another modal, pops that one too.
+    """
+
+    _answered = False
+
+    def _answer(self, result: _R) -> None:
+        if self._answered:
+            return
+        self._answered = True
+        self.dismiss(result)
+
+
+class CLIConfirmScreen(AnswerOnceScreen[ConfirmResult | None]):
     """
     CLI-style 3-option confirmation screen.
     Options: approve, deny, or provide custom instructions.
@@ -50,16 +71,6 @@ class CLIConfirmScreen(ModalScreen[ConfirmResult | None]):
         self.action_name = action_name
         self.selected_index = 0
         self._retired = False
-        self._answered = False
-
-    def _answer(self, result: ConfirmResult | None) -> None:
-        """Dismiss with the first answer only. Two answer keys queued together (a paste, a double
-        tap while the app is busy) reach the handler before the pop, and a second dismiss of the
-        same screen raises ScreenStackError."""
-        if self._answered:
-            return
-        self._answered = True
-        self.dismiss(result)
 
     def retire(self) -> None:
         """Close the dialog without an answer, for a waiter that ended (R14).
@@ -224,7 +235,7 @@ class CLIConfirmScreen(ModalScreen[ConfirmResult | None]):
         input_widget.can_focus = False
 
 
-class CLIPermissionScreen(ModalScreen[set | None]):
+class CLIPermissionScreen(AnswerOnceScreen[set | None]):
     """
     CLI-style permission toggle screen.
     Allows enabling/disabling tool permission categories.
@@ -311,29 +322,10 @@ class CLIPermissionScreen(ModalScreen[set | None]):
                 self._update_display()
         elif key in ("escape", "q"):
             event.stop()
-            self.dismiss(self._permissions)
+            self._answer(self._permissions)
 
 
-class CLISafeModeScreen(ModalScreen):
-    """
-    CLI-style safe mode block screen.
-    """
-
-    def __init__(self, tool_name: str):
-        super().__init__()
-        self.tool_name = tool_name
-
-    def compose(self) -> ComposeResult:
-        with Vertical():
-            yield Label(f"⛔ Safe Mode: '{self.tool_name}' blocked", classes="title", markup=False)
-            yield Label("Restart without --safe to enable this tool.")
-            yield Label("Press any key to continue...", classes="dim")
-
-    def on_key(self, event) -> None:
-        self.dismiss()
-
-
-class CLISelectScreen(ModalScreen[str | None]):
+class CLISelectScreen(AnswerOnceScreen[str | None]):
     """
     CLI-style selection screen with up/down navigation.
     Appears as an overlay at the bottom with a selectable list.
@@ -450,15 +442,15 @@ class CLISelectScreen(ModalScreen[str | None]):
         elif key in ("enter", "return"):
             event.stop()
             if self.items:
-                self.dismiss(self.items[self.selected_index][0])
+                self._answer(self.items[self.selected_index][0])
             else:
-                self.dismiss(None)
+                self._answer(None)
         elif key in ("escape", "q"):
             event.stop()
-            self.dismiss(None)
+            self._answer(None)
 
 
-class CLIMultiSelectScreen(ModalScreen[set[str] | None]):
+class CLIMultiSelectScreen(AnswerOnceScreen[set[str] | None]):
     """
     CLI-style multi-selection screen with toggle support.
     Returns a set of selected values on confirm, or None on cancel.
@@ -554,10 +546,10 @@ class CLIMultiSelectScreen(ModalScreen[set[str] | None]):
             self._update_display()
         elif key in ("enter", "return"):
             event.stop()
-            self.dismiss(self.selected.copy())
+            self._answer(self.selected.copy())
         elif key in ("escape", "q"):
             event.stop()
-            self.dismiss(None)
+            self._answer(None)
 
 
 class TaskEditScreen(ModalScreen[str | None]):
@@ -595,7 +587,7 @@ class TaskEditScreen(ModalScreen[str | None]):
         self.dismiss(None)
 
 
-class AgentListScreen(ModalScreen[str | None]):
+class AgentListScreen(AnswerOnceScreen[str | None]):
     """
     Modal popup listing all configured agents with live status.
 
@@ -784,12 +776,12 @@ class AgentListScreen(ModalScreen[str | None]):
         elif key in ("enter", "return"):
             event.stop()
             if self._snapshot:
-                self.dismiss(self._snapshot[self.selected_index].get("name"))
+                self._answer(self._snapshot[self.selected_index].get("name"))
             else:
-                self.dismiss(None)
+                self._answer(None)
         elif key in ("escape", "q"):
             event.stop()
-            self.dismiss(None)
+            self._answer(None)
 
 
 # Ctrl+C copies through OSC 52, which some terminals ignore or ask about; the

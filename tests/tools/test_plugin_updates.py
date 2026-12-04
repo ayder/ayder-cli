@@ -1,6 +1,6 @@
 """Newer versions of installed plugins at their sources (spec Part 2).
 
-Plugins are written as ``install-plugin`` leaves them: the plugin folder and
+Plugins are written as ``ayder plugin install`` leaves them: the plugin folder and
 its ``plugins.json`` entry, with the source folder or URL it came from.
 """
 
@@ -121,6 +121,34 @@ def test_a_github_source_is_read_from_its_default_branch(global_dir):
     assert cache["sources"][RAW]["version"] == "1.1.0"
 
 
+def test_a_github_source_is_read_at_its_recorded_ref(global_dir):
+    """Baseline regression: fba679a read HEAD/zdt-1.2-p4-tabs/zendriver-tools."""
+    source = "https://github.com/ayder/ayder-plugins/tree/feat/zdt-1.2-p4-tabs/zendriver-tools"
+    raw = ("https://raw.githubusercontent.com/ayder/ayder-plugins/"
+           "feat/zdt-1.2-p4-tabs/zendriver-tools/plugin.toml")
+    write_plugin(global_dir, "zendriver-tools", tags=("browser",), version="1.0.0")
+    record_install(global_dir, "zendriver-tools", version="1.0.0", source=source,
+                   source_type="github", ref="feat/zdt-1.2-p4-tabs")
+    fetch = Fetch({raw: _toml("1.1.0")})
+
+    assert check_plugin_updates(None, NOW, fetch) == [UPDATE]
+    assert fetch.urls == [raw]
+
+
+def test_a_ref_that_needs_encoding_is_encoded_in_the_raw_url(global_dir):
+    """Baseline regression (review B2): "#" in a ref cut the raw URL short."""
+    source = "https://github.com/ayder/ayder-plugins/tree/fix/%2312/zendriver-tools"
+    raw = ("https://raw.githubusercontent.com/ayder/ayder-plugins/"
+           "fix/%2312/zendriver-tools/plugin.toml")
+    write_plugin(global_dir, "zendriver-tools", tags=("browser",), version="1.0.0")
+    record_install(global_dir, "zendriver-tools", version="1.0.0", source=source,
+                   source_type="github", ref="fix/#12")
+    fetch = Fetch({raw: _toml("1.1.0")})
+
+    assert check_plugin_updates(None, NOW, fetch) == [UPDATE]
+    assert fetch.urls == [raw]
+
+
 def test_a_github_source_is_fetched_at_most_once_a_day(global_dir):
     _install_github(global_dir)
     fetch = Fetch({RAW: _toml("1.1.0")})
@@ -180,7 +208,7 @@ def test_the_message_for_one_update():
 
     assert update_message([UPDATE]) == (
         "Plugin updates available: zendriver-tools 1.0.0 → 1.1.0. "
-        "Run `ayder update-plugin zendriver-tools` (or `ayder update-plugin` for all)."
+        "Run `ayder plugin update zendriver-tools` (or `ayder plugin update` for all)."
     )
 
 
@@ -190,5 +218,5 @@ def test_the_message_for_several_updates():
     other = PluginUpdate("venv-tools", "1.0.0", "1.0.1", "project")
     assert update_message([UPDATE, other]) == (
         "Plugin updates available: zendriver-tools 1.0.0 → 1.1.0, venv-tools 1.0.0 → 1.0.1. "
-        "Run `ayder update-plugin <name>` (or `ayder update-plugin` for all)."
+        "Run `ayder plugin update <name>` (or `ayder plugin update` for all)."
     )

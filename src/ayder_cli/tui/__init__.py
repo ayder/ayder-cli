@@ -17,13 +17,11 @@ from ayder_cli.tui.screens import (
     CLIConfirmScreen,
     CLIHelpScreen,
     CLIPermissionScreen,
-    CLISafeModeScreen,
     CLISelectScreen,
     TaskEditScreen,
 )
 from ayder_cli.tui.widgets import (
     ChatView,
-    AutoCompleteInput,
     CLIInputBar,
     StatusBar,
 )
@@ -205,11 +203,9 @@ __all__ = [
     "CLIConfirmScreen",
     "CLIHelpScreen",
     "CLIPermissionScreen",
-    "CLISafeModeScreen",
     "CLISelectScreen",
     "TaskEditScreen",
     "ChatView",
-    "AutoCompleteInput",
     "CLIInputBar",
     "StatusBar",
     "AyderApp",

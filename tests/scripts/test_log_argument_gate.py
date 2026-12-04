@@ -183,12 +183,12 @@ def test_live_tree_is_clean_and_fully_reconciled():
     code, out = _run()
     assert code == 0, out
     assert f"scanned {_live_py_count()} file(s)" in out, out
-    assert "237 logging call site(s): 231 level-method + 6 emit_event" in out, out
+    assert "238 logging call site(s): 232 level-method + 6 emit_event" in out, out
     assert "155 call site(s) with >=1 interpolated argument" in out, out
     assert "308 interpolated argument(s) after static splat expansion" in out, out
     assert "(295 raw, 5 splat(s) -> 18 key(s))" in out, out
     assert "2 dynamic message row(s)" in out, out
-    assert "107 chain input(s): 6 bind + 101 opt + 0 patch, 1 data row(s)" in out, out
+    assert "108 chain input(s): 6 bind + 102 opt + 0 patch, 1 data row(s)" in out, out
     assert "311 baseline row(s)" in out, out
     assert "0 findings" in out, out
 
@@ -1234,13 +1234,13 @@ def test_chain_tally_visible_and_pinned(tmp_path):
     """The census is printed on every run and pinned on the committed one."""
     code, out = _run()
     assert code == 0, out
-    assert "107 chain input(s): 6 bind + 101 opt + 0 patch, 1 data row(s)" in out
+    assert "108 chain input(s): 6 bind + 102 opt + 0 patch, 1 data row(s)" in out
 
     gate, baseline, root = _isolated_layout(tmp_path)
     _patch_gate(gate, 'CHAIN_TALLY["opt"] = 97')
     code, out = _run(cwd=tmp_path, gate=gate)
     assert code == 1, out
-    assert "CHAIN-TALLY" in out and "101 `.opt()`" in out, out
+    assert "CHAIN-TALLY" in out and "102 `.opt()`" in out, out
 
 
 def test_exception_true_count_is_pinned(tmp_path):
@@ -1255,6 +1255,7 @@ def test_exception_true_count_is_pinned(tmp_path):
 FROZEN_SITE_KEYS = [
     ("diagnostics.py", "_handle_uncaught", "opt", "exception"),
     ("diagnostics.py", "_handle_asyncio", "opt", "exception"),
+    ("tui/widgets.py", "AssistantReply.on_worker_state_changed", "opt", "exception"),
     ("logging_config.py", "_InterceptHandler.emit", "opt", "exception"),
     ("logging_config.py", "_InterceptHandler.emit", "opt", "depth"),
     ("logging_config.py", "_InterceptHandler.emit", "bind", "channel"),

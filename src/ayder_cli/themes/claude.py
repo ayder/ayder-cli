@@ -115,25 +115,6 @@ CLIPermissionScreen .hint {
     margin-top: 1;
 }
 
-/* CLISafeModeScreen - The modal warning when a tool is blocked by safe mode.
-   Targets 'CLISafeModeScreen' in screens.py. */
-CLISafeModeScreen {
-    align: center bottom;
-}
-
-CLISafeModeScreen > Vertical {
-    width: 100%;
-    height: auto;
-    background: #12122a;
-    border-top: solid #c45050;
-    padding: 1 2;
-}
-
-CLISafeModeScreen .title {
-    text-style: bold;
-    color: #c45050;
-}
-
 /* CLISelectScreen - A generic selection modal (used for picking tasks, etc.).
    Targets 'CLISelectScreen' in screens.py. */
 CLISelectScreen {
@@ -454,12 +435,6 @@ ProfileFormScreen > .config-modal {
     margin: 0 2;
 }
 
-/* Generic text selection highlight color. */
-.selection {
-    background: #264f78;
-    color: #e0e0e8;
-}
-
 /* ChatView - The main scrollable area displaying the chat history.
    Targets 'ChatView' widget in widgets.py. */
 ChatView {
@@ -475,77 +450,6 @@ ChatView > Static {
     margin: 0;
     padding: 0;
     background: transparent;
-}
-
-/* User message text ("> Hello"). */
-ChatView .user-message {
-    color: #5eaff5;
-    margin: 1 0 0 0;
-}
-
-/* Assistant message prefix ("<"). */
-ChatView .assistant-message {
-    color: #b8b8c8;
-    margin: 1 0 0 0;
-}
-
-/* The actual Markdown content of the assistant's reply. */
-ChatView .assistant-message-content {
-    margin: 0 0 0 2;
-    color: #b8b8c8;
-}
-
-/* Styling for the <think> blocks (reasoning text). */
-ChatView .thinking {
-    color: #555570;
-    margin: 0;
-    padding-left: 2;
-    text-style: italic;
-}
-
-/* Tool call display ("→ write_file ..."). */
-ChatView .tool-call {
-    color: #d4a043;
-    margin: 0;
-    padding-left: 2;
-}
-
-/* Tool result display ("✓ File written"). */
-ChatView .tool-result {
-    color: #5cb870;
-    margin: 0;
-    padding-left: 2;
-}
-
-/* System messages ("Operation cancelled", "Error: ..."). */
-ChatView .system-message {
-    color: #666680;
-    margin: 1 0 0 0;
-    text-style: italic;
-}
-
-/* Separator lines (if used). */
-ChatView .separator {
-    color: #333350;
-    margin: 1 0 0 0;
-}
-
-/* The "Thinking..." spinner message. */
-ChatView .thinking-message {
-    color: #d4a043;
-    margin: 1 0 0 0;
-}
-
-ChatView .tool-running {
-    color: #d4a043;
-    margin: 0;
-    padding-left: 2;
-}
-
-ChatView .tool-completed {
-    color: #5cb870;
-    margin: 0;
-    padding-left: 2;
 }
 
 /* AssistantReply - An assistant reply: Textual's Markdown widget, so its text can
@@ -636,40 +540,6 @@ ChatView > .agentbox.-expanded {
 ChatView > .toolbox.-expanded.-error,
 ChatView > .agentbox.-expanded.-error {
     border: round #ff5555;
-}
-
-/* AutoCompleteInput - The input field widget with slash command suggestions.
-   Targets 'AutoCompleteInput' in widgets.py. */
-AutoCompleteInput {
-    border: none;
-    background: transparent;
-    color: #e0e0e8;
-    padding: 0 1;
-}
-
-AutoCompleteInput:focus {
-    border: none;
-}
-
-AutoCompleteInput > .input--placeholder {
-    color: #666680;
-}
-
-/* The dropdown menu for slash command suggestions. */
-AutoCompleteInput .suggestions {
-    background: #12122a;
-    border: solid #333350;
-    border-top: none;
-    padding: 0 1;
-    max-height: 12;
-}
-
-AutoCompleteInput .suggestion {
-    padding: 0 1;
-}
-
-AutoCompleteInput .suggestion--highlighted {
-    background: #333350;
 }
 
 /* ActivityBar - Status bar above input showing Thinking/Tools Working spinners.
@@ -763,31 +633,6 @@ StatusBar .key-hint {
 #banner-spacer {
     height: 0;
     background: transparent;
-}
-
-/* BannerWidget - The ASCII art banner shown at startup. */
-BannerWidget {
-    height: auto;
-    background: transparent;
-    padding: 1 2;
-    border-bottom: solid #333350;
-}
-
-BannerWidget .banner-line {
-    text-align: center;
-}
-
-BannerWidget .banner-title {
-    color: #5eaff5;
-    text-style: bold;
-}
-
-BannerWidget .banner-subtitle {
-    color: #666680;
-}
-
-BannerWidget .banner-version {
-    color: #5cb870;
 }
 
 /* AyderApp - The root application screen. */

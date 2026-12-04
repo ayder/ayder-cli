@@ -223,9 +223,9 @@ cli.py:main()
 | `tui/app.py` | Main TUI application | `AyderApp`, `AppCallbacks` |
 | `tui/adapter.py` | Adapter glue between `AyderApp` and `ChatLoop` | callback wiring helpers |
 | `tui/commands.py` | Slash command handlers | `COMMAND_MAP`, `handle_*()`, `open_config_wizard()` |
-| `tui/config_wizard.py` | Config wizard (`/config`, first run) | `ConfigWizardScreen`, `ProviderTypeScreen`, `ProfileFormScreen`, `ConfirmDeleteScreen` |
-| `tui/widgets.py` | Custom widgets | `ChatView` (with `ThinkingItem`, `ToolBox`, `AgentBox`), `ActivityBar`, `CLIInputBar`, `StatusBar`, `AutoCompleteInput` |
-| `tui/screens.py` | Modal screens | `AgentListScreen`, `CLIConfirmScreen`, `CLIHelpScreen`, `CLIMultiSelectScreen`, `CLIPermissionScreen`, `CLISafeModeScreen`, `CLISelectScreen`, `EvrenTermsScreen`, `TaskEditScreen` |
+| `tui/config_wizard.py` | Config wizard (`/config`, first run) | `ConfigWizardScreen`, `ProviderTypeScreen`, `ModelPickerScreen`, `ProfileFormScreen`, `ConfirmDeleteScreen` |
+| `tui/widgets.py` | Custom widgets | `ChatView` (with `ThinkingItem`, `ToolBox`, `AgentBox`), `ActivityBar`, `CLIInputBar`, `StatusBar` |
+| `tui/screens.py` | Modal screens | `AnswerOnceScreen` (base: dismisses with the first answer only), `AgentListScreen`, `CLIConfirmScreen`, `CLIHelpScreen`, `CLIMultiSelectScreen`, `CLIPermissionScreen`, `CLISelectScreen`, `EvrenTermsScreen`, `TaskEditScreen` |
 | `tui/parser.py` | TUI-specific parsing | `content_processor()` |
 | `tui/helpers.py` | UI helpers | `create_tui_banner()` |
 | `tui/keybindings.py` | Keybinding declarations | `BINDINGS` |
@@ -289,9 +289,9 @@ drivers, the registry, or `OllamaProvider` are required.
 | `tools/hooks.py` | Pre/post execution callback scaffolding | hook registration + invocation |
 | `tools/schemas.py` | Generated OpenAI schemas | `tools_schema`, `TOOL_PERMISSIONS` |
 | `tools/plugin_api.py` | Public plugin entry-point contract | Plugin protocol |
-| `tools/plugin_manager.py` | Plugin discovery + lifecycle; records loaded global plugins and rejects skill-name clashes | `discover_global_plugins()`, `global_plugins()`, `skill_clash()`, `loaded_plugin()`, `load_plugin_definitions()`, `install_plugin()` |
-| `tools/plugin_updates.py` | Startup check for newer versions of installed plugins at their sources (local folder or GitHub default branch), cached 24 h | `check_plugin_updates()`, `update_message()`, `PluginUpdate`, `raw_plugin_toml_url()` |
-| `tools/plugin_github.py` | GitHub-sourced plugin fetcher | remote-plugin loader |
+| `tools/plugin_manager.py` | Plugin discovery + lifecycle; records loaded global plugins and rejects skill-name clashes | `discover_global_plugins()`, `global_plugins()`, `skill_clash()`, `loaded_plugin()`, `load_plugin_definitions()`, `install_plugin()`, `resolve_plugin_source()` (official names, `name@ref`) |
+| `tools/plugin_updates.py` | Startup check for newer versions of installed plugins at their sources (local folder, or GitHub at the recorded ref, else the default branch), cached 24 h | `check_plugin_updates()`, `update_message()`, `PluginUpdate`, `raw_plugin_toml_url()` |
+| `tools/plugin_github.py` | GitHub-sourced plugin fetcher; resolves the ref in a `/tree/<ref>/` URL and downloads at one commit | `parse_github_url()`, `download_plugin()`, `ResolvedPlugin` |
 | `tools/builtins/filesystem.py` | File system tool impls | `file_explorer()`, `read_file()`, `file_editor()` |
 | `tools/builtins/search.py` | Search tool impls | `search_codebase()`, `get_project_structure()` |
 | `tools/builtins/shell.py` | Shell execution impl: own session, closed stdin, prompts/pagers off (`GIT_TERMINAL_PROMPT=0`, `PAGER`/`GIT_PAGER=cat`; `environment` overrides), process-group kill on timeout with partial output, per-stream output bounds | `bash()` |
@@ -301,7 +301,7 @@ drivers, the registry, or `OllamaProvider` are required.
 | `tools/builtins/task_tool.py` | `task` tool (`action`: create / list / show / status / update_status / update / update_dependencies) | `task()` |
 | `tools/builtins/tasks.py` | Task file helpers used by the `task` tool and `TaskRunner` | `create_task()`, `list_tasks()`, `show_task()`, `resolve_task_path()` |
 | `tools/builtins/skill.py` | Skill tool impl | `skill()`, `discover_skills()` |
-| `tools/builtins/web.py` | HTTP fetch tool using `curl_cffi` with Chrome impersonation and HTML text extraction | `fetch_web()` |
+| `tools/builtins/web.py` | HTTP fetch tool using `curl_cffi` with Chrome impersonation and HTML text extraction; per-agent or session cookie jars (`WebState`, injected as `web_state`); `save_to` and over-cap bodies saved to scratch | `fetch_web()`, `WebState`, `CookieJar` |
 | `tools/builtins/utils_tools.py` | Misc utility tools | `manage_environment_vars()` |
 | `tools/builtins/*_definitions.py` | Per-domain tool definitions (10 files) | `TOOL_DEFINITIONS` tuples auto-discovered at import |
 
@@ -552,7 +552,7 @@ registry.execute("read_file", {"file_path": "main.py"})
 2. **New Application-Layer Shared Logic**: Add to `application/` and import from `loops/chat_loop.py`.
 3. **New TUI Commands**: Add to `tui/commands.py`, add to `COMMAND_MAP`.
 4. **New Widgets**: Add to `tui/widgets.py`, import in `tui/app.py`.
-5. **New Screens**: Add to `tui/screens.py`, push via `app.push_screen()`.
+5. **New Screens**: Add to `tui/screens.py`, push via `app.push_screen()`. A screen that answers from a key or message handler (`on_key`, `OptionList.OptionSelected`, `Input.Submitted`) derives from `AnswerOnceScreen` and answers with `self._answer(...)`: two keys queued together reach the handler before the pop, and a second `dismiss` raises ScreenStackError or pops the screen underneath.
 6. **New Themes**: Add to `themes/<name>.py`, import in `themes/__init__.py`.
 
 ---
@@ -615,7 +615,7 @@ Key features:
 - Tool calls run in emission order. Consecutive calls that are parallel-safe (`ToolDefinition.parallel_safe`, default False) and auto-approved run concurrently (`asyncio.as_completed`). Every other call runs alone, after confirmation if required. Once the user answers a confirmation with instructions, no later call in the batch runs. MCP tools default to parallel-safe; `.ayder/mcp.json` `"parallel"` and the tools' annotations override that
 - Confirmation gate applies to **both** OpenAI-format and XML/JSON custom tool calls
 - `ExecutionPolicy.execute_with_registry()` is the single execution entry (object check → `canonicalize_arguments()` → validate → permission → execute). Canonicalization applies aliases and `"123"`/`"true"`/`"false"` coercion; the loop's required-argument gate uses the same function
-- Argument integrity: `_parse_tool_arguments()` reports `ok`, `repaired` or `invalid`. Non-object arguments never run. Arguments repaired after being cut off (output token limit) run only for tools registered explicitly as `r`; other tools get an error asking the model to resend in smaller calls
+- Argument integrity: `_ParsedCall` (through `_parse_arguments()`) reports `ok`, `repaired` or `invalid`. Non-object arguments never run. Arguments repaired after being cut off (output token limit) run only for tools registered explicitly as `r`; other tools get an error asking the model to resend in smaller calls
 - Cancellation: each batch owns a `_ToolBatch`. Workers refuse to start once the batch is cancelled and record their own result and `tool_call` event. When a batch ends early (Ctrl+C or a raising callback), a `finally` appends exactly one tool message per unanswered call: its result, an "interrupted, may have partially applied" notice, or a "cancelled before it ran" notice. Running workers are not awaited, so Ctrl+C returns at once
 - Token usage tracking and iteration limiting
 - Pre-iteration hook (`pre_iteration_hook`) used by the agent system to inject summaries
