@@ -399,12 +399,21 @@ def uninstall_plugin(
     raise PluginError(f"Plugin '{name}' not found")
 
 
+def project_plugins_dir(project_path: Path | None) -> Path | None:
+    """The project's plugins folder, or None when there is no project or the
+    folder is the global one (a project at the home folder)."""
+    if project_path is None:
+        return None
+    folder = Path(project_path) / PROJECT_PLUGINS_DIR_NAME
+    if folder.resolve() == GLOBAL_PLUGINS_DIR.resolve():
+        return None
+    return folder
+
+
 def _search_plugin_dirs(project_path: Path | None = None) -> list[Path]:
     """Return plugin directories to search, global first."""
-    dirs = [GLOBAL_PLUGINS_DIR]
-    if project_path:
-        dirs.append(project_path / PROJECT_PLUGINS_DIR_NAME)
-    return dirs
+    project = project_plugins_dir(project_path)
+    return [GLOBAL_PLUGINS_DIR] if project is None else [GLOBAL_PLUGINS_DIR, project]
 
 
 def list_installed_plugins(

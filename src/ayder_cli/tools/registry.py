@@ -187,13 +187,13 @@ def _load_project_plugins(reg: ToolRegistry, project_path: Path) -> None:
         global_plugins,
         load_plugin_definitions,
         loaded_plugin,
+        project_plugins_dir,
         skill_clash,
-        PROJECT_PLUGINS_DIR_NAME,
         GLOBAL_PLUGINS_DIR,
     )
 
-    plugins_dir = project_path / PROJECT_PLUGINS_DIR_NAME
-    if not plugins_dir.exists():
+    plugins_dir = project_plugins_dir(project_path)
+    if plugins_dir is None or not plugins_dir.exists():
         return
 
     for plugin_dir in sorted(plugins_dir.iterdir()):
