@@ -974,7 +974,7 @@ def _load_skill_for_user(
     chat_view.add_system_message(f"Activated skill: {info.name}")
     if command:
         chat_view.add_user_message(command)
-    _after_change(app, active + [info.name])
+    _after_change(app)
     return True
 
 
@@ -1272,7 +1272,7 @@ def _unload_unavailable_skills(app: "AyderApp", chat_view: ChatView) -> None:
     if not gone:
         return
     app.messages.append({"role": "user", "content": unload_notice(gone)})
-    _after_change(app, [name for name in active if name not in gone])
+    _after_change(app)
     chat_view.add_system_message(f"Unloaded skills of disabled plugins: {', '.join(gone)}")
 
 

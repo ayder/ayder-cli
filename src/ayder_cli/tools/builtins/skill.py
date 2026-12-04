@@ -1,9 +1,8 @@
 """The ``skill`` tool: list, load, read and unload skills.
 
 Kept from the old file, unchanged, so the log-argument baseline (keyed by
-qualname) does not move: ``_set_status_skill`` and ``_new_agent_generation``
-with their logger calls and broad handlers. Their callers pass a display
-string instead of one skill name.
+qualname) does not move: ``_new_agent_generation`` with its logger call and
+broad handler. (The status bar shows no skill since 2.5.13.)
 """
 
 from __future__ import annotations
@@ -27,26 +26,12 @@ from ayder_cli.log import get_logger
 
 logger = get_logger("tool")
 
-__all__ = ["SkillInfo", "discover_skills", "skill", "status_text"]
+__all__ = ["SkillInfo", "discover_skills", "skill"]
 
 
 def discover_skills(project_ctx: ProjectContext) -> list[SkillInfo]:
     """Every discovered skill, unfiltered (the user's ``/skill`` view)."""
     return discover_all(Path(project_ctx.root))
-
-
-def status_text(names: list[str]) -> str | None:
-    """Status-bar text for the active skills, or None when there are none."""
-    return ", ".join(names) or None
-
-
-def _set_status_skill(app: Any, skill_name: str | None) -> None:
-    try:
-        from ayder_cli.tui.widgets import StatusBar
-
-        app.query_one("#status-bar", StatusBar).set_skill(skill_name)
-    except Exception:  # noqa: BLE001 - TUI status-bar update: a widget lookup failure must not fail the skill invocation
-        logger.opt(exception=True).debug("Failed to update status bar skill indicator")
 
 
 def _new_agent_generation(app: Any) -> None:
@@ -58,11 +43,10 @@ def _new_agent_generation(app: Any) -> None:
             logger.opt(exception=True).warning("Failed to advance agent generation")
 
 
-def _after_change(app: Any, active_names: list[str]) -> None:
+def _after_change(app: Any) -> None:
     if app is None:
         return
     _new_agent_generation(app)
-    _set_status_skill(app, status_text(active_names))
 
 
 def _default_scope(project_ctx: ProjectContext, app: Any) -> SkillScope:
@@ -122,7 +106,7 @@ def skill(
             block = render_skill_block(info)
             if isinstance(block, ToolError):
                 return block
-            _after_change(app, active_names + [name])
+            _after_change(app)
             return ToolSuccess(block)
 
         case "read":
@@ -154,7 +138,7 @@ def skill(
             targets = [name] if name else active_names
             if not targets:
                 return ToolSuccess("No active skill to unload.")
-            _after_change(app, [n for n in active_names if n not in targets])
+            _after_change(app)
             return ToolSuccess(unload_notice(targets))
 
         case _:

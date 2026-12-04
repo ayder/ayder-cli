@@ -1462,6 +1462,15 @@ class _CwdLabel(Label):
         return Text(_shorten_left(self.display_text, room) + _STATUS_SEP)
 
 
+_PERMISSION_ORDER = ("r", "w", "x", "http")
+
+
+def permission_text(permissions: set) -> str:
+    """Granted permissions as one word in the order r w x http (``rwxhttp``)."""
+    known = [p for p in _PERMISSION_ORDER if p in permissions]
+    return "".join(known + sorted(set(permissions) - set(_PERMISSION_ORDER)))
+
+
 class StatusBar(Horizontal):
     """
     CLI-style status bar showing context info.
@@ -1484,14 +1493,12 @@ class StatusBar(Horizontal):
         self._permissions = permissions or {"r"}
 
     def compose(self) -> ComposeResult:
-        mode_str = "".join(sorted(self._permissions))
+        # <cwd> | <model> <effort> | <permissions> | ctx: … | <session name><badges>
         yield _CwdLabel(self._cwd_display, id="cwd-label")
-        yield Label(markup_or_plain(f"model: {self.model}"), id="model-label")
-        yield Label(f" | effort: {self.effort}", id="effort-label")
-        yield Label(markup_or_plain(f" | mode: {mode_str}"), id="mode-label")
+        yield Label(self._model_text(), id="model-label")
+        yield Label(f" | {permission_text(self._permissions)}", id="mode-label")
         yield Label(" | ctx: —", id="token-label")
-        yield Label(" | files: 0", id="files-label")
-        yield Label("", id="skill-label")
+        yield Label("", id="session-label")
         yield Label("", id="plugin-badges")
         yield Static(classes="spacer")
         yield Label("Ctrl+H Help", classes="key-hint")
@@ -1501,16 +1508,24 @@ class StatusBar(Horizontal):
         # before the TUI mounts, so a single refresh here picks it up.
         self.refresh_plugin_badges()
 
+    def _model_text(self) -> "Content":
+        return markup_or_plain(f"{self.model} {self.effort}")
+
     def set_model(self, model: str) -> None:
         """Update the displayed model."""
         self.model = model
-        label = self.query_one("#model-label", Label)
-        label.update(markup_or_plain(f"model: {model}"))
+        self.query_one("#model-label", Label).update(self._model_text())
 
     def set_effort(self, effort: str) -> None:
         """Update the effort displayed immediately after the model."""
         self.effort = effort
-        self.query_one("#effort-label", Label).update(f" | effort: {effort}")
+        self.query_one("#model-label", Label).update(self._model_text())
+
+    def set_session_name(self, name: str) -> None:
+        """Show the session's messaging handle (/rename)."""
+        self.query_one("#session-label", Label).update(
+            markup_or_plain(f" | {name}") if name else ""
+        )
 
     def update_context_usage(self, used: int, total: int) -> None:
         """Update the live context-window usage: current tokens / window size.
@@ -1533,14 +1548,7 @@ class StatusBar(Horizontal):
     def update_permissions(self, permissions: set) -> None:
         """Update permission mode display."""
         self._permissions = permissions
-        mode_str = "".join(sorted(permissions))
-        label = self.query_one("#mode-label", Label)
-        label.update(markup_or_plain(f" | mode: {mode_str}"))
-
-    def set_skill(self, skill_name: str | None) -> None:
-        """Update the active skill label."""
-        label = self.query_one("#skill-label", Label)
-        label.update(markup_or_plain(f" | skill: {skill_name}" if skill_name else ""))
+        self.query_one("#mode-label", Label).update(f" | {permission_text(permissions)}")
 
     @staticmethod
     def _render_badges(

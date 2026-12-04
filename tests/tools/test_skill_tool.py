@@ -159,13 +159,12 @@ def test_unknown_action(tmp_path):
     assert "list, load, read, unload" in result
 
 
-def test_load_with_app_updates_status_and_generation(tmp_path):
+def test_load_with_app_advances_the_agent_generation(tmp_path):
     _write_skill(tmp_path, "alpha")
     app = MagicMock()
     app.messages = []
     skill(_ctx(tmp_path), "load", name="alpha", app=app)
     app._agent_registry.new_generation.assert_called_once()
-    app.query_one.return_value.set_skill.assert_called_with("alpha")
 
 
 def test_discover_skills_is_unfiltered(tmp_path):
