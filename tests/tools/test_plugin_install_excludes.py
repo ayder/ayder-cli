@@ -100,7 +100,10 @@ def test_a_failed_copy_keeps_the_installed_version(global_dir, source):
     before copying, so a copy that failed left new files under the old record
     or nothing at all."""
     install_plugin_from_local(source)
-    before = sorted(p.name for p in (global_dir / "demo-tools").iterdir())
+    installed = global_dir / "demo-tools"
+    before = sorted(p.name for p in installed.iterdir())
+    old_toml = (installed / "plugin.toml").read_text()
+    (source / "plugin.toml").write_text(old_toml + "# the next version\n")
     unreadable = source / "secret.py"
     unreadable.write_text("x = 1\n")
     unreadable.chmod(0)
@@ -109,6 +112,7 @@ def test_a_failed_copy_keeps_the_installed_version(global_dir, source):
             install_plugin_from_local(source, force=True)
     finally:
         unreadable.chmod(0o644)
-    assert sorted(p.name for p in (global_dir / "demo-tools").iterdir()) == before
+    assert sorted(p.name for p in installed.iterdir()) == before
+    assert (installed / "plugin.toml").read_text() == old_toml  # not the half-copied version
     assert [p.name for p in global_dir.iterdir() if p.name.startswith(".")] in ([], [".installing"])
     assert not any((global_dir / ".installing").glob("*"))
