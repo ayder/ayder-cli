@@ -220,3 +220,11 @@ def test_the_message_for_several_updates():
         "Plugin updates available: zendriver-tools 1.0.0 → 1.1.0, venv-tools 1.0.0 → 1.0.1. "
         "Run `ayder plugin update <name>` (or `ayder plugin update` for all)."
     )
+
+
+def test_a_disabled_plugin_is_not_checked(global_dir, tmp_path):
+    """Baseline regression (2.5.13 plugin-disable plan, step 3): a plugin that
+    is not loaded was still offered an update."""
+    source = _install_local(global_dir, tmp_path / "src", "g", installed="1.0.0", latest="1.1.0")
+    record_install(global_dir, "g", version="1.0.0", source=str(source), disabled=True)
+    assert check_plugin_updates(tmp_path / "proj", NOW) == []

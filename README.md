@@ -858,6 +858,8 @@ lists them):
 ayder plugin list                  # installed plugins, global and project
 ayder plugin update [<name>]       # re-install from the recorded source (all when no name)
 ayder plugin uninstall <name>
+ayder plugin disable <name>        # keep it installed but don't load it (from the next start)
+ayder plugin enable <name>
 ayder plugin install <source> --project   # into this project's .ayder/plugins/
 ```
 

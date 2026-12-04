@@ -95,7 +95,11 @@ def _installed(project_path: Path | None) -> list[tuple[str, str, dict]]:
     for scope, plugins_dir in dirs:
         try:
             entries = plugin_manager.read_plugins_json(plugins_dir)["plugins"]
-            found.extend((scope, name, entries[name]) for name in sorted(entries))
+            found.extend(
+                (scope, name, entries[name])
+                for name in sorted(entries)
+                if not entries[name].get("disabled")  # not loaded, so not offered
+            )
         except (OSError, ValueError, KeyError, TypeError) as exc:
             logger.debug("Plugin update check skipped the {} plugins ({})", scope, type(exc).__name__)
     return found
