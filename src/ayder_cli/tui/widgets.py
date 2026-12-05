@@ -136,9 +136,19 @@ class AssistantReply(Markdown):
         self._draining = False
         self._draw_failure_logged = False
         self._dirty = False  # set while an append runs; still set after a failed one
+        self._document_ready = False  # Markdown's own mount update has finished
 
-    def on_mount(self) -> None:
-        self._drain_soon()
+    def on_markdown_table_of_contents_updated(
+        self, event: Markdown.TableOfContentsUpdated
+    ) -> None:
+        """Markdown posts this after each update, the first time from its own
+        mount handler, which runs after this class's handlers and clears the
+        document with ``update("")``. A draw started before that is cleared,
+        and its redraw parses from a stale line: only the last block of a
+        one-shot reply such as /help was left. Draw only once it has run."""
+        if event.markdown is self:
+            self._document_ready = True
+            self._drain_soon()
 
     def set_text(self, text: str) -> None:
         """Show ``text``, the whole reply so far; the widget catches up in the background."""
@@ -147,6 +157,8 @@ class AssistantReply(Markdown):
             self._drain_soon()
 
     def _drain_soon(self) -> None:
+        if not self._document_ready:
+            return  # the first draw starts once Markdown's mount update has run
         if not self._draining and (self._dirty or self._target != self.source):
             self._draining = True
             self.run_worker(self._drain(), group="assistant-reply", exit_on_error=False)
@@ -673,6 +685,18 @@ class ChatView(VerticalScroll):
     def add_system_message(self, content: str) -> None:
         """Add a system message."""
         self.add_message(content, MessageType.SYSTEM)
+
+    def add_command_output(self, markdown: str) -> None:
+        """A slash command's output, drawn as Markdown in its own item.
+
+        Recorded as a system entry, so no assistant chunk merges into it, and
+        never merged into a reply above it (an answer that arrives late, such
+        as /quota's, may follow a streaming reply). Not part of the conversation.
+        """
+        self.messages.append({"content": markdown, "type": MessageType.SYSTEM})
+        reply = AssistantReply(markdown.strip(), classes="message assistant")
+        self._message_widgets.append(reply)
+        self.mount(reply)
 
     def clear_messages(self) -> None:
         """Clear all messages from the chat view."""
@@ -1438,6 +1462,17 @@ class _CwdLabel(Label):
         return Text(_shorten_left(self.display_text, room) + _STATUS_SEP)
 
 
+_PERMISSION_ORDER = ("r", "w", "x", "http")
+_KEY_HINT = "Ctrl+H Help"
+_MCP_PREFIX = "MCP: "  # tools/mcp.py: "MCP: <server>, <server>" when connected
+
+
+def permission_text(permissions: set) -> str:
+    """Granted permissions as one word in the order r w x http (``rwxhttp``)."""
+    known = [p for p in _PERMISSION_ORDER if p in permissions]
+    return "".join(known + sorted(set(permissions) - set(_PERMISSION_ORDER)))
+
+
 class StatusBar(Horizontal):
     """
     CLI-style status bar showing context info.
@@ -1458,35 +1493,87 @@ class StatusBar(Horizontal):
         self.token_count = 0
         self.active_files: list[str] = []
         self._permissions = permissions or {"r"}
+        self._ctx_text = " | ctx: —"
+        self._badges: tuple[dict[str, tuple[str, str]], "frozenset | set | None"] = ({}, None)
+        # Minimal version: the last folder, effort only when set, no hint,
+        # the MCP badge as a count. Chosen by _fit() whenever the full one
+        # does not fit the bar whole.
+        self._compact = False
 
     def compose(self) -> ComposeResult:
-        mode_str = "".join(sorted(self._permissions))
+        # <cwd> | <model> <effort> | <permissions> | ctx: … | <badges>   Ctrl+H Help
         yield _CwdLabel(self._cwd_display, id="cwd-label")
-        yield Label(markup_or_plain(f"model: {self.model}"), id="model-label")
-        yield Label(f" | effort: {self.effort}", id="effort-label")
-        yield Label(markup_or_plain(f" | mode: {mode_str}"), id="mode-label")
-        yield Label(" | ctx: —", id="token-label")
-        yield Label(" | files: 0", id="files-label")
-        yield Label("", id="skill-label")
+        yield Label(self._model_text(), id="model-label")
+        yield Label(f" | {permission_text(self._permissions)}", id="mode-label")
+        yield Label(self._ctx_text, id="token-label")
         yield Label("", id="plugin-badges")
         yield Static(classes="spacer")
-        yield Label("Ctrl+H Help", classes="key-hint")
+        yield Label(_KEY_HINT, classes="key-hint")
 
     def on_mount(self) -> None:
         # Plugins (e.g. mcp-tool) register their status badge at import time,
         # before the TUI mounts, so a single refresh here picks it up.
         self.refresh_plugin_badges()
 
+    def on_resize(self) -> None:
+        self._fit()
+
+    def _model_text(self, compact: bool | None = None) -> "Content":
+        compact = self._compact if compact is None else compact
+        effort = "" if compact and self.effort == "default" else f" {self.effort}"
+        return markup_or_plain(f"{self.model}{effort}")
+
+    def _full_width(self, width: int) -> int:
+        """Cells the full version needs in a bar ``width`` wide."""
+        sep = cell_len(_STATUS_SEP)
+        last = self._cwd_display.rsplit("/", 1)[-1]
+        budget = max(width // 3, cell_len(f"…/{last}"))
+        cwd = cell_len(_shorten_left(self._cwd_display, min(budget, width - sep))) + sep
+        badges = self._render_badges(*self._badges, compact=False).cell_len
+        return (
+            cwd
+            + self._model_text(compact=False).cell_length
+            + cell_len(f" | {permission_text(self._permissions)}")
+            + cell_len(self._ctx_text)
+            + badges
+            + 1
+            + cell_len(_KEY_HINT)
+        )
+
+    def _fit(self) -> None:
+        """Show the full version if it fits the bar whole, else the minimal one."""
+        width = self.size.width
+        if width <= 0:
+            return
+        self._compact = self._full_width(width) > width
+        try:
+            cwd = self.query_one("#cwd-label", _CwdLabel)
+            model = self.query_one("#model-label", Label)
+            badges = self.query_one("#plugin-badges", Label)
+            hint = self.query_one(".key-hint", Label)
+        except NoMatches:
+            return  # not composed yet
+        last = self._cwd_display.rsplit("/", 1)[-1]
+        short = f"…/{last}" if "/" in self._cwd_display else self._cwd_display
+        shown = short if self._compact and cell_len(short) < cell_len(self._cwd_display) else self._cwd_display
+        if cwd.display_text != shown:
+            cwd.display_text = shown
+            cwd.refresh(layout=True)
+        model.update(self._model_text())
+        badges.update(self._render_badges(*self._badges, compact=self._compact))
+        hint.display = not self._compact
+
     def set_model(self, model: str) -> None:
         """Update the displayed model."""
         self.model = model
-        label = self.query_one("#model-label", Label)
-        label.update(markup_or_plain(f"model: {model}"))
+        self.query_one("#model-label", Label).update(self._model_text())
+        self._fit()
 
     def set_effort(self, effort: str) -> None:
         """Update the effort displayed immediately after the model."""
         self.effort = effort
-        self.query_one("#effort-label", Label).update(f" | effort: {effort}")
+        self.query_one("#model-label", Label).update(self._model_text())
+        self._fit()
 
     def update_context_usage(self, used: int, total: int) -> None:
         """Update the live context-window usage: current tokens / window size.
@@ -1496,10 +1583,9 @@ class StatusBar(Horizontal):
         """
         self.token_count = used
         pct = (used / total * 100.0) if total > 0 else 0.0
-        label = self.query_one("#token-label", Label)
-        label.update(
-            f" | ctx: {self._fmt_tokens(used)}/{self._fmt_tokens(total)} ({pct:.0f}%)"
-        )
+        self._ctx_text = f" | ctx: {self._fmt_tokens(used)}/{self._fmt_tokens(total)} ({pct:.0f}%)"
+        self.query_one("#token-label", Label).update(self._ctx_text)
+        self._fit()
 
     @staticmethod
     def _fmt_tokens(n: int) -> str:
@@ -1509,19 +1595,14 @@ class StatusBar(Horizontal):
     def update_permissions(self, permissions: set) -> None:
         """Update permission mode display."""
         self._permissions = permissions
-        mode_str = "".join(sorted(permissions))
-        label = self.query_one("#mode-label", Label)
-        label.update(markup_or_plain(f" | mode: {mode_str}"))
-
-    def set_skill(self, skill_name: str | None) -> None:
-        """Update the active skill label."""
-        label = self.query_one("#skill-label", Label)
-        label.update(markup_or_plain(f" | skill: {skill_name}" if skill_name else ""))
+        self.query_one("#mode-label", Label).update(f" | {permission_text(permissions)}")
+        self._fit()
 
     @staticmethod
     def _render_badges(
         statuses: dict[str, tuple[str, str]],
         enabled_tags: "frozenset | set | None" = None,
+        compact: bool = False,
     ) -> Text:
         """Build the status-bar text for plugin badges.
 
@@ -1533,9 +1614,13 @@ class StatusBar(Horizontal):
         greyed out — the plugin is installed/connected but turned off via /plugin.
         ``None`` means no tag filter is active (everything enabled), so the
         registered colours are kept.
+
+        ``compact`` (the minimal bar) shows ``MCP: a, b`` as ``MCP: (2)``.
         """
         text = Text()
         for name, (label, color) in sorted(statuses.items()):
+            if compact and label.startswith(_MCP_PREFIX):
+                label = f"{_MCP_PREFIX}({len(label[len(_MCP_PREFIX):].split(','))})"
             display_color = color
             if enabled_tags is not None and name not in enabled_tags:
                 display_color = "grey50"  # disabled via /plugin
@@ -1567,4 +1652,6 @@ class StatusBar(Horizontal):
         except Exception:  # noqa: BLE001 - badge lookup guard: residual after NoMatches; badge rendering is cosmetic
             logger.opt(exception=True).debug("Plugin badge label lookup failed")
             return
-        label.update(self._render_badges(plugin_status.get_all(), self._enabled_tags()))
+        self._badges = (plugin_status.get_all(), self._enabled_tags())
+        label.update(self._render_badges(*self._badges, compact=self._compact))
+        self._fit()

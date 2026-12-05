@@ -4,6 +4,7 @@ from __future__ import annotations
 
 import importlib
 import json
+import os
 import shutil
 import sys
 import tempfile
@@ -30,6 +31,13 @@ logger = get_logger("plugin")
 GLOBAL_PLUGINS_DIR = Path.home() / ".ayder" / "plugins"
 PROJECT_PLUGINS_DIR_NAME = ".ayder/plugins"
 OFFICIAL_PLUGIN_REPO = "https://github.com/ayder/ayder-plugins"
+# Left out of every install: ayder loads only the definitions module
+# plugin.toml names, what it imports, and skills/. Links are left out too:
+# a plugin holds none (docs/PLUGIN_GITHUB_SOURCES.md §1).
+PLUGIN_INSTALL_EXCLUDES = (  # at any depth
+    ".git", ".venv", "__pycache__", "*.pyc", ".pytest_cache", ".ruff_cache",
+)
+PLUGIN_INSTALL_TOP_EXCLUDES = ("tests",)  # in the plugin's own folder only
 # MCP is built in; the old plugin of this name loads nothing.
 LEGACY_MCP_PLUGIN = "mcp-tool"
 
@@ -119,6 +127,23 @@ def _write_plugins_json(plugins_dir: Path, data: dict[str, Any]) -> None:
     )
 
 
+def _refuse_linked_entry_points(source_dir: Path, manifest: PluginManifest) -> None:
+    """An install leaves links out, so a linked plugin.toml or definitions
+    module would install a plugin that cannot load: refuse it instead."""
+    for name in ("plugin.toml", manifest.definitions_file):
+        if name and (source_dir / name).is_symlink():
+            raise PluginError(
+                f"'{name}' is a link; a plugin holds no links. Put the file itself in the plugin's folder."
+            )
+
+
+def _keep_disabled(previous: dict[str, Any] | None, entry: dict[str, Any]) -> dict[str, Any]:
+    """A reinstall keeps a plugin disabled."""
+    if previous and previous.get("disabled"):
+        entry["disabled"] = True
+    return entry
+
+
 def _get_plugins_dir(project_local: bool, project_path: Path | None = None) -> Path:
     """Get the appropriate plugins directory."""
     if project_local:
@@ -140,6 +165,36 @@ def _validate_manifest(manifest: PluginManifest) -> None:
         )
 
 
+def _copy_plugin(source_dir: Path, target_dir: Path) -> None:
+    """Copy a plugin folder to ``target_dir``, replacing what is there, without
+    the excluded names and links.
+
+    The copy goes to ``.installing/<name>`` beside it first, so a copy that
+    fails leaves the installed version as it was. Discovery skips that folder:
+    it holds no plugin.toml of its own.
+    """
+    any_depth = shutil.ignore_patterns(*PLUGIN_INSTALL_EXCLUDES)
+    top = os.fspath(source_dir)
+
+    def ignore(directory: str, names: list[str]) -> set[str]:
+        ignored = set(any_depth(directory, names))
+        if directory == top:
+            ignored.update(n for n in names if n in PLUGIN_INSTALL_TOP_EXCLUDES)
+        ignored.update(n for n in names if os.path.islink(os.path.join(directory, n)))
+        return ignored
+
+    staging = target_dir.parent / ".installing" / target_dir.name
+    shutil.rmtree(staging, ignore_errors=True)
+    try:
+        shutil.copytree(source_dir, staging, ignore=ignore)
+    except OSError:  # shutil.Error too; a leftover from anything else is cleared above next time
+        shutil.rmtree(staging, ignore_errors=True)
+        raise
+    if target_dir.exists():
+        shutil.rmtree(target_dir)
+    staging.rename(target_dir)
+
+
 def install_plugin_from_local(
     source_dir: Path,
     project_local: bool = False,
@@ -149,6 +204,7 @@ def install_plugin_from_local(
     """Install a plugin from a local directory by copying."""
     manifest = parse_plugin_toml(source_dir)
     _validate_manifest(manifest)
+    _refuse_linked_entry_points(source_dir, manifest)
 
     plugins_dir = _get_plugins_dir(project_local, project_path)
     target_dir = plugins_dir / manifest.name
@@ -165,20 +221,18 @@ def install_plugin_from_local(
     # already in place. Skip the copy so we don't rmtree the source out from under
     # ourselves (the dependency reinstall + registry refresh below still run).
     if source_dir.resolve() != target_dir.resolve():
-        if target_dir.exists():
-            shutil.rmtree(target_dir)
-        shutil.copytree(source_dir, target_dir)
+        _copy_plugin(source_dir, target_dir)
 
     # Update plugins.json
     data = read_plugins_json(plugins_dir)
-    data["plugins"][manifest.name] = {
+    data["plugins"][manifest.name] = _keep_disabled(data["plugins"].get(manifest.name), {
         "version": manifest.version,
         "api_version": manifest.api_version,
         "source": str(source_dir.resolve()),
         "source_type": "local",
         "installed_at": datetime.now(timezone.utc).isoformat(),
         "commit_sha": None,
-    }
+    })
     _write_plugins_json(plugins_dir, data)
 
     logger.info("Installed plugin '{}' v{}", manifest.name, manifest.version)
@@ -363,12 +417,53 @@ def uninstall_plugin(
     raise PluginError(f"Plugin '{name}' not found")
 
 
+def set_plugin_disabled(
+    name: str, disabled: bool, project_path: Path | None = None
+) -> bool:
+    """Record whether ``name`` is disabled: a disabled plugin is not loaded.
+
+    Looks in the global folder first, then the project's, as uninstall does.
+    Returns whether the record changed.
+    """
+    for plugins_dir in _search_plugin_dirs(project_path):
+        data = read_plugins_json(plugins_dir)
+        entry = data["plugins"].get(name)
+        if entry is None:
+            continue
+        if bool(entry.get("disabled")) == disabled:
+            return False
+        if disabled:
+            entry["disabled"] = True
+        else:
+            entry.pop("disabled", None)
+        _write_plugins_json(plugins_dir, data)
+        return True
+    raise PluginError(f"Plugin '{name}' not found")
+
+
+def is_disabled(plugins_dir: Path, name: str) -> bool:
+    """Whether ``plugins_dir``'s record marks ``name`` disabled."""
+    try:
+        return bool(read_plugins_json(plugins_dir)["plugins"].get(name, {}).get("disabled"))
+    except (OSError, ValueError, KeyError, AttributeError, TypeError):  # a hand-edited record
+        return False
+
+
+def project_plugins_dir(project_path: Path | None) -> Path | None:
+    """The project's plugins folder, or None when there is no project or the
+    folder is the global one (a project at the home folder)."""
+    if project_path is None:
+        return None
+    folder = Path(project_path) / PROJECT_PLUGINS_DIR_NAME
+    if folder.resolve() == GLOBAL_PLUGINS_DIR.resolve():
+        return None
+    return folder
+
+
 def _search_plugin_dirs(project_path: Path | None = None) -> list[Path]:
     """Return plugin directories to search, global first."""
-    dirs = [GLOBAL_PLUGINS_DIR]
-    if project_path:
-        dirs.append(project_path / PROJECT_PLUGINS_DIR_NAME)
-    return dirs
+    project = project_plugins_dir(project_path)
+    return [GLOBAL_PLUGINS_DIR] if project is None else [GLOBAL_PLUGINS_DIR, project]
 
 
 def list_installed_plugins(
@@ -426,14 +521,11 @@ def install_plugin_from_github(
                 "Use --force to overwrite."
             )
 
-        # Copy to final location
-        if target_dir.exists():
-            shutil.rmtree(target_dir)
-        shutil.copytree(tmp_path, target_dir)
+        _copy_plugin(tmp_path, target_dir)
 
     # Update plugins.json
     data = read_plugins_json(plugins_dir)
-    data["plugins"][manifest.name] = {
+    data["plugins"][manifest.name] = _keep_disabled(data["plugins"].get(manifest.name), {
         "version": manifest.version,
         "api_version": manifest.api_version,
         "source": url,
@@ -441,7 +533,7 @@ def install_plugin_from_github(
         "installed_at": datetime.now(timezone.utc).isoformat(),
         "commit_sha": resolved.commit_sha,
         "ref": resolved.ref,  # None: the default branch
-    }
+    })
     _write_plugins_json(plugins_dir, data)
 
     logger.info("Installed plugin '{}' v{}", manifest.name, manifest.version)
@@ -728,7 +820,7 @@ def discover_global_plugins() -> tuple[tuple, dict[str, Callable]]:
         if not plugin_dir.is_dir() or plugin_dir.name == "plugins.json":
             continue
         toml_path = plugin_dir / "plugin.toml"
-        if not toml_path.exists():
+        if not toml_path.exists() or is_disabled(GLOBAL_PLUGINS_DIR, plugin_dir.name):
             continue
         try:
             skills = plugin_skills(plugin_dir.name, plugin_dir)

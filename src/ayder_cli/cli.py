@@ -147,7 +147,7 @@ _OLD_PLUGIN_COMMANDS = {
 }
 
 
-_HELP_EPILOG = "Plugins: `ayder plugin -h` (install, uninstall, update, list)"
+_HELP_EPILOG = "Plugins: `ayder plugin -h` (install, uninstall, update, list, disable, enable)"
 
 
 def _add_install_args(parser: argparse.ArgumentParser) -> None:
@@ -170,6 +170,10 @@ def _add_uninstall_args(parser: argparse.ArgumentParser) -> None:
     parser.add_argument("name", help="Plugin name to uninstall")
 
 
+def _add_switch_args(parser: argparse.ArgumentParser) -> None:
+    parser.add_argument("name", help="Plugin name")
+
+
 def _add_update_args(parser: argparse.ArgumentParser) -> None:
     parser.add_argument(
         "name", nargs="?", default=None, help="Plugin name (omit for all)"
@@ -184,6 +188,8 @@ _PLUGIN_VERBS = {
     "uninstall": ("Uninstall a plugin by name", _add_uninstall_args),
     "update": ("Update one or all plugins", _add_update_args),
     "list": ("List installed plugins", None),
+    "disable": ("Stop loading a plugin, keeping it installed", _add_switch_args),
+    "enable": ("Load a disabled plugin again", _add_switch_args),
 }
 
 
@@ -450,7 +456,23 @@ def main():
             for p in plugins:
                 source_info = p.get("source", "unknown")
                 scope = p.get("scope", "global")
-                print(f"  {p['name']:20s} v{p['version']:10s} ({scope}: {source_info})")
+                disabled = " (disabled)" if p.get("disabled") else ""
+                print(f"  {p['name']:20s} v{p['version']:10s} ({scope}: {source_info}){disabled}")
+        return
+
+    if plugin_verb in ("disable", "enable"):
+        from ayder_cli.tools.plugin_manager import set_plugin_disabled, PluginError
+        disable = plugin_verb == "disable"
+        try:
+            changed = set_plugin_disabled(args.name, disable, project_path=Path.cwd())
+        except PluginError as e:
+            print(f"Error: {e}", file=sys.stderr)
+            sys.exit(1)
+        if changed:
+            effect = "not loaded" if disable else "loaded"
+            print(f"Plugin '{args.name}' {plugin_verb}d. It is {effect} from the next start of ayder.")
+        else:
+            print(f"Plugin '{args.name}' is already {plugin_verb}d.")
         return
 
     if plugin_verb == "update":

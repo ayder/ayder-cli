@@ -88,13 +88,19 @@ def _toml_version(text: str) -> str:
 def _installed(project_path: Path | None) -> list[tuple[str, str, dict]]:
     """(scope, name, plugins.json entry) per installed plugin, global first."""
     dirs = [("global", plugin_manager.GLOBAL_PLUGINS_DIR)]
-    if project_path is not None:
-        dirs.append(("project", Path(project_path) / plugin_manager.PROJECT_PLUGINS_DIR_NAME))
+    project = plugin_manager.project_plugins_dir(project_path)
+    if project is not None:
+        dirs.append(("project", project))
     found: list[tuple[str, str, dict]] = []
     for scope, plugins_dir in dirs:
         try:
             entries = plugin_manager.read_plugins_json(plugins_dir)["plugins"]
-            found.extend((scope, name, entries[name]) for name in sorted(entries))
+            found.extend(
+                (scope, name, entries[name])
+                for name in sorted(entries)
+                # not loaded, so not offered; any other entry is checked (and skipped there if odd)
+                if not (isinstance(entries[name], dict) and entries[name].get("disabled"))
+            )
         except (OSError, ValueError, KeyError, TypeError) as exc:
             logger.debug("Plugin update check skipped the {} plugins ({})", scope, type(exc).__name__)
     return found

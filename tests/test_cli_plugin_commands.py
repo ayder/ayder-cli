@@ -209,3 +209,50 @@ def test_a_top_level_option_after_the_verb_is_not_ayders(env, installed):
     proc = env.run(f"--config={env.cfg}", "plugin", "list", "--version")
     assert proc.returncode == 2, proc.stdout
     assert "--version" in proc.stderr, proc.stderr
+
+
+# -- ayder plugin disable / enable (2.5.13 plugin-disable plan, step 2) --------
+
+
+def test_list_marks_a_disabled_plugin(env, installed, source):
+    """Baseline regression: a disabled plugin listed like any other."""
+    write_plugin(env.global_plugins, "other")
+    record_install(env.global_plugins, "other", version="1.0.0", source=str(source))
+    record_install(env.global_plugins, "demo", version="1.0.0", source=str(source), disabled=True)
+    proc = env.run("plugin", "list")
+    assert proc.returncode == 0, proc.stderr
+    demo = next(line for line in proc.stdout.splitlines() if " demo " in line)
+    other = next(line for line in proc.stdout.splitlines() if " other " in line)
+    assert demo.endswith(" (disabled)")
+    assert not other.endswith("(disabled)")
+
+
+def test_disable_then_enable(env, installed):
+    """New interface: the verbs, their messages, and what list shows."""
+    proc = env.run("plugin", "disable", "demo")
+    assert proc.returncode == 0, proc.stderr
+    assert "Plugin 'demo' disabled. It is not loaded from the next start of ayder." in proc.stdout
+    assert "(disabled)" in env.run("plugin", "list").stdout
+
+    again = env.run("plugin", "disable", "demo")
+    assert "Plugin 'demo' is already disabled." in again.stdout
+
+    proc = env.run("plugin", "enable", "demo")
+    assert proc.returncode == 0, proc.stderr
+    assert "Plugin 'demo' enabled. It is loaded from the next start of ayder." in proc.stdout
+    assert "(disabled)" not in env.run("plugin", "list").stdout
+    assert "Plugin 'demo' is already enabled." in env.run("plugin", "enable", "demo").stdout
+
+
+def test_disabling_an_unknown_plugin_fails(env):
+    """New interface."""
+    proc = env.run("plugin", "disable", "nope")
+    assert proc.returncode == 1
+    assert "Error: Plugin 'nope' not found" in proc.stderr
+
+
+def test_plugin_help_lists_disable_and_enable(env):
+    """New interface."""
+    proc = env.run("plugin", "-h")
+    assert proc.returncode == 0, proc.stderr
+    assert "disable" in proc.stdout and "enable" in proc.stdout

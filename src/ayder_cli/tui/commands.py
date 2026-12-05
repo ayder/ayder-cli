@@ -7,8 +7,10 @@ being a method on AyderApp. This cuts AyderApp roughly in half.
 from __future__ import annotations
 
 import asyncio
+import json
+import re
 from pathlib import Path
-from typing import TYPE_CHECKING, Callable
+from typing import TYPE_CHECKING, Any, Callable
 
 from ayder_cli.core.config import list_provider_profiles, load_config_for_provider
 from ayder_cli.core.context import ProjectContext
@@ -39,27 +41,23 @@ if TYPE_CHECKING:
 logger = get_logger("ui")
 
 
+def command_offered(app: Any, name: str) -> bool:
+    """Whether /help and Tab completion offer ``name`` under the active
+    profile: /quota only on evren, everything else always."""
+    if name == "/quota":
+        return evren.is_evren_url(getattr(getattr(app, "config", None), "base_url", None))
+    return True
+
+
 def handle_help(app: AyderApp, args: str, chat_view: ChatView) -> None:
-    """Show help message in TUI."""
-    help_text = "**Available Commands:**\n\n"
-    for cmd_name in sorted(COMMAND_MAP):
-        handler = COMMAND_MAP[cmd_name]
-        desc = handler.__doc__ or ""
-        # Use just the first line of the docstring
-        desc = desc.strip().split("\n")[0]
-        help_text += f"- `{cmd_name}` — {desc}\n"
-
-    help_text += "\n**Keyboard Shortcuts:**\n"
-    help_text += "- `Ctrl+Q` — Quit\n"
-    help_text += "- `Ctrl+C` — Copy selected text; cancel when nothing is selected\n"
-    help_text += "- `Ctrl+X` — Cancel operation\n"
-    help_text += "- `Ctrl+O` — Expand tool and agent items in the chat\n"
-    help_text += "- `Ctrl+T` — Expand thinking\n"
-    help_text += "- `Ctrl+G` — Expand agent items\n"
-    help_text += "- `Ctrl+P` — Command palette; **Theme** sets the colours for the session\n"
-    help_text += "- `Ctrl+L` — Clear chat\n"
-
-    chat_view.add_assistant_message(help_text)
+    """List the slash commands; Ctrl+H shows the keyboard shortcuts."""
+    lines = ["**Slash commands:**", ""]
+    for cmd_name in filter(lambda name: command_offered(app, name), COMMAND_MAP):
+        usage, description = COMMAND_HELP[cmd_name]
+        # A code span keeps placeholders such as <name>: bare, Markdown reads them as HTML.
+        lines.append(f"- `{usage}` — {description}")
+    lines += ["", "Keyboard shortcuts: Ctrl+H."]
+    chat_view.add_command_output("\n".join(lines))
 
 
 def handle_provider(app: AyderApp, args: str, chat_view: ChatView) -> None:
@@ -143,6 +141,7 @@ def _apply_provider_switch(
         app.chat_loop.config.model = new_config.model
         app.chat_loop.config.num_ctx = new_config.num_ctx
         app.update_system_prompt_model()
+        app.refresh_commands()  # /quota is offered on evren only
         _agent_reg = getattr(app, "_agent_registry", None)
         if _agent_reg is not None:
             _agent_reg.set_parent_config(new_config)
@@ -237,7 +236,7 @@ async def _show_quota(app: AyderApp, chat_view: ChatView) -> None:
         logger.opt(exception=True).warning("Reading the evren quota failed")
         chat_view.add_system_message(f"Could not read the evren quota: {e}")
         return
-    chat_view.add_system_message(evren.format_quota(quota))
+    chat_view.add_command_output(evren.format_quota(quota))
 
 
 async def _prompt_evren_terms(app: AyderApp, chat_view: ChatView) -> None:
@@ -462,6 +461,22 @@ def handle_tasks(app: AyderApp, args: str, chat_view: ChatView) -> None:
         chat_view.add_system_message(f"Error listing tasks: {e}")
 
 
+_TOOL_TABLE_CHROME = 14  # /tools: table borders and padding plus the reply's margins
+
+
+def _fit_lines(text: str, width: int, rows: int) -> str:
+    """``text`` cut at a word to what wraps into ``rows`` lines of ``width``,
+    ending in "…" when cut."""
+    import textwrap
+
+    wrapped = textwrap.wrap(" ".join(text.split()), width)
+    if len(wrapped) <= rows:
+        return " ".join(wrapped)
+    kept = wrapped[:rows]
+    kept[-1] = textwrap.shorten(kept[-1] + " " + wrapped[rows], width - 1, placeholder="") + "…"
+    return " ".join(kept)
+
+
 def handle_tools(app: AyderApp, args: str, chat_view: ChatView) -> None:
     """Handle /tools command - list currently enabled tools."""
     try:
@@ -473,16 +488,16 @@ def handle_tools(app: AyderApp, args: str, chat_view: ChatView) -> None:
             return
 
         tag_str = ", ".join(sorted(tags)) if tags else "all"
-        tools_text = f"**Enabled Tools** (tags: {tag_str}):\n\n"
-        for tool in schemas:
-            func = tool.get("function", {})
-            name = func.get("name", "Unknown")
-            desc = func.get("description", "No description provided.")
-            if len(desc) > 100:
-                desc = desc[:100] + "..."
-            tools_text += f"- `{name}` — {desc}\n"
+        names = [tool.get("function", {}).get("name", "Unknown") for tool in schemas]
+        # The description column: the chat's width less the name column, the
+        # table's borders and padding, and the reply's margins.
+        column = max(20, chat_view.size.width - max(map(len, names)) - _TOOL_TABLE_CHROME)
+        lines = [f"**Enabled tools** (tags: {tag_str})", "", "| Tool | Description |", "|---|---|"]
+        for name, tool in zip(names, schemas):
+            desc = tool.get("function", {}).get("description") or "No description provided."
+            lines.append(f"| `{name}` | {_cell(_fit_lines(desc, column, 3))} |")
 
-        chat_view.add_assistant_message(tools_text)
+        chat_view.add_command_output("\n".join(lines))
     except Exception as e:  # noqa: BLE001 - slash-command guard: /tools reports listing failures in chat rather than killing the app
         logger.opt(exception=True).error("Tool listing failed")
         chat_view.add_system_message(f"Error listing tools: {e}")
@@ -960,7 +975,7 @@ def _load_skill_for_user(
     chat_view.add_system_message(f"Activated skill: {info.name}")
     if command:
         chat_view.add_user_message(command)
-    _after_change(app, active + [info.name])
+    _after_change(app)
     return True
 
 
@@ -1069,7 +1084,7 @@ def do_clear(app: AyderApp, chat_view: ChatView) -> None:
 
 
 def handle_save_context(app: AyderApp, args: str, chat_view: ChatView) -> None:
-    """Handle /save-context <name>. Triggers the LLM to summarize and save."""
+    """/context save <name>: the model summarizes the conversation into a slot."""
     from ayder_cli.application.message_contract import (
         get_message_content,
         get_message_role,
@@ -1102,10 +1117,10 @@ def handle_save_context(app: AyderApp, args: str, chat_view: ChatView) -> None:
 
 
 def handle_load_context(app: AyderApp, args: str, chat_view: ChatView) -> None:
-    """Handle /load-context <name>. Load a context slot into the conversation."""
+    """/context load <name>: load a context slot into the conversation."""
     name = args.strip()
     if not name:
-        chat_view.add_system_message("Usage: /load-context <name>")
+        chat_view.add_system_message("Usage: /context load <name>")
         return
 
     result = app.registry.execute("context", {"action": "load", "name": name})
@@ -1122,16 +1137,101 @@ def handle_load_context(app: AyderApp, args: str, chat_view: ChatView) -> None:
     app.request_turn(prepare=_prepare, run_loop=False)
 
 
+def _cell(text: str) -> str:
+    """``text`` as one Markdown table cell: ``|`` escaped, and ``<``, which
+    Markdown would read as the start of an HTML tag and drop with what follows."""
+    return " ".join(text.split()).replace("|", "\\|").replace("<", "\\<")
+
+
+def _text_cell(text: str) -> str:
+    """``text`` as a table cell shown as typed: Markdown emphasis and code
+    characters escaped too (for names and times, not for descriptions)."""
+    return _cell(re.sub(r"([\\`*_\[\]])", r"\\\1", text))
+
+
+def _code(text: str) -> str:
+    """``text`` as one inline code span, whatever backticks it holds."""
+    fence = "`" * (max((len(run) for run in re.findall("`+", text)), default=0) + 1)
+    return f"{fence} {text} {fence}" if "`" in text else f"`{text}`"
+
+
+def _size(n: int) -> str:
+    if n < 1024:
+        return f"{n} B"
+    if n < 1024 * 1024:
+        return f"{n / 1024:.1f} KB"
+    return f"{n / (1024 * 1024):.1f} MB"
+
+
+def format_context_list(entries: list[dict]) -> str:
+    """The context tool's slot list as a Markdown table."""
+    if not entries:
+        return "No saved contexts."
+    lines = ["**Saved contexts**", "", "| Name | Saved | Size |", "|---|---|---|"]
+    for entry in entries:
+        name = str(entry.get("name", ""))
+        if entry.get("unreadable"):
+            name += " (unreadable)"
+        saved = str(entry.get("saved_at") or "")[:16].replace("T", " ") or "—"
+        lines.append(
+            f"| {_text_cell(name)} | {_text_cell(saved)} | {_size(int(entry.get('size_bytes', 0)))} |"
+        )
+    return "\n".join(lines)
+
+
+def format_context_stats(stats: dict) -> str:
+    """The context tool's stats as a Markdown list."""
+    total, available = stats["total_tokens"], stats["available_tokens"]
+    cache = str(stats.get("cache_state") or "n/a")
+    ratio = stats.get("cache_hit_ratio")
+    if isinstance(ratio, (int, float)):
+        cache += f", {ratio:.0%} hits"
+    return "\n".join([
+        "**Context**",
+        "",
+        f"- Tokens: {total:,} of {total + available:,} ({stats['utilization_percent']:.1f}%)",
+        f"- Messages: {stats['message_count']} · compactions: {stats['compaction_count']}"
+        f" ({stats['messages_compacted']} messages compacted)",
+        f"- Cache: {cache}",
+        f"- Saved contexts: {stats['saved_contexts_count']}",
+    ])
+
+
 def handle_list_contexts(app: AyderApp, args: str, chat_view: ChatView) -> None:
-    """Handle /list-contexts. Print available context slots."""
+    """/context list: the saved context slots."""
     result = app.registry.execute("context", {"action": "list"})
-    chat_view.add_system_message(f"Saved contexts:\n{str(result)}")
+    if getattr(result, "is_error", False):
+        chat_view.add_system_message(str(result))
+        return
+    chat_view.add_command_output(format_context_list(json.loads(str(result))))
 
 
 def handle_context_stats(app: AyderApp, args: str, chat_view: ChatView) -> None:
-    """Handle /context-stats. Print current token and cache usage."""
+    """/context stats: token and cache usage."""
     result = app.registry.execute("context", {"action": "stats"})
-    chat_view.add_system_message(f"Context stats:\n{str(result)}")
+    if getattr(result, "is_error", False):
+        chat_view.add_system_message(str(result))
+        return
+    chat_view.add_command_output(format_context_stats(json.loads(str(result))))
+
+
+CONTEXT_USAGE = "Usage: /context [stats | list | save <name> | load <name>]"
+
+
+def handle_context(app: AyderApp, args: str, chat_view: ChatView) -> None:
+    """/context stats | list | save <name> | load <name>; alone, stats."""
+    word, _, rest = args.strip().partition(" ")
+    handler = {
+        "": handle_context_stats,
+        "stats": handle_context_stats,
+        "list": handle_list_contexts,
+        "save": handle_save_context,
+        "load": handle_load_context,
+    }.get(word.lower())
+    if handler is None:
+        chat_view.add_system_message(CONTEXT_USAGE)
+        return
+    handler(app, rest, chat_view)
 
 
 
@@ -1187,7 +1287,7 @@ def _unload_unavailable_skills(app: "AyderApp", chat_view: ChatView) -> None:
     if not gone:
         return
     app.messages.append({"role": "user", "content": unload_notice(gone)})
-    _after_change(app, [name for name in active if name not in gone])
+    _after_change(app)
     chat_view.add_system_message(f"Unloaded skills of disabled plugins: {', '.join(gone)}")
 
 
@@ -1320,15 +1420,13 @@ def handle_agent(app: "AyderApp", args: str, chat_view: "ChatView") -> None:
         if not agents:
             chat_view.add_system_message("No agents configured.")
             return
-        lines = ["Configured agents:"]
+        lines = ["**Agents**", ""]
         for name in agents:
             status = app._agent_registry.get_status(name)
             count = app._agent_registry.get_running_count(name)
-            if count > 1:
-                lines.append(f"  {name}: {status} ({count} instances)")
-            else:
-                lines.append(f"  {name}: {status}")
-        chat_view.add_system_message("\n".join(lines))
+            instances = f" ({count} instances)" if count > 1 else ""
+            lines.append(f"- {_code(name)} — {status}{instances}")
+        chat_view.add_command_output("\n".join(lines))
         return
 
     if subcommand == "cancel":
@@ -1408,10 +1506,7 @@ COMMAND_MAP: dict[str, Callable] = {
     "/verbose": handle_verbose,
     "/logging": handle_logging,
     "/compact": handle_compact,
-    "/save-context": handle_save_context,
-    "/load-context": handle_load_context,
-    "/list-contexts": handle_list_contexts,
-    "/context-stats": handle_context_stats,
+    "/context": handle_context,
     "/quota": handle_quota,
     "/plan": handle_plan,
     "/ask": handle_ask,
@@ -1423,4 +1518,48 @@ COMMAND_MAP: dict[str, Callable] = {
     "/plugin": handle_plugin,
     "/agent": handle_agent,
     "/rename": handle_rename,
+}
+
+# What /help shows for each command: (usage, description). Every COMMAND_MAP
+# key has an entry; the wording follows the README's command table.
+COMMAND_HELP: dict[str, tuple[str, str]] = {
+    "/help": ("/help", "List the slash commands"),
+    "/clear": ("/clear", "Clear the conversation; it is saved first as the "
+               "latest-context-before-clear slot"),
+    "/provider": ("/provider [name]", "Switch the LLM provider profile, or pick one"),
+    "/config": ("/config", "Config wizard: add, edit or delete provider profiles "
+                "and set the default"),
+    "/model": ("/model [name]", "Switch the model, or list the available ones"),
+    "/effort": ("/effort [level]", "Set the reasoning effort, or pick one"),
+    "/tasks": ("/tasks [id]", "Browse tasks in .ayder/tasks/, or open one by ID"),
+    "/tools": ("/tools", "List the enabled tools and their descriptions"),
+    "/verbose": ("/verbose", "Toggle verbose mode"),
+    "/logging": ("/logging [level]", "Set the log level for this session, or pick one"),
+    "/compact": ("/compact", "Summarize the conversation, save a context snapshot, "
+                 "clear and reload"),
+    "/context": ("/context [stats | list | save <name> | load <name>]",
+                 "Show context usage, or list, save or load context slots"),
+    "/quota": ("/quota", "evren profile: show concurrent requests and the token quota"),
+    "/plan": ("/plan <request>", "Analyze a request and create implementation tasks"),
+    "/ask": ("/ask <question>", "Ask a general question"),
+    "/implement": ("/implement [id]", "Pick a task to implement, or implement one by ID"),
+    "/notes": ("/notes [file]", "Browse and edit notes in .ayder/notes/, or open one"),
+    "/archive-completed-tasks": ("/archive-completed-tasks", "Move completed tasks "
+                                 "to .ayder/task_archive/"),
+    "/permission": ("/permission", "Toggle the permission levels (r/w/x/http)"),
+    "/skill": ("/skill <name> [request]", "Load a skill as a user message, "
+               "or pick one"),
+    "/plugin": ("/plugin [tag]", "Toggle tool plugins by tag (e.g. venv, http, "
+                "background)"),
+    "/agent": ("/agent list | <name> <task> | cancel <name>", "List agents, "
+               "dispatch one to a task, or cancel one"),
+    "/rename": ("/rename <name>", "Rename this session's messaging handle"),
+}
+
+# Commands removed in 2.5.13 (user, 2026-12-05) -> the form that replaced them.
+REMOVED_COMMANDS: dict[str, str] = {
+    "/save-context": "/context save <name>",
+    "/load-context": "/context load <name>",
+    "/list-contexts": "/context list",
+    "/context-stats": "/context stats",
 }

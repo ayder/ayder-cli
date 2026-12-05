@@ -410,19 +410,19 @@ The context manager is configured under `[context_manager]` in `config.toml`:
 | `max_tool_result_length` | `2048` | Maximum character length for a compressed tool result. |
 | `compress_tool_results` | `true` | Enable automatic tool result compression. |
 
-You can also manually manage context with the `context` tool and its slash-command shortcuts: `/save-context`, `/load-context`, `/list-contexts`, `/context-stats`, and `/compact`.
+You can also manually manage context with the `context` tool and its slash commands: `/context` (`stats`, `list`, `save <name>`, `load <name>`) and `/compact`.
 
 ### Slash Commands
 
 | Command | Description |
 | ------- | ----------- |
-| `/help` | Show available commands and keyboard shortcuts |
+| `/help` | List the slash commands (Ctrl+H for keyboard shortcuts) |
 | `/provider` | Switch LLM provider (interactive selector or direct name) |
 | `/config` | Config wizard: add, edit or delete provider profiles and set the default |
 | `/model` | List available models or switch model (e.g., `/model qwen3-coder`) |
 | `/effort` | Pick reasoning effort or set it directly (e.g., `/effort high`) |
 | `/plugin` | Toggle tool plugins by tag (e.g., venv, http, background, python, dbs) |
-| `/tools` | List currently enabled tools and descriptions |
+| `/tools` | Table of the enabled tools and their descriptions |
 | `/permission` | Toggle permission levels (r/w/x/http) interactively |
 | `/ask` | Ask a general question without using tools |
 | `/plan` | Analyze request and create implementation tasks |
@@ -434,15 +434,16 @@ You can also manually manage context with the `context` tool and its slash-comma
 | `/logging` | Set log level for current session (NONE, ERROR, WARNING, INFO, DEBUG, TRACE) |
 | `/clear` | Clear the conversation (same as Ctrl+L); it is saved first as the `latest-context-before-clear` context slot |
 | `/compact` | Summarize conversation, save a context snapshot, clear, and reload |
-| `/save-context` | Summarize conversation and save it to a named context slot (no clear) |
-| `/load-context` | Load a saved context slot and restore it |
-| `/list-contexts` | List saved context slots |
-| `/context-stats` | Show current token and KV-cache usage |
-| `/quota` | evren profile: show concurrent requests and the token quota |
+| `/context [stats]` | Show current token and cache usage |
+| `/context list` | List saved context slots |
+| `/context save <name>` | Summarize conversation and save it to a named context slot (no clear) |
+| `/context load <name>` | Load a saved context slot and restore it |
+| `/quota` | evren profiles only (listed only there): show concurrent requests and the token quota |
 | `/archive-completed-tasks` | Move completed tasks to `.ayder/task_archive/` |
 | `/agent list` | List configured agents and their current status |
 | `/agent <name> <task>` | Dispatch an agent to run a task in the background |
 | `/agent cancel <name>` | Cancel a running agent |
+| `/rename <name>` | Rename this session's messaging handle |
 
 ### Skills
 
@@ -857,6 +858,8 @@ lists them):
 ayder plugin list                  # installed plugins, global and project
 ayder plugin update [<name>]       # re-install from the recorded source (all when no name)
 ayder plugin uninstall <name>
+ayder plugin disable <name>        # keep it installed but don't load it (from the next start)
+ayder plugin enable <name>
 ayder plugin install <source> --project   # into this project's .ayder/plugins/
 ```
 
@@ -875,6 +878,8 @@ Plugins can also be hosted in any public GitHub repository — point `ayder plug
 ```bash
 ayder plugin install https://github.com/<owner>/<repo>/tree/<ref>/<plugin-dir>
 ```
+
+An install copies the plugin's folder without links, its top-level `tests/`, `.git/`, `.venv/` and Python or tool caches; a GitHub install downloads one archive of the commit. A plugin holds no links (see [docs/PLUGIN_GITHUB_SOURCES.md](docs/PLUGIN_GITHUB_SOURCES.md)).
 
 When the TUI starts, ayder checks in the background whether any installed
 plugin has a higher `version` at the source it was installed from (a local

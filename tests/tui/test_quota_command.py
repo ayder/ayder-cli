@@ -40,6 +40,9 @@ class Chat:
     def add_system_message(self, text: str) -> None:
         self.messages.append(text)
 
+    def add_command_output(self, text: str) -> None:
+        self.messages.append(text)
+
 
 def _app(monkeypatch, base_url: str, quota: dict) -> tuple[SimpleNamespace, Script]:
     script = Script([httpx.Response(200, json=quota)])
@@ -66,9 +69,10 @@ async def test_shows_concurrency_and_token_quota(monkeypatch):
     shown, script = await _quota(monkeypatch, EVREN, LIVE_QUOTA)
 
     assert [(r.method, r.url.path) for r in script.requests] == [("GET", "/v1/quota")]
-    assert "Concurrent requests: 4 of 8" in shown
-    assert "5-minute window: 4,544 of 2,500,000 tokens (resets 2026-12-01T23:51:00+00:00)" in shown
-    assert "Daily tokens: 3,970,472 of 10,000,000 (resets 2026-12-02T00:00:00Z)" in shown
+    assert shown.startswith("**evren quota**\n\n")
+    assert "- Concurrent requests: 4 of 8" in shown
+    assert "- 5-minute window: 4,544 of 2,500,000 tokens (resets 2026-12-01 23:51 UTC)" in shown
+    assert "- Daily tokens: 3,970,472 of 10,000,000 (resets 2026-12-02 00:00 UTC)" in shown
     assert "This model" not in shown
 
 

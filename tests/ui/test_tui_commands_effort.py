@@ -37,7 +37,7 @@ def test_effort_command_discoverable_in_help():
     assert COMMAND_MAP["/effort"] is handle_effort
     view = MagicMock()
     handle_help(None, "", view)
-    assert "/effort" in view.add_assistant_message.call_args.args[0]
+    assert "/effort" in view.add_command_output.call_args.args[0]
 
 
 @pytest.mark.parametrize(

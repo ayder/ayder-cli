@@ -7,6 +7,7 @@ Command handlers are in tui.commands.
 """
 
 from textual.app import App, ComposeResult, InvalidThemeError
+from textual.content import Content
 from textual.css.query import NoMatches
 from textual.widgets import Static
 from textual.timer import Timer
@@ -54,7 +55,13 @@ from ayder_cli.tui.widgets import (
     CLIInputBar,
     StatusBar,
 )
-from ayder_cli.tui.commands import COMMAND_MAP, do_clear, open_config_wizard
+from ayder_cli.tui.commands import (
+    COMMAND_MAP,
+    REMOVED_COMMANDS,
+    command_offered,
+    do_clear,
+    open_config_wizard,
+)
 from ayder_cli.loops.chat_loop import ChatLoop, ChatLoopConfig, new_session_id
 from ayder_cli.services.messaging_inbox import MessagingInbox
 from ayder_cli import __version__ as ayder_version
@@ -144,15 +151,6 @@ class AppCallbacks:
         activity = self._app.query_one("#activity-bar", ActivityBar)
         activity.set_tools_working(False)
         activity.set_generating(False)
-        # Each skill call in a batch reads the history from before the batch, so
-        # the label it set can be stale. The batch's results are in the history
-        # now (ChatLoop calls this after appending them): show the final set.
-        from ayder_cli.core.skills import active_skills
-        from ayder_cli.tools.builtins.skill import status_text
-
-        self._app.query_one("#status-bar", StatusBar).set_skill(
-            status_text([load.name for load in active_skills(self._app.messages)])
-        )
 
     def on_system_message(self, text: str) -> None:
         chat_view = self._app.query_one("#chat-view", ChatView)
@@ -489,7 +487,7 @@ class AyderApp(App):
                 self.messages[0]["content"] += cap_prompts
 
         # Initialize command list from tui.commands
-        self.commands = sorted(COMMAND_MAP.keys())
+        self.commands = sorted(name for name in COMMAND_MAP if command_offered(self, name))
         # Add TUI-only commands to autocomplete
         if "/permission" not in self.commands:
             self.commands.append("/permission")
@@ -758,6 +756,7 @@ class AyderApp(App):
         """Called when app is mounted."""
         install_asyncio_handler(asyncio.get_running_loop())
         self.title = f"ayder - {self.model}"
+        self._show_session_name()
 
         # Start the single serial turn consumer (owns the turn lifecycle)
         self._engine_task = asyncio.create_task(self._turn_consumer())
@@ -946,6 +945,19 @@ class AyderApp(App):
                 "Could not surface the turn error in the chat view"
             )
 
+    def refresh_commands(self) -> None:
+        """Bring Tab completion in line with the active profile after a switch.
+
+        The input bar holds this same list, so it is changed in place.
+        """
+        for name in COMMAND_MAP:
+            offered = command_offered(self, name)
+            if offered and name not in self.commands:
+                self.commands.append(name)
+            elif not offered and name in self.commands:
+                self.commands.remove(name)
+        self.commands.sort()
+
     def _handle_command(self, cmd: str) -> None:
         """Handle slash commands - dispatch to tui.commands handlers."""
         chat_view = self.query_one("#chat-view", ChatView)
@@ -959,6 +971,10 @@ class AyderApp(App):
             handler = COMMAND_MAP.get(cmd_name)
             if handler:
                 handler(self, cmd_args, chat_view)
+            elif cmd_name in REMOVED_COMMANDS:
+                chat_view.add_system_message(
+                    f"Unknown command: {cmd_name}. Use {REMOVED_COMMANDS[cmd_name]}."
+                )
             else:
                 chat_view.add_system_message(
                     f"Unknown command: {cmd_name}. Type /help for available commands."
@@ -1108,6 +1124,7 @@ class AyderApp(App):
         )
         if await inbox.start():
             self._inbox = inbox
+        self._show_session_name()
 
     async def on_unmount(self) -> None:
         """Remove this session's inbox and discovery files on exit."""
@@ -1142,8 +1159,16 @@ class AyderApp(App):
         inbox = getattr(self, "_inbox", None)
         if inbox is not None:
             inbox.set_name(name)
-            return inbox.name
-        return name
+        self._show_session_name()
+        return inbox.name if inbox is not None else name
+
+    def _show_session_name(self) -> None:
+        """The session name, as typed, right-aligned in the input separator."""
+        try:
+            bar = self.query_one(CLIInputBar)
+        except NoMatches:
+            return  # not mounted (tests that build the app without running it)
+        bar.border_title = Content(f" {self.session_name()} ")
 
     def session_name(self) -> str:
         """The handle currently published, falling back to the cwd default."""

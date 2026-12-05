@@ -186,21 +186,22 @@ def _load_project_plugins(reg: ToolRegistry, project_path: Path) -> None:
     from ayder_cli.tools.plugin_manager import (
         global_plugins,
         load_plugin_definitions,
+        is_disabled,
         loaded_plugin,
+        project_plugins_dir,
         skill_clash,
-        PROJECT_PLUGINS_DIR_NAME,
         GLOBAL_PLUGINS_DIR,
     )
 
-    plugins_dir = project_path / PROJECT_PLUGINS_DIR_NAME
-    if not plugins_dir.exists():
+    plugins_dir = project_plugins_dir(project_path)
+    if plugins_dir is None or not plugins_dir.exists():
         return
 
     for plugin_dir in sorted(plugins_dir.iterdir()):
         if not plugin_dir.is_dir() or plugin_dir.name == "plugins.json":
             continue
         toml_path = plugin_dir / "plugin.toml"
-        if not toml_path.exists():
+        if not toml_path.exists() or is_disabled(plugins_dir, plugin_dir.name):
             continue
 
         try:

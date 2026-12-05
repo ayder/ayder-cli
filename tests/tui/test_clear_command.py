@@ -72,13 +72,13 @@ async def test_help_lists_clear(app):
     async with app.run_test() as pilot:
         shown = []
         chat_view = app.query_one("#chat-view", ChatView)
-        original = chat_view.add_assistant_message
+        original = chat_view.add_command_output
 
         def record(text, *a, **kw):
             shown.append(text)
             return original(text, *a, **kw)
 
-        chat_view.add_assistant_message = record
+        chat_view.add_command_output = record
         app._handle_command("/help")
         await pilot.pause()
 

@@ -26,11 +26,11 @@ def test_config_is_a_slash_command():
 
 def test_help_lists_config():
     shown = []
-    chat_view = SimpleNamespace(add_assistant_message=shown.append)
+    chat_view = SimpleNamespace(add_command_output=shown.append)
 
     commands.handle_help(SimpleNamespace(), "", chat_view)
 
-    assert "`/config` — Add, edit or delete provider profiles" in shown[0]
+    assert "`/config` — Config wizard: add, edit or delete provider profiles" in shown[0]
 
 
 def test_autocomplete_offers_config(config_path):

@@ -5,6 +5,7 @@ call with HTTP 403 ``terms_not_accepted`` until the account accepts the current 
 """
 
 from dataclasses import dataclass
+from datetime import datetime, timezone
 from typing import Final
 from urllib.parse import urlsplit
 
@@ -102,9 +103,20 @@ def _count(value: object) -> str | None:
     return f"{value:,}"
 
 
+def _reset_time(value: object) -> str:
+    """An ISO reset time as ``2026-12-01 23:51 UTC``; anything else as given."""
+    try:
+        moment = datetime.fromisoformat(str(value).replace("Z", "+00:00"))
+    except ValueError:
+        return str(value)
+    if moment.tzinfo is not None:
+        moment = moment.astimezone(timezone.utc)
+    return f"{moment:%Y-%m-%d %H:%M} UTC"
+
+
 def format_quota(quota: dict) -> str:
-    """The quota as chat lines; a line whose fields evren left out is skipped."""
-    lines = ["evren quota"]
+    """The quota as Markdown; a line whose fields evren left out is skipped."""
+    lines = ["**evren quota**", ""]
     now, limit = _count(quota.get("concurrent_requests")), _count(quota.get("concurrency_limit"))
     if now and limit:
         lines.append(f"- Concurrent requests: {now} of {limit}")
@@ -119,8 +131,8 @@ def format_quota(quota: dict) -> str:
     minutes = quota.get("window_minutes")
     if used and cap and isinstance(minutes, int):
         lines.append(f"- {minutes}-minute window: {used} of {cap} tokens"
-                     f" (resets {quota.get('reset_at')})")
+                     f" (resets {_reset_time(quota.get('reset_at'))})")
     daily, daily_limit = _count(quota.get("daily_used_tokens")), _count(quota.get("daily_limit_tokens"))
     if daily and daily_limit:
-        lines.append(f"- Daily tokens: {daily} of {daily_limit} (resets {quota.get('daily_reset_at')})")
+        lines.append(f"- Daily tokens: {daily} of {daily_limit} (resets {_reset_time(quota.get('daily_reset_at'))})")
     return "\n".join(lines)

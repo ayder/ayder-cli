@@ -20,7 +20,7 @@ def test_model_label_malformed_markup_falls_back_to_plain_text():
     bar = StatusBar(model=malformed)
     labels = {getattr(w, "id", None): w for w in bar.compose()}
 
-    assert labels["model-label"].render().plain == f"model: {malformed}"
+    assert labels["model-label"].render().plain == f"{malformed} default"
 
 
 def test_render_badges_empty_is_blank():

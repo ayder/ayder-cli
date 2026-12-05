@@ -127,6 +127,7 @@ class TestFactoryTUIIntegration:
         with patch('ayder_cli.tui.app.create_runtime') as mock_create_runtime:
             mock_components = Mock()
             mock_components.config = Mock()
+            mock_components.config.base_url = None  # a real config holds a str or None
             mock_components.config.model = "test-model"
             mock_components.config.num_ctx = 65536
             mock_components.config.max_iterations = 50
@@ -171,6 +172,7 @@ class TestFactoryTUIIntegration:
         with patch('ayder_cli.tui.app.create_runtime') as mock_create_runtime:
             mock_components = Mock()
             mock_components.config = Mock()
+            mock_components.config.base_url = None  # a real config holds a str or None
             mock_components.config.model = "saved-model"
             mock_components.config.provider = "openai"
             mock_components.config.num_ctx = 65536
@@ -217,6 +219,7 @@ class TestFactoryTUIIntegration:
              patch('ayder_cli.prompts.get_system_prompt') as mock_get_prompt:
             mock_components = Mock()
             mock_components.config = Mock()
+            mock_components.config.base_url = None  # a real config holds a str or None
             mock_components.config.model = "test-model"
             mock_components.config.num_ctx = 65536
             mock_components.config.max_iterations = 50
