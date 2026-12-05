@@ -127,6 +127,16 @@ def _write_plugins_json(plugins_dir: Path, data: dict[str, Any]) -> None:
     )
 
 
+def _refuse_linked_entry_points(source_dir: Path, manifest: PluginManifest) -> None:
+    """An install leaves links out, so a linked plugin.toml or definitions
+    module would install a plugin that cannot load: refuse it instead."""
+    for name in ("plugin.toml", manifest.definitions_file):
+        if name and (source_dir / name).is_symlink():
+            raise PluginError(
+                f"'{name}' is a link; a plugin holds no links. Put the file itself in the plugin's folder."
+            )
+
+
 def _keep_disabled(previous: dict[str, Any] | None, entry: dict[str, Any]) -> dict[str, Any]:
     """A reinstall keeps a plugin disabled."""
     if previous and previous.get("disabled"):
@@ -194,6 +204,7 @@ def install_plugin_from_local(
     """Install a plugin from a local directory by copying."""
     manifest = parse_plugin_toml(source_dir)
     _validate_manifest(manifest)
+    _refuse_linked_entry_points(source_dir, manifest)
 
     plugins_dir = _get_plugins_dir(project_local, project_path)
     target_dir = plugins_dir / manifest.name
@@ -434,7 +445,7 @@ def is_disabled(plugins_dir: Path, name: str) -> bool:
     """Whether ``plugins_dir``'s record marks ``name`` disabled."""
     try:
         return bool(read_plugins_json(plugins_dir)["plugins"].get(name, {}).get("disabled"))
-    except (OSError, ValueError, KeyError, AttributeError):
+    except (OSError, ValueError, KeyError, AttributeError, TypeError):  # a hand-edited record
         return False
 
 

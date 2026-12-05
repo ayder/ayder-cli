@@ -228,3 +228,16 @@ def test_a_disabled_plugin_is_not_checked(global_dir, tmp_path):
     source = _install_local(global_dir, tmp_path / "src", "g", installed="1.0.0", latest="1.1.0")
     record_install(global_dir, "g", version="1.0.0", source=str(source), disabled=True)
     assert check_plugin_updates(tmp_path / "proj", NOW) == []
+
+
+def test_an_entry_that_is_not_an_object_skips_only_itself(global_dir, tmp_path):
+    """Baseline regression (review 2, m2): a null entry ended the check for
+    every plugin."""
+    _install_local(global_dir, tmp_path / "src", "g", installed="1.0.0", latest="1.1.0")
+    manifest = global_dir / "plugins.json"
+    data = json.loads(manifest.read_text())
+    data["plugins"]["beta"] = None
+    manifest.write_text(json.dumps(data))
+    assert check_plugin_updates(tmp_path / "proj", NOW) == [
+        PluginUpdate("g", "1.0.0", "1.1.0", "global")
+    ]

@@ -110,3 +110,23 @@ def test_an_unknown_plugin_is_not_found(global_dir):
     """New interface."""
     with pytest.raises(PluginError, match="Plugin 'nope' not found"):
         set_plugin_disabled("nope", True)
+
+
+# -- Hand-edited plugins.json (review 2, m2) -----------------------------------
+
+
+@pytest.mark.parametrize("text", ["[]", "null", '"x"'])
+def test_a_plugins_json_that_is_not_an_object_still_loads_the_plugins(global_dir, source, text):
+    """Baseline regression: is_disabled raised TypeError and no global plugin loaded."""
+    install_plugin_from_local(source)
+    (global_dir / "plugins.json").write_text(text)
+    assert _loaded_tools() == [tool_name("demo-tools")]
+
+
+def test_a_project_plugins_json_that_is_not_an_object_still_starts(global_dir, source, tmp_path):
+    """Baseline regression: create_default_registry raised TypeError."""
+    project = tmp_path / "proj"
+    install_plugin_from_local(source, project_local=True, project_path=project)
+    (project / ".ayder" / "plugins" / "plugins.json").write_text("[]")
+    registry = create_default_registry(ProjectContext(str(project)))
+    assert [p.name for p in registry.project_plugins] == ["demo-tools"]

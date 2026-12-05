@@ -138,3 +138,27 @@ async def test_tools_is_a_table_with_descriptions_of_at_most_three_lines(app, wi
     assert any(row.rstrip(" │").endswith("…") for row in rows)
     assert not [row for row in rows if "..." in row]
     assert any("<text>" in row for row in rows)  # read_file's "<line_no>: <text>": not read as HTML
+
+
+def test_a_hand_made_slot_stays_in_its_cells():
+    """Baseline regression (review 2, n3): a pipe in saved_at shifted the row,
+    and asterisks in a name became emphasis."""
+    from markdown_it import MarkdownIt
+
+    from ayder_cli.tui.commands import format_context_list
+
+    html = MarkdownIt("commonmark").enable("table").render(format_context_list([
+        {"name": "we|ird<b>*x*", "saved_at": "|a|b|c|d|e|f|", "size_bytes": 5, "unreadable": True},
+    ]))
+    row = html.split("<tbody>")[1]
+    assert row.count("<td>") == 3
+    assert "we|ird&lt;b&gt;*x* (unreadable)" in row and "<em>" not in row
+
+
+@pytest.mark.anyio
+async def test_an_agent_name_with_a_backtick_shows_whole(monkeypatch, tmp_path):
+    """Baseline regression (review 2, n3): a backtick broke the code span."""
+    app = _make_app(monkeypatch, tmp_path, agents={"co`der": {"name": "co`der"}})
+    async with app.run_test(size=(120, 50)) as pilot:
+        text = "\n".join(row.strip() for row in await _type(app, pilot, "/agent list"))
+    assert "• co`der — idle" in text
