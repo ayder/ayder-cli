@@ -8,6 +8,7 @@ from __future__ import annotations
 
 import asyncio
 import json
+import re
 from pathlib import Path
 from typing import TYPE_CHECKING, Any, Callable
 
@@ -1142,6 +1143,18 @@ def _cell(text: str) -> str:
     return " ".join(text.split()).replace("|", "\\|").replace("<", "\\<")
 
 
+def _text_cell(text: str) -> str:
+    """``text`` as a table cell shown as typed: Markdown emphasis and code
+    characters escaped too (for names and times, not for descriptions)."""
+    return _cell(re.sub(r"([\\`*_\[\]])", r"\\\1", text))
+
+
+def _code(text: str) -> str:
+    """``text`` as one inline code span, whatever backticks it holds."""
+    fence = "`" * (max((len(run) for run in re.findall("`+", text)), default=0) + 1)
+    return f"{fence} {text} {fence}" if "`" in text else f"`{text}`"
+
+
 def _size(n: int) -> str:
     if n < 1024:
         return f"{n} B"
@@ -1160,7 +1173,9 @@ def format_context_list(entries: list[dict]) -> str:
         if entry.get("unreadable"):
             name += " (unreadable)"
         saved = str(entry.get("saved_at") or "")[:16].replace("T", " ") or "—"
-        lines.append(f"| {_cell(name)} | {saved} | {_size(int(entry.get('size_bytes', 0)))} |")
+        lines.append(
+            f"| {_text_cell(name)} | {_text_cell(saved)} | {_size(int(entry.get('size_bytes', 0)))} |"
+        )
     return "\n".join(lines)
 
 
@@ -1410,7 +1425,7 @@ def handle_agent(app: "AyderApp", args: str, chat_view: "ChatView") -> None:
             status = app._agent_registry.get_status(name)
             count = app._agent_registry.get_running_count(name)
             instances = f" ({count} instances)" if count > 1 else ""
-            lines.append(f"- `{name}` — {status}{instances}")
+            lines.append(f"- {_code(name)} — {status}{instances}")
         chat_view.add_command_output("\n".join(lines))
         return
 

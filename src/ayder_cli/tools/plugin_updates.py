@@ -98,7 +98,8 @@ def _installed(project_path: Path | None) -> list[tuple[str, str, dict]]:
             found.extend(
                 (scope, name, entries[name])
                 for name in sorted(entries)
-                if not entries[name].get("disabled")  # not loaded, so not offered
+                # not loaded, so not offered; any other entry is checked (and skipped there if odd)
+                if not (isinstance(entries[name], dict) and entries[name].get("disabled"))
             )
         except (OSError, ValueError, KeyError, TypeError) as exc:
             logger.debug("Plugin update check skipped the {} plugins ({})", scope, type(exc).__name__)

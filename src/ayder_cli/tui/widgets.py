@@ -1523,9 +1523,8 @@ class StatusBar(Horizontal):
 
     def set_session_name(self, name: str) -> None:
         """Show the session's messaging handle (/rename)."""
-        self.query_one("#session-label", Label).update(
-            markup_or_plain(f" | {name}") if name else ""
-        )
+        # As typed: a name such as fix[auth] is not markup.
+        self.query_one("#session-label", Label).update(Text(f" | {name}") if name else "")
 
     def update_context_usage(self, used: int, total: int) -> None:
         """Update the live context-window usage: current tokens / window size.

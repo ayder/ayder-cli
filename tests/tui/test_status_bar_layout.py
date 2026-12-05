@@ -107,3 +107,13 @@ async def test_a_plugin_badge_still_shows_and_no_skill_label(make_app, tmp_path,
         row = _status_row(app)
     assert f"| {app.session_name()} | MCP: news" in row
     assert "skill" not in row and "alpha" not in row
+
+
+@pytest.mark.anyio
+async def test_a_session_name_shows_as_typed(make_app):
+    """Baseline regression (review 2, n1): `fix[auth]` showed as `fix`."""
+    app = make_app()
+    async with app.run_test(size=(120, 24)) as pilot:
+        await _type(app, pilot, "/rename fix[auth]")
+        row = _status_row(app)
+    assert "| fix[auth]" in row

@@ -11,6 +11,7 @@ from __future__ import annotations
 import pytest
 
 from ayder_cli.tools.plugin_manager import (
+    PluginError,
     install_plugin_from_github,
     install_plugin_from_local,
     load_plugin_definitions,
@@ -116,3 +117,15 @@ def test_a_failed_copy_keeps_the_installed_version(global_dir, source):
     assert (installed / "plugin.toml").read_text() == old_toml  # not the half-copied version
     assert [p.name for p in global_dir.iterdir() if p.name.startswith(".")] in ([], [".installing"])
     assert not any((global_dir / ".installing").glob("*"))
+
+
+@pytest.mark.parametrize("linked", ["plugin.toml", "demo_tools_defs.py"])
+def test_a_linked_manifest_or_definitions_module_is_refused(global_dir, source, linked):
+    """Baseline regression (review 2, m3): links are left out, so the install
+    reported success for a plugin that cannot load."""
+    real = source.parent / f"real-{linked}"
+    (source / linked).rename(real)
+    (source / linked).symlink_to(real)
+    with pytest.raises(PluginError, match=f"'{linked}' is a link"):
+        install_plugin_from_local(source)
+    assert not (global_dir / "demo-tools").exists()
