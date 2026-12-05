@@ -34,9 +34,6 @@ class _Boom:
     def add_user_message(self, _text):
         raise RuntimeError("no chat view mounted")
 
-    def set_session_name(self, _name):
-        """The status bar: /rename shows the name there (2.5.13)."""
-
 
 def test_peer_message_enqueues_a_turn_even_if_echo_fails(monkeypatch):
     app = _app(monkeypatch)

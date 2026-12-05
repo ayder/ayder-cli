@@ -168,11 +168,10 @@ async def test_cwd_never_shrinks_below_the_last_component(home, monkeypatch):
 
 
 @pytest.mark.anyio
-@pytest.mark.parametrize("width", [80, 120])
-async def test_cwd_width_does_not_change_when_another_item_grows(width, home, monkeypatch):
+async def test_cwd_width_does_not_change_when_another_item_grows_and_the_bar_fits(home, monkeypatch):
     _cwd_in(home, monkeypatch, *LONG_DIRS, "src")
     app = AyderApp(model="test")
-    async with app.run_test(size=(width, 30)) as pilot:
+    async with app.run_test(size=(120, 30)) as pilot:
         await pilot.pause()
         label = app.query_one("#cwd-label")
         before = (label.region.width, _text(label))
@@ -183,3 +182,16 @@ async def test_cwd_width_does_not_change_when_another_item_grows(width, home, mo
         await pilot.pause()
 
         assert (label.region.width, _text(label)) == before
+
+
+@pytest.mark.anyio
+async def test_cwd_gives_way_to_its_last_folder_when_the_bar_overflows(home, monkeypatch):
+    """2.5.13 status-bar plan, step 3: the minimal bar shows the last folder."""
+    _cwd_in(home, monkeypatch, *LONG_DIRS, "src")
+    app = AyderApp(model="test")
+    async with app.run_test(size=(80, 30)) as pilot:
+        _bar(app).update_context_usage(12000, 65536)
+        _bar(app).set_model("a-much-longer-model-name:70b")
+        await pilot.pause()
+        await pilot.pause()
+        assert _text(app.query_one("#cwd-label")) == "…/src | "

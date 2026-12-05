@@ -609,6 +609,7 @@ ActivityBar Static {
 /* CLIInputBar - The container at the bottom holding the prompt ">" and the input field.
    Targets 'CLIInputBar' in widgets.py. */
 CLIInputBar {
+    border-title-align: right;
     height: auto;
     /* Grow with the message (height: auto) up to ~20 visible lines, then the
        TextArea scrolls internally. 24 = 20 input rows + the heavy border (1) and
