@@ -7,6 +7,7 @@ Command handlers are in tui.commands.
 """
 
 from textual.app import App, ComposeResult, InvalidThemeError
+from textual.content import Content
 from textual.css.query import NoMatches
 from textual.widgets import Static
 from textual.timer import Timer
@@ -1162,11 +1163,12 @@ class AyderApp(App):
         return inbox.name if inbox is not None else name
 
     def _show_session_name(self) -> None:
+        """The session name, as typed, right-aligned in the input separator."""
         try:
-            bar = self.query_one("#status-bar", StatusBar)
+            bar = self.query_one(CLIInputBar)
         except NoMatches:
             return  # not mounted (tests that build the app without running it)
-        bar.set_session_name(self.session_name())
+        bar.border_title = Content(f" {self.session_name()} ")
 
     def session_name(self) -> str:
         """The handle currently published, falling back to the cwd default."""

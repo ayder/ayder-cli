@@ -1,4 +1,5 @@
-"""A shorter status bar (2.5.13 status-bar plan, step 1).
+"""A shorter status bar (2.5.13 status-bar plan, step 1; the session name
+moved to the input separator in step 3, see test_status_bar_fit.py).
 
 ``<cwd> | <model> <effort> | <permissions> | ctx: … | <session name><badges>  Ctrl+H Help``
 (user, 2026-12-05). The old bar (``model:``, ``effort:``, ``mode:``, ``files: 0``,
@@ -67,7 +68,7 @@ async def test_the_bar_fits_80_columns_before_a_turn(make_app):
     async with app.run_test(size=(80, 24)) as pilot:
         await pilot.pause()
         row = _status_row(app)
-    assert f"w | qwen4-max default | r | ctx: — | {app.session_name()}" in row
+    assert "w | qwen4-max default | r | ctx: —" in row
     assert row.endswith("Ctrl+H Help")
     for gone in ("model:", "effort:", "mode:", "files:"):
         assert gone not in row
@@ -84,16 +85,6 @@ async def test_effort_follows_the_model_and_permissions_read_rwxhttp(make_app):
 
 
 @pytest.mark.anyio
-async def test_rename_shows_the_new_session_name(make_app):
-    """New interface: the bar shows the /rename name."""
-    app = make_app()
-    async with app.run_test(size=(120, 24)) as pilot:
-        await _type(app, pilot, "/rename alice")
-        row = _status_row(app)
-    assert "| ctx: — | alice" in row
-
-
-@pytest.mark.anyio
 async def test_a_plugin_badge_still_shows_and_no_skill_label(make_app, tmp_path, monkeypatch):
     """Preservation: badges follow the session name. Baseline regression: an
     active skill added `| skill: <name>`."""
@@ -105,15 +96,5 @@ async def test_a_plugin_badge_still_shows_and_no_skill_label(make_app, tmp_path,
     async with app.run_test(size=(120, 24)) as pilot:
         await _type(app, pilot, "/skill alpha")
         row = _status_row(app)
-    assert f"| {app.session_name()} | MCP: news" in row
+    assert "| ctx: — | MCP: news" in row
     assert "skill" not in row and "alpha" not in row
-
-
-@pytest.mark.anyio
-async def test_a_session_name_shows_as_typed(make_app):
-    """Baseline regression (review 2, n1): `fix[auth]` showed as `fix`."""
-    app = make_app()
-    async with app.run_test(size=(120, 24)) as pilot:
-        await _type(app, pilot, "/rename fix[auth]")
-        row = _status_row(app)
-    assert "| fix[auth]" in row

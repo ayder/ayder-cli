@@ -564,6 +564,7 @@ ActivityBar Static {
 /* CLIInputBar - The container at the bottom holding the prompt ">" and the input field.
    Targets 'CLIInputBar' in widgets.py. */
 CLIInputBar {
+    border-title-align: right;
     height: auto;
     max-height: 8;
     background: #1a1a35;
