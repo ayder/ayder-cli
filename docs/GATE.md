@@ -12,7 +12,7 @@ Input: the candidate SHA.
    gates and the test suite, and stops at the first failing task.
 4. Copy the final pytest summary line (`=== N passed, M skipped in …s ===`) verbatim.
 
-Last measured: `4069 passed, 2 skipped` on `dev/v2.5.12` (2026-12-04, release 2.5.12).
+Last measured: `4145 passed, 2 skipped` on `dev/v2.5.13` (2026-12-05, release 2.5.13).
 
 ## Report format
 
