@@ -26,13 +26,16 @@ class Snapshot:
         """Keep ownership even when the selected profile is unavailable."""
         if session:
             self.session_names.add(item.name)
-        if item.provider is not None and item.provider not in self.profiles:
+        if problem := self.profile_problem(item):
             label = item.name if session else f"{item.name}.md"
-            self.problems[item.name] = (
-                f"{label}: missing provider profile {item.provider!r}"
-            )
+            self.problems[item.name] = f"{label}: {problem}"
         else:
             self.definitions[item.name] = item
+
+    def profile_problem(self, item: AgentDefinition) -> str | None:
+        if item.provider is not None and item.provider not in self.profiles:
+            return f"missing provider profile {item.provider!r}"
+        return None
 
     @property
     def present(self) -> bool:
@@ -85,19 +88,19 @@ class AgentCatalog:
         self.ctx = ctx
         self._session: dict[str, AgentDefinition] = {}
 
-    def create(self, item: AgentDefinition) -> None:
+    def create(self, item: AgentDefinition, *, replace: bool = False) -> None:
         """Check current ownership and insert on the registry's event loop."""
         snap = self.scan()
         if snap.problem:
             raise ValueError(snap.problem)
         name = item.name
         if name in snap.session_names:
-            raise ValueError(f"Name held by session agent '{name}'")
-        if name in snap.definitions or name in snap.problems:
+            if not replace:
+                raise ValueError(f"Name held by session agent '{name}'")
+        elif name in snap.definitions or name in snap.problems:
             raise ValueError(f"Name held by project file {name}.md")
-        snap.add(item, session=True)
-        if name in snap.problems:
-            raise ValueError(snap.problems[name])
+        if problem := snap.profile_problem(item):
+            raise ValueError(f"{name}: {problem}")
         self._session[name] = item
 
     def directory(self) -> Path:

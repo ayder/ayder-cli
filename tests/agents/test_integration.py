@@ -1133,3 +1133,76 @@ async def test_session_profile_recovery(tmp_path, monkeypatch):
     await dispatch(request)
     await collect(request, 1, "review complete")
     assert provider.models == ["R"]
+
+
+@pytest.mark.asyncio
+async def test_replace_during_run(tmp_path, monkeypatch):
+    stall = Stall()
+    _, registry, provider, request = session(
+        tmp_path,
+        monkeypatch,
+        [stall, chunk("first")],
+        [chunk("second")],
+        [chunk("third")],
+        grants={"r"},
+    )
+    await create(registry)
+    await dispatch(request)
+    try:
+        await asyncio.wait_for(stall.entered.wait(), 5)
+        await dispatch(request, 2)
+        assert registry.read_result(2)["status"] == "queued"
+        reply = await create(
+            registry, replace=True, system_prompt="ROLE_B", provider="remote"
+        )
+        assert not isinstance(reply, ToolError)
+    finally:
+        stall.release.set()
+        await collect(request, 1, "first")
+        await collect(request, 2, "second")
+    await dispatch(request, 3)
+    await collect(request, 3, "third")
+    assert provider.models == ["L", "L", "R"]
+    for messages, marker in zip(provider.requests, ("ROLE_A", "ROLE_A", "ROLE_B")):
+        assert marker in messages[0]["content"]
+
+
+@pytest.mark.asyncio
+async def test_replace_new_or_missing_profile(tmp_path, monkeypatch):
+    _, registry, provider, request = session(
+        tmp_path, monkeypatch, [chunk("review complete")], grants={"r"}
+    )
+    made = await create(registry, replace=True, provider="remote")
+    assert not isinstance(made, ToolError)
+    remove_remote()
+    assert "remote" in (await request())["agents"][0]["problem"]
+    repaired = await create(registry, replace=True, provider="local")
+    assert not isinstance(repaired, ToolError)
+    await dispatch(request)
+    await collect(request, 1, "review complete")
+    assert provider.models == ["L"]
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("text", ["FILE_A", "---\n", None])
+async def test_replace_honors_project_and_folder(tmp_path, monkeypatch, text):
+    folder, registry, provider, request = session(
+        tmp_path, monkeypatch, [chunk("review complete")], grants={"r"}
+    )
+    await create(registry)
+    if text is None:
+        folder.parent.mkdir(exist_ok=True)
+        folder.symlink_to(tmp_path)
+        obstruction = folder
+        cause = (await request())["problem"]
+    else:
+        folder.mkdir(parents=True, exist_ok=True)
+        obstruction = folder / "a.md"
+        obstruction.write_text(text)
+        cause = "a.md"
+    reply = await create(registry, replace=True, system_prompt="ROLE_B")
+    assert isinstance(reply, ToolError) and cause in reply
+    obstruction.unlink()
+    await dispatch(request)
+    await collect(request, 1, "review complete")
+    assert "ROLE_A" in provider.requests[0][0]["content"]

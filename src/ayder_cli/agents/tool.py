@@ -344,6 +344,7 @@ def make_create_agent_handler(registry: AgentRegistry) -> Callable[..., str]:
         tools: list[str] | None = None,
         deny_tools: list[str] | None = None,
         context: str = "temp",
+        replace: bool = False,
     ) -> str:
         if not AGENT_NAME.fullmatch(name):
             return ToolError("Invalid agent name", "validation")
@@ -363,7 +364,7 @@ def make_create_agent_handler(registry: AgentRegistry) -> Callable[..., str]:
                 deny_tools=deny_tools,
                 context=context,
             )
-            registry._on_loop(lambda: registry.catalog.create(item))
+            registry._on_loop(lambda: registry.catalog.create(item, replace=replace))
         except ValueError as exc:
             return ToolError(str(exc), "validation")
         except RegistryLoopTimeout as exc:
