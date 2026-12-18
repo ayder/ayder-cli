@@ -495,14 +495,14 @@ TOOL_DEFINITIONS: tuple[ToolDefinition, ...] = (
 | **Shell** | `core` | `bash` |
 | **Session context** | `core` | `context` |
 | **Skills** | `core` | `skill` |
-| **Agents** | `core` | `agent` (registered when agents are configured) |
+| **Agents** | `agents` | `agent` |
 | **Notes** | `metadata` | `note` |
 | **Tasks** | `metadata` | `task` |
 | **Background Processes** | `background` | `background_process` |
 | **Web** | `http` | `fetch_web` |
 | **Environment** | `env` | `manage_environment_vars` |
 
-**Tag System:** Tools are filtered by tags. Default enabled tags: `["core", "metadata"]`. Use `/plugin` in TUI to toggle additional tags at runtime.
+**Tag System:** Tools are filtered by tags. Default enabled tags: `["core", "metadata"]`. A project agent file or `--agent` also enables `agents`. Configure built-in tags in `tool_tags`. Use `/plugin` for installed plugins.
 
 **Discovery Features:**
 - Automatic detection of `*_definitions.py` files at import time

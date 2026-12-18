@@ -111,7 +111,7 @@ class RegistryLoopTimeout(RuntimeError):
 
 
 class AgentRegistry:
-    """Manages agent lifecycle: create_run, cancel, status, capability prompts.
+    """Manages agent lifecycle: create_run, cancel, status, discovery.
 
     Registry result state (the AgentRun records) is loop-owned. create_run()
     runs on the event loop and schedules runs with asyncio.create_task; worker
@@ -242,45 +242,6 @@ class AgentRegistry:
 
     def list_agents(self) -> list[dict[str, Any]]:
         return self.list_payload()["agents"]
-
-    def get_capability_prompts(self) -> str:
-        """Generate generic agent capability guidance for the system prompt."""
-        if not self.catalog.scan().present:
-            return ""
-
-        lines = [
-            "\n## Agent Delegation",
-            "",
-            'Configured specialized agents may be available. Use `agent(action="list")` '
-            "to discover exact names before dispatching. Each runs in the background with "
-            "its own LLM.",
-            "",
-            "When the work is a task file under `.ayder/tasks/`, pass its `task_id` (e.g. "
-            '`TASK-003`) and a `branch_name` to `agent(action="call", ...)` — the harness '
-            "resolves the id, fails fast if it doesn't exist, and hands the agent the task "
-            "file itself, so you need not paste the task body into `task`.",
-            "",
-            "**You pull results — they are not delivered automatically.** "
-            '`agent(action="call", name=…, task=…)` returns a run id (and echoes the task '
-            'it bound the run to). Use `agent(action="status")` to see what is working/done, '
-            'and `agent(action="read_result", run_id=…)` to collect a finished one. To wait '
-            'for an agent, call `agent(action="read_result", run_id=…, wait=true, '
-            'timeout_s=…)` instead of polling in a loop.',
-            "",
-            "Every run's status and result carry the `task_id` / `task_preview` they were "
-            "dispatched with. Check it against what you asked for: if the deliverable discusses "
-            "a different task, the agent wandered — discard it and re-dispatch.",
-            "",
-            "Each finished run has a best-effort `note_path` to its full saved deliverable; "
-            "if a result has scrolled out of context, `read_file` that path instead of "
-            "re-dispatching. If you end your turn with results unread, you will be nudged "
-            "once to collect them.",
-            "",
-            "**Rules:** dispatch the same agent multiple times if useful; only use an agent "
-            "whose specialty matches; on failure, handle the task yourself.",
-        ]
-
-        return "\n".join(lines)
 
     def create_run(
         self,

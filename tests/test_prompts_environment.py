@@ -161,24 +161,13 @@ def test_base_prompts_do_not_repeat_the_markdown_line():
         assert MARKDOWN_LINE not in base
 
 
-def test_tui_prompt_builds_carry_the_markdown_line(tmp_path):
+def test_tui_prompt_builds_carry_the_markdown_line(tmp_path, monkeypatch):
     """Startup and the model-switch rebuild both reuse the session's environment section."""
     from ayder_cli.tui.app import AyderApp
 
-    app = AyderApp.__new__(AyderApp)
-    app.registry = MagicMock()
-    app.registry.get_system_prompts.return_value = "[TOOLS]"
-    app.config = Config()
-    app._system_prompt_override = None
-    app._environment_prompt = build_environment_prompt(tmp_path, datetime.now().astimezone())
-    app._capability_prompts = ""
-    app.messages = []
-    app.chat_loop = MagicMock()
-    app.chat_loop.config.tool_tags = frozenset({"core"})
-    app._startup_tool_tags = frozenset({"core"})
-    app.context_manager = MagicMock()
-
-    app._init_system_prompt()
+    monkeypatch.chdir(tmp_path)
+    monkeypatch.setattr(runtime_factory.provider_orchestrator, "create", lambda c: MagicMock())
+    app = AyderApp()
     assert app.messages[0]["content"].count(MARKDOWN_LINE) == 1
     app.update_system_prompt_model()
     assert app.messages[0]["content"].count(MARKDOWN_LINE) == 1

@@ -11,16 +11,16 @@ set but never runs.
 """
 
 import asyncio
-from unittest.mock import MagicMock
+from unittest.mock import AsyncMock, MagicMock, patch
 
 import pytest
 
-from ayder_cli.core.config import Config
-from tests.agents.test_catalog import agent_files
-
 from ayder_cli.agents.registry import AgentRegistry
+from ayder_cli.agents.runner import AgentRunOutcome
 from ayder_cli.agents.tool import create_agent_handler
+from ayder_cli.core.config import Config
 from ayder_cli.core.result import ToolError
+from tests.agents.test_catalog import agent_files
 
 
 @pytest.fixture
@@ -38,8 +38,16 @@ def stalled_handler(tmp_path):
     try:
         yield create_agent_handler(registry)
     finally:
-        # Let the cancelled hand-offs settle so their coroutines are closed.
-        idle_loop.run_until_complete(asyncio.sleep(0))
+        # Draining a timed-out call can still dispatch it. Finish it locally
+        # before closing the loop, without starting a provider in teardown.
+        with patch("ayder_cli.agents.registry.AgentRunner") as runner:
+            runner.return_value.run = AsyncMock(
+                return_value=AgentRunOutcome("done", "ok", None, None)
+            )
+            idle_loop.run_until_complete(asyncio.sleep(0))
+            pending = asyncio.all_tasks(idle_loop)
+            if pending:
+                idle_loop.run_until_complete(asyncio.wait(pending))
         idle_loop.close()
 
 

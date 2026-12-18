@@ -30,7 +30,8 @@ class TestDefinition:
 
     def test_exposure_and_budget(self):
         assert AGENT_TOOL_DEFINITION.permission == "r"
-        assert "core" in AGENT_TOOL_DEFINITION.tags and "agents" in AGENT_TOOL_DEFINITION.tags
+        assert AGENT_TOOL_DEFINITION.tags == ("agents",)
+        assert AGENT_TOOL_DEFINITION.system_prompt
         assert AGENT_TOOL_DEFINITION.max_result_chars == 0
 
 

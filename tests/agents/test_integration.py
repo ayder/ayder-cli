@@ -215,9 +215,3 @@ async def test_definition_settings_are_inert_for_runs(tmp_path, monkeypatch):
         assert "first result" not in str(messages)
         names = {s["function"]["name"] for s in schemas}
         assert {"bash", "read_file"} <= names and "agent" not in names
-
-
-@pytest.mark.asyncio
-async def test_config_no_agents_no_capability_prompts(tmp_path, monkeypatch):
-    _, reg, _, _ = session(tmp_path, monkeypatch, [chunk("unused")])
-    assert not reg.get_capability_prompts()

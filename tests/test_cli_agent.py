@@ -10,6 +10,7 @@ from ayder_cli.core import config
 from ayder_cli.providers import provider_orchestrator
 from tests.agents.test_catalog import CONFIG
 from tests.cli_harness import make_cli_env
+from tests.tui.test_agent_visibility import CASES, setup_case, check_pair
 from tests.loops.turn_fakes import ScriptedProvider, chunk
 
 
@@ -105,3 +106,72 @@ def test_agent_flag_empty_hint(tmp_path, monkeypatch, capsys):
     assert turn(env, monkeypatch, provider, "--agent", "ping") == 0
     assert "ayder agent import" not in capsys.readouterr().err
     assert "bad.md" in env.run("-c", str(env.cfg), "agent", "list").stdout
+
+
+@pytest.mark.parametrize("case", CASES)
+def test_one_shot_agent_visibility(tmp_path, monkeypatch, case):
+    from ayder_cli.prompts import AGENTIC_PROMPT
+
+    env, frozen = setup_case(tmp_path, monkeypatch, case)
+    provider = ScriptedProvider([chunk("ok")])
+    flags = ["--agent"] if case == "flag" else []
+    if case == "custom":
+        (env.work / "custom.txt").write_text("CUSTOM_872")
+        flags = ["--system-prompt", "custom.txt"]
+    assert turn(env, monkeypatch, provider, *flags, "hello") == 0
+    enabled = case not in ("empty", "outside")
+    prompt = provider.requests[0][0]["content"]
+    check_pair(*frozen[0], enabled)
+    check_pair(prompt, provider.schemas[0], enabled)
+    if case == "flag":
+        assert prompt.startswith(AGENTIC_PROMPT)
+    if case == "custom":
+        assert prompt.startswith("CUSTOM_872")
+
+
+def test_one_shot_hidden_registry(tmp_path, monkeypatch):
+    from ayder_cli import cli_runner
+
+    env, _ = setup_case(tmp_path, monkeypatch, "empty")
+    provider = ScriptedProvider([chunk("ok")])
+    registries = []
+    factory = cli_runner.create_runtime
+
+    def capture(**kwargs):
+        rt = factory(**kwargs)
+        registries.append(rt.tool_registry)
+        return rt
+
+    monkeypatch.setattr(cli_runner, "create_runtime", capture)
+    assert turn(env, monkeypatch, provider, "hello") == 0
+    assert "agent" in registries[0].get_registered_tools()
+    check_pair(provider.requests[0][0]["content"], provider.schemas[0], False)
+
+
+@pytest.mark.parametrize("flags", [("--implement", "1"), ("--implement-all",)])
+def test_task_agent_flag_offers_agent(tmp_path, monkeypatch, flags):
+    from ayder_cli.prompts import (
+        AGENTIC_PROMPT,
+        STANDARD_SYSTEM_PROMPT,
+        TASK_EXECUTION_ALL_PROMPT_TEMPLATE,
+        TASK_EXECUTION_PROMPT_TEMPLATE,
+    )
+
+    env, _ = setup_case(tmp_path, monkeypatch, "empty")
+    task = ".ayder/tasks/TASK-001-test.md"
+    (env.work / task).parent.mkdir(parents=True)
+    (env.work / task).write_text("# Test\n")
+    provider = ScriptedProvider([chunk("ok")])
+    assert turn(env, monkeypatch, provider, "--agent", *flags) == 0
+    system, user = provider.requests[0][:2]
+    check_pair(system["content"], provider.schemas[0], True)
+    assert (
+        system["content"].startswith(STANDARD_SYSTEM_PROMPT)
+        and AGENTIC_PROMPT not in system["content"]
+    )
+    expected = (
+        TASK_EXECUTION_ALL_PROMPT_TEMPLATE
+        if len(flags) == 1
+        else TASK_EXECUTION_PROMPT_TEMPLATE.format(task_path=task)
+    )
+    assert user["content"] == expected

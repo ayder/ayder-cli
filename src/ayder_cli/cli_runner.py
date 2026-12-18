@@ -14,10 +14,7 @@ from pathlib import Path
 
 from ayder_cli.agents.catalog import AgentCatalog
 from ayder_cli.agents.registry import AgentRegistry
-from ayder_cli.agents.tool import (
-    AGENT_TOOL_DEFINITION,
-    create_agent_handler,
-)
+from ayder_cli.agents.tool import register_agent_tool
 from ayder_cli.application.runtime_factory import create_runtime
 from ayder_cli.providers import ProviderUnavailableError
 from ayder_cli.cli_callbacks import CliCallbacks
@@ -51,6 +48,7 @@ def _run_loop(
     permissions: set | None = None,
     agent_mode: bool = False,
     system_prompt_override: str | None = None,
+    enable_agents: bool = False,
 ) -> int:
     """Create a ChatLoop with CliCallbacks and run it.
 
@@ -60,6 +58,7 @@ def _run_loop(
     Args:
         prompt: The user prompt to send to the loop.
         permissions: Granted permission categories.
+        enable_agents: Offer agents without changing the task prompt tier.
         agent_mode: When True, inject the AGENTIC orchestrator system prompt
             (ayder-cli --agent) so the main LLM drives the multi-agent harness.
         system_prompt_override: When set, use this text as the system prompt base
@@ -69,48 +68,42 @@ def _run_loop(
         Exit code: 0 when the turn finished, 1 when it ended in an error (stream
         failure, empty response, reasoning-only limit, max_iterations), 130 on Ctrl+C.
     """
+    session_id = new_session_id()
+    agent_registry: AgentRegistry
+    names: list[str] = []
+
+    def prepare_session(cfg, project, processes, tools, tags):
+        nonlocal agent_registry
+        catalog = AgentCatalog(project)
+        snapshot = catalog.scan()
+        names.extend(sorted(snapshot.definitions))
+        agent_registry = AgentRegistry(
+            catalog=catalog,
+            parent_config=cfg,
+            project_ctx=project,
+            process_manager=processes,
+            permissions=set(permissions or {"r"}),
+            agent_timeout=cfg.agent_timeout,
+            max_concurrent_agents=cfg.max_concurrent_agents,
+            session_id=session_id,
+        )
+        return register_agent_tool(
+            tools, agent_registry, tags, agent_mode or enable_agents or snapshot.present
+        )
+
     rt = create_runtime(
         prompt_tier="AGENTIC" if agent_mode else None,
         system_prompt_override=system_prompt_override,
+        prepare_session=prepare_session,
     )
     _warn_missing_plugin_dependencies(rt.tool_registry)
+    if names:
+        logger.info("Registered {} agent(s): {}", len(names), ", ".join(names))
 
     messages: list[dict] = [
         {"role": "system", "content": rt.system_prompt},
         {"role": "user", "content": prompt},
     ]
-
-    # One id per invocation, shared by the registry and the loop so agent
-    # events correlate with the turn that spawned them (C11b).
-    session_id = new_session_id()
-
-    agent_registry: AgentRegistry | None = None
-    catalog = AgentCatalog(rt.project_ctx)
-    snapshot = catalog.scan()
-    if snapshot.present:
-        names = sorted(snapshot.definitions)
-        agent_registry = AgentRegistry(
-            catalog=catalog,
-            parent_config=rt.config,
-            project_ctx=rt.project_ctx,
-            process_manager=rt.process_manager,
-            permissions=set(permissions or {"r"}),
-            agent_timeout=getattr(rt.config, "agent_timeout", 600),
-            max_concurrent_agents=getattr(rt.config, "max_concurrent_agents", 5),
-            session_id=session_id,
-        )
-        rt.tool_registry.register_dynamic_tool(
-            AGENT_TOOL_DEFINITION, create_agent_handler(agent_registry)
-        )
-
-        cap_prompts = agent_registry.get_capability_prompts()
-        if cap_prompts and messages[0].get("role") == "system":
-            messages[0]["content"] += cap_prompts
-            logger.info(
-                "Registered {} agent(s): {}",
-                len(names),
-                ", ".join(names),
-            )
 
     config = ChatLoopConfig(
         model=rt.config.model,
@@ -119,7 +112,7 @@ def _run_loop(
         max_output_tokens=rt.config.max_output_tokens,
         stop_sequences=list(rt.config.stop_sequences),
         permissions=set(permissions or {"r"}),
-        tool_tags=frozenset(rt.config.tool_tags) if rt.config.tool_tags else None,
+        tool_tags=rt.tool_tags,
         max_history=rt.config.max_history_messages,
         max_iterations=rt.config.max_iterations,
         session_id=session_id,
@@ -140,8 +133,7 @@ def _run_loop(
         # AgentRegistry.dispatch needs a running loop to schedule agent runs
         # via run_coroutine_threadsafe. Wire it before entering the chat loop
         # so agent(action="call") works in single-shot CLI mode too.
-        if agent_registry is not None:
-            agent_registry.set_loop(asyncio.get_running_loop())
+        agent_registry.set_loop(asyncio.get_running_loop())
         await loop.run()
 
     try:
@@ -238,7 +230,7 @@ class TaskRunner:
             return 1
 
     @staticmethod
-    def implement_task(task_query: str, permissions=None) -> int:
+    def implement_task(task_query: str, permissions=None, enable_agents: bool = False) -> int:
         """Implement a specific task by ID or name.
 
         Args:
@@ -266,7 +258,7 @@ class TaskRunner:
                 task_path = _get_task_path_by_id(project_ctx, task_id)
                 if task_path:
                     return TaskRunner._execute_task(
-                        task_path, project_ctx, permissions
+                        task_path, project_ctx, permissions, enable_agents=enable_agents
                     )
             except ValueError:
                 pass
@@ -280,7 +272,7 @@ class TaskRunner:
                 title = _parse_title(task_file)
                 if query_lower in title.lower():
                     return TaskRunner._execute_task(
-                        task_file, project_ctx, permissions
+                        task_file, project_ctx, permissions, enable_agents=enable_agents
                     )
 
             print(f"No tasks found matching: {task_query}", file=sys.stderr)
@@ -295,6 +287,7 @@ class TaskRunner:
         task_path: Path,
         project_ctx,
         permissions,
+        enable_agents: bool = False,
     ) -> int:
         """Execute a single task file.
 
@@ -310,10 +303,10 @@ class TaskRunner:
 
         rel_path = project_ctx.to_relative(task_path)
         prompt = TASK_EXECUTION_PROMPT_TEMPLATE.format(task_path=rel_path)
-        return _run_loop(prompt, permissions=permissions)
+        return _run_loop(prompt, permissions=permissions, enable_agents=enable_agents)
 
     @staticmethod
-    def implement_all(permissions=None) -> int:
+    def implement_all(permissions=None, enable_agents: bool = False) -> int:
         """Implement all pending tasks sequentially.
 
         Args:
@@ -327,7 +320,7 @@ class TaskRunner:
 
             return _run_loop(
                 TASK_EXECUTION_ALL_PROMPT_TEMPLATE,
-                permissions=permissions,
+                permissions=permissions, enable_agents=enable_agents,
             )
         except Exception as e:  # noqa: BLE001 - CLI exit-code boundary: implement-all failure becomes exit 1, not a traceback
             logger.opt(exception=True).error("Implement-all run failed")
@@ -340,13 +333,13 @@ def _run_tasks_cli() -> int:
     return TaskRunner.list_tasks()
 
 
-def _run_implement_cli(task_query: str, permissions=None) -> int:
+def _run_implement_cli(task_query: str, permissions=None, enable_agents: bool = False) -> int:
     """Implement a specific task by ID or name."""
     return TaskRunner.implement_task(
-        task_query, permissions=permissions
+        task_query, permissions=permissions, enable_agents=enable_agents
     )
 
 
-def _run_implement_all_cli(permissions=None) -> int:
+def _run_implement_all_cli(permissions=None, enable_agents: bool = False) -> int:
     """Implement all pending tasks sequentially."""
-    return TaskRunner.implement_all(permissions=permissions)
+    return TaskRunner.implement_all(permissions=permissions, enable_agents=enable_agents)

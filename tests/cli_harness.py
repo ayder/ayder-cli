@@ -81,3 +81,15 @@ def run_ayder(tmp_path: Path, *argv: str):
     env = make_cli_env(tmp_path)
     proc = env.run(f"--config={env.cfg}", *argv)
     return proc, env.log_text, env.home
+
+
+def session_factory(rt):
+    """Give runtime doubles the same session registration step as the factory."""
+    def create(*, prepare_session, **kwargs):
+        tags = frozenset(rt.config.tool_tags) if rt.config.tool_tags else None
+        rt.tool_tags = prepare_session(
+            rt.config, rt.project_ctx, rt.process_manager, rt.tool_registry, tags
+        )
+        return rt
+
+    return create

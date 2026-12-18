@@ -1370,15 +1370,10 @@ def handle_plugin(app: "AyderApp", args: str, chat_view: ChatView) -> None:
 
 def handle_agent(app: "AyderApp", args: str, chat_view: "ChatView") -> None:
     """Handle /agent command: dispatch, list, or cancel agents."""
-    from ayder_cli.agents.catalog import IMPORT_HINT, AgentCatalog
+    from ayder_cli.agents.catalog import IMPORT_HINT
 
     parts = args.strip().split(None, 1)
     registry = app._agent_registry
-    if registry is None:
-        snapshot = AgentCatalog(app.registry.project_ctx).scan()
-        chat_view.add_system_message(snapshot.problem or IMPORT_HINT)
-        return
-
     if not parts or parts[0] == "list":
         payload = registry.list_payload()
         if not payload["agents"]:

@@ -4,14 +4,18 @@ These tests validate that CLI and TUI receive factory-built dependencies
 and that composition parity is maintained between both interfaces.
 """
 
-from unittest.mock import Mock, patch
+from unittest.mock import ANY, Mock, patch
+
+from tests.cli_harness import session_factory
 from dataclasses import fields
 from pathlib import Path
 
 from unittest.mock import MagicMock
 
 from ayder_cli.agents.definition import AgentDefinition
-from ayder_cli.application.runtime_factory import create_runtime, create_agent_runtime, RuntimeComponents
+from ayder_cli.application.runtime_factory import (
+    RuntimeComponents, create_agent_runtime, create_runtime, session_prompt,
+)
 from ayder_cli.core.config import Config
 from ayder_cli.providers import AIProvider
 from ayder_cli.process_manager import ProcessManager
@@ -155,7 +159,7 @@ class TestFactoryTUIIntegration:
             mock_components.tool_registry.project_plugins = []
             mock_components.environment_prompt = ""
             mock_components.system_prompt = "test system prompt"
-            mock_create_runtime.return_value = mock_components
+            mock_create_runtime.side_effect = session_factory(mock_components)
 
             # Create app - should use factory
             app = AyderApp()
@@ -202,7 +206,8 @@ class TestFactoryTUIIntegration:
             mock_components.tool_registry.project_plugins = []
             mock_components.environment_prompt = ""
             mock_components.context_manager = Mock()
-            mock_create_runtime.return_value = mock_components
+            mock_components.system_prompt = "saved-model system prompt"
+            mock_create_runtime.side_effect = session_factory(mock_components)
 
             app = AyderApp(model="saved-model", initial_messages=[
                 {"role": "system", "content": "saved system"},
@@ -214,6 +219,7 @@ class TestFactoryTUIIntegration:
                 model_name="saved-model",
                 system_prompt_override=None,
                 resume_scratch_dir=None,
+                prepare_session=ANY,
             )
             assert app.model == "saved-model"
 
@@ -249,8 +255,16 @@ class TestFactoryTUIIntegration:
             mock_components.tool_registry.project_plugins = []
             mock_components.tool_registry.execute.return_value = "src/\n  main.py"
             mock_components.tool_registry.get_system_prompts.return_value = "[TOOLS]"
+            def create_with_override(**kwargs):
+                rt = session_factory(mock_components)(**kwargs)
+                rt.system_prompt = session_prompt(
+                    rt.config, kwargs["system_prompt_override"], rt.environment_prompt,
+                    rt.tool_registry, rt.tool_tags,
+                )
+                return rt
+
             mock_components.environment_prompt = ""
-            mock_create_runtime.return_value = mock_components
+            mock_create_runtime.side_effect = create_with_override
 
             app = AyderApp(system_prompt_override="TUI_CUSTOM")
 

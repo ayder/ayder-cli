@@ -6,6 +6,10 @@ import pytest
 from unittest.mock import patch, MagicMock, AsyncMock
 from io import StringIO
 
+from ayder_cli.core.config import Config
+from ayder_cli.core.context import ProjectContext
+from tests.cli_harness import session_factory
+
 
 def _close_coro(coro):
     """asyncio.run replacement: close the coroutine instead of awaiting it.
@@ -120,20 +124,17 @@ class TestRunCommand:
 class TestRunLoop:
     """Test _run_loop helper — the shared CLI→ChatLoop bridge."""
 
-    def test_run_loop_creates_chat_loop(self):
+    def test_run_loop_creates_chat_loop(self, tmp_path):
         """_run_loop must create a ChatLoop with CliCallbacks and call asyncio.run."""
         from ayder_cli.cli_runner import _run_loop
 
         mock_rt = MagicMock()
-        mock_rt.config.model = "test-model"
-        mock_rt.config.num_ctx = 4096
-        mock_rt.config.max_output_tokens = 2048
-        mock_rt.config.stop_sequences = []
-        mock_rt.config.verbose = False
-        mock_rt.config.tool_tags = None
+        mock_rt.project_ctx = ProjectContext(str(tmp_path))
+        mock_rt.config = Config(model="test-model")
+        mock_rt.tool_registry.project_plugins = []
         mock_rt.system_prompt = "system"
 
-        with patch('ayder_cli.cli_runner.create_runtime', return_value=mock_rt) as mock_create, \
+        with patch('ayder_cli.cli_runner.create_runtime', side_effect=session_factory(mock_rt)) as mock_create, \
              patch('ayder_cli.cli_runner.asyncio.run', side_effect=_close_coro) as mock_asyncio_run:
             result = _run_loop("hello", permissions={"r"})
 
@@ -141,20 +142,17 @@ class TestRunLoop:
         mock_create.assert_called_once()
         mock_asyncio_run.assert_called_once()
 
-    def test_run_loop_passes_system_and_user_messages(self):
+    def test_run_loop_passes_system_and_user_messages(self, tmp_path):
         """_run_loop must prepend system prompt and user prompt to messages."""
         from ayder_cli.cli_runner import _run_loop
 
         mock_rt = MagicMock()
-        mock_rt.config.model = "test-model"
-        mock_rt.config.num_ctx = 4096
-        mock_rt.config.max_output_tokens = 2048
-        mock_rt.config.stop_sequences = []
-        mock_rt.config.verbose = False
-        mock_rt.config.tool_tags = None
+        mock_rt.project_ctx = ProjectContext(str(tmp_path))
+        mock_rt.config = Config(model="test-model")
+        mock_rt.tool_registry.project_plugins = []
         mock_rt.system_prompt = "You are a helpful assistant."
 
-        with patch('ayder_cli.cli_runner.create_runtime', return_value=mock_rt), \
+        with patch('ayder_cli.cli_runner.create_runtime', side_effect=session_factory(mock_rt)), \
              patch('ayder_cli.cli_runner.ChatLoop') as MockLoop, \
              patch('ayder_cli.cli_runner.asyncio.run', side_effect=_close_coro):
             MockLoop.return_value.run = AsyncMock()
@@ -746,7 +744,7 @@ class TestMainTaskOptions:
             with pytest.raises(SystemExit):
                 main()
 
-            mock_run_implement.assert_called_once_with('1', permissions={'r'})
+            mock_run_implement.assert_called_once_with('1', permissions={'r'}, enable_agents=False)
 
     def test_main_implement_all_flag(self):
         """Test --implement-all flag calls _run_implement_all_cli."""
@@ -769,7 +767,7 @@ class TestMainTaskOptions:
             with pytest.raises(SystemExit):
                 main()
 
-            mock_run_all.assert_called_once_with(permissions={'r'})
+            mock_run_all.assert_called_once_with(permissions={'r'}, enable_agents=False)
 
 
 class TestMainTUIAndInteractive:

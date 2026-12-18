@@ -100,9 +100,7 @@ def build_environment_prompt(
 # -> task-review -> build -> QA -> review -> gate, and isolates parallel agents
 # with git. The architect designs the task breakdown; the orchestrator writes
 # each task with the `task` tool (which owns IDs + signatures), then
-# code_reviewer audits the task set. The exact
-# agent(action=...) contract is appended separately by
-# AgentRegistry.get_capability_prompts().
+# code_reviewer audits the task set. Agent usage comes from its tool definition.
 
 AGENTIC_PROMPT = """
 You are **ayder-cli**, an expert coding orchestrator. You coordinate specialized

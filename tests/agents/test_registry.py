@@ -67,21 +67,6 @@ class TestAgentRegistry:
     def test_get_status_unknown(self, registry):
         assert registry.get_status("nonexistent") is None
 
-    def test_get_capability_prompts(self, registry):
-        prompts = registry.get_capability_prompts()
-        assert 'agent(action="list")' in prompts
-        assert 'agent(action="call"' in prompts
-        assert "reviewer" not in prompts
-        assert "writer" not in prompts
-
-    def test_capability_prompt_is_pull(self, registry):
-        p = registry.get_capability_prompts()
-        assert 'action="status"' in p and 'action="read_result"' in p
-        assert "after all agents complete" not in p
-        assert "Batch behavior" not in p
-        assert "pull" in p.lower()
-        assert "note_path" in p          # points the model at the saved deliverable
-
     def test_list_agents_returns_structured_status(self, registry):
         assert registry.list_agents() == [
             dict(name=name, description="(no description)", source="project",
@@ -93,9 +78,6 @@ class TestAgentRegistry:
     def test_list_agents_prefers_agent_model_override(self, tmp_path):
         files = agent_files(tmp_path, custom='---\nmodel="agent-specific-model"\n---')
         assert make_registry(files).list_agents()[0]["model"] == "agent-specific-model"
-
-    def test_get_capability_prompts_empty(self, tmp_path):
-        assert make_registry(agent_files(tmp_path)).get_capability_prompts() == ""
 
     def test_create_run_unknown_agent(self, registry):
         """create_run on an unknown agent returns error string with discovery guidance."""

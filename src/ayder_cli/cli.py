@@ -618,11 +618,11 @@ def main():
     if args.implement:
         sys.exit(
             _run_implement_cli(
-                args.implement, permissions=granted
+                args.implement, permissions=granted, enable_agents=args.agent
             )
         )
     if args.implement_all:
-        sys.exit(_run_implement_all_cli(permissions=granted))
+        sys.exit(_run_implement_all_cli(permissions=granted, enable_agents=args.agent))
 
     # Read the --system-prompt override file (overrides prompts.py base prompt).
     system_prompt_override = None
