@@ -87,11 +87,15 @@ class ScriptedProvider:
         self.iterations = [list(items) for items in iterations]
         self.calls = 0
         self.requests: list[list[dict]] = []
+        self.schemas: list[list[dict]] = []
+        self.models: list[str | None] = []
 
     async def stream_with_tools(self, messages, model=None, tools=None, options=None, verbose=False):
         index = min(self.calls, len(self.iterations) - 1)
         self.calls += 1
         self.requests.append(copy.deepcopy(list(messages)))
+        self.schemas.append(copy.deepcopy(tools or []))
+        self.models.append(model)
         # Yield to the event loop, so a loop that never ends still lets the
         # test's wait_for time out instead of hanging the suite.
         await asyncio.sleep(0)

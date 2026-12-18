@@ -4,7 +4,7 @@
 thinking, and one large ``write_file`` call needs 10-15K tokens. A response
 that hits the cap cuts the tool-call arguments off, and write tools refuse
 repaired arguments. Explicit values in ``[app]``, ``[llm.<name>]`` and
-``[agents.<name>]`` still win.
+the header of ``.ayder/agents/<name>.md`` still win.
 """
 
 from __future__ import annotations

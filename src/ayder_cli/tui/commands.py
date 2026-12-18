@@ -164,6 +164,7 @@ def open_config_wizard(
     """Push the config wizard; its provider switches go through _apply_provider_switch."""
     app.push_screen(
         ConfigWizardScreen(
+            project_root=app.registry.project_ctx.root,
             session_provider=lambda: app.config.provider,
             on_switch=lambda name: _apply_provider_switch(app, name, chat_view),
             first_run=first_run,
@@ -1235,26 +1236,18 @@ def handle_context(app: AyderApp, args: str, chat_view: ChatView) -> None:
 
 
 
-def _available_plugin_tags(
-    tool_definitions, statuses: dict[str, tuple[str, str]]
-) -> list[str]:
-    """Capability tags to offer in /plugin.
+def _builtin_tags() -> set[str]:
+    from ayder_cli.tools.definition import _BUILTIN_DEFINITIONS
 
-    Combines tags from currently-loaded tools (and recorded project plugins:
-    ``tool_definitions`` is anything with ``tags``) with tags for installed plugins
-    that published a status badge but contribute no live tools right now (e.g.
-    the mcp-tool plugin when its MCP server is configured but unreachable) — so
-    an installed plugin stays visible/toggleable regardless of live state. The
-    always-on ``core``/``metadata`` tags are excluded.
-    """
-    tags = {
-        tag
-        for td in tool_definitions
-        for tag in td.tags
-        if tag not in ("core", "metadata")
-    }
-    tags.update(name for name in statuses if name not in ("core", "metadata"))
-    return sorted(tags)
+    tags = {tag for tool in _BUILTIN_DEFINITIONS for tag in tool.tags}
+    return tags | {"agents"}  # registered dynamically
+
+
+def _available_plugin_tags(tool_definitions, statuses) -> list[str]:
+    """Include inactive plugins with badges and exclude every built-in tag."""
+    tags = {tag for tool in tool_definitions for tag in tool.tags}
+    tags.update(statuses)
+    return sorted(tags - _builtin_tags())
 
 
 def _refresh_status_badges(app: "AyderApp") -> None:
@@ -1271,7 +1264,7 @@ def _refresh_status_badges(app: "AyderApp") -> None:
 def _enabled_tags(tool_tags, available: list[str]) -> set[str]:
     """The enabled tags; ``None`` (no filter) means every available one."""
     if tool_tags is None:
-        return {"core", "metadata", *available}
+        return _builtin_tags().union(available)
     return set(tool_tags)
 
 
@@ -1298,12 +1291,12 @@ def _after_plugin_change(app: "AyderApp", chat_view: ChatView) -> None:
 
 
 def handle_plugin(app: "AyderApp", args: str, chat_view: ChatView) -> None:
-    """Toggle dynamic tool plugins (e.g. venv, http, background)."""
-    from ayder_cli.tools.definition import TOOL_DEFINITIONS
+    """Toggle installed plugins by tag."""
+    from ayder_cli.tools.definition import _GLOBAL_PLUGIN_DEFS
     from ayder_cli.tools import plugin_status
 
     available_plugins_list = _available_plugin_tags(
-        (*TOOL_DEFINITIONS, *app.registry.project_plugins), plugin_status.get_all()
+        (*_GLOBAL_PLUGIN_DEFS, *app.registry.project_plugins), plugin_status.get_all()
     )
 
     # Read current tags for the (eager) picker display; the MUTATION of
@@ -1312,6 +1305,9 @@ def handle_plugin(app: "AyderApp", args: str, chat_view: ChatView) -> None:
 
     if args.strip():
         plugin_name = args.strip().lower()
+        if plugin_name in _builtin_tags():
+            chat_view.add_system_message(f"'{plugin_name}' is a built-in tag, not a plugin.")
+            return
         if plugin_name not in available_plugins_list:
             chat_view.add_system_message(
                 f"Unknown plugin: '{plugin_name}'. "
@@ -1349,10 +1345,10 @@ def handle_plugin(app: "AyderApp", args: str, chat_view: ChatView) -> None:
                 return  # Cancelled
 
             def _prepare() -> None:
-                # Apply the new set of enabled plugins
-                base_tags = {"core", "metadata"}
-                new_tags = base_tags | result
-                app.chat_loop.config.tool_tags = frozenset(new_tags)
+                tags = _enabled_tags(app.chat_loop.config.tool_tags, available_plugins_list)
+                tags.difference_update(available_plugins_list)
+                tags.update(result.intersection(available_plugins_list))
+                app.chat_loop.config.tool_tags = frozenset(tags)
                 _refresh_status_badges(app)
                 enabled = sorted(result)
                 chat_view.add_system_message(
@@ -1375,14 +1371,17 @@ def handle_plugin(app: "AyderApp", args: str, chat_view: ChatView) -> None:
 
 def handle_agent(app: "AyderApp", args: str, chat_view: "ChatView") -> None:
     """Handle /agent command: dispatch, list, or cancel agents."""
+    from ayder_cli.agents.catalog import IMPORT_HINT
+
     parts = args.strip().split(None, 1)
-    if not parts:
-        if not hasattr(app, "_agent_registry") or app._agent_registry is None:
-            chat_view.add_system_message(
-                "No agents configured. Add [agents.*] sections to config.toml."
-            )
+    registry = app._agent_registry
+    if not parts or parts[0] == "list":
+        payload = registry.list_payload()
+        if not payload["agents"]:
+            chat_view.add_system_message(payload.get("problem") or IMPORT_HINT)
             return
 
+    if not parts:
         def on_agent_selected(name: str | None) -> None:
             if not name:
                 return
@@ -1404,28 +1403,23 @@ def handle_agent(app: "AyderApp", args: str, chat_view: "ChatView") -> None:
                 )
 
         app.push_screen(
-            AgentListScreen(registry=app._agent_registry),
+            AgentListScreen(registry=registry, initial=payload),
             on_agent_selected,
         )
         return
 
     subcommand = parts[0]
 
-    if not hasattr(app, "_agent_registry") or app._agent_registry is None:
-        chat_view.add_system_message("No agents configured. Add [agents.*] sections to config.toml.")
-        return
-
     if subcommand == "list":
-        agents = app._agent_registry.agents
-        if not agents:
-            chat_view.add_system_message("No agents configured.")
-            return
+        agents = payload["agents"]
         lines = ["**Agents**", ""]
-        for name in agents:
-            status = app._agent_registry.get_status(name)
-            count = app._agent_registry.get_running_count(name)
+        for row in agents:
+            name = row["name"]
+            status = row["status"]
+            count = row["running_count"]
             instances = f" ({count} instances)" if count > 1 else ""
-            lines.append(f"- {_code(name)} — {status}{instances}")
+            problem = f" — {_code(row['problem'])}" if row.get("problem") else ""
+            lines.append(f"- {_code(name)} — {status}{instances}{problem}")
         chat_view.add_command_output("\n".join(lines))
         return
 
@@ -1434,7 +1428,7 @@ def handle_agent(app: "AyderApp", args: str, chat_view: "ChatView") -> None:
         if not cancel_name:
             chat_view.add_system_message("Usage: /agent cancel <name>")
             return
-        if app._agent_registry.cancel(cancel_name):
+        if registry.cancel(cancel_name):
             chat_view.add_system_message(f"Cancelling agent '{cancel_name}'...")
         else:
             chat_view.add_system_message(f"Agent '{cancel_name}' is not running.")
@@ -1447,22 +1441,18 @@ def handle_agent(app: "AyderApp", args: str, chat_view: "ChatView") -> None:
         chat_view.add_system_message(f"Usage: /agent {agent_name} <task description>")
         return
 
-    if agent_name not in app._agent_registry.agents:
-        chat_view.add_system_message(f"Unknown agent: '{agent_name}'")
-        return
-
     # Create the run (runs on the event loop) and show it in the chat
-    result = app._agent_registry.create_run(agent_name, task)
+    result = registry.create_run(agent_name, task)
 
     if isinstance(result, int):
         # Success — run_id returned
         run_id = result
         try:
             chat_view.agent_event(
-                run_id, agent_name, "dispatch", None, app._agent_registry.run_label(run_id)
+                run_id, agent_name, "dispatch", None, registry.run_label(run_id)
             )
         except Exception:  # noqa: BLE001 - agent panel guard: showing the new run is cosmetic and must not kill the app
-            # agent_name is a validated key of the configured agents mapping.
+            # agent_name is validated by the catalog.
             logger.opt(exception=True).debug(
                 "Agent panel could not show run {} of agent {}", run_id, agent_name
             )
@@ -1549,8 +1539,7 @@ COMMAND_HELP: dict[str, tuple[str, str]] = {
     "/permission": ("/permission", "Toggle the permission levels (r/w/x/http)"),
     "/skill": ("/skill <name> [request]", "Load a skill as a user message, "
                "or pick one"),
-    "/plugin": ("/plugin [tag]", "Toggle tool plugins by tag (e.g. venv, http, "
-                "background)"),
+    "/plugin": ("/plugin [tag]", "Toggle installed plugins by tag (e.g. mcp)"),
     "/agent": ("/agent list | <name> <task> | cancel <name>", "List agents, "
                "dispatch one to a task, or cancel one"),
     "/rename": ("/rename <name>", "Rename this session's messaging handle"),

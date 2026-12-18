@@ -1185,3 +1185,42 @@ async def test_invalid_request_limits_are_shown_and_nothing_is_written(
         assert error in text_of(screen, "#error")
 
     assert config_path.read_text(encoding="utf-8") == CONFIG
+
+
+@pytest.mark.anyio
+@pytest.mark.parametrize("extra", ["", 'context="forever"'])
+async def test_wizard_delete_project_reference(config_path, tmp_path, monkeypatch, extra):
+    from tests.agents.test_catalog import agent_files
+
+    project = tmp_path / "project"
+    agent_files(project, reviewer=f'---\nprovider="anthropic"\n{extra}\n---')
+    monkeypatch.chdir(project)
+    app = Host(wizard([]))
+    async with app.run_test(size=(110, 50)) as pilot:
+        await settle(app, pilot)
+        await highlight(app, pilot, "anthropic")
+        await pilot.press("d")
+        await settle(app, pilot)
+        assert isinstance(app.screen, ConfigWizardScreen)
+        assert "reviewer" in text_of(app.screen, "#status")
+    assert config_path.read_text() == CONFIG
+
+
+@pytest.mark.anyio
+async def test_wizard_uses_session_project_root(config_path, tmp_path, monkeypatch):
+    from tests.agents.test_catalog import agent_files
+
+    monkeypatch.chdir(tmp_path)
+    project = tmp_path / "project"
+    agent_files(project, reviewer='---\nprovider="cloud"\n---')
+    app = Host(lambda: ConfigWizardScreen(
+        session_provider=lambda: "local", on_switch=lambda _: None, project_root=project
+    ))
+    async with app.run_test(size=(110, 50)) as pilot:
+        await settle(app, pilot)
+        await highlight(app, pilot, "cloud")
+        await pilot.press("d")
+        await settle(app, pilot)
+        assert isinstance(app.screen, ConfigWizardScreen)
+        assert "reviewer" in text_of(app.screen, "#status")
+    assert config_path.read_text() == CONFIG

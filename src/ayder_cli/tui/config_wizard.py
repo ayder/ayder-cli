@@ -14,6 +14,7 @@ from __future__ import annotations
 
 from collections.abc import Callable, Mapping
 from dataclasses import dataclass
+from pathlib import Path
 from typing import Any
 
 from rich.text import Text
@@ -645,11 +646,13 @@ class ConfigWizardScreen(ModalScreen[None]):
         session_provider: Callable[[], str],
         on_switch: Callable[[str], None],
         first_run: bool = False,
+        project_root: Path | None = None,
     ) -> None:
         super().__init__()
         self._session_provider = session_provider
         self._on_switch = on_switch
         self._first_run = first_run
+        self._project_root = project_root
 
     def compose(self) -> ComposeResult:
         from ayder_cli.core import config as config_module
@@ -829,7 +832,10 @@ class ConfigWizardScreen(ModalScreen[None]):
             return
         try:
             doc = load_document()
-            delete_profile(doc, name, session_provider=self._session_provider())
+            delete_profile(
+                doc, name, session_provider=self._session_provider(),
+                project_root=self._project_root,
+            )
         except ProfileEditError as e:
             self._status(str(e))
             return

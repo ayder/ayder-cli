@@ -1,79 +1,217 @@
-"""Integration test for the multi-agent system end-to-end."""
+"""Real agent dispatch on the owning loop with scripted provider requests."""
 
 import asyncio
+import json
+from unittest.mock import MagicMock
 
 import pytest
-from unittest.mock import AsyncMock, MagicMock, patch
 
+from ayder_cli.agents.catalog import AgentCatalog
 from ayder_cli.agents.registry import AgentRegistry
-from ayder_cli.agents.runner import AgentRunOutcome
 from ayder_cli.agents.tool import create_agent_handler
-from ayder_cli.core.config import Config
+from ayder_cli.core.config import load_config, load_config_for_provider
+from ayder_cli.core.result import ToolError
+from ayder_cli.providers import provider_orchestrator
+from tests.agents.test_catalog import matrix, setup_project
+from tests.loops.turn_fakes import ScriptedProvider, Stall, chunk
 
 
-class TestAgentIntegration:
-    @pytest.mark.anyio
-    async def test_config_to_create_run_flow(self):
-        """End-to-end: parse config → create registry → create_run (background)."""
-        # 1. Parse config with agents
-        data = {
-            "app": {"provider": "openai", "agent_timeout": 10},
-            "llm": {"openai": {"driver": "openai", "model": "test", "api_key": "k", "num_ctx": 4096}},
-            "agents": {
-                "reviewer": {"system_prompt": "You review code."},
-            },
-        }
-        cfg = Config(**data)
-        assert "reviewer" in cfg.agents
-        assert cfg.agent_timeout == 10
+def session(tmp_path, monkeypatch, *scripts):
+    ctx = setup_project(tmp_path, monkeypatch)
+    provider = ScriptedProvider(*scripts)
+    monkeypatch.setattr(provider_orchestrator, "create", lambda cfg: provider)
+    registry = AgentRegistry(
+        catalog=AgentCatalog(ctx),
+        parent_config=load_config(),
+        project_ctx=ctx,
+        process_manager=MagicMock(),
+        permissions={"r", "w"},
+        max_concurrent_agents=1,
+    )
+    registry.set_loop(asyncio.get_running_loop())
+    handler = create_agent_handler(registry)
 
-        # 2. Create registry
-        registry = AgentRegistry(
-            agents=cfg.agents,
-            parent_config=cfg,
-            project_ctx=MagicMock(),
-            process_manager=MagicMock(),
-            permissions={"r", "w"},
-            agent_timeout=cfg.agent_timeout,
+    async def request(action="list", **kwargs):
+        result = await asyncio.to_thread(handler, action=action, **kwargs)
+        if action == "call":
+            return result
+        return json.loads(result)
+
+    return ctx.harness_dir("agents"), registry, provider, request
+
+
+async def collect(request, number, expected):
+    result = await request("read_result", run_id=number, wait=True, timeout_s=5)
+    assert result["status"] == "done" and expected in result["result"]
+
+
+@pytest.mark.asyncio
+async def test_files_to_create_run_flow(tmp_path, monkeypatch):
+    folder, registry, provider, request = session(
+        tmp_path, monkeypatch, [chunk("review completed")], [chunk("pin completed")]
+    )
+    causes = matrix(folder)
+    payload = await request()
+    rows = {r["name"]: r for r in payload["agents"]}
+    assert set(rows) == set(causes) | {"good", "pinned"}
+    assert payload["profiles"] == ["local", "remote"]
+    assert rows["good"] == dict(
+        name="good",
+        description="(no description)",
+        model="L",
+        provider="local",
+        tools=None,
+        deny_tools=None,
+        context="temp",
+        source="project",
+        status="idle",
+        running_count=0,
+    )
+    assert "prompt" not in str(rows["pinned"])
+    for name, cause in causes.items():
+        problem = rows[name]["problem"]
+        assert cause in problem and f"{name}.md" in problem
+        result = await request("call", name=name, task="test")
+        assert (
+            isinstance(result, ToolError)
+            and result.category == "validation"
+            and result == problem
         )
+    unknown = await request("call", name="ghost", task="test")
+    assert isinstance(unknown, ToolError) and all(name in unknown for name in rows)
+    assert not registry.snapshot() and not provider.calls
+    for i, (name, reply, body) in enumerate(
+        [("good", "review completed", "plain"), ("pinned", "pin completed", "prompt")],
+        1,
+    ):
+        assert f"run #{i}" in await request("call", name=name, task="review")
+        await collect(request, i, reply)
+        assert body in provider.requests[-1][0]["content"]
+    assert provider.models == ["L", "R"]
 
-        # 3. Verify generic capability prompts and structured discovery
-        prompts = registry.get_capability_prompts()
-        assert 'agent(action="list")' in prompts
-        assert 'agent(action="call"' in prompts
-        assert "reviewer" not in prompts
-        agents = registry.list_agents()
-        assert agents[0]["name"] == "reviewer"
-        assert agents[0]["description"] == "You review code."
 
-        # 4. Create the run via the tool handler (routed onto the loop)
-        registry.set_loop(asyncio.get_running_loop())
-        with patch("ayder_cli.agents.registry.AgentRunner") as MockRunner:
-            mock_runner = MockRunner.return_value
-            mock_runner.agent_name = "reviewer"
-            mock_runner.run = AsyncMock(return_value=AgentRunOutcome(
-                "done", "Found 2 issues.", None, None,
-            ))
+@pytest.mark.asyncio
+@pytest.mark.parametrize("parent", [False, True])
+async def test_folder_links_list_and_dispatch(tmp_path, monkeypatch, parent):
+    folder, registry, provider, request = session(
+        tmp_path, monkeypatch, [chunk("role completed")]
+    )
+    roles = tmp_path / "project/roles"
+    roles.mkdir()
+    folder.parent.mkdir(exist_ok=True)
+    folder.symlink_to(roles)
+    (roles / "r.md").write_text("ROLE_MARKER_486")
+    assert [r["name"] for r in (await request())["agents"]] == ["r"]
+    assert "run #1" in await request("call", name="r", task="review")
+    await collect(request, 1, "role completed")
+    assert "ROLE_MARKER_486" in str(provider.requests)
+    folder.unlink()
+    outside = tmp_path / "outside"
+    target = outside / "agents" if parent else outside
+    target.mkdir(parents=True)
+    (target / "sentinel.md").touch()
+    link = folder
+    if parent:
+        link = folder.parent
+        link.rename(tmp_path / "old")
+    link.symlink_to(outside)
+    payload = await request()
+    assert payload["agents"] == [] and payload["profiles"] == ["local", "remote"]
+    assert link.name in payload["problem"] and "sentinel" not in str(payload)
+    assert isinstance(await request("call", name="sentinel", task="test"), ToolError)
+    assert provider.calls == 1
 
-            handler = create_agent_handler(registry)
-            # _on_loop requires marshaling; the handler runs on the loop in this test,
-            # so route synchronously.
-            registry._on_loop = lambda fn: fn()
-            result = handler(action="call", name="reviewer", task="Review auth.py")
 
-        # create_run returns a run-id-bearing status message
-        assert "run #" in result
-        assert "reviewer" in result
+@pytest.mark.asyncio
+async def test_list_and_call_see_file_changes(tmp_path, monkeypatch):
+    folder, _, provider, request = session(tmp_path, monkeypatch, [chunk("read B")])
+    assert not (await request())["agents"]
+    folder.mkdir(parents=True)
+    path = folder / "r.md"
+    path.write_text("ROLE_A_173")
+    assert [r["name"] for r in (await request())["agents"]] == ["r"]
+    path.write_text('---\ndescription="updated"\n---\nROLE_B_294')
+    assert (await request())["agents"][0]["description"] == "updated"
+    assert "run #1" in await request("call", name="r", task="review")
+    await collect(request, 1, "read B")
+    assert "ROLE_B_294" in str(provider.requests)
+    path.unlink()
+    assert not (await request())["agents"]
+    assert isinstance(await request("call", name="r", task="review"), ToolError)
+    assert provider.calls == 1
 
-    def test_config_no_agents_no_capability_prompts(self):
-        """When no agents configured, capability prompts are empty."""
-        cfg = Config()
-        registry = AgentRegistry(
-            agents=cfg.agents,
-            parent_config=cfg,
-            project_ctx=MagicMock(),
-            process_manager=MagicMock(),
-            permissions={"r"},
-            agent_timeout=300,
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("delete", [False, True])
+async def test_definition_while_queued(tmp_path, monkeypatch, delete):
+    stall = Stall()
+    folder, registry, provider, request = session(
+        tmp_path,
+        monkeypatch,
+        [stall, chunk("busy")],
+        [chunk("queued result")],
+        [chunk("updated result")],
+    )
+    folder.mkdir(parents=True)
+    (folder / "blocker.md").touch()
+    path = folder / "r.md"
+    path.write_text("ROLE_A_173")
+    assert "run #1" in await request("call", name="blocker", task="hold")
+    try:
+        await asyncio.wait_for(stall.entered.wait(), 5)
+        assert "run #2" in await request("call", name="r", task="review")
+        assert (
+            next(r["status"] for r in registry.snapshot() if r["run_id"] == 2)
+            == "queued"
         )
-        assert registry.get_capability_prompts() == ""
+        if delete:
+            path.unlink()
+        else:
+            path.write_text("ROLE_B_294")
+    finally:
+        stall.release.set()
+    await collect(request, 2, "queued result")
+    assert "ROLE_A_173" in str(provider.requests[1]) and "ROLE_B_294" not in str(
+        provider.requests[1]
+    )
+    result = await request("call", name="r", task="review")
+    if delete:
+        assert isinstance(result, ToolError) and provider.calls == 2
+    else:
+        assert "run #3" in result
+        await collect(request, 3, "updated result")
+        assert "ROLE_B_294" in str(provider.requests[2])
+
+
+@pytest.mark.asyncio
+async def test_definition_settings_are_inert_for_runs(tmp_path, monkeypatch):
+    stall = Stall()
+    folder, registry, provider, request = session(
+        tmp_path, monkeypatch, [stall, chunk("first result")], [chunk("second result")]
+    )
+    folder.mkdir(parents=True)
+    (folder / "r.md").write_text(
+        '---\ncontext="preserved"\ntools=["read_file"]\ndeny_tools=["bash"]\n---'
+    )
+    rows = (await request())["agents"]
+    assert rows and rows[0]["context"] == "preserved"
+    assert rows[0]["tools"] == ["read_file"] and rows[0]["deny_tools"] == ["bash"]
+    assert "run #1" in await request("call", name="r", task="first")
+    try:
+        await asyncio.wait_for(stall.entered.wait(), 5)
+        active = (await request())["agents"][0]
+        assert (active["status"], active["running_count"]) == ("running", 1)
+    finally:
+        stall.release.set()
+    await collect(request, 1, "first result")
+    registry.set_parent_config(load_config_for_provider("remote"))
+    assert "run #2" in await request("call", name="r", task="second")
+    await collect(request, 2, "second result")
+    assert provider.models == ["L", "R"]
+    for task, messages, schemas in zip(
+        ["first", "second"], provider.requests, provider.schemas, strict=True
+    ):
+        assert [m["content"] for m in messages if m["role"] == "user"] == [task]
+        assert "first result" not in str(messages)
+        names = {s["function"]["name"] for s in schemas}
+        assert {"bash", "read_file"} <= names and "agent" not in names

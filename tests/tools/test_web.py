@@ -613,7 +613,7 @@ def test_a_sub_agent_starts_without_the_parents_cookies(site, tmp_path, monkeypa
     """Baseline regression: a sub-agent runtime shared the parent's jar."""
     from unittest.mock import MagicMock
 
-    from ayder_cli.agents.config import AgentConfig
+    from ayder_cli.agents.definition import AgentDefinition
     from ayder_cli.application import runtime_factory
     from ayder_cli.core.config import Config
     from ayder_cli.core.context import ProjectContext
@@ -623,7 +623,7 @@ def test_a_sub_agent_starts_without_the_parents_cookies(site, tmp_path, monkeypa
     parent = create_default_registry(project)
     monkeypatch.setattr(runtime_factory.provider_orchestrator, "create", lambda c: MagicMock())
     agent = runtime_factory.create_agent_runtime(
-        agent_config=AgentConfig(name="a", system_prompt="Agent base."),
+        agent_config=AgentDefinition(name="a", system_prompt="Agent base."),
         parent_config=Config(), project_ctx=project,
         process_manager=MagicMock(), permissions={"r", "http"},
     )
@@ -977,7 +977,7 @@ def test_a_sub_agent_saves_into_its_own_scratch_dir(tmp_path, page, monkeypatch)
     the session scratch is still accepted."""
     from unittest.mock import MagicMock
 
-    from ayder_cli.agents.config import AgentConfig
+    from ayder_cli.agents.definition import AgentDefinition
     from ayder_cli.application import runtime_factory
     from ayder_cli.core.config import Config
     from ayder_cli.core.context import ProjectContext, new_scratch_dir
@@ -988,7 +988,7 @@ def test_a_sub_agent_saves_into_its_own_scratch_dir(tmp_path, page, monkeypatch)
     main = create_default_registry(project)
     monkeypatch.setattr(runtime_factory.provider_orchestrator, "create", lambda c: MagicMock())
     agent = runtime_factory.create_agent_runtime(
-        agent_config=AgentConfig(name="a", system_prompt="Agent base."),
+        agent_config=AgentDefinition(name="a", system_prompt="Agent base."),
         parent_config=Config(), project_ctx=project,
         process_manager=MagicMock(), permissions={"r", "http"},
     ).tool_registry
@@ -1156,7 +1156,7 @@ def test_a_sub_agent_spills_into_its_own_scratch_dir(tmp_path, page, monkeypatch
     """Baseline regression (review m4): an agent's spill goes to <its dir>/fetch_web."""
     from unittest.mock import MagicMock
 
-    from ayder_cli.agents.config import AgentConfig
+    from ayder_cli.agents.definition import AgentDefinition
     from ayder_cli.application import runtime_factory
     from ayder_cli.core.config import Config
     from ayder_cli.core.context import ProjectContext, new_scratch_dir
@@ -1165,7 +1165,7 @@ def test_a_sub_agent_spills_into_its_own_scratch_dir(tmp_path, page, monkeypatch
     project = ProjectContext(str(tmp_path), scratch_dir=session)
     monkeypatch.setattr(runtime_factory.provider_orchestrator, "create", lambda c: MagicMock())
     agent = runtime_factory.create_agent_runtime(
-        agent_config=AgentConfig(name="a", system_prompt="Agent base."),
+        agent_config=AgentDefinition(name="a", system_prompt="Agent base."),
         parent_config=Config(), project_ctx=project,
         process_manager=MagicMock(), permissions={"r", "http"},
     ).tool_registry

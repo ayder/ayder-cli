@@ -15,27 +15,21 @@ from unittest.mock import AsyncMock, MagicMock, patch
 
 import pytest
 
-from ayder_cli.agents.config import AgentConfig
+from tests.agents.test_catalog import agent_files
 from ayder_cli.agents.registry import AgentRegistry
 from ayder_cli.agents.run import AgentRun
 from ayder_cli.agents.runner import AgentRunOutcome
 from ayder_cli.agents.tool import create_agent_handler
-from ayder_cli.core.config import load_config
+from ayder_cli.core.config import Config
 from ayder_cli.core.result import ToolError
 
 
-def _registry(agents=None, tmp_path=None):
-    parent_config = MagicMock()
-    parent_config.model = "parent-model"
-    project_ctx = MagicMock()
-    if tmp_path is not None:
-        project_ctx.root = tmp_path
+def _registry(tmp_path, text="You review code."):
+    files = agent_files(tmp_path, reviewer=text)
     return AgentRegistry(
-        agents=agents if agents is not None else {
-            "reviewer": AgentConfig(name="reviewer", system_prompt="You review code."),
-        },
-        parent_config=parent_config,
-        project_ctx=project_ctx,
+        catalog=files,
+        parent_config=Config(model="parent-model"),
+        project_ctx=files.ctx,
         process_manager=MagicMock(),
         permissions={"r"},
         agent_timeout=300,
@@ -63,8 +57,8 @@ class TestToolLevelFailuresAreToolErrors:
         ids=["no-name", "unknown-agent", "empty-task", "no-run-id", "no-such-run", "bad-action"],
     )
     @pytest.mark.anyio
-    async def test_validation_failures(self, kwargs):
-        registry = _registry()
+    async def test_validation_failures(self, tmp_path, kwargs):
+        registry = _registry(tmp_path)
         registry.set_loop(asyncio.get_running_loop())
         result = await _call(create_agent_handler(registry), **kwargs)
         assert isinstance(result, ToolError), result
@@ -74,7 +68,7 @@ class TestToolLevelFailuresAreToolErrors:
     async def test_unknown_task_id_is_a_validation_error(self, tmp_path, monkeypatch):
         monkeypatch.setattr("ayder_cli.agents.registry.read_task", lambda ctx, ident: None)
         monkeypatch.setattr("ayder_cli.agents.registry.list_task_ids", lambda ctx: [])
-        registry = _registry()
+        registry = _registry(tmp_path)
         registry.set_loop(asyncio.get_running_loop())
         result = await _call(
             create_agent_handler(registry), action="call", name="reviewer", task="x", task_id="7"
@@ -83,8 +77,8 @@ class TestToolLevelFailuresAreToolErrors:
         assert result.category == "validation"
 
     @pytest.mark.anyio
-    async def test_failed_in_this_cycle_is_an_execution_error(self):
-        registry = _registry()
+    async def test_failed_in_this_cycle_is_an_execution_error(self, tmp_path):
+        registry = _registry(tmp_path)
         registry.set_loop(asyncio.get_running_loop())
         registry._settled["reviewer"] = "error"
         result = await _call(
@@ -95,9 +89,9 @@ class TestToolLevelFailuresAreToolErrors:
         assert "failed in this cycle" in result
 
     @pytest.mark.anyio
-    async def test_a_successful_dispatch_is_not_an_error(self):
+    async def test_a_successful_dispatch_is_not_an_error(self, tmp_path):
         """Preservation: the dispatch text is unchanged and not an error."""
-        registry = _registry()
+        registry = _registry(tmp_path)
         registry.set_loop(asyncio.get_running_loop())
         with patch("ayder_cli.agents.registry.AgentRunner") as MockRunner:
             MockRunner.return_value.agent_name = "reviewer"
@@ -116,8 +110,8 @@ class TestCollectingAFailedRun:
     """B2: read_result of an error/timeout/cancelled run is a ToolError with the same JSON."""
 
     @pytest.mark.anyio
-    async def test_an_errored_run_is_collected_as_a_tool_error(self):
-        registry = _registry()
+    async def test_an_errored_run_is_collected_as_a_tool_error(self, tmp_path):
+        registry = _registry(tmp_path)
         registry.set_loop(asyncio.get_running_loop())
         handler = create_agent_handler(registry)
         with patch("ayder_cli.agents.registry.AgentRunner") as MockRunner:
@@ -134,9 +128,9 @@ class TestCollectingAFailedRun:
         assert payload["error"] == "provider down"
 
     @pytest.mark.anyio
-    async def test_a_done_run_is_collected_as_a_result(self):
+    async def test_a_done_run_is_collected_as_a_result(self, tmp_path):
         """Preservation: a done run's payload is not an error."""
-        registry = _registry()
+        registry = _registry(tmp_path)
         registry.set_loop(asyncio.get_running_loop())
         handler = create_agent_handler(registry)
         with patch("ayder_cli.agents.registry.AgentRunner") as MockRunner:
@@ -150,9 +144,9 @@ class TestCollectingAFailedRun:
         assert json.loads(result)["result"] == "all good"
 
     @pytest.mark.anyio
-    async def test_a_pending_run_is_reported_as_pending(self):
+    async def test_a_pending_run_is_reported_as_pending(self, tmp_path):
         """Preservation: a run still working returns its status dict, not an error."""
-        registry = _registry()
+        registry = _registry(tmp_path)
         registry.set_loop(asyncio.get_running_loop())
         handler = create_agent_handler(registry)
         release = asyncio.Event()
@@ -176,8 +170,8 @@ class TestParentCancelSettlesTheRun:
     """B3: a cancelled _run_and_queue task settles the run as cancelled."""
 
     @pytest.mark.anyio
-    async def test_cancelling_the_run_task_writes_a_terminal_status(self):
-        registry = _registry()
+    async def test_cancelling_the_run_task_writes_a_terminal_status(self, tmp_path):
+        registry = _registry(tmp_path)
         registry.set_loop(asyncio.get_running_loop())
         started = asyncio.Event()
 
@@ -208,8 +202,8 @@ class TestReadResultWaitHasItsOwnTimeout:
     """B4: read_result with wait returns an error when the loop never answers."""
 
     @pytest.mark.timeout(15)
-    def test_a_loop_that_never_answers_gives_a_tool_error(self):
-        registry = _registry()
+    def test_a_loop_that_never_answers_gives_a_tool_error(self, tmp_path):
+        registry = _registry(tmp_path)
         idle_loop = asyncio.new_event_loop()  # set, but never run
         try:
             registry.set_loop(idle_loop)
@@ -229,25 +223,25 @@ class TestReadResultWaitHasItsOwnTimeout:
             idle_loop.close()
 
 
-class TestAgentDescription:
-    """B5: [agents.<name>] description is accepted and listed."""
+def test_a_configured_description_is_listed(tmp_path):
+    registry = _registry(tmp_path, '---\ndescription="Reviews diffs"\n---')
+    assert [a["description"] for a in registry.list_agents()] == ["Reviews diffs"]
 
-    def test_a_configured_description_is_listed(self, tmp_path, monkeypatch):
-        config_path = tmp_path / "config.toml"
-        config_path.write_text(
-            'config_version = "2.0"\n'
-            '[agents.reviewer]\n'
-            'system_prompt = "You work on kamer, the photo-sharing service."\n'
-            'description = "Reviews diffs"\n',
-            encoding="utf-8",
-        )
-        monkeypatch.setattr("ayder_cli.core.config.CONFIG_PATH", config_path)
-        registry = _registry(agents=load_config().agents)
-        assert [a["description"] for a in registry.list_agents()] == ["Reviews diffs"]
 
-    def test_without_a_description_the_prompt_preview_is_listed(self):
-        """Preservation (D-B5): the 200-character system prompt fallback stays."""
-        prompt = "You review code. " * 20
-        registry = _registry(agents={"reviewer": AgentConfig(name="reviewer", system_prompt=prompt)})
-        (listed,) = registry.list_agents()
-        assert listed["description"] == prompt[:200]
+def test_no_prompt_preview_in_list(tmp_path, monkeypatch):
+    from tests.cli_harness import make_cli_env
+    from tests.loops.turn_fakes import ScriptedProvider, chunk, delta
+    from tests.test_cli_agent import turn
+
+    env = make_cli_env(tmp_path)
+    folder = env.work / ".ayder/agents"
+    folder.mkdir(parents=True)
+    body = "A" * 250
+    (folder / "reviewer.md").write_text(body)
+    with env.cfg.open("a") as f:
+        f.write(f'\n[agents.reviewer]\nsystem_prompt="{body}"\n')
+    call = delta("one", "agent", '{"action":"list"}')
+    provider = ScriptedProvider([chunk(calls=[call])], [chunk("done")])
+    assert turn(env, monkeypatch, provider, "--agent", "list") == 0
+    output = [m["content"] for m in provider.requests[-1] if m["role"] == "tool"]
+    assert "(no description)" in str(output) and body[:200] not in str(output)

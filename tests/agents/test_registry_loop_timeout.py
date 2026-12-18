@@ -11,22 +11,25 @@ set but never runs.
 """
 
 import asyncio
-from unittest.mock import MagicMock
+from unittest.mock import AsyncMock, MagicMock, patch
 
 import pytest
 
-from ayder_cli.agents.config import AgentConfig
 from ayder_cli.agents.registry import AgentRegistry
+from ayder_cli.agents.runner import AgentRunOutcome
 from ayder_cli.agents.tool import create_agent_handler
+from ayder_cli.core.config import Config
 from ayder_cli.core.result import ToolError
+from tests.agents.test_catalog import agent_files
 
 
 @pytest.fixture
-def stalled_handler():
+def stalled_handler(tmp_path):
+    files = agent_files(tmp_path, reviewer="x")
     registry = AgentRegistry(
-        agents={"reviewer": AgentConfig(name="reviewer", system_prompt="You review code.")},
-        parent_config=MagicMock(),
-        project_ctx=MagicMock(),
+        catalog=files,
+        parent_config=Config(),
+        project_ctx=files.ctx,
         process_manager=MagicMock(),
         permissions={"r"},
     )
@@ -35,8 +38,16 @@ def stalled_handler():
     try:
         yield create_agent_handler(registry)
     finally:
-        # Let the cancelled hand-offs settle so their coroutines are closed.
-        idle_loop.run_until_complete(asyncio.sleep(0))
+        # Draining a timed-out call can still dispatch it. Finish it locally
+        # before closing the loop, without starting a provider in teardown.
+        with patch("ayder_cli.agents.registry.AgentRunner") as runner:
+            runner.return_value.run = AsyncMock(
+                return_value=AgentRunOutcome("done", "ok", None, None)
+            )
+            idle_loop.run_until_complete(asyncio.sleep(0))
+            pending = asyncio.all_tasks(idle_loop)
+            if pending:
+                idle_loop.run_until_complete(asyncio.wait(pending))
         idle_loop.close()
 
 

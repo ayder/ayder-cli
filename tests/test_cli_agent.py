@@ -1,0 +1,202 @@
+"""Project agent commands and positional argument handling."""
+
+import sys
+from unittest.mock import patch
+
+import pytest
+
+from ayder_cli import cli
+from ayder_cli.core import config
+from ayder_cli.providers import provider_orchestrator
+from tests.agents.test_catalog import CONFIG
+from tests.cli_harness import make_cli_env, process_hook_isolation
+from tests.tui.test_agent_visibility import CASES, setup_case, check_pair
+from tests.loops.turn_fakes import ScriptedProvider, chunk
+
+
+def turn(env, monkeypatch, provider, *args):
+    with (
+        process_hook_isolation(),
+        monkeypatch.context() as mp,
+        patch.object(cli, "setup_logging"),
+        patch.object(cli, "set_log_dir"),
+        patch.object(provider_orchestrator, "create", return_value=provider),
+    ):
+        mp.chdir(env.work)
+        mp.setenv("HOME", str(env.home))
+        mp.setattr(config, "CONFIG_PATH", env.cfg)
+        mp.setattr(config, "CONFIG_DIR", env.cfg.parent)
+        mp.setattr(sys, "argv", ["ayder", "-c", str(env.cfg), *args])
+        with pytest.raises(SystemExit) as exc:
+            cli.main()
+    return exc.value.code
+
+
+def test_turn_restores_process_hooks(tmp_path, monkeypatch, default_sigint_handler):
+    """Inspect state before fixture teardown so worker order cannot hide a leak."""
+    import signal
+
+    from ayder_cli import diagnostics
+
+    def state():
+        return {
+            "excepthook": sys.excepthook,
+            "SIGINT": signal.getsignal(signal.SIGINT),
+            "SIGTERM": signal.getsignal(signal.SIGTERM),
+            "hooks_installed": diagnostics._hooks_installed,
+            "signals_installed": diagnostics._signals_installed,
+        }
+
+    before = state()
+    provider = ScriptedProvider([chunk("ok")])
+    assert turn(make_cli_env(tmp_path), monkeypatch, provider, "hello") == 0
+    assert state() == before
+
+
+def test_help_points_to_agent_help(tmp_path):
+    proc = make_cli_env(tmp_path).run("-h")
+    assert proc.returncode == 0
+    assert "ayder agent -h" in proc.stdout and "ayder plugin -h" in proc.stdout
+
+
+def test_agent_requires_verb(tmp_path, monkeypatch, capsys):
+    provider = ScriptedProvider([chunk("ok")])
+    assert turn(make_cli_env(tmp_path), monkeypatch, provider, "agent") == 2
+    assert "usage:" in capsys.readouterr().err and provider.calls == 0
+
+
+def test_agent_word_is_an_option_value_or_prompt(tmp_path, monkeypatch):
+    env = make_cli_env(tmp_path)
+    provider = ScriptedProvider([chunk("ok")])
+    assert turn(env, monkeypatch, provider, "--name", "agent", "agent list") == 0
+    assert provider.calls == 1
+    assert [m["content"] for m in provider.requests[0] if m["role"] == "user"] == [
+        "agent list"
+    ]
+    (env.work / "agent").write_bytes(env.cfg.read_bytes())
+    proc = env.run("-c", "agent", "plugin", "list")
+    assert proc.returncode == 0 and "No plugins installed" in proc.stdout
+
+
+def test_agent_list(tmp_path):
+    env = make_cli_env(tmp_path)
+    (env.home / ".ayder").mkdir()
+    (env.home / ".ayder/config.toml").write_bytes(env.cfg.read_bytes())
+    (tmp_path / "alt.toml").write_text(CONFIG)
+    folder = env.work / ".ayder/agents"
+    folder.mkdir(parents=True)
+    (folder / "r.md").write_text(
+        '---\ndescription="Review"\nprovider="remote"\n---\nPRIVATE'
+    )
+    (folder / "plain.md").write_text("SECRET")
+    (folder / "broken.md").write_text('---\nprovider="ghost"\n---')
+    proc = env.run("-c", "../alt.toml", "agent", "list")
+    assert proc.returncode == 0, proc.stderr
+    assert "r | Review | remote | R" in proc.stdout
+    assert "plain | (no description) | local | L" in proc.stdout
+    assert "broken.md" in proc.stdout and "ghost" in proc.stdout
+    assert "PRIVATE" not in proc.stdout and "SECRET" not in proc.stdout
+    assert "Discovered" not in proc.stderr + env.log_text
+
+
+@pytest.mark.parametrize("folder", [".ayder", ".ayder/agents"])
+def test_agent_list_folder_problem(tmp_path, folder):
+    env = make_cli_env(tmp_path)
+    link = env.work / folder
+    link.parent.mkdir(exist_ok=True)
+    target = tmp_path / "outside"
+    entries = target / "agents" if folder == ".ayder" else target
+    entries.mkdir(parents=True)
+    (entries / "sentinel.md").write_text("PRIVATE")
+    link.symlink_to(target)
+    proc = env.run("-c", str(env.cfg), "agent", "list")
+    assert proc.returncode == 0
+    output = proc.stdout + proc.stderr
+    assert output.count(folder + ": outside project") == 1
+    assert (
+        "sentinel" not in output and "PRIVATE" not in output and "import" not in output
+    )
+
+
+def test_agent_flag_empty_hint(tmp_path, monkeypatch, capsys):
+    env = make_cli_env(tmp_path)
+    with env.cfg.open("a") as f:
+        f.write("\n[agents.reviewer]\n")
+    provider = ScriptedProvider([chunk("pong")])
+    assert turn(env, monkeypatch, provider, "--agent", "ping") == 0
+    assert "ayder agent import" in capsys.readouterr().err
+    folder = env.work / ".ayder/agents"
+    folder.mkdir(parents=True)
+    (folder / "bad.md").write_text("---\n")
+    assert turn(env, monkeypatch, provider, "--agent", "ping") == 0
+    assert "ayder agent import" not in capsys.readouterr().err
+    assert "bad.md" in env.run("-c", str(env.cfg), "agent", "list").stdout
+
+
+@pytest.mark.parametrize("case", CASES)
+def test_one_shot_agent_visibility(tmp_path, monkeypatch, case):
+    from ayder_cli.prompts import AGENTIC_PROMPT
+
+    env, frozen = setup_case(tmp_path, monkeypatch, case)
+    provider = ScriptedProvider([chunk("ok")])
+    flags = ["--agent"] if case == "flag" else []
+    if case == "custom":
+        (env.work / "custom.txt").write_text("CUSTOM_872")
+        flags = ["--system-prompt", "custom.txt"]
+    assert turn(env, monkeypatch, provider, *flags, "hello") == 0
+    enabled = case not in ("empty", "outside")
+    prompt = provider.requests[0][0]["content"]
+    check_pair(*frozen[0], enabled)
+    check_pair(prompt, provider.schemas[0], enabled)
+    if case == "flag":
+        assert prompt.startswith(AGENTIC_PROMPT)
+    if case == "custom":
+        assert prompt.startswith("CUSTOM_872")
+
+
+def test_one_shot_hidden_registry(tmp_path, monkeypatch):
+    from ayder_cli import cli_runner
+
+    env, _ = setup_case(tmp_path, monkeypatch, "empty")
+    provider = ScriptedProvider([chunk("ok")])
+    registries = []
+    factory = cli_runner.create_runtime
+
+    def capture(**kwargs):
+        rt = factory(**kwargs)
+        registries.append(rt.tool_registry)
+        return rt
+
+    monkeypatch.setattr(cli_runner, "create_runtime", capture)
+    assert turn(env, monkeypatch, provider, "hello") == 0
+    assert "agent" in registries[0].get_registered_tools()
+    check_pair(provider.requests[0][0]["content"], provider.schemas[0], False)
+
+
+@pytest.mark.parametrize("flags", [("--implement", "1"), ("--implement-all",)])
+def test_task_agent_flag_offers_agent(tmp_path, monkeypatch, flags):
+    from ayder_cli.prompts import (
+        AGENTIC_PROMPT,
+        STANDARD_SYSTEM_PROMPT,
+        TASK_EXECUTION_ALL_PROMPT_TEMPLATE,
+        TASK_EXECUTION_PROMPT_TEMPLATE,
+    )
+
+    env, _ = setup_case(tmp_path, monkeypatch, "empty")
+    task = ".ayder/tasks/TASK-001-test.md"
+    (env.work / task).parent.mkdir(parents=True)
+    (env.work / task).write_text("# Test\n")
+    provider = ScriptedProvider([chunk("ok")])
+    assert turn(env, monkeypatch, provider, "--agent", *flags) == 0
+    system, user = provider.requests[0][:2]
+    check_pair(system["content"], provider.schemas[0], True)
+    assert (
+        system["content"].startswith(STANDARD_SYSTEM_PROMPT)
+        and AGENTIC_PROMPT not in system["content"]
+    )
+    expected = (
+        TASK_EXECUTION_ALL_PROMPT_TEMPLATE
+        if len(flags) == 1
+        else TASK_EXECUTION_PROMPT_TEMPLATE.format(task_path=task)
+    )
+    assert user["content"] == expected

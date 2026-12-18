@@ -204,3 +204,46 @@ def test_provider_profile_infers_driver():
     cfg_ds = Config(**{"app": {"provider": "deepseek"},
                        "llm": {"deepseek": {"model": "deepseek-chat"}}})
     assert cfg_ds.driver == "deepseek"
+
+
+@pytest.mark.parametrize("setting", ['system_prompt="old"', "unknown=1"])
+def test_legacy_agents_ignored(tmp_path, monkeypatch, setting):
+    from tests.agents.test_catalog import CONFIG
+    from tests.cli_harness import make_cli_env
+
+    env = make_cli_env(tmp_path)
+    text = CONFIG.replace("[app]", "[app]\nagent_timeout=33\nmax_concurrent_agents=2")
+    env.cfg.write_text(text + f"[agents.x]\n{setting}\n")
+    before = env.cfg.read_bytes()
+    monkeypatch.setenv("HOME", str(env.home))
+    monkeypatch.chdir(env.work)
+    monkeypatch.setattr("ayder_cli.core.config.CONFIG_PATH", env.cfg)
+    monkeypatch.setattr("ayder_cli.core.config.CONFIG_DIR", env.cfg.parent)
+    for loader in (load_config, lambda: load_config_for_provider("local")):
+        cfg = loader()
+        assert (cfg.provider, cfg.model) == ("local", "L")
+        assert (cfg.agent_timeout, cfg.max_concurrent_agents) == (33, 2)
+        assert "agents" not in cfg.model_dump()
+    proc = env.run("-c", str(env.cfg), "agent", "list")
+    assert proc.returncode == 0 and "No project agents" in proc.stdout
+    assert not (env.work / ".ayder/agents").exists()
+    assert env.cfg.read_bytes() == before
+
+
+def test_empty_agent_table_and_first_run(tmp_path, monkeypatch):
+    from tests.agents.test_catalog import CONFIG
+
+    path = tmp_path / "config.toml"
+    monkeypatch.setattr("ayder_cli.core.config.CONFIG_PATH", path)
+    monkeypatch.setattr("ayder_cli.core.config.CONFIG_DIR", tmp_path)
+    assert load_config().config_version == "2.0"
+    assert "agents.reviewer" not in path.read_text()
+    path.write_text(CONFIG + "[agents]\n")
+    assert load_config().model == "L"
+
+
+def test_agent_timeout_validation():
+    assert Config().agent_timeout == 600
+    assert Config(agent_timeout=33).agent_timeout == 33
+    with pytest.raises(ValueError, match="agent_timeout"):
+        Config(agent_timeout=0)

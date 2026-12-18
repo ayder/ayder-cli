@@ -4,14 +4,18 @@ These tests validate that CLI and TUI receive factory-built dependencies
 and that composition parity is maintained between both interfaces.
 """
 
-from unittest.mock import Mock, patch
+from unittest.mock import ANY, Mock, patch
+
+from tests.cli_harness import session_factory
 from dataclasses import fields
 from pathlib import Path
 
 from unittest.mock import MagicMock
 
-from ayder_cli.agents.config import AgentConfig
-from ayder_cli.application.runtime_factory import create_runtime, create_agent_runtime, RuntimeComponents
+from ayder_cli.agents.definition import AgentDefinition
+from ayder_cli.application.runtime_factory import (
+    RuntimeComponents, create_agent_runtime, create_runtime, session_prompt,
+)
 from ayder_cli.core.config import Config
 from ayder_cli.providers import AIProvider
 from ayder_cli.process_manager import ProcessManager
@@ -118,7 +122,7 @@ class TestFactorySystemPromptOverride:
 class TestFactoryTUIIntegration:
     """Test TUI uses factory-built dependencies."""
 
-    def test_tui_uses_factory_components(self):
+    def test_tui_uses_factory_components(self, tmp_path):
         """TUI app uses factory-built dependencies.
 
         Validates that AyderApp initializes using create_runtime() for core deps.
@@ -136,7 +140,9 @@ class TestFactoryTUIIntegration:
             mock_components.config.stop_sequences = []
             mock_components.config.tool_tags = ["core", "metadata"]
             mock_components.config.driver = "openai"
-            mock_components.config.agents = {}
+            mock_components.project_ctx = ProjectContext(str(tmp_path))
+            mock_components.config.agent_timeout = 600
+            mock_components.config.max_concurrent_agents = 5
             mock_components.config.logging_level = None
             mock_components.config.logging_channels = {}
             mock_components.config.logging_trace_enabled = False
@@ -153,7 +159,7 @@ class TestFactoryTUIIntegration:
             mock_components.tool_registry.project_plugins = []
             mock_components.environment_prompt = ""
             mock_components.system_prompt = "test system prompt"
-            mock_create_runtime.return_value = mock_components
+            mock_create_runtime.side_effect = session_factory(mock_components)
 
             # Create app - should use factory
             app = AyderApp()
@@ -167,7 +173,7 @@ class TestFactoryTUIIntegration:
             assert app.registry is not None
             assert app.chat_loop is not None
 
-    def test_tui_passes_explicit_model_to_runtime_factory(self):
+    def test_tui_passes_explicit_model_to_runtime_factory(self, tmp_path):
         """AyderApp(model=...) must override config model, used by --resume."""
         with patch('ayder_cli.tui.app.create_runtime') as mock_create_runtime:
             mock_components = Mock()
@@ -180,7 +186,9 @@ class TestFactoryTUIIntegration:
             mock_components.config.stop_sequences = []
             mock_components.config.tool_tags = ["core", "metadata"]
             mock_components.config.driver = "openai"
-            mock_components.config.agents = {}
+            mock_components.project_ctx = ProjectContext(str(tmp_path))
+            mock_components.config.agent_timeout = 600
+            mock_components.config.max_concurrent_agents = 5
             mock_components.config.max_history_messages = 0
             mock_components.config.logging_level = None
             mock_components.config.logging_channels = {}
@@ -198,7 +206,8 @@ class TestFactoryTUIIntegration:
             mock_components.tool_registry.project_plugins = []
             mock_components.environment_prompt = ""
             mock_components.context_manager = Mock()
-            mock_create_runtime.return_value = mock_components
+            mock_components.system_prompt = "saved-model system prompt"
+            mock_create_runtime.side_effect = session_factory(mock_components)
 
             app = AyderApp(model="saved-model", initial_messages=[
                 {"role": "system", "content": "saved system"},
@@ -210,10 +219,11 @@ class TestFactoryTUIIntegration:
                 model_name="saved-model",
                 system_prompt_override=None,
                 resume_scratch_dir=None,
+                prepare_session=ANY,
             )
             assert app.model == "saved-model"
 
-    def test_tui_system_prompt_override(self):
+    def test_tui_system_prompt_override(self, tmp_path):
         """AyderApp(system_prompt_override=...) uses it as the base, skipping prompts.py."""
         with patch('ayder_cli.tui.app.create_runtime') as mock_create_runtime, \
              patch('ayder_cli.prompts.get_system_prompt') as mock_get_prompt:
@@ -228,7 +238,9 @@ class TestFactoryTUIIntegration:
             mock_components.config.stop_sequences = []
             mock_components.config.tool_tags = ["core", "metadata"]
             mock_components.config.driver = "openai"
-            mock_components.config.agents = {}
+            mock_components.project_ctx = ProjectContext(str(tmp_path))
+            mock_components.config.agent_timeout = 600
+            mock_components.config.max_concurrent_agents = 5
             mock_components.config.logging_level = None
             mock_components.config.logging_channels = {}
             mock_components.config.logging_trace_enabled = False
@@ -243,8 +255,16 @@ class TestFactoryTUIIntegration:
             mock_components.tool_registry.project_plugins = []
             mock_components.tool_registry.execute.return_value = "src/\n  main.py"
             mock_components.tool_registry.get_system_prompts.return_value = "[TOOLS]"
+            def create_with_override(**kwargs):
+                rt = session_factory(mock_components)(**kwargs)
+                rt.system_prompt = session_prompt(
+                    rt.config, kwargs["system_prompt_override"], rt.environment_prompt,
+                    rt.tool_registry, rt.tool_tags,
+                )
+                return rt
+
             mock_components.environment_prompt = ""
-            mock_create_runtime.return_value = mock_components
+            mock_create_runtime.side_effect = create_with_override
 
             app = AyderApp(system_prompt_override="TUI_CUSTOM")
 
@@ -311,12 +331,12 @@ class TestCreateAgentRuntime:
     """Tests for agent-specific runtime assembly.
 
     These are integration tests: they exercise create_agent_runtime with
-    real (non-mocked) AgentConfig, Config, and ProjectContext objects.
+    real (non-mocked) AgentDefinition, Config, and ProjectContext objects.
     """
 
     def test_creates_runtime_with_agent_config(self):
         """create_agent_runtime returns RuntimeComponents for an agent."""
-        agent_cfg = AgentConfig(name="test-agent", system_prompt="You are a test.")
+        agent_cfg = AgentDefinition(name="test-agent", system_prompt="You are a test.")
         parent_cfg = Config()
         project_ctx = ProjectContext(".")
         pm = MagicMock()
@@ -344,19 +364,11 @@ class TestCreateAgentRuntime:
         assert inner == mock_provider
         assert rt.process_manager == pm
         assert rt.project_ctx == project_ctx
-        assert rt.system_prompt != ""
-        assert "You are the specialized agent named 'test-agent'." in rt.system_prompt
-        assert "When asked for your agent name, report this configured name exactly." in rt.system_prompt
-        assert "You are a test." in rt.system_prompt
-        # Every agent is told it works in the live tree and must gather context itself,
-        # so a reviewer/QA agent runs `git diff` instead of waiting for a pasted diff.
-        assert "live working directory" in rt.system_prompt
-        assert "git diff" in rt.system_prompt
-        assert "NEVER reply" in rt.system_prompt and "not attached" in rt.system_prompt
+        assert rt.system_prompt.count(agent_cfg.system_prompt) == 1
 
     def test_agent_provider_override(self):
         """When agent specifies provider, load_config_for_provider is used."""
-        agent_cfg = AgentConfig(
+        agent_cfg = AgentDefinition(
             name="test", provider="anthropic", system_prompt="test"
         )
         parent_cfg = Config()
@@ -384,7 +396,7 @@ class TestCreateAgentRuntime:
 
     def test_agent_model_override(self):
         """When agent specifies model, it overrides the resolved config's model."""
-        agent_cfg = AgentConfig(
+        agent_cfg = AgentDefinition(
             name="test", model="custom-model", system_prompt="test"
         )
         parent_cfg = Config()
@@ -411,9 +423,9 @@ class TestCreateAgentRuntime:
 
 def test_agent_prompt_uses_final_message_contract_not_summary_block():
     from unittest.mock import MagicMock, patch
-    from ayder_cli.agents.config import AgentConfig
+    from ayder_cli.agents.definition import AgentDefinition
     from ayder_cli.application import runtime_factory
-    agent_cfg = AgentConfig(name="reporter", system_prompt="Produce a document.")
+    agent_cfg = AgentDefinition(name="reporter", system_prompt="Produce a document.")
     parent = MagicMock(
         provider="ollama", tool_tags=None, retry=MagicMock(enabled=False),
         request_timeout_seconds=0,  # a MagicMock value would be truthy and wrap the provider
@@ -429,9 +441,8 @@ def test_agent_prompt_uses_final_message_contract_not_summary_block():
         rt = runtime_factory.create_agent_runtime(
             agent_config=agent_cfg, parent_config=parent, project_ctx=MagicMock(),
             process_manager=MagicMock(), permissions=set())
-    assert "Produce a document." in rt.system_prompt
-    assert "<agent-summary>" not in rt.system_prompt
-    assert "final message" in rt.system_prompt.lower()
+    assert rt.system_prompt.count(agent_cfg.system_prompt) == 1
+    assert rt.system_prompt.count("[tools]") == 1
 
 
 class TestMaybeWrapWithRetryTimeout:

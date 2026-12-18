@@ -36,9 +36,9 @@ def test_excludes_core_and_metadata():
 
 
 def test_sorted_and_deduplicated():
-    defs = (_td("a", ("http",)), _td("b", ("mcp",)), _td("c", ("mcp",)))
+    defs = (_td("a", ("demo", "http", "background", "agents", "env")), _td("b", ("mcp",)), _td("c", ("mcp",)))
     tags = _available_plugin_tags(defs, {"mcp": ("MCP", "green")})
-    assert tags == ["http", "mcp"]
+    assert tags == ["demo", "mcp"]
 
 
 def _make_app(tool_tags):

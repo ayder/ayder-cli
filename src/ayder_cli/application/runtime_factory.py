@@ -18,7 +18,7 @@ from ayder_cli.core.reasoning import validate_effort
 from ayder_cli.core.context_manager_factory import context_manager_factory
 
 if TYPE_CHECKING:
-    from ayder_cli.agents.config import AgentConfig
+    from ayder_cli.agents.definition import AgentDefinition
 from ayder_cli.core.context import ProjectContext, new_scratch_dir, reusable_scratch_dir
 from ayder_cli.core.skills import LoadedPlugin, build_scope
 from ayder_cli.providers import AIProvider, evren, provider_orchestrator
@@ -48,6 +48,7 @@ class RuntimeComponents:
     system_prompt: str
     context_manager: Any = field(default=None)  # ContextManagerProtocol
     environment_prompt: str = ""  # frozen for the session; reused by TUI rebuilds
+    tool_tags: frozenset[str] | None = None
 
 
 def _loaded_plugins(tool_registry: ToolRegistry) -> list[LoadedPlugin]:
@@ -90,6 +91,24 @@ def apply_skill_setting(
         tool_registry.excluded_tools.discard("skill")
 
 
+PrepareSession = Callable[
+    [Config, ProjectContext, ProcessManager, ToolRegistry, frozenset[str] | None],
+    frozenset[str] | None,
+]
+
+
+def session_prompt(
+    cfg: Config,
+    override: str | None,
+    environment: str,
+    registry: ToolRegistry,
+    tags: frozenset[str] | None,
+) -> str:
+    """Compose the same prompt at startup and on a session change."""
+    base = override if override is not None else get_system_prompt(cfg.prompt)
+    return base + environment + registry.get_system_prompts(tags=tags)
+
+
 def create_runtime(
     *,
     config: Config | None = None,
@@ -98,6 +117,7 @@ def create_runtime(
     prompt_tier: str | None = None,
     system_prompt_override: str | None = None,
     resume_scratch_dir: Path | str | None = None,
+    prepare_session: PrepareSession | None = None,
 ) -> RuntimeComponents:
     """Assemble and return all shared runtime components.
 
@@ -110,6 +130,7 @@ def create_runtime(
         system_prompt_override: When set, use this text as the system-prompt base
             instead of prompts.get_system_prompt (ayder --system-prompt FILE). Tool
             prompts are still appended.
+        prepare_session: Register session tools and return their effective tags.
         resume_scratch_dir: The scratch directory saved with a resumed session;
             reused when it still exists and belongs to this project (see
             core.context.reusable_scratch_dir), otherwise a new one is made.
@@ -143,22 +164,19 @@ def create_runtime(
         process_manager=process_manager,
         context_manager=context_mgr,
     )
+    tool_tags = _config_tags(cfg)
+    if prepare_session is not None:
+        tool_tags = prepare_session(cfg, project_ctx, process_manager, tool_registry, tool_tags)
     apply_skill_setting(
-        tool_registry, project_ctx, cfg.session_skills(),
-        tool_tags=functools.partial(_config_tags, cfg),
+        tool_registry, project_ctx, cfg.session_skills(), tool_tags=lambda: tool_tags,
     )
 
-    # Format the final prompt (protocol injection now handled dynamically by chat_loop and protocols)
-    if system_prompt_override is not None:
-        base_prompt = system_prompt_override
-    else:
-        base_prompt = get_system_prompt(cfg.prompt)
     environment_prompt = build_environment_prompt(
         project_ctx.root, datetime.now().astimezone(), project_ctx.scratch_dir
     )
-    tool_tags = frozenset(cfg.tool_tags) if cfg.tool_tags else None
-    tool_prompts = tool_registry.get_system_prompts(tags=tool_tags)
-    system_prompt = base_prompt + environment_prompt + tool_prompts
+    system_prompt = session_prompt(
+        cfg, system_prompt_override, environment_prompt, tool_registry, tool_tags
+    )
 
     # Freeze system prompt after tool schemas are known.
     tool_schemas = tool_registry.get_schemas(tags=tool_tags)
@@ -175,6 +193,7 @@ def create_runtime(
         system_prompt=system_prompt,
         context_manager=context_mgr,
         environment_prompt=environment_prompt,
+        tool_tags=tool_tags,
     )
 
 
@@ -229,7 +248,7 @@ def _maybe_wrap_with_retry(
 
 def create_agent_runtime(
     *,
-    agent_config: "AgentConfig",
+    agent_config: "AgentDefinition",
     parent_config: Config,
     project_ctx: "ProjectContext",
     process_manager: "ProcessManager",
@@ -258,9 +277,7 @@ def create_agent_runtime(
     else:
         cfg = parent_config
 
-    # 2. Apply per-agent overrides (model, base_url, api_key, num_ctx, …).
-    # Without this, fields under [agents.<name>] beyond provider/model are
-    # silently ignored and the agent inherits the parent profile's endpoint.
+    # 2. Apply the file's overrides to the selected profile.
     overrides = agent_config.overrides()
     if overrides:
         cfg = cfg.model_copy(update=overrides)

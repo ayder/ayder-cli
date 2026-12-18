@@ -147,7 +147,7 @@ _OLD_PLUGIN_COMMANDS = {
 }
 
 
-_HELP_EPILOG = "Plugins: `ayder plugin -h` (install, uninstall, update, list, disable, enable)"
+_HELP_EPILOG = "Agents: `ayder agent -h`. Plugins: `ayder plugin -h` (install, uninstall, update, list, disable, enable)"
 
 
 def _add_install_args(parser: argparse.ArgumentParser) -> None:
@@ -200,7 +200,15 @@ def create_parser() -> argparse.ArgumentParser:
     )
 
     # The metavar keeps the old commands out of usage lines and help.
-    subparsers = parser.add_subparsers(dest="subcommand", metavar="{plugin}")
+    subparsers = parser.add_subparsers(dest="subcommand", metavar="{agent,plugin}")
+
+    agents = subparsers.add_parser("agent", help="Manage project agent files")
+    agent_verbs = agents.add_subparsers(dest="agent_verb", required=True)
+    agent_verbs.add_parser("list", help="List project agents")
+
+    importer = agent_verbs.add_parser("import", help="Import agents from config.toml")
+    importer.add_argument("names", nargs="*", metavar="NAME")
+    importer.add_argument("--force", action="store_true", help="Replace existing files")
 
     # `ayder plugin <verb>`: plugin management
     plugin_parser = subparsers.add_parser(
@@ -229,7 +237,7 @@ def _create_detection_parser() -> argparse.ArgumentParser:
     """Read the arguments as the base parser does, silently, to find the command.
 
     No -h and no subcommands, so `ayder plugin install -h` reaches the full
-    parser. An argument error means "no plugin command": the base parser then
+    parser. An argument error means "no management command": the base parser then
     reports it as usual.
     """
     parser = argparse.ArgumentParser(
@@ -240,8 +248,8 @@ def _create_detection_parser() -> argparse.ArgumentParser:
     return parser
 
 
-def _is_plugin_command(argv: list[str]) -> bool:
-    """Whether *argv*'s command, read after any options, is `plugin` or an old plugin command.
+def _is_subcommand(argv: list[str]) -> bool:
+    """Whether *argv*'s command, read after any options, is a management command.
 
     Each candidate word is checked with the arguments up to it only: the words
     after the command are the command's own (`install-plugin src --f` is
@@ -249,7 +257,7 @@ def _is_plugin_command(argv: list[str]) -> bool:
     """
     parser = _create_detection_parser()
     for i, word in enumerate(argv):
-        if word != "plugin" and word not in _OLD_PLUGIN_COMMANDS:
+        if word not in ("agent", "plugin") and word not in _OLD_PLUGIN_COMMANDS:
             continue
         try:
             known, _ = parser.parse_known_args(argv[: i + 1])
@@ -261,9 +269,9 @@ def _is_plugin_command(argv: list[str]) -> bool:
 
 
 def _create_base_parser() -> argparse.ArgumentParser:
-    """Create a parser without plugin subcommands but with the positional command arg.
+    """Create a parser without management subcommands but with the positional command arg.
 
-    Used by main() when no plugin subcommand is detected, so that free-form
+    Used by main() when no management subcommand is detected, so that free-form
     command strings (e.g. `ayder -w "do something"`) are accepted as plain
     positionals without being validated against subcommand choices.
     """
@@ -328,18 +336,18 @@ def main():
     """Main entry point for the CLI."""
     # Find the command the way the parser reads the arguments, so options that
     # take a value (`-c x.toml plugin list`) don't hide it. The full parser,
-    # whose subcommands reject any other word, is used only for plugin commands.
-    _is_plugin_subcommand = _is_plugin_command(sys.argv[1:])
+    # whose subcommands reject any other word, is used only for management commands.
+    has_subcommand = _is_subcommand(sys.argv[1:])
 
-    if _is_plugin_subcommand:
+    if has_subcommand:
         parser = create_parser()
         args = parser.parse_args()
         args.command = None
         plugin_verb = (
             args.verb if args.subcommand == "plugin"
-            else _OLD_PLUGIN_COMMANDS[args.subcommand]
+            else _OLD_PLUGIN_COMMANDS.get(args.subcommand)
         )
-        if args.subcommand != "plugin":
+        if args.subcommand in _OLD_PLUGIN_COMMANDS:
             print(
                 f"{args.subcommand} is now `ayder plugin {plugin_verb}`; "
                 "the old form goes in 2.6.0",
@@ -362,6 +370,27 @@ def main():
             print(f"Error: Config file not found: {args.config}", file=sys.stderr)
             sys.exit(1)
         set_config_path(config_file)
+
+    if args.subcommand == "agent":
+        from ayder_cli.agents.catalog import AgentCatalog
+        from ayder_cli.core.context import ProjectContext
+
+        catalog = AgentCatalog(ProjectContext())
+        if args.agent_verb == "import":
+            from ayder_cli.agents.importer import import_agents
+
+            sys.exit(import_agents(catalog, args.names, args.force))
+        snapshot = catalog.scan()
+        if snapshot.problem:
+            print(snapshot.problem)
+        elif not snapshot.present:
+            print("No project agents.")
+        for row in snapshot.rows():
+            if "problem" in row:
+                print(row["problem"])
+            else:
+                print("{name} | {description} | {provider} | {model}".format(**row))
+        sys.exit(0)
 
     # First run: no config file before load_config writes the template. The TUI
     # then opens the config wizard. With -c the file must already exist.
@@ -575,12 +604,13 @@ def main():
         granted.update({"w", "x", "http"})
 
     # --agent: warn early if the harness has nothing to orchestrate.
-    if args.agent and not (isinstance(cfg.agents, dict) and cfg.agents):
-        print(
-            "Warning: --agent set but no agents are configured in config.toml "
-            "([agents.*] sections). See docs/config.toml.example.",
-            file=sys.stderr,
-        )
+    if args.agent:
+        from ayder_cli.agents.catalog import IMPORT_HINT, AgentCatalog
+        from ayder_cli.core.context import ProjectContext
+
+        snapshot = AgentCatalog(ProjectContext()).scan()
+        if not snapshot.present:
+            print(f"Warning: --agent: {snapshot.problem or IMPORT_HINT}", file=sys.stderr)
 
     # Handle task-related CLI options
     if args.tasks:
@@ -588,11 +618,11 @@ def main():
     if args.implement:
         sys.exit(
             _run_implement_cli(
-                args.implement, permissions=granted
+                args.implement, permissions=granted, enable_agents=args.agent
             )
         )
     if args.implement_all:
-        sys.exit(_run_implement_all_cli(permissions=granted))
+        sys.exit(_run_implement_all_cli(permissions=granted, enable_agents=args.agent))
 
     # Read the --system-prompt override file (overrides prompts.py base prompt).
     system_prompt_override = None

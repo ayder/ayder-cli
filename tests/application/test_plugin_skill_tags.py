@@ -89,14 +89,14 @@ def test_a_skills_only_plugin_is_listed_whatever_the_tags(install_global_plugins
 
 
 def test_an_agent_follows_its_own_tags(install_global_plugins, tmp_path):
-    from ayder_cli.agents.config import AgentConfig
+    from ayder_cli.agents.definition import AgentDefinition
     from ayder_cli.core.context import ProjectContext
 
     install_global_plugins(DEMO)
     main = _runtime(tmp_path, CORE_ONLY + ["demo"])
 
     agent = runtime_factory.create_agent_runtime(
-        agent_config=AgentConfig(name="a"),
+        agent_config=AgentDefinition(name="a"),
         parent_config=Config(tool_tags=CORE_ONLY),
         project_ctx=ProjectContext(str(tmp_path)),
         process_manager=MagicMock(),

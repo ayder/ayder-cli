@@ -30,7 +30,8 @@ class TestDefinition:
 
     def test_exposure_and_budget(self):
         assert AGENT_TOOL_DEFINITION.permission == "r"
-        assert "core" in AGENT_TOOL_DEFINITION.tags and "agents" in AGENT_TOOL_DEFINITION.tags
+        assert AGENT_TOOL_DEFINITION.tags == ("agents",)
+        assert AGENT_TOOL_DEFINITION.system_prompt
         assert AGENT_TOOL_DEFINITION.max_result_chars == 0
 
 
@@ -38,7 +39,11 @@ class TestDispatch:
     def test_list_returns_agents_json(self):
         reg = _reg()
         reg.list_agents.return_value = [{"name": "reviewer"}]
+        reg.list_payload.return_value = {
+            "agents": [{"name": "reviewer"}], "profiles": ["local", "remote"]
+        }
         assert json.loads(create_agent_handler(reg)(action="list")) == {
+            "profiles": ["local", "remote"],
             "agents": [{"name": "reviewer"}]
         }
 

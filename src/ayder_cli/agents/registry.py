@@ -15,7 +15,8 @@ import os
 import time
 from typing import Any, Callable
 
-from ayder_cli.agents.config import AgentConfig
+from ayder_cli.agents.catalog import AgentCatalog
+from ayder_cli.agents.definition import AgentDefinition
 from ayder_cli.agents.run import AgentRun
 from ayder_cli.agents.runner import AgentRunner, AgentRunOutcome
 from ayder_cli.agents.worktree import (
@@ -110,7 +111,7 @@ class RegistryLoopTimeout(RuntimeError):
 
 
 class AgentRegistry:
-    """Manages agent lifecycle: create_run, cancel, status, capability prompts.
+    """Manages agent lifecycle: create_run, cancel, status, discovery.
 
     Registry result state (the AgentRun records) is loop-owned. create_run()
     runs on the event loop and schedules runs with asyncio.create_task; worker
@@ -119,7 +120,7 @@ class AgentRegistry:
 
     def __init__(
         self,
-        agents: dict[str, AgentConfig],
+        catalog: AgentCatalog,
         parent_config: Any,
         project_ctx: Any,
         process_manager: Any,
@@ -130,7 +131,7 @@ class AgentRegistry:
         on_complete: Callable[[int, AgentRun], None] | None = None,
         session_id: str | None = None,
     ) -> None:
-        self.agents = agents
+        self.catalog = catalog
         self._parent_config = parent_config
         # The PARENT session's id, passed in explicitly: parent_config is the
         # application Config and never carries one (C11b).
@@ -207,8 +208,12 @@ class AgentRegistry:
 
     def get_status(self, name: str) -> str | None:
         """Get agent status: aggregate across all instances."""
-        if name not in self.agents:
+        snapshot = self.catalog.scan()
+        if name not in snapshot.definitions and name not in snapshot.problems:
             return None
+        return self._status(name)
+
+    def _status(self, name: str) -> str:
         # Check for any running instance
         for runner in self._active.values():
             if runner.agent_name == name:
@@ -222,61 +227,21 @@ class AgentRegistry:
         """Count of currently active instances of the named agent."""
         return sum(1 for r in self._active.values() if r.agent_name == name)
 
+    def list_payload(self) -> dict[str, Any]:
+        """Combine a single snapshot with loop-owned run state."""
+        snapshot = self.catalog.scan()
+        rows = snapshot.rows(self._parent_config)
+        for row in rows:
+            name = row["name"]
+            row["status"] = self._status(name)
+            row["running_count"] = self.get_running_count(name)
+        payload: dict[str, Any] = {"agents": rows, "profiles": sorted(snapshot.profiles)}
+        if snapshot.problem:
+            payload["problem"] = snapshot.problem
+        return payload
+
     def list_agents(self) -> list[dict[str, Any]]:
-        """Return configured agents with live status information."""
-        parent_model = getattr(self._parent_config, "model", None)
-        agents: list[dict[str, Any]] = []
-        for name, cfg in self.agents.items():
-            description = cfg.description or (cfg.system_prompt[:200] if cfg.system_prompt else "")
-            resolved_model = cfg.model or parent_model
-            model = resolved_model if isinstance(resolved_model, str) else ""
-            agents.append({
-                "name": name,
-                "description": description,
-                "model": model,
-                "status": self.get_status(name) or "unknown",
-                "running_count": self.get_running_count(name),
-            })
-        return agents
-
-    def get_capability_prompts(self) -> str:
-        """Generate generic agent capability guidance for the system prompt."""
-        if not self.agents:
-            return ""
-
-        lines = [
-            "\n## Agent Delegation",
-            "",
-            'Configured specialized agents may be available. Use `agent(action="list")` '
-            "to discover exact names before dispatching. Each runs in the background with "
-            "its own LLM.",
-            "",
-            "When the work is a task file under `.ayder/tasks/`, pass its `task_id` (e.g. "
-            '`TASK-003`) and a `branch_name` to `agent(action="call", ...)` — the harness '
-            "resolves the id, fails fast if it doesn't exist, and hands the agent the task "
-            "file itself, so you need not paste the task body into `task`.",
-            "",
-            "**You pull results — they are not delivered automatically.** "
-            '`agent(action="call", name=…, task=…)` returns a run id (and echoes the task '
-            'it bound the run to). Use `agent(action="status")` to see what is working/done, '
-            'and `agent(action="read_result", run_id=…)` to collect a finished one. To wait '
-            'for an agent, call `agent(action="read_result", run_id=…, wait=true, '
-            'timeout_s=…)` instead of polling in a loop.',
-            "",
-            "Every run's status and result carry the `task_id` / `task_preview` they were "
-            "dispatched with. Check it against what you asked for: if the deliverable discusses "
-            "a different task, the agent wandered — discard it and re-dispatch.",
-            "",
-            "Each finished run has a best-effort `note_path` to its full saved deliverable; "
-            "if a result has scrolled out of context, `read_file` that path instead of "
-            "re-dispatching. If you end your turn with results unread, you will be nudged "
-            "once to collect them.",
-            "",
-            "**Rules:** dispatch the same agent multiple times if useful; only use an agent "
-            "whose specialty matches; on failure, handle the task yourself.",
-        ]
-
-        return "\n".join(lines)
+        return self.list_payload()["agents"]
 
     def create_run(
         self,
@@ -298,8 +263,14 @@ class AgentRegistry:
         (clamped to [_MIN_AGENT_TIMEOUT, _MAX_AGENT_TIMEOUT]); None uses the
         default. Returns run_id (int) or a ToolError: `validation` for a bad
         request, `execution` when the registry cannot dispatch now."""
-        if name not in self.agents:
-            available = ", ".join(sorted(self.agents))
+        snapshot = self.catalog.scan()
+        if snapshot.problem:
+            return ToolError(snapshot.problem, "validation")
+        if name in snapshot.problems:
+            return ToolError(snapshot.problems[name], "validation")
+        definition = snapshot.definitions.get(name)
+        if definition is None:
+            available = ", ".join(sorted(snapshot.definitions.keys() | snapshot.problems.keys()))
             return ToolError(
                 f"Error: Agent '{name}' not found. Available: {available}. "
                 'Use agent(action="list").'
@@ -372,11 +343,12 @@ class AgentRegistry:
         self._runs[run_id] = run
         logger.debug("agent dispatch: run #{} agent='{}' gen={} task_id={} branch={}",
                      run_id, name, self._current_generation, resolved_task_id or "-", branch or "-")
-        asyncio.create_task(self._run_and_queue(run, name, prompt, base_branch))
+        asyncio.create_task(self._run_and_queue(run, definition, prompt, base_branch))
         return run_id
 
     async def _run_and_queue(
-        self, run: AgentRun, name: str, task: str, base_branch: str | None = None
+        self, run: AgentRun, definition: AgentDefinition, task: str,
+        base_branch: str | None = None,
     ) -> None:
         outcome: AgentRunOutcome | None = None
         worktree_path: str | None = None
@@ -426,7 +398,7 @@ class AgentRegistry:
                                 # notes_ctx stays the parent so the note survives removal
                     if outcome is None:
                         runner = AgentRunner(
-                            agent_config=self.agents[name], parent_config=self._parent_config,
+                            agent_config=definition, parent_config=self._parent_config,
                             project_ctx=project_ctx, notes_ctx=notes_ctx,
                             process_manager=self._process_manager,
                             permissions=self._permissions,

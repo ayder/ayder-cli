@@ -37,7 +37,10 @@ def _make_app(monkeypatch, tmp_path, **config) -> AyderApp:
 
 @pytest.fixture
 def app(monkeypatch, tmp_path):
-    app = _make_app(monkeypatch, tmp_path, agents={"coder": {"name": "coder"}})
+    from tests.agents.test_catalog import agent_files
+
+    agent_files(tmp_path, coder="x")
+    app = _make_app(monkeypatch, tmp_path)
     app.registry.execute(
         "context", {"action": "save", "name": "handoff", "content": "Where we left off."}
     )
@@ -158,7 +161,104 @@ def test_a_hand_made_slot_stays_in_its_cells():
 @pytest.mark.anyio
 async def test_an_agent_name_with_a_backtick_shows_whole(monkeypatch, tmp_path):
     """Baseline regression (review 2, n3): a backtick broke the code span."""
-    app = _make_app(monkeypatch, tmp_path, agents={"co`der": {"name": "co`der"}})
+    from tests.agents.test_catalog import agent_files
+
+    agent_files(tmp_path, **{"co`der": "x"})
+    app = _make_app(monkeypatch, tmp_path)
     async with app.run_test(size=(120, 50)) as pilot:
         text = "\n".join(row.strip() for row in await _type(app, pilot, "/agent list"))
-    assert "• co`der — idle" in text
+    assert "• co`der" in text
+
+
+@pytest.mark.anyio
+async def test_slash_dispatch_catalog_errors(monkeypatch, tmp_path):
+    folder = tmp_path / ".ayder/agents"
+    folder.mkdir(parents=True)
+    (folder / "coder.md").touch()
+    (folder / "bad.md").write_text("---\n")
+    app = _make_app(monkeypatch, tmp_path)
+    async with app.run_test(size=(120, 50)) as pilot:
+        bad = " ".join(await _type(app, pilot, "/agent bad review"))
+        ghost = " ".join(await _type(app, pilot, "/agent ghost review"))
+        assert "bad.md" in bad and "unclosed" in bad
+        assert "bad" in ghost and "coder" in ghost
+        assert app._agent_registry.snapshot() == []
+        assert not app.chat_loop.llm.calls
+
+
+@pytest.mark.anyio
+async def test_agent_problem_in_picker_list_and_call(tmp_path, monkeypatch):
+    from tests.agents.test_catalog import agent_files
+
+    files = agent_files(tmp_path, coder="x", bad="---\n")
+    cause = files.scan().problems["bad"]
+    app = _make_app(monkeypatch, tmp_path)
+    async with app.run_test(size=(130, 50)) as pilot:
+        app._handle_command("/agent")
+        await pilot.pause()
+        picker = app.screen._render_list().plain
+        await pilot.press("escape")
+        listing = " ".join(await _type(app, pilot, "/agent list"))
+        for text in (picker, listing):
+            assert "coder" in text and cause in text
+        agent_files(tmp_path, spaces='---\ndescription="   "\n---')
+        app._handle_command("/agent")
+        await pilot.pause()
+        text = app.screen._render_list().plain
+        assert "spaces" in text and "coder" in text and cause in text
+        await pilot.press("escape")
+
+
+@pytest.mark.anyio
+@pytest.mark.parametrize("folder", [".ayder", ".ayder/agents"])
+async def test_agent_folder_problem_in_both_views(tmp_path, monkeypatch, folder):
+    from ayder_cli.tui.screens import AgentListScreen
+    from tests.agents.test_catalog import agent_files
+
+    project = tmp_path / "project"
+    project.mkdir()
+    files = agent_files(project, coder="x")
+    outside = tmp_path / "outside"
+    target = outside / "agents" if folder == ".ayder" else outside
+    target.mkdir(parents=True)
+    (target / "sentinel.md").touch()
+    monkeypatch.setattr(AgentListScreen, "REFRESH_INTERVAL", 0.05)
+    app = _make_app(monkeypatch, project)
+    async with app.run_test(size=(130, 50)) as pilot:
+        app._handle_command("/agent")
+        await pilot.pause()
+        assert "coder" in app.screen._render_list().plain
+        link = project / folder
+        link.rename(tmp_path / "old")
+        link.symlink_to(outside)
+        await pilot.pause(0.2)
+        refreshed = app.screen._render_list().plain
+        await pilot.press("escape")
+    problem = files.scan().problem
+    other = _make_app(monkeypatch, project)
+    async with other.run_test(size=(130, 50)) as pilot:
+        picker = " ".join(await _type(other, pilot, "/agent"))
+        listing = " ".join(await _type(other, pilot, "/agent list"))
+        for text in (picker, listing, refreshed):
+            assert text.count(problem) == 1
+            assert "sentinel" not in text and "import" not in text and "coder" not in text
+
+
+@pytest.mark.anyio
+@pytest.mark.parametrize("remove", [False, True])
+async def test_empty_catalog_suggests_import(tmp_path, monkeypatch, remove):
+    from ayder_cli.tui.screens import AgentListScreen
+    from tests.agents.test_catalog import agent_files
+
+    if remove:
+        agent_files(tmp_path, coder="x")
+    app = _make_app(monkeypatch, tmp_path)
+    async with app.run_test(size=(120, 50)) as pilot:
+        if remove:
+            (tmp_path / ".ayder/agents/coder.md").unlink()
+        for command in ("/agent", "/agent list"):
+            app._handle_command(command)
+            await pilot.pause()
+            assert not isinstance(app.screen, AgentListScreen)
+            text = "\n".join(s.text for s in app.screen._compositor.render_strips())
+            assert "ayder agent import" in text

@@ -17,6 +17,39 @@ from ayder_cli.tools.definition import ToolDefinition, parallel_safe_when
 
 if TYPE_CHECKING:
     from ayder_cli.agents.registry import AgentRegistry
+    from ayder_cli.tools.registry import ToolRegistry
+
+_AGENT_USAGE = "\n".join([
+    "\n## Agent Delegation",
+    "",
+    'Configured specialized agents may be available. Use `agent(action="list")` '
+    "to discover exact names before dispatching. Each runs in the background with "
+    "its own LLM.",
+    "",
+    "When the work is a task file under `.ayder/tasks/`, pass its `task_id` (e.g. "
+    '`TASK-003`) and a `branch_name` to `agent(action="call", ...)` — the harness '
+    "resolves the id, fails fast if it doesn't exist, and hands the agent the task "
+    "file itself, so you need not paste the task body into `task`.",
+    "",
+    "**You pull results — they are not delivered automatically.** "
+    '`agent(action="call", name=…, task=…)` returns a run id (and echoes the task '
+    'it bound the run to). Use `agent(action="status")` to see what is working/done, '
+    'and `agent(action="read_result", run_id=…)` to collect a finished one. To wait '
+    'for an agent, call `agent(action="read_result", run_id=…, wait=true, '
+    'timeout_s=…)` instead of polling in a loop.',
+    "",
+    "Every run's status and result carry the `task_id` / `task_preview` they were "
+    "dispatched with. Check it against what you asked for: if the deliverable discusses "
+    "a different task, the agent wandered — discard it and re-dispatch.",
+    "",
+    "Each finished run has a best-effort `note_path` to its full saved deliverable; "
+    "if a result has scrolled out of context, `read_file` that path instead of "
+    "re-dispatching. If you end your turn with results unread, you will be nudged "
+    "once to collect them.",
+    "",
+    "**Rules:** dispatch the same agent multiple times if useful; only use an agent "
+    "whose specialty matches; on failure, handle the task yourself.",
+])
 
 AGENT_TOOL_DEFINITION = ToolDefinition(
     name="agent",
@@ -98,11 +131,23 @@ AGENT_TOOL_DEFINITION = ToolDefinition(
     },
     permission="r",
     parallel_safe=parallel_safe_when("action", "list", "status", "read_result"),
-    tags=("core", "agents"),
+    tags=("agents",),
     max_result_chars=0,
-    system_prompt="",
+    system_prompt=_AGENT_USAGE,
 )
 
+
+def register_agent_tool(
+    tools: ToolRegistry,
+    registry: AgentRegistry,
+    tags: frozenset[str] | None,
+    enabled: bool,
+) -> frozenset[str] | None:
+    """Always register the handler. Only filtered sessions need a visibility tag."""
+    tools.register_dynamic_tool(AGENT_TOOL_DEFINITION, create_agent_handler(registry))
+    if tags is not None and enabled:
+        return tags | {"agents"}
+    return tags
 
 
 # Terminal statuses that mean the run failed; collecting one is a ToolError.
@@ -164,7 +209,7 @@ def create_agent_handler(registry: AgentRegistry) -> Callable[..., str]:
 
         if act == "list":
             return json.dumps(
-                {"agents": registry._on_loop(lambda: registry.list_agents())}, indent=2
+                registry._on_loop(registry.list_payload), indent=2
             )
 
         if act == "status":
