@@ -174,7 +174,7 @@ definitions = "should_not_import.py"
 
 
 def test_parent_and_agent_runtime_freeze_mcp_schemas(tmp_path, monkeypatch):
-    from ayder_cli.agents.config import AgentConfig
+    from ayder_cli.agents.definition import AgentDefinition
     from ayder_cli.application import runtime_factory
     from ayder_cli.core.config import Config
 
@@ -189,7 +189,7 @@ def test_parent_and_agent_runtime_freeze_mcp_schemas(tmp_path, monkeypatch):
     )
     parent = runtime_factory.create_runtime(config=Config(), project_root=str(tmp_path))
     agent = runtime_factory.create_agent_runtime(
-        agent_config=AgentConfig(name="reviewer", system_prompt="Review"),
+        agent_config=AgentDefinition(name="reviewer", system_prompt="Review"),
         parent_config=parent.config,
         project_ctx=parent.project_ctx,
         process_manager=parent.process_manager,

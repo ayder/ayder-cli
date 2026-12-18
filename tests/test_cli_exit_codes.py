@@ -46,7 +46,6 @@ def _runtime(provider) -> MagicMock:
     rt.config.tool_tags = None
     rt.config.max_history_messages = 0
     rt.config.max_iterations = 0
-    rt.config.agents = {}
     rt.system_prompt = "system"
     rt.llm_provider = provider
     rt.tool_registry = _Registry()

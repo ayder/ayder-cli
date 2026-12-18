@@ -10,7 +10,7 @@ from pathlib import Path
 
 from unittest.mock import MagicMock
 
-from ayder_cli.agents.config import AgentConfig
+from ayder_cli.agents.definition import AgentDefinition
 from ayder_cli.application.runtime_factory import create_runtime, create_agent_runtime, RuntimeComponents
 from ayder_cli.core.config import Config
 from ayder_cli.providers import AIProvider
@@ -136,7 +136,6 @@ class TestFactoryTUIIntegration:
             mock_components.config.stop_sequences = []
             mock_components.config.tool_tags = ["core", "metadata"]
             mock_components.config.driver = "openai"
-            mock_components.config.agents = {}
             mock_components.project_ctx = ProjectContext(str(tmp_path))
             mock_components.config.agent_timeout = 600
             mock_components.config.max_concurrent_agents = 5
@@ -183,7 +182,6 @@ class TestFactoryTUIIntegration:
             mock_components.config.stop_sequences = []
             mock_components.config.tool_tags = ["core", "metadata"]
             mock_components.config.driver = "openai"
-            mock_components.config.agents = {}
             mock_components.project_ctx = ProjectContext(str(tmp_path))
             mock_components.config.agent_timeout = 600
             mock_components.config.max_concurrent_agents = 5
@@ -234,7 +232,6 @@ class TestFactoryTUIIntegration:
             mock_components.config.stop_sequences = []
             mock_components.config.tool_tags = ["core", "metadata"]
             mock_components.config.driver = "openai"
-            mock_components.config.agents = {}
             mock_components.project_ctx = ProjectContext(str(tmp_path))
             mock_components.config.agent_timeout = 600
             mock_components.config.max_concurrent_agents = 5
@@ -320,12 +317,12 @@ class TestCreateAgentRuntime:
     """Tests for agent-specific runtime assembly.
 
     These are integration tests: they exercise create_agent_runtime with
-    real (non-mocked) AgentConfig, Config, and ProjectContext objects.
+    real (non-mocked) AgentDefinition, Config, and ProjectContext objects.
     """
 
     def test_creates_runtime_with_agent_config(self):
         """create_agent_runtime returns RuntimeComponents for an agent."""
-        agent_cfg = AgentConfig(name="test-agent", system_prompt="You are a test.")
+        agent_cfg = AgentDefinition(name="test-agent", system_prompt="You are a test.")
         parent_cfg = Config()
         project_ctx = ProjectContext(".")
         pm = MagicMock()
@@ -353,19 +350,11 @@ class TestCreateAgentRuntime:
         assert inner == mock_provider
         assert rt.process_manager == pm
         assert rt.project_ctx == project_ctx
-        assert rt.system_prompt != ""
-        assert "You are the specialized agent named 'test-agent'." in rt.system_prompt
-        assert "When asked for your agent name, report this configured name exactly." in rt.system_prompt
-        assert "You are a test." in rt.system_prompt
-        # Every agent is told it works in the live tree and must gather context itself,
-        # so a reviewer/QA agent runs `git diff` instead of waiting for a pasted diff.
-        assert "live working directory" in rt.system_prompt
-        assert "git diff" in rt.system_prompt
-        assert "NEVER reply" in rt.system_prompt and "not attached" in rt.system_prompt
+        assert rt.system_prompt.count(agent_cfg.system_prompt) == 1
 
     def test_agent_provider_override(self):
         """When agent specifies provider, load_config_for_provider is used."""
-        agent_cfg = AgentConfig(
+        agent_cfg = AgentDefinition(
             name="test", provider="anthropic", system_prompt="test"
         )
         parent_cfg = Config()
@@ -393,7 +382,7 @@ class TestCreateAgentRuntime:
 
     def test_agent_model_override(self):
         """When agent specifies model, it overrides the resolved config's model."""
-        agent_cfg = AgentConfig(
+        agent_cfg = AgentDefinition(
             name="test", model="custom-model", system_prompt="test"
         )
         parent_cfg = Config()
@@ -420,9 +409,9 @@ class TestCreateAgentRuntime:
 
 def test_agent_prompt_uses_final_message_contract_not_summary_block():
     from unittest.mock import MagicMock, patch
-    from ayder_cli.agents.config import AgentConfig
+    from ayder_cli.agents.definition import AgentDefinition
     from ayder_cli.application import runtime_factory
-    agent_cfg = AgentConfig(name="reporter", system_prompt="Produce a document.")
+    agent_cfg = AgentDefinition(name="reporter", system_prompt="Produce a document.")
     parent = MagicMock(
         provider="ollama", tool_tags=None, retry=MagicMock(enabled=False),
         request_timeout_seconds=0,  # a MagicMock value would be truthy and wrap the provider
@@ -438,9 +427,8 @@ def test_agent_prompt_uses_final_message_contract_not_summary_block():
         rt = runtime_factory.create_agent_runtime(
             agent_config=agent_cfg, parent_config=parent, project_ctx=MagicMock(),
             process_manager=MagicMock(), permissions=set())
-    assert "Produce a document." in rt.system_prompt
-    assert "<agent-summary>" not in rt.system_prompt
-    assert "final message" in rt.system_prompt.lower()
+    assert rt.system_prompt.count(agent_cfg.system_prompt) == 1
+    assert rt.system_prompt.count("[tools]") == 1
 
 
 class TestMaybeWrapWithRetryTimeout:

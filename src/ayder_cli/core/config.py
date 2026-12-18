@@ -132,12 +132,6 @@ num_ctx = {gemini_num_ctx}
 # base_url = "http://localhost:11434"
 # model = "gpt-oss:20b"
 # reasoning_effort = "medium"
-
-# Agents inherit the selected LLM profile's effort unless overridden:
-# [agents.reviewer]
-# description = "Reviews code and reports findings"
-# reasoning_effort = "high"
-# system_prompt = "Review code and report findings."
 """
 
 
@@ -321,14 +315,13 @@ class Config(BaseModel):
     # Skills the model may use: None = the built-in skills, "none" = no skill
     # tool, or a strict list of names. `skills` comes from [app];
     # `profile_skills` from the active [llm.<provider>] profile and wins over
-    # it. Agents read [agents.<name>].skills, then their own profile_skills.
+    # it. Agents read their file's skills, then their own profile_skills.
     skills: list[str] | Literal["none"] | None = Field(default=None)
     profile_skills: list[str] | Literal["none"] | None = Field(default=None)
     context_manager: ContextManagerConfigSection = Field(default_factory=ContextManagerConfigSection)
     retry: RetryConfigSection = Field(default_factory=RetryConfigSection)
     agent_timeout: int = Field(default=600)
     max_concurrent_agents: int = Field(default=5)
-    agents: dict[str, Any] = Field(default_factory=dict)  # dict[str, AgentConfig] — Any to avoid circular import
 
     @model_validator(mode="before")
     @classmethod
@@ -403,18 +396,6 @@ class Config(BaseModel):
                     key if key.startswith("messaging_") else f"messaging_{key}"
                 )
                 new_data[field_name] = value
-
-        # Parse [agents.*] sections into AgentConfig objects
-        agents_section = data.get("agents")
-        if isinstance(agents_section, dict):
-            from ayder_cli.agents.config import AgentConfig
-            parsed_agents = {}
-            for key, agent_data in agents_section.items():
-                if isinstance(agent_data, dict):
-                    agent_data = agent_data.copy()
-                    agent_data["name"] = key  # TOML key wins
-                    parsed_agents[key] = AgentConfig(**agent_data)
-            new_data["agents"] = parsed_agents
 
         return new_data
 

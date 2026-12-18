@@ -14,7 +14,7 @@ from unittest.mock import AsyncMock, MagicMock, patch
 import pytest
 from pydantic import ValidationError
 
-from ayder_cli.agents.config import AgentConfig
+from ayder_cli.agents.definition import AgentDefinition
 from ayder_cli.core.config import Config
 from ayder_cli.loops.chat_loop import ChatLoop, ChatLoopConfig
 from ayder_cli.providers.base import NormalizedStreamChunk, ToolCallDef
@@ -153,9 +153,9 @@ def test_config_max_iterations():
 
 
 def test_agent_config_max_iterations():
-    """New interface: [agents.<name>] max_iterations, numeric strings coerced."""
-    assert AgentConfig(name="a").max_iterations is None
-    assert AgentConfig(name="a", max_iterations="7").max_iterations == 7
+    """Agent file max_iterations, numeric strings coerced."""
+    assert AgentDefinition(name="a").max_iterations is None
+    assert AgentDefinition(name="a", max_iterations="7").max_iterations == 7
 
 
 @pytest.mark.parametrize("configured, expected", [(None, 0), (7, 7), (0, 0)])
@@ -168,7 +168,7 @@ def test_agent_runner_passes_max_iterations(configured, expected):
                        tool_tags=["core"], provider="openai", max_history_messages=0,
                        max_iterations=50)
     runner = AgentRunner(
-        agent_config=AgentConfig(name="a", max_iterations=configured),
+        agent_config=AgentDefinition(name="a", max_iterations=configured),
         parent_config=parent, project_ctx=MagicMock(), process_manager=MagicMock(),
         permissions={"r"}, timeout=10,
     )

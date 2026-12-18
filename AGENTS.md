@@ -88,7 +88,6 @@ ayder-cli/
 │   │   └── cache_monitor.py    # KV-cache hit detection
 │   │
 │   ├── agents/                 # Multi-agent system
-│   │   ├── config.py           # AgentConfig ([agents.<name>])
 │   │   ├── definition.py       # AgentDefinition (Markdown files)
 │   │   ├── catalog.py          # AgentCatalog (project files)
 │   │   ├── importer.py         # Explicit import from legacy config

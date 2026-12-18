@@ -14,7 +14,7 @@ from unittest.mock import MagicMock
 
 import pytest
 
-from ayder_cli.agents.config import AgentConfig
+from ayder_cli.agents.definition import AgentDefinition
 from ayder_cli.application import runtime_factory
 from ayder_cli.core.config import Config
 from ayder_cli.core.context import ProjectContext, new_scratch_dir
@@ -59,7 +59,7 @@ def test_override_prompt_has_root(tmp_path, monkeypatch):
 def test_agent_prompt_has_root(tmp_path, monkeypatch):
     monkeypatch.setattr(runtime_factory.provider_orchestrator, "create", lambda c: MagicMock())
     rt = runtime_factory.create_agent_runtime(
-        agent_config=AgentConfig(name="a", system_prompt="Agent base."),
+        agent_config=AgentDefinition(name="a", system_prompt="Agent base."),
         parent_config=Config(),
         project_ctx=ProjectContext(str(tmp_path)),
         process_manager=MagicMock(),
@@ -77,7 +77,7 @@ def _scratch_line(prompt):
 def _agent_runtime(project_ctx, monkeypatch):
     monkeypatch.setattr(runtime_factory.provider_orchestrator, "create", lambda c: MagicMock())
     return runtime_factory.create_agent_runtime(
-        agent_config=AgentConfig(name="a", system_prompt="Agent base."),
+        agent_config=AgentDefinition(name="a", system_prompt="Agent base."),
         parent_config=Config(),
         project_ctx=project_ctx,
         process_manager=MagicMock(),

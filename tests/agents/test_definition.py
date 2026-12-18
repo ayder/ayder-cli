@@ -114,3 +114,11 @@ def test_render_round_trip(tmp_path):
         restored = read(tmp_path, text)
         assert restored == original
         assert restored.overrides() == original.overrides()
+
+
+def test_agent_definition_is_frozen():
+    from pydantic import ValidationError
+
+    item = AgentDefinition(name="reviewer")
+    with pytest.raises(ValidationError, match="frozen"):
+        item.name = "changed"

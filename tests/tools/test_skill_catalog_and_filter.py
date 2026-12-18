@@ -8,7 +8,7 @@ from __future__ import annotations
 from pathlib import Path
 from unittest.mock import MagicMock
 
-from ayder_cli.agents.config import AgentConfig
+from ayder_cli.agents.definition import AgentDefinition
 from ayder_cli.application import runtime_factory
 from ayder_cli.core import skills as sk
 from ayder_cli.core.config import Config
@@ -118,7 +118,7 @@ def test_agent_setting_wins(tmp_path, monkeypatch):
     _packaged()
     monkeypatch.setattr(runtime_factory.provider_orchestrator, "create", lambda c: MagicMock())
     parent = Config(skills="none", profile_skills=None)
-    rt = _agent_runtime(tmp_path, AgentConfig(name="a", skills=["engineering"]), parent)
+    rt = _agent_runtime(tmp_path, AgentDefinition(name="a", skills=["engineering"]), parent)
     assert rt.tool_registry.skill_scope.enabled == frozenset({"engineering"})
 
 
@@ -126,7 +126,7 @@ def test_agent_ignores_app_and_uses_its_profile(tmp_path, monkeypatch):
     _packaged()
     monkeypatch.setattr(runtime_factory.provider_orchestrator, "create", lambda c: MagicMock())
     parent = Config(skills="none", profile_skills=None)  # [app] says none
-    rt = _agent_runtime(tmp_path, AgentConfig(name="a"), parent)
+    rt = _agent_runtime(tmp_path, AgentDefinition(name="a"), parent)
     assert rt.tool_registry.skill_scope.enabled == frozenset({"engineering"})  # built-in default
     assert "skill" not in rt.tool_registry.excluded_tools
 
