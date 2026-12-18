@@ -97,6 +97,9 @@ class ToolRegistry:
             and (td.name == "report_outcome" or tags is None or set(td.tags) & tags)
         ]
 
+    def selected_names(self, tags: frozenset[str] | None) -> set[str]:
+        return {td.name for td in self._selected_definitions(tags)}
+
     def get_schemas(self, tags: frozenset | None = None) -> List[Dict[str, Any]]:
         return [td.to_openai_schema() for td in self._selected_definitions(tags)]
 

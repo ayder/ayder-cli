@@ -312,3 +312,36 @@ async def test_main_model_switch_leaves_agent_on_profile(tmp_path, monkeypatch):
             await _submit(app, pilot, "/agent a inspect")
             await wait_for_child(app, pilot, 1)
             assert child.models == ["L"]
+
+
+@pytest.mark.asyncio
+async def test_allow_warning_tracks_main_plugin_tags(
+    tmp_path, monkeypatch, install_global_plugins
+):
+    import json
+
+    from tests.agents.test_integration import offered
+
+    env, _ = setup_case(tmp_path, monkeypatch, "default")
+    install_global_plugins(dict(name="demo", tags=("demo",)))
+    role(env.work / ".ayder/agents", 'tools=["demo_*"]')
+    main = ScriptedProvider([chunk("ack")])
+    child = ScriptedProvider([chunk("review complete")])
+    with patch.object(
+        provider_orchestrator, "create", side_effect=[main, child, child]
+    ):
+        app = agent_app(main)
+        async with app.run_test() as pilot:
+            handler = create_agent_handler(app._agent_registry)
+            for index, disabled in enumerate((True, False)):
+                await _command(app, pilot, "/plugin demo")
+                rows = json.loads(await asyncio.to_thread(handler, action="list"))[
+                    "agents"
+                ]
+                row = next(row for row in rows if row["name"] == "a")
+                reply = await asyncio.to_thread(handler, **CALL_A[1])
+                await wait_for_child(app, pilot, index + 1)
+                assert app._agent_registry.read_result(index + 1)["status"] == "done"
+                assert ("demo_tool" in offered(child, index)) is not disabled
+                assert ("demo_*" in str(row.get("warnings", []))) is disabled
+                assert ("demo_*" in reply) is disabled

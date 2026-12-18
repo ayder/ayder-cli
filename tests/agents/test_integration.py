@@ -36,6 +36,9 @@ def session(
         return provider
 
     monkeypatch.setattr(provider_orchestrator, "create", scripted)
+    from ayder_cli.tools.registry import create_default_registry
+
+    main = create_default_registry(ctx)
     registry = AgentRegistry(
         catalog=AgentCatalog(ctx),
         parent_config=load_config(),
@@ -43,6 +46,7 @@ def session(
         process_manager=MagicMock(),
         permissions={"r", "w", "x", "http"} if grants is None else grants,
         read_tags=lambda: tags,
+        read_inventory=main.selected_names,
         max_concurrent_agents=slots,
     )
     registry.set_loop(asyncio.get_running_loop())
@@ -706,3 +710,29 @@ async def test_shell_block_tracks_bash(tmp_path, monkeypatch, header):
     await collect(request, 1, "review complete")
     assert AGENT_SHELL_BLOCK
     assert (AGENT_SHELL_BLOCK in provider.requests[0][0]["content"]) == (not header)
+
+
+@pytest.mark.asyncio
+async def test_unmatched_allow_is_advisory(tmp_path, monkeypatch):
+    folder, _, _, request = session(tmp_path, monkeypatch, [chunk("review complete")])
+    role(
+        folder,
+        'tools=["read*","absent_*","typo"]\ndeny_tools=["read_file","also_absent"]',
+    )
+    row = (await request())["agents"][0]
+    reply = await dispatch(request)
+    await collect(request, 1, "review complete")
+    for text in (str(row.get("warnings", [])), reply):
+        assert "absent_*" in text and "typo" in text
+        assert not any(
+            pattern in text for pattern in ("read*", "read_file", "also_absent")
+        )
+
+
+@pytest.mark.asyncio
+async def test_no_allow_warning_for_default(tmp_path, monkeypatch):
+    folder, _, _, request = session(tmp_path, monkeypatch, [chunk("review complete")])
+    role(folder)
+    assert not (await request())["agents"][0].get("warnings")
+    assert "warning" not in (await dispatch(request)).lower()
+    await collect(request, 1, "review complete")

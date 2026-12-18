@@ -26,6 +26,7 @@ class AgentRun:
     nudged: bool = False
     done_event: asyncio.Event = field(default_factory=asyncio.Event)
     error_kind: str | None = None
+    warnings: list[str] = field(default_factory=list)
 
     def working_time(self, *, now: float) -> int:
         return int((self.finished_at if self.finished_at is not None else now) - self.started_at)

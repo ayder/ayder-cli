@@ -133,6 +133,7 @@ class AgentRegistry:
         read_config: Callable[[], Any] | None = None,
         read_permissions: Callable[[], set[str]] | None = None,
         read_tags: Callable[[], frozenset[str] | None] | None = None,
+        read_inventory: Callable[[frozenset[str] | None], set[str]] | None = None,
     ) -> None:
         self.catalog = catalog
         self._parent_config = parent_config
@@ -144,6 +145,7 @@ class AgentRegistry:
         self._read_config = read_config or (lambda: self._parent_config)
         self._read_permissions = read_permissions or (lambda: permissions)
         self._read_tags = read_tags or self._profile_tags
+        self._read_inventory = read_inventory
         self._agent_timeout = agent_timeout
         self._max_concurrent = max_concurrent_agents
         self._semaphore = asyncio.Semaphore(max_concurrent_agents)
@@ -237,12 +239,25 @@ class AgentRegistry:
         """Count of currently active instances of the named agent."""
         return sum(1 for r in self._active.values() if r.agent_name == name)
 
+    def _inventory(self) -> set[str]:
+        if self._read_inventory is not None:
+            return self._read_inventory(self._read_tags())
+        # Standalone registries have no main loop or project plugin inventory.
+        from ayder_cli.tools.definition import TOOL_DEFINITIONS
+
+        tags = self._read_tags()
+        return {td.name for td in TOOL_DEFINITIONS if tags is None or tags.intersection(td.tags)}
+
     def list_payload(self) -> dict[str, Any]:
         """Combine a single snapshot with loop-owned run state."""
         snapshot = self.catalog.scan()
         rows = snapshot.rows(self._read_config())
+        inventory = self._inventory()
         for row in rows:
             name = row["name"]
+            if definition := snapshot.definitions.get(name):
+                if warnings := definition.tool_warnings(inventory):
+                    row["warnings"] = warnings
             row["status"] = self._status(name)
             row["running_count"] = self.get_running_count(name)
         payload: dict[str, Any] = {"agents": rows, "profiles": sorted(snapshot.profiles)}
@@ -351,7 +366,8 @@ class AgentRegistry:
         run = AgentRun(run_id=run_id, generation=self._current_generation,
                        agent_name=name, started_at=time.monotonic(), status="queued",
                        task_id=resolved_task_id, branch_name=branch, task_preview=task_preview,
-                       timeout=effective_timeout)
+                       timeout=effective_timeout,
+                       warnings=definition.tool_warnings(self._inventory()))
         self._runs[run_id] = run
         logger.debug("agent dispatch: run #{} agent='{}' gen={} task_id={} branch={}",
                      run_id, name, self._current_generation, resolved_task_id or "-", branch or "-")
@@ -511,6 +527,10 @@ class AgentRegistry:
         """The '<prompt> · <task_id>' panel label for a run, or None. Loop-owned read."""
         run = self._runs.get(run_id)
         return run.panel_label() if run is not None else None
+
+    def dispatch_details(self, run_id: int) -> str:
+        """Use the preview from dispatch even if the queued run starts later."""
+        return " ".join(self._runs[run_id].warnings)
 
     def snapshot(self) -> list[dict]:
         now = time.monotonic()

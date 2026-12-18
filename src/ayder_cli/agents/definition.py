@@ -89,6 +89,14 @@ class AgentDefinition(BaseModel):
             field = ".".join(map(str, issue["loc"]))
             raise ValueError(f"{filename}: {field}: {issue['msg']}") from exc
 
+    def tool_warnings(self, names: set[str]) -> list[str]:
+        """Preview allow patterns before this agent's denies and permission filter."""
+        return [
+            f"Warning: tool pattern '{pattern}' matches no session tool."
+            for pattern in self.tools or ()
+            if not any(matches_tool(name, pattern) for name in names - RESERVED_AGENT_TOOLS)
+        ]
+
     def allows_tool(self, name: str) -> bool:
         if name in RESERVED_AGENT_TOOLS:
             return False

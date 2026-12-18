@@ -86,6 +86,7 @@ def _run_loop(
             read_config=lambda: rt.config,
             read_permissions=lambda: config.permissions,
             read_tags=lambda: config.tool_tags,
+            read_inventory=lambda tags: tools.selected_names(tags),
             agent_timeout=cfg.agent_timeout,
             max_concurrent_agents=cfg.max_concurrent_agents,
             session_id=session_id,

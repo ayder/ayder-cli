@@ -271,11 +271,13 @@ def create_agent_handler(registry: AgentRegistry) -> Callable[..., str]:
             )
             if isinstance(result, int):
                 label = registry._on_loop(lambda: registry.run_label(result))
+                details = registry._on_loop(lambda: registry.dispatch_details(result))
                 bound = f" for {label}" if label else ""
                 return (
                     f"Dispatched '{name}' as run #{result}{bound}. "
                     f'Poll with agent(action="status"); collect with '
                     f'agent(action="read_result", run_id={result}).'
+                    + (f" {details}" if details else "")
                 )
             return result
 

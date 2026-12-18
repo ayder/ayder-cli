@@ -391,6 +391,7 @@ class AyderApp(App):
                 read_config=lambda: self.config,
                 read_permissions=lambda: self.chat_loop.config.permissions,
                 read_tags=lambda: self.chat_loop.config.tool_tags,
+                read_inventory=lambda tags: tools.selected_names(tags),
                 agent_timeout=cfg.agent_timeout,
                 max_concurrent_agents=cfg.max_concurrent_agents,
                 on_progress=_agent_progress,
