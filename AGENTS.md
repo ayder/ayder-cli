@@ -91,6 +91,7 @@ ayder-cli/
 │   │   ├── config.py           # AgentConfig ([agents.<name>])
 │   │   ├── definition.py       # AgentDefinition (Markdown files)
 │   │   ├── catalog.py          # AgentCatalog (project files)
+│   │   ├── importer.py         # Explicit import from legacy config
 │   │   ├── registry.py         # AgentRegistry (dispatch, queue, lifecycle)
 │   │   ├── run.py              # AgentRun (per-dispatch state the main LLM polls)
 │   │   ├── runner.py           # AgentRunner (one isolated ChatLoop per dispatch)

@@ -206,6 +206,10 @@ def create_parser() -> argparse.ArgumentParser:
     agent_verbs = agents.add_subparsers(dest="agent_verb", required=True)
     agent_verbs.add_parser("list", help="List project agents")
 
+    importer = agent_verbs.add_parser("import", help="Import agents from config.toml")
+    importer.add_argument("names", nargs="*", metavar="NAME")
+    importer.add_argument("--force", action="store_true", help="Replace existing files")
+
     # `ayder plugin <verb>`: plugin management
     plugin_parser = subparsers.add_parser(
         "plugin", help="Manage plugins (install, uninstall, update, list)"
@@ -372,6 +376,10 @@ def main():
         from ayder_cli.core.context import ProjectContext
 
         catalog = AgentCatalog(ProjectContext())
+        if args.agent_verb == "import":
+            from ayder_cli.agents.importer import import_agents
+
+            sys.exit(import_agents(catalog, args.names, args.force))
         snapshot = catalog.scan()
         if snapshot.problem:
             print(snapshot.problem)
