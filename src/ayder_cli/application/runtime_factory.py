@@ -19,6 +19,7 @@ from ayder_cli.core.context_manager_factory import context_manager_factory
 
 if TYPE_CHECKING:
     from ayder_cli.agents.definition import AgentDefinition
+    from ayder_cli.agents.tool import OutcomeRecorder
 from ayder_cli.core.context import ProjectContext, new_scratch_dir, reusable_scratch_dir
 from ayder_cli.core.skills import LoadedPlugin, build_scope
 from ayder_cli.providers import AIProvider, evren, provider_orchestrator
@@ -253,6 +254,7 @@ def create_agent_runtime(
     project_ctx: "ProjectContext",
     process_manager: "ProcessManager",
     permissions: set[str],
+    outcome_recorder: OutcomeRecorder | None = None,
 ) -> RuntimeComponents:
     """Assemble runtime components for a single agent run.
 
@@ -300,6 +302,11 @@ def create_agent_runtime(
         tool_registry, project_ctx, skills_setting,
         tool_tags=functools.partial(_config_tags, cfg),
     )
+
+    from ayder_cli.agents.tool import REPORT_OUTCOME, OutcomeRecorder
+
+    recorder = outcome_recorder or OutcomeRecorder()
+    tool_registry.register_dynamic_tool(REPORT_OUTCOME, recorder.record)
 
     # 5. Build agent system prompt
     identity_prefix = (

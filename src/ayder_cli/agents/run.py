@@ -12,7 +12,7 @@ class AgentRun:
     generation: int
     agent_name: str
     started_at: float                       # monotonic() at dispatch
-    status: str = "working"                 # "queued" | "working" | "done" | "error" | "cancelled"
+    status: str = "working"                 # "queued" | "working" | "done" | "error" | "refused" | "cancelled"
     result: str = ""                        # final message; "" until finished
     error: str | None = None
     note_path: str | None = None
@@ -40,7 +40,7 @@ class AgentRun:
 
     @property
     def has_unread_result(self) -> bool:
-        return self.status in ("done", "error") and not self.drained
+        return self.status in ("done", "error", "refused") and not self.drained
 
     def to_status_dict(self, *, now: float) -> dict:
         d = {

@@ -18,7 +18,7 @@ from ayder_cli.core.reasoning import ReasoningEffort, ThinkOption
 
 AGENT_NAME = re.compile(r"[A-Za-z0-9_-]+")
 CONNECTION_KEYS = frozenset({"base_url", "api_key", "driver"})
-_RESERVED = {"agent", "create_agent", "report_outcome"}
+RESERVED_AGENT_TOOLS = frozenset({"agent", "create_agent", "report_outcome"})
 
 
 def split_header(text: str) -> tuple[dict[str, Any], str]:
@@ -99,7 +99,7 @@ class AgentDefinition(BaseModel):
     @classmethod
     def _check_tools(cls, names: list[str] | None) -> list[str] | None:
         for name in names or ():
-            if name in _RESERVED:
+            if name in RESERVED_AGENT_TOOLS:
                 raise ValueError(f"reserved agent tool {name}")
         return names
 

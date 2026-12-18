@@ -101,8 +101,8 @@ def register_mcp_tools(registry: ToolRegistry) -> None:
         client, discovered = cached
 
     taken = set(registry.get_registered_tools())
-    # Reserved for the dynamically installed agent dispatcher.
-    taken.add("agent")
+    # The dispatcher and the private outcome tool are registered later.
+    taken.update({"agent", "report_outcome"})
     for server, permission, parallel_safe, tool in discovered:
         name = _resolve_name(tool.name, server, taken)
         taken.add(name)

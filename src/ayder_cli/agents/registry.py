@@ -554,7 +554,7 @@ class AgentRegistry:
     def pending_nudge(self) -> list[AgentRun]:
         return [r for r in self._runs.values()
                 if r.generation == self._current_generation
-                and r.status in ("done", "error") and not r.drained and not r.nudged]
+                and r.has_unread_result and not r.nudged]
 
     def mark_nudged(self, runs: list[AgentRun]) -> None:
         for r in runs:

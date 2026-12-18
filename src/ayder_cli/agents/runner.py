@@ -28,14 +28,14 @@ _ECHO_LINE = re.compile(r"^\s*(task_id|task_preview)\s*:", re.IGNORECASE)
 @dataclass
 class AgentRunOutcome:
     """What an AgentRunner produces; the registry applies it to its AgentRun."""
-    status: str          # "done" | "error" | "cancelled"
+    status: str          # "done" | "error" | "refused" | "cancelled"
     content: str
     error: str | None
     note_path: str | None
     error_kind: str | None = None
 
     def __post_init__(self) -> None:
-        if self.error_kind is None and self.status in ("error", "timeout"):
+        if self.error_kind is None and self.status in ("error", "timeout", "refused"):
             self.error_kind = "run"
 
 
@@ -146,7 +146,11 @@ class AgentRunner:
         )
 
         try:
+            from ayder_cli.agents.tool import OutcomeRecorder
+
+            report = OutcomeRecorder()
             rt = create_agent_runtime(
+                outcome_recorder=report,
                 agent_config=self._agent_config,
                 parent_config=self._parent_config,
                 project_ctx=self._project_ctx,
@@ -229,6 +233,31 @@ class AgentRunner:
             outcome: Any = getattr(chat_loop, "outcome", None)
             turn_status = getattr(outcome, "status", None)
 
+            # Cancelled by cancel(): not an error, and not nudged (R8).
+            if self._cancelled and (woken or turn_status == "cancelled"):
+                self.status = "cancelled"
+                logger.info(
+                    "run cancelled: agent='{}' run_id={}", self.agent_name, self.run_id,
+                )
+                content = self._final_message(messages) or "Agent cancelled before finishing."
+                err = "Agent cancelled by request."
+                return AgentRunOutcome(
+                    "cancelled", content, err, self._persist_note(task, "cancelled", content, err)
+                )
+
+            if report.status is not None:
+                self.status = report.status
+                err = report.reason
+                if turn_status == "failed" and outcome.message:
+                    err += "\n" + outcome.message
+                content = (
+                    "" if turn_status == "failed" else self._final_message(messages[-1:])
+                )
+                return AgentRunOutcome(
+                    report.status, content, err,
+                    self._persist_note(task, report.status, content, err),
+                )
+
             # The loop reports how its turn ended; read it rather than the text of a message.
             if turn_status == "failed":
                 self.status = "error"
@@ -241,18 +270,6 @@ class AgentRunner:
                 return AgentRunOutcome(
                     "error", content, err, self._persist_note(task, "error", content, err),
                     "provider" if outcome.stage == "llm" else "run",
-                )
-
-            # Cancelled by cancel(): not an error, and not nudged (R8).
-            if self._cancelled and (woken or turn_status == "cancelled"):
-                self.status = "cancelled"
-                logger.info(
-                    "run cancelled: agent='{}' run_id={}", self.agent_name, self.run_id,
-                )
-                content = self._final_message(messages) or "Agent cancelled before finishing."
-                err = "Agent cancelled by request."
-                return AgentRunOutcome(
-                    "cancelled", content, err, self._persist_note(task, "cancelled", content, err)
                 )
 
             # A blank final must not resurrect prose from an earlier tool call.

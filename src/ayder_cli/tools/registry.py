@@ -72,7 +72,8 @@ class ToolRegistry:
         return [
             td
             for td in all_defs
-            if td.name not in self.excluded_tools and (tags is None or set(td.tags) & tags)
+            if td.name not in self.excluded_tools
+            and (td.name == "report_outcome" or tags is None or set(td.tags) & tags)
         ]
 
     def get_schemas(self, tags: frozenset | None = None) -> List[Dict[str, Any]]:

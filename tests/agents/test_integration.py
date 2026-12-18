@@ -398,3 +398,137 @@ async def test_later_success_does_not_clear_provider_block(tmp_path, monkeypatch
         stall.release.set()
     await collect(request, 1, "done")
     assert "auth 401" in await request("call", name="a", task="retry")
+
+
+def report(status="refused", reason="needs edits"):
+    return "report_outcome", {"status": status, "reason": reason}
+
+
+def offered(provider, i=0):
+    return {schema["function"]["name"] for schema in provider.schemas[i]}
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize(
+    "status,reason", [("refused", "needs edits"), ("error", "bad input")]
+)
+async def test_reported_status_is_collectable(tmp_path, monkeypatch, status, reason):
+    folder, registry, provider, request = session(
+        tmp_path,
+        monkeypatch,
+        [calls(report(status, reason))],
+        [chunk("cannot proceed")],
+        [chunk("fixed")],
+    )
+    role(folder)
+    await dispatch(request)
+    await asyncio.wait_for(registry._runs[1].done_event.wait(), 5)
+    row = (await request("status"))["agents"][0]
+    assert row["status"] == status and row["has_unread_result"]
+    assert "report_outcome" in offered(provider)
+    assert provider.requests[1][-1]["content"]
+    pending = registry.pending_nudge()
+    assert [r.run_id for r in pending] == [1]
+    registry.mark_nudged(pending)
+    assert not registry.pending_nudge()
+    raw = await result_of(request, raw=True)
+    assert isinstance(raw, ToolError) and raw.category == "execution"
+    payload = json.loads(raw)
+    assert (payload["error"], payload["result"]) == (reason, "cannot proceed")
+    assert payload["error_kind"] == "run"
+    assert "cannot proceed" in (folder.parent.parent / payload["note_path"]).read_text()
+    assert not registry.snapshot()[0]["has_unread_result"]
+    await dispatch(request, 2)
+    await collect(request, 2, "fixed")
+
+
+@pytest.mark.asyncio
+async def test_last_valid_report_wins(tmp_path, monkeypatch):
+    folder, _, provider, request = session(
+        tmp_path,
+        monkeypatch,
+        [
+            calls(
+                report("error", "first"),
+                report("refused", "second"),
+                report("done", "invalid"),
+            )
+        ],
+        [chunk("final")],
+    )
+    role(folder)
+    await dispatch(request)
+    result = await result_of(request)
+    assert (result["status"], result["error"]) == ("refused", "second")
+    assert provider.requests[1][-1]["content"] != provider.requests[1][-2]["content"]
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize(
+    "status,case",
+    [
+        ("refused", "blank"),
+        ("refused", "empty"),
+        ("refused", "request"),
+        ("refused", "limit"),
+        ("error", "request"),
+    ],
+)
+async def test_report_survives_blank_or_failed_final(
+    tmp_path, monkeypatch, status, case
+):
+    followup = {
+        "blank": [[chunk("   ")]],
+        "empty": [[]],
+        "request": [[RuntimeError("auth 401")]],
+        "limit": [],
+    }
+    folder, _, _, request = session(
+        tmp_path,
+        monkeypatch,
+        [calls(report(status), text="working")],
+        *followup[case],
+        [chunk("fixed")],
+    )
+    role(folder, "max_iterations=1" if case == "limit" else "")
+    await dispatch(request)
+    result = await result_of(request)
+    assert result["status"] == status and result["error_kind"] == "run"
+    assert result["result"] == ""
+    assert "needs edits" in result["error"]
+    if case == "blank":
+        assert result["error"] == "needs edits"
+    else:
+        expected = {
+            "empty": "empty response",
+            "request": "auth 401",
+            "limit": "max_iterations",
+        }
+        assert expected[case] in result["error"]
+    await dispatch(request, 2)
+    await collect(request, 2, "fixed")
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("stop", [True, False])
+async def test_stop_and_timeout_override_report(tmp_path, monkeypatch, stop):
+    stall = Stall()
+    folder, registry, provider, request = session(
+        tmp_path, monkeypatch, [calls(report())], [stall], [chunk("fixed")]
+    )
+    role(folder)
+    await dispatch(request, timeout_s=1)
+    await asyncio.wait_for(stall.entered.wait(), 5)
+    if stop:
+        registry.cancel("a")
+    result = await result_of(request)
+    assert "report_outcome" in offered(provider)
+    assert provider.requests[1][-1]["content"]
+    assert "needs edits" not in result["error"]
+    if stop:
+        assert result["status"] == "cancelled" and "error_kind" not in result
+    else:
+        assert result["status"] == "error" and result["error_kind"] == "run"
+        assert "timeout" in result["error"]
+    await dispatch(request, 2)
+    await collect(request, 2, "fixed")
