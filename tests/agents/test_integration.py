@@ -736,3 +736,135 @@ async def test_no_allow_warning_for_default(tmp_path, monkeypatch):
     assert not (await request())["agents"][0].get("warnings")
     assert "warning" not in (await dispatch(request)).lower()
     await collect(request, 1, "review complete")
+
+
+DENIAL = "Permission denied for 'file_editor': requires 'w' (session: readOnly, noExecute, noHttp)"
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("end", ["done", "refused", "timeout", "cancelled"])
+async def test_read_only_denial_and_scratch(tmp_path, monkeypatch, end):
+    stall = Stall()
+    target = tmp_path / "scratch/ok"
+    name, args = write(target)
+    args["path"] = args.pop("file_path")
+    tools = [write("project.txt"), (name, args)]
+    if end == "refused":
+        tools.append(report())
+    folder, reg, provider, request = session(
+        tmp_path,
+        monkeypatch,
+        [calls(*tools)],
+        [stall, chunk("review complete")],
+        grants={"r"},
+    )
+    role(folder)
+    await dispatch(request, timeout_s=1 if end == "timeout" else 10)
+    try:
+        await asyncio.wait_for(stall.entered.wait(), 5)
+        assert not (tmp_path / "project/project.txt").exists()
+        assert target.read_text() == "mark"
+        assert tool_results(provider)[0] == DENIAL
+        status = (await request("status"))["agents"][0]
+        assert status["status"] == "working"
+        assert status["permission_denied"] == ["file_editor (w)"]
+        assert (await request("read_result", run_id=1))["permission_denied"] == [
+            "file_editor (w)"
+        ]
+        if end == "cancelled":
+            reg.cancel("a")
+        elif end != "timeout":
+            stall.release.set()
+        result = await result_of(request)
+        assert result["permission_denied"] == ["file_editor (w)"]
+        assert (await request("read_result", run_id=1))["permission_denied"] == [
+            "file_editor (w)"
+        ]
+        assert result["status"] == ("error" if end == "timeout" else end)
+        if end == "done":
+            assert (
+                "review complete"
+                in (folder.parent.parent / result["note_path"]).read_text()
+            )
+    finally:
+        stall.release.set()
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("link", [True, False])
+async def test_scratch_boundary(tmp_path, monkeypatch, link):
+    scratch = tmp_path / "scratch"
+    candidate = scratch / "link/out" if link else scratch / "out"
+    folder, reg, provider, request = session(
+        tmp_path,
+        monkeypatch,
+        [calls(write(candidate))],
+        [chunk("review complete")],
+        grants={"r"},
+    )
+    if link:
+        (scratch / "link").symlink_to(tmp_path / "project")
+    else:
+        reg._project_ctx.scratch_dir = None
+    role(folder)
+    await dispatch(request)
+    result = await result_of(request)
+    assert tool_results(provider) == [DENIAL]
+    assert result["permission_denied"] == ["file_editor (w)"]
+    assert not candidate.exists()
+
+
+async def run_path_plugin(tmp_path, monkeypatch, args):
+    from tests.tools.plugin_fixtures import write_plugin
+
+    folder, _, provider, request = session(
+        tmp_path,
+        monkeypatch,
+        [calls(("move_tool", args))],
+        [chunk("review complete")],
+        grants={"r"},
+    )
+    role(folder)
+    plugin = write_plugin(folder.parent / "plugins", "move", tags=("core",))
+    definition = next(plugin.glob("*_defs.py"))
+    definition.write_text(
+        definition.read_text()
+        .replace(
+            "parameters=", "permission='w', path_parameters=('src', 'dst'), parameters="
+        )
+        .replace(
+            "'properties': {}",
+            "'properties': {'src': {'type': 'string'}, 'dst': {'type': 'string'}}",
+        )
+    )
+    implementation = next(plugin.glob("*_impl.py"))
+    implementation.write_text(
+        implementation.read_text().replace("run()", "run(src=None, dst=None)")
+    )
+    await dispatch(request)
+    result = await result_of(request)
+    assert "move_tool" in offered(provider)
+    return tool_results(provider), result
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("case", ["none", "empty", "mixed"])
+async def test_all_supplied_write_paths_must_be_scratch(
+    tmp_path, monkeypatch, restore_tool_tables, case
+):
+    args = {
+        "none": {},
+        "empty": {"src": ""},
+        "mixed": {"src": str(tmp_path / "scratch/in"), "dst": "project.txt"},
+    }[case]
+    messages, result = await run_path_plugin(tmp_path, monkeypatch, args)
+    assert messages == [DENIAL.replace("file_editor", "move_tool")]
+    assert result["permission_denied"] == ["move_tool (w)"]
+
+
+@pytest.mark.asyncio
+async def test_two_scratch_paths_run(tmp_path, monkeypatch, restore_tool_tables):
+    args = {key: str(tmp_path / "scratch" / key) for key in ["src", "dst"]}
+    messages, result = await run_path_plugin(tmp_path, monkeypatch, args)
+    assert messages == ["ran move"]
+    assert "permission_denied" not in result

@@ -56,6 +56,8 @@ class AgentRunner:
         notes_ctx: Any = None,
         session_id: str | None = None,
         session_tags: SessionTags = "profile",
+        read_permissions: Callable[[], set[str]] | None = None,
+        record_denial: Callable[[str, str], None] | None = None,
     ) -> None:
         self._agent_config = agent_config
         self._parent_config = parent_config
@@ -64,6 +66,8 @@ class AgentRunner:
         self._process_manager = process_manager
         self._permissions = permissions
         self._session_tags = session_tags
+        self._read_permissions = read_permissions or (lambda: self._permissions)
+        self._record_denial = record_denial
         self._timeout = timeout
         self.run_id = run_id
         # Inherited from the parent session, never generated here: an agent's
@@ -181,6 +185,8 @@ class AgentRunner:
                 stop_sequences=list(rt.config.stop_sequences) if rt.config.stop_sequences else [],
                 permissions=self._permissions,
                 tool_tags=rt.tool_tags,
+                agent_permissions=self._read_permissions,
+                record_denial=self._record_denial,
                 max_history=rt.config.max_history_messages,
                 max_iterations=self._agent_config.max_iterations or 0,
                 session_id=self._session_id,

@@ -431,6 +431,8 @@ class AgentRegistry:
                             process_manager=self._process_manager,
                             permissions=set(self._read_permissions()),
                             session_tags=self._read_tags(),
+                            read_permissions=self._read_permissions,
+                            record_denial=run.record_denial,
                             timeout=run.timeout if run.timeout is not None else self._agent_timeout,
                             run_id=run.run_id, generation=run.generation,
                             on_progress=self._on_progress,
@@ -547,6 +549,8 @@ class AgentRegistry:
         payload = {"run_id": run.run_id, "name": run.agent_name, "status": run.status,
                    "result": run.result, "note_path": run.note_path,
                    "working_time_s": run.working_time(now=time.monotonic()), "error": run.error}
+        if denied := run.permission_denied():
+            payload["permission_denied"] = denied
         if run.error_kind:
             payload["error_kind"] = run.error_kind
         if run.task_id:

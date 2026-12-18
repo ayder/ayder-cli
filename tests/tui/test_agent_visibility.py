@@ -345,3 +345,41 @@ async def test_allow_warning_tracks_main_plugin_tags(
                 assert ("demo_tool" in offered(child, index)) is not disabled
                 assert ("demo_*" in str(row.get("warnings", []))) is disabled
                 assert ("demo_*" in reply) is disabled
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("grant", [False, True])
+async def test_live_write_toggle(tmp_path, monkeypatch, grant):
+    from tests.agents.test_integration import DENIAL, tool_results, write
+    from tests.loops.turn_fakes import Stall
+
+    env, _ = setup_case(tmp_path, monkeypatch, "default")
+    role(env.work / ".ayder/agents")
+    main = ScriptedProvider([chunk("ack")])
+    stall = Stall()
+    child = ScriptedProvider(
+        [calls(write("first"))],
+        [stall, calls(write("second"))],
+        [chunk("review complete")],
+    )
+    with patch.object(provider_orchestrator, "create", side_effect=[main, child]):
+        app = agent_app(main, permissions={"r"} if grant else {"r", "w"})
+        async with app.run_test() as pilot:
+            await _submit(app, pilot, "/agent a inspect")
+            try:
+                await asyncio.wait_for(stall.entered.wait(), 5)
+                await _command(app, pilot, "/permission")
+                await pilot.press("down", "space", "escape")
+                await pilot.pause()
+                assert ("w" in app.chat_loop.config.permissions) is grant
+            finally:
+                stall.release.set()
+            await wait_for_child(app, pilot, 1)
+            assert app._pending_confirmation is None
+            assert (env.work / "first").exists() is not grant
+            assert (env.work / "second").exists() is grant
+            assert (tool_results(child)[0] == DENIAL) is grant
+            assert (tool_results(child, 2)[-1] == DENIAL) is not grant
+            assert app._agent_registry.read_result(1)["permission_denied"] == [
+                "file_editor (w)"
+            ]

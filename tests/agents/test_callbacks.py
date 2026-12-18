@@ -1,7 +1,7 @@
 """Tests for AgentCallbacks — autonomous agent callback implementation."""
 
 import asyncio
-import pytest
+
 from ayder_cli.agents.callbacks import AgentCallbacks
 from ayder_cli.loops.chat_loop import ChatCallbacks
 
@@ -37,14 +37,6 @@ class TestAgentCallbacks:
         cb = AgentCallbacks(agent_name="test", run_id=0, cancel_event=cancel_event)
         cancel_event.set()
         assert cb.is_cancelled() is True
-
-    @pytest.mark.anyio
-    async def test_request_confirmation_auto_approves(self):
-        cancel_event = asyncio.Event()
-        cb = AgentCallbacks(agent_name="test", run_id=0, cancel_event=cancel_event)
-        result = await cb.request_confirmation("bash", {"command": "ls"})
-        assert result is not None
-        assert getattr(result, "action", None) == "approve"
 
     def test_noop_methods_dont_raise(self):
         """All no-op callbacks should not raise."""

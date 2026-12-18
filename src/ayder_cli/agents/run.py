@@ -4,6 +4,7 @@ from __future__ import annotations
 
 import asyncio
 from dataclasses import dataclass, field
+from threading import Lock
 
 
 @dataclass
@@ -27,6 +28,18 @@ class AgentRun:
     done_event: asyncio.Event = field(default_factory=asyncio.Event)
     error_kind: str | None = None
     warnings: list[str] = field(default_factory=list)
+
+    _denied: list[str] = field(default_factory=list, init=False, repr=False)
+    _denied_lock: Lock = field(default_factory=Lock, init=False, repr=False, compare=False)
+
+    def record_denial(self, name: str, permission: str) -> None:
+        """Workers may finish concurrently or while the loop reads status."""
+        with self._denied_lock:
+            self._denied.append(f"{name} ({permission})")
+
+    def permission_denied(self) -> list[str]:
+        with self._denied_lock:
+            return self._denied.copy()
 
     def working_time(self, *, now: float) -> int:
         return int((self.finished_at if self.finished_at is not None else now) - self.started_at)
@@ -61,6 +74,8 @@ class AgentRun:
             d["branch_name"] = self.branch_name
         if self.worktree_path:
             d["worktree_path"] = self.worktree_path
+        if denied := self.permission_denied():
+            d["permission_denied"] = denied
         if self.error_kind:
             d["error_kind"] = self.error_kind
         return d

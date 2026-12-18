@@ -1,13 +1,11 @@
 """AgentCallbacks — ChatCallbacks implementation for autonomous agent runs.
 
-Agents auto-approve all tool confirmations. Events are optionally forwarded
-to a progress callback (used by the agent items in the TUI chat).
+Events are optionally forwarded to the agent items in the TUI chat.
 """
 
 from __future__ import annotations
 
 import asyncio
-from dataclasses import dataclass
 from typing import Any, Callable
 
 from ayder_cli.log import get_logger
@@ -15,16 +13,9 @@ from ayder_cli.log import get_logger
 logger = get_logger("agent")
 
 
-@dataclass
-class AgentConfirmResult:
-    """Auto-approval result returned by AgentCallbacks.request_confirmation."""
-    action: str = "approve"
-
-
 class AgentCallbacks:
     """ChatCallbacks implementation for agent runs.
 
-    - Auto-approves all tool confirmations
     - Tracks last assistant content (for summary extraction)
     - Cancellation via asyncio.Event
     - Optional progress callback for TUI integration
@@ -90,12 +81,9 @@ class AgentCallbacks:
         # The runner reads how the turn ended from ChatLoop.outcome, not from this message.
         self._emit("system_message", text)
 
-    async def request_confirmation(
-        self, name: str, arguments: dict
-    ) -> AgentConfirmResult:
-        """Auto-approve all tool confirmations for autonomous agent runs."""
-        logger.debug("Agent '{}' auto-approving tool: {}", self.agent_name, name)
-        return AgentConfirmResult(action="approve")
+    async def request_confirmation(self, name: str, arguments: dict) -> None:
+        """Agents enforce session grants without opening a confirmation dialog."""
+        return None
 
     def is_cancelled(self) -> bool:
         return self._cancel_event.is_set()

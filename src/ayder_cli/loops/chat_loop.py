@@ -25,6 +25,7 @@ from typing import TYPE_CHECKING, Any, Callable, List, Protocol, runtime_checkab
 from ayder_cli.application.execution_policy import (
     ExecutionPolicy,
     ExecutionResult,
+    PermissionDeniedError,
     ToolRequest,
 )
 from ayder_cli.core.context_manager import ContextManager, truncate_tool_result
@@ -63,6 +64,8 @@ class ChatLoopConfig:
     pre_iteration_hook: Any | None = None  # async callable(messages) -> None
     session_id: str | None = None
     run_id: int | None = None  # set only for agent loops; None for parent loops
+    agent_permissions: Callable[[], set[str]] | None = None
+    record_denial: Callable[[str, str], None] | None = None
 
 
 @dataclass(frozen=True)
@@ -1387,7 +1390,6 @@ class ChatLoop:
         name = tc.function.name
         # The executor's own deep copy of the validated arguments; called directly, it parses them.
         args = (parsed if parsed is not None else _ParsedCall.of(tc.function.arguments)).arguments()
-        policy = ExecutionPolicy(self.config.permissions)
         state = batch if batch is not None else _ToolBatch()
 
         def run() -> dict:
@@ -1407,11 +1409,20 @@ class ChatLoop:
                     state.started.add(tc.id)
                 reached = True
                 started = time.perf_counter()
+                read_grants = self.config.agent_permissions
+                if read_grants is None:
+                    policy = ExecutionPolicy(self.config.permissions)
+                else:
+                    policy = ExecutionPolicy(set(read_grants()), agent=True)
                 exec_result = policy.execute_with_registry(
                     ToolRequest(name, args),
                     self.registry,
-                    pre_approved=True,
+                    pre_approved=read_grants is None,
                 )
+                if read_grants is not None and self.config.record_denial is not None:
+                    error = exec_result.error
+                    if isinstance(error, PermissionDeniedError):
+                        self.config.record_denial(name, error.required_permission)
                 settled = True
             finally:
                 if not settled:
@@ -1514,6 +1525,8 @@ class ChatLoop:
 
     def _tool_needs_confirmation(self, tool_name: str) -> bool:
         """Delegate to shared ExecutionPolicy — same check for CLI and TUI."""
+        if self.config.agent_permissions is not None:
+            return False
         policy = ExecutionPolicy(self.config.permissions)
         return policy.get_confirmation_requirement(tool_name).requires_confirmation
 
