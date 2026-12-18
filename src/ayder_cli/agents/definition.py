@@ -35,10 +35,20 @@ def split_header(text: str) -> tuple[dict[str, Any], str]:
     end = re.search(r"(?m)^---\r?(?:\n|$)", tail)
     if end is None:
         raise ValueError("unclosed TOML header")
+    header = tail[: end.start()]
     try:
-        return tomllib.loads(tail[: end.start()]), tail[end.end() :]
+        return tomllib.loads(header), tail[end.end() :]
     except tomllib.TOMLDecodeError as exc:
-        raise ValueError("invalid TOML header") from exc
+        # Python 3.12/3.13 expose the position only in the formatted message.
+        reason, _, position = str(exc).rpartition(" (at ")
+        match = re.match(r"line (\d+),", position)
+        line = getattr(exc, "lineno", None) or (int(match[1]) if match else None)
+        # An EOF position after the trailing newline points at the closing fence.
+        last = header.count("\n")
+        file_line = 1 + min(line or last, last)
+        raise ValueError(
+            f"invalid TOML header at line {file_line}: {reason or exc}"
+        ) from exc
 
 
 class AgentDefinition(BaseModel):

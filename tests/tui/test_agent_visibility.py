@@ -442,3 +442,25 @@ async def test_execute_grant_changes_next_start(
         in child.requests[2][0]["content"]
     )
     assert "noExecute" not in child.requests[2][0]["content"]
+
+
+@pytest.mark.asyncio
+async def test_picker_and_call_toml_position(tmp_path, monkeypatch):
+    from tests.agents.test_definition import BAD_TOML
+
+    env, _ = setup_case(tmp_path, monkeypatch, "empty")
+    agent_files(env.work, bad=BAD_TOML)
+    main = ScriptedProvider([chunk("ack")])
+    with patch.object(provider_orchestrator, "create", return_value=main):
+        app = agent_app(main)
+        async with app.run_test() as pilot:
+            await _command(app, pilot, "/agent")
+            shown = app.screen._render_list().plain
+            registry = app._agent_registry
+            refusal = await asyncio.to_thread(
+                create_agent_handler(registry), action="call", name="bad", task="inspect"
+            )
+            assert isinstance(refusal, ToolError) and refusal.category == "validation"
+            assert refusal in shown and "bad.md" in refusal
+            assert "line 4" in refusal and "Invalid value" in refusal
+            assert "PRIVATE" not in shown and not registry.snapshot()

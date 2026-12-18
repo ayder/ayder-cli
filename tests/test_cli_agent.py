@@ -263,3 +263,15 @@ def test_one_shot_main_still_approves(tmp_path, monkeypatch):
     main = ScriptedProvider([calls(write("main"))], [chunk("ack")])
     assert turn(env, monkeypatch, main, "-r", "inspect") == 0
     assert (env.work / "main").read_text() == "mark"
+
+
+def test_agent_list_toml_position(tmp_path):
+    from tests.agents.test_catalog import agent_files
+    from tests.agents.test_definition import BAD_TOML
+
+    env = make_cli_env(tmp_path)
+    agent_files(env.work, bad=BAD_TOML)
+    proc = env.run("-c", str(env.cfg), "agent", "list")
+    assert proc.returncode == 0
+    assert "bad.md" in proc.stdout and "line 4" in proc.stdout
+    assert "Invalid value" in proc.stdout and "PRIVATE" not in proc.stdout

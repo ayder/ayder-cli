@@ -122,3 +122,18 @@ def test_agent_definition_is_frozen():
     item = AgentDefinition(name="reviewer")
     with pytest.raises(ValidationError, match="frozen"):
         item.name = "changed"
+
+
+BAD_TOML = '---\ndescription="Review"\nprovider="local"\nmodel = qwen4-35b-a3b\n---\nPRIVATE'
+
+
+@pytest.mark.parametrize(
+    "text,line",
+    [(BAD_TOML, 4), (BAD_TOML.replace("\n", "\r\n"), 4), ("---\nmodel=[\n---", 2)],
+)
+def test_bad_toml_file_position(tmp_path, text, line):
+    with pytest.raises(ValueError) as exc:
+        read(tmp_path, text, "bad.md")
+    message = str(exc.value)
+    assert "bad.md" in message and f"line {line}" in message
+    assert "Invalid value" in message and "PRIVATE" not in message
