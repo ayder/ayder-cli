@@ -122,6 +122,12 @@ def classify_error(
     retry_on_names: Iterable[str] = (),
 ) -> RetryVerdict:
     """Return RETRYABLE if `exc` matches a known transient failure."""
+    # An absent Ollama model cannot recover by retrying, even by configured name.
+    if getattr(exc, "status_code", None) == 404 and any(
+        cls.__name__ == "ResponseError" and cls.__module__.split(".", 1)[0] == "ollama"
+        for cls in type(exc).__mro__
+    ):
+        return RetryVerdict.FATAL
     if isinstance(exc, ProviderStallTimeout):
         return RetryVerdict.RETRYABLE
     if _match_name(exc, retry_on_names):

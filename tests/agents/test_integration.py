@@ -25,12 +25,13 @@ def _isolate_global_plugins(install_global_plugins):
 
 
 def session(
-    tmp_path, monkeypatch, *scripts, slots=1, cloud=False, grants=None, tags=None
+    tmp_path, monkeypatch, *scripts, slots=1, cloud=False, grants=None, tags=None,
+    retry="enabled=false",
 ):
     ctx = setup_project(tmp_path, monkeypatch)
     provider = ScriptedProvider(*scripts)
     with config.CONFIG_PATH.open("a") as file:
-        file.write("\n[retry]\nenabled=false\n")
+        file.write(f"\n[retry]\n{retry}\n")
         if cloud:
             file.write('[llm.cloud]\ndriver="anthropic"\nmodel="C"\napi_key="dummy"\n')
             monkeypatch.setitem(sys.modules, "anthropic", None)
@@ -949,3 +950,37 @@ async def test_permission_flags_at_list_call_and_start(
         assert not block and agent_permission_block(flags) not in prompt
     assert [flag for flag in flags if flag in prompt] == expected
     assert (READ_ONLY_GUIDANCE in prompt) == ("w" not in grants)
+
+
+async def ollama_run(tmp_path, monkeypatch, status, configured=False):
+    from ollama import ResponseError
+
+    message = {404: "model 'ghost' not found", 500: "server error", -1: "EOF"}[status]
+    retry = "enabled=true\nmax_attempts=2\ninitial_delay_seconds=0\njitter=false"
+    if configured:
+        retry += '\nretry_on_names=["ResponseError"]'
+    folder, _, provider, request = session(
+        tmp_path, monkeypatch,
+        [ResponseError(message, status_code=status)], [chunk("review complete")],
+        grants={"r"}, retry=retry,
+    )
+    role(folder, 'model="ghost"')
+    await dispatch(request)
+    return provider, await result_of(request)
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("configured", [False, True])
+async def test_ollama_missing_model_stops_run(tmp_path, monkeypatch, configured):
+    provider, result = await ollama_run(tmp_path, monkeypatch, 404, configured)
+    assert provider.calls == 1
+    assert result["status"] == "error" and result["error_kind"] == "provider"
+    assert "model 'ghost' not found" in result["error"]
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("status", [500, -1])
+async def test_ollama_transient_run_recovers(tmp_path, monkeypatch, status):
+    provider, result = await ollama_run(tmp_path, monkeypatch, status)
+    assert provider.calls == 2
+    assert result["status"] == "done" and "review complete" in result["result"]
