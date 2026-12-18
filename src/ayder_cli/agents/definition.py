@@ -1,0 +1,155 @@
+"""Project agent definitions and their Markdown representation."""
+
+import re
+import tomllib
+from typing import Any, Literal, Self
+
+import tomlkit
+from pydantic import (
+    BaseModel,
+    ConfigDict,
+    ValidationError,
+    field_validator,
+    model_validator,
+)
+
+from ayder_cli.core.config import _coerce_skills_setting
+from ayder_cli.core.reasoning import ReasoningEffort, ThinkOption
+
+AGENT_NAME = re.compile(r"[A-Za-z0-9_-]+")
+CONNECTION_KEYS = frozenset({"base_url", "api_key", "driver"})
+_RESERVED = {"agent", "create_agent", "report_outcome"}
+
+
+def split_header(text: str) -> tuple[dict[str, Any], str]:
+    """Return raw header values and the unmodified Markdown body."""
+    first, _, tail = text.partition("\n")
+    if first.removesuffix("\r") != "---":
+        return {}, text
+    end = re.search(r"(?m)^---\r?(?:\n|$)", tail)
+    if end is None:
+        raise ValueError("unclosed TOML header")
+    try:
+        return tomllib.loads(tail[: end.start()]), tail[end.end() :]
+    except tomllib.TOMLDecodeError as exc:
+        raise ValueError("invalid TOML header") from exc
+
+
+class AgentDefinition(BaseModel):
+    """An agent named by its file, with optional profile overrides."""
+
+    model_config = ConfigDict(frozen=True, extra="forbid")
+
+    name: str
+    provider: str | None = None
+    model: str | None = None
+    system_prompt: str = ""
+    description: str = ""
+
+    tools: list[str] | None = None
+    deny_tools: list[str] | None = None
+    context: Literal["temp", "preserved"] = "temp"
+    num_ctx: int | None = None
+    temperature: float | None = None
+    max_output_tokens: int | None = None
+    # LLM calls per run before the loop stops; None or 0 = unlimited. [app] is not inherited.
+    max_iterations: int | None = None
+    think: ThinkOption = None
+    reasoning_effort: ReasoningEffort = None
+    # None: the provider profile's setting; "none" or a list: see Config.skills.
+    skills: list[str] | Literal["none"] | None = None
+
+    @classmethod
+    def parse(cls, filename: str, text: str) -> Self:
+        """Validate one file without exposing values in diagnostics."""
+        name = filename.removesuffix(".md")
+        if not filename.endswith(".md") or not AGENT_NAME.fullmatch(name):
+            raise ValueError(f"{filename}: invalid agent name")
+        try:
+            header, body = split_header(text)
+        except ValueError as exc:
+            raise ValueError(f"{filename}: {exc}") from exc
+        for key in header:
+            if key in CONNECTION_KEYS:
+                raise ValueError(f"{filename}: {key} belongs in a provider profile")
+            if key in {"name", "system_prompt"} or (
+                key not in cls.model_fields and key != "thinking"
+            ):
+                raise ValueError(f"{filename}: unknown header key {key}")
+        try:
+            return cls(name=name, system_prompt=body, **header)
+        except ValidationError as exc:
+            issue = exc.errors(include_input=False)[0]
+            field = ".".join(map(str, issue["loc"]))
+            raise ValueError(f"{filename}: {field}: {issue['msg']}") from exc
+
+    def render(self) -> str:
+        """Serialize to TOML front matter followed by the exact prompt."""
+        header = self.model_dump(
+            exclude={"name", "system_prompt"}, exclude_none=True, exclude_defaults=True
+        )
+        if (
+            "reasoning_effort" in self.model_fields_set
+            and self.reasoning_effort is None
+        ):
+            header["reasoning_effort"] = "default"
+        return f"---\n{tomlkit.dumps(header)}---\n{self.system_prompt}"
+
+    @field_validator("tools", "deny_tools")
+    @classmethod
+    def _check_tools(cls, names: list[str] | None) -> list[str] | None:
+        for name in names or ():
+            if name in _RESERVED:
+                raise ValueError(f"reserved agent tool {name}")
+        return names
+
+    @field_validator("skills", mode="before")
+    @classmethod
+    def _validate_skills(cls, v: Any) -> Any:
+        return _coerce_skills_setting(v)
+
+    @model_validator(mode="before")
+    @classmethod
+    def _coerce_aliases(cls, data: Any) -> Any:
+        """Accept ``thinking`` as an alias for ``think`` and coerce numeric strings."""
+        if not isinstance(data, dict):
+            return data
+        new_data = dict(data)
+        if "thinking" in new_data and "think" not in new_data:
+            new_data["think"] = new_data.pop("thinking")
+        for key in ("temperature",):
+            val = new_data.get(key)
+            if isinstance(val, str) and val.strip():
+                try:
+                    new_data[key] = float(val)
+                except ValueError:
+                    pass
+        for key in ("num_ctx", "max_output_tokens", "max_iterations"):
+            val = new_data.get(key)
+            if isinstance(val, str) and val.strip():
+                try:
+                    new_data[key] = int(val)
+                except ValueError:
+                    pass
+        return new_data
+
+    def overrides(self) -> dict[str, Any]:
+        """Return profile overrides, including an explicitly reset effort."""
+        out: dict[str, Any] = {}
+        for field in (
+            "model",
+            "num_ctx",
+            "temperature",
+            "max_output_tokens",
+            "think",
+        ):
+            value = getattr(self, field)
+            if value is not None:
+                out[field] = value
+        if "reasoning_effort" in self.model_fields_set:
+            # Explicit "default" clears a profile's effort; omission inherits it.
+            out["reasoning_effort"] = self.reasoning_effort
+        elif self.think is not None:
+            # An explicit legacy think override must beat an inherited effort.
+            out["reasoning_effort"] = None
+        return out

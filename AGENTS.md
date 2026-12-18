@@ -89,6 +89,7 @@ ayder-cli/
 │   │
 │   ├── agents/                 # Multi-agent system
 │   │   ├── config.py           # AgentConfig ([agents.<name>])
+│   │   ├── definition.py       # AgentDefinition (Markdown files)
 │   │   ├── registry.py         # AgentRegistry (dispatch, queue, lifecycle)
 │   │   ├── run.py              # AgentRun (per-dispatch state the main LLM polls)
 │   │   ├── runner.py           # AgentRunner (one isolated ChatLoop per dispatch)
