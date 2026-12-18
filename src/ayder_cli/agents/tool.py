@@ -12,7 +12,7 @@ import json
 from dataclasses import dataclass
 from typing import TYPE_CHECKING, Callable
 
-from ayder_cli.agents.definition import AGENT_NAME, AgentDefinition
+from ayder_cli.agents.definition import AgentDefinition
 from ayder_cli.agents.registry import _LOOP_ANSWER_MARGIN_S, RegistryLoopTimeout
 from ayder_cli.core.result import ToolError, ToolSuccess
 from ayder_cli.tools.definition import ToolDefinition, parallel_safe_when
@@ -345,9 +345,8 @@ def make_create_agent_handler(registry: AgentRegistry) -> Callable[..., str]:
         deny_tools: list[str] | None = None,
         context: str = "temp",
         replace: bool = False,
+        save: bool = False,
     ) -> str:
-        if not AGENT_NAME.fullmatch(name):
-            return ToolError("Invalid agent name", "validation")
         if not description.strip():
             return ToolError("Missing description", "validation")
         if not system_prompt.strip():
@@ -364,11 +363,16 @@ def make_create_agent_handler(registry: AgentRegistry) -> Callable[..., str]:
                 deny_tools=deny_tools,
                 context=context,
             )
-            registry._on_loop(lambda: registry.catalog.create(item, replace=replace))
+            registry._on_loop(
+                lambda: registry.catalog.create(item, replace=replace, save=save)
+            )
         except ValueError as exc:
             return ToolError(str(exc), "validation")
         except RegistryLoopTimeout as exc:
             return ToolError(f"{exc}. Check the agent list before retrying.", "execution")
-        return ToolSuccess(f"Created session agent '{name}'.")
+        except OSError as exc:
+            return ToolError(f"Cannot save {name}.md: {exc.strerror}", "execution")
+        source = "project" if save else "session"
+        return ToolSuccess(f"Created {source} agent '{name}'.")
 
     return create_agent

@@ -1206,3 +1206,86 @@ async def test_replace_honors_project_and_folder(tmp_path, monkeypatch, text):
     await dispatch(request)
     await collect(request, 1, "review complete")
     assert "ROLE_A" in provider.requests[0][0]["content"]
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("replace", [False, True])
+@pytest.mark.parametrize("link", [False, True])
+async def test_save_round_trip_and_delete(tmp_path, monkeypatch, replace, link):
+    from ayder_cli.agents.definition import AgentDefinition
+
+    folder, registry, _, request = session(tmp_path, monkeypatch, [], grants={"r", "w"})
+    if link:
+        roles = tmp_path / "project/roles"
+        roles.mkdir()
+        folder.parent.mkdir(exist_ok=True)
+        folder.symlink_to(roles)
+    if replace:
+        await create(registry)
+    fields = CUSTOM | {"system_prompt": "Réviser\n---\nROLE_B"}
+    await create(registry, save=True, replace=replace, **fields)
+    path = folder / "a.md"
+    assert path.is_file()
+    expected = AgentDefinition(**(CREATION | fields))
+    assert AgentDefinition.parse(path.name, path.read_bytes().decode()) == expected
+    assert (await request())["agents"][0]["source"] == "project"
+    path.unlink()
+    assert not (await request())["agents"]
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize(
+    "kind,replace",
+    [("session", False)]
+    + [(kind, flag) for kind in ("FILE_A", "---\n", "link") for flag in (False, True)],
+)
+async def test_save_name_conflicts(tmp_path, monkeypatch, kind, replace):
+    folder, registry, _, request = session(tmp_path, monkeypatch, [], grants={"r", "w"})
+    folder.mkdir(parents=True, exist_ok=True)
+    path = folder / "a.md"
+    target = tmp_path / "missing"
+    if kind == "session":
+        await create(registry)
+    elif kind == "link":
+        path.symlink_to(target)
+    else:
+        path.write_text(kind)
+    reply = await create(registry, save=True, replace=replace, system_prompt="OTHER")
+    cause = "session" if kind == "session" else "a.md"
+    assert isinstance(reply, ToolError) and cause in reply
+    if kind == "session":
+        assert (
+            not path.exists() and (await request())["agents"][0]["source"] == "session"
+        )
+        assert registry.catalog.scan().definitions["a"].system_prompt == "ROLE_A"
+    elif kind == "link":
+        assert path.readlink() == target and not target.exists()
+    else:
+        assert path.read_bytes() == kind.encode()
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("parent", [False, True])
+async def test_save_outside_refused(tmp_path, monkeypatch, parent):
+    folder, registry, _, request = session(tmp_path, monkeypatch, [], grants={"r", "w"})
+    await create(registry)
+    outside = tmp_path / "outside"
+    outside.mkdir()
+    link = folder.parent if parent else folder
+    link.parent.mkdir(exist_ok=True)
+    original = tmp_path / "original"
+    if link.exists():
+        link.rename(original)
+    link.symlink_to(outside)
+    problem = (await request())["problem"]
+    for name in ("b", "a"):
+        reply = await create(
+            registry, name=name, save=True, replace=name == "a", system_prompt="OTHER"
+        )
+        assert isinstance(reply, ToolError) and reply == problem
+    assert not list(outside.iterdir())
+    link.unlink()
+    if original.exists():
+        original.rename(link)
+    assert [r["name"] for r in (await request())["agents"]] == ["a"]
+    assert registry.catalog.scan().definitions["a"].system_prompt == "ROLE_A"

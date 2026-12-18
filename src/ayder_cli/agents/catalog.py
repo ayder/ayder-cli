@@ -5,7 +5,7 @@ from dataclasses import dataclass, field
 from pathlib import Path
 from typing import Any
 
-from ayder_cli.agents.definition import AgentDefinition
+from ayder_cli.agents.definition import AGENT_NAME, AgentDefinition
 from ayder_cli.core import config
 from ayder_cli.core.context import ProjectContext, PathOutsideSandboxError
 
@@ -88,12 +88,16 @@ class AgentCatalog:
         self.ctx = ctx
         self._session: dict[str, AgentDefinition] = {}
 
-    def create(self, item: AgentDefinition, *, replace: bool = False) -> None:
-        """Check current ownership and insert on the registry's event loop."""
+    def create(
+        self, item: AgentDefinition, *, replace: bool = False, save: bool = False
+    ) -> None:
+        """Create a session agent or save an exclusive project file on the loop."""
         snap = self.scan()
         if snap.problem:
             raise ValueError(snap.problem)
         name = item.name
+        if not AGENT_NAME.fullmatch(name):
+            raise ValueError("Invalid agent name")
         if name in snap.session_names:
             if not replace:
                 raise ValueError(f"Name held by session agent '{name}'")
@@ -101,7 +105,20 @@ class AgentCatalog:
             raise ValueError(f"Name held by project file {name}.md")
         if problem := snap.profile_problem(item):
             raise ValueError(f"{name}: {problem}")
-        self._session[name] = item
+        if not save:
+            self._session[name] = item
+            return
+
+        directory = self.directory()
+        data = item.render().encode("utf-8")
+        directory.mkdir(parents=True, exist_ok=True)
+        path = directory / f"{name}.md"
+        try:
+            with path.open("xb") as output:
+                output.write(data)
+        except FileExistsError as exc:
+            raise ValueError(f"Name held by project file {path.name}") from exc
+        self._session.pop(name, None)
 
     def directory(self) -> Path:
         """Confine both components to the project even with scratch enabled."""
