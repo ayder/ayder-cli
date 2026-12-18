@@ -1235,26 +1235,18 @@ def handle_context(app: AyderApp, args: str, chat_view: ChatView) -> None:
 
 
 
-def _available_plugin_tags(
-    tool_definitions, statuses: dict[str, tuple[str, str]]
-) -> list[str]:
-    """Capability tags to offer in /plugin.
+def _builtin_tags() -> set[str]:
+    from ayder_cli.tools.definition import _BUILTIN_DEFINITIONS
 
-    Combines tags from currently-loaded tools (and recorded project plugins:
-    ``tool_definitions`` is anything with ``tags``) with tags for installed plugins
-    that published a status badge but contribute no live tools right now (e.g.
-    the mcp-tool plugin when its MCP server is configured but unreachable) — so
-    an installed plugin stays visible/toggleable regardless of live state. The
-    always-on ``core``/``metadata`` tags are excluded.
-    """
-    tags = {
-        tag
-        for td in tool_definitions
-        for tag in td.tags
-        if tag not in ("core", "metadata")
-    }
-    tags.update(name for name in statuses if name not in ("core", "metadata"))
-    return sorted(tags)
+    tags = {tag for tool in _BUILTIN_DEFINITIONS for tag in tool.tags}
+    return tags | {"agents"}  # registered dynamically
+
+
+def _available_plugin_tags(tool_definitions, statuses) -> list[str]:
+    """Include inactive plugins with badges and exclude every built-in tag."""
+    tags = {tag for tool in tool_definitions for tag in tool.tags}
+    tags.update(statuses)
+    return sorted(tags - _builtin_tags())
 
 
 def _refresh_status_badges(app: "AyderApp") -> None:
@@ -1271,7 +1263,7 @@ def _refresh_status_badges(app: "AyderApp") -> None:
 def _enabled_tags(tool_tags, available: list[str]) -> set[str]:
     """The enabled tags; ``None`` (no filter) means every available one."""
     if tool_tags is None:
-        return {"core", "metadata", *available}
+        return _builtin_tags().union(available)
     return set(tool_tags)
 
 
@@ -1298,12 +1290,12 @@ def _after_plugin_change(app: "AyderApp", chat_view: ChatView) -> None:
 
 
 def handle_plugin(app: "AyderApp", args: str, chat_view: ChatView) -> None:
-    """Toggle dynamic tool plugins (e.g. venv, http, background)."""
-    from ayder_cli.tools.definition import TOOL_DEFINITIONS
+    """Toggle installed plugins by tag."""
+    from ayder_cli.tools.definition import _GLOBAL_PLUGIN_DEFS
     from ayder_cli.tools import plugin_status
 
     available_plugins_list = _available_plugin_tags(
-        (*TOOL_DEFINITIONS, *app.registry.project_plugins), plugin_status.get_all()
+        (*_GLOBAL_PLUGIN_DEFS, *app.registry.project_plugins), plugin_status.get_all()
     )
 
     # Read current tags for the (eager) picker display; the MUTATION of
@@ -1312,6 +1304,9 @@ def handle_plugin(app: "AyderApp", args: str, chat_view: ChatView) -> None:
 
     if args.strip():
         plugin_name = args.strip().lower()
+        if plugin_name in _builtin_tags():
+            chat_view.add_system_message(f"'{plugin_name}' is a built-in tag, not a plugin.")
+            return
         if plugin_name not in available_plugins_list:
             chat_view.add_system_message(
                 f"Unknown plugin: '{plugin_name}'. "
@@ -1349,10 +1344,10 @@ def handle_plugin(app: "AyderApp", args: str, chat_view: ChatView) -> None:
                 return  # Cancelled
 
             def _prepare() -> None:
-                # Apply the new set of enabled plugins
-                base_tags = {"core", "metadata"}
-                new_tags = base_tags | result
-                app.chat_loop.config.tool_tags = frozenset(new_tags)
+                tags = _enabled_tags(app.chat_loop.config.tool_tags, available_plugins_list)
+                tags.difference_update(available_plugins_list)
+                tags.update(result.intersection(available_plugins_list))
+                app.chat_loop.config.tool_tags = frozenset(tags)
                 _refresh_status_badges(app)
                 enabled = sorted(result)
                 chat_view.add_system_message(
@@ -1549,8 +1544,7 @@ COMMAND_HELP: dict[str, tuple[str, str]] = {
     "/permission": ("/permission", "Toggle the permission levels (r/w/x/http)"),
     "/skill": ("/skill <name> [request]", "Load a skill as a user message, "
                "or pick one"),
-    "/plugin": ("/plugin [tag]", "Toggle tool plugins by tag (e.g. venv, http, "
-                "background)"),
+    "/plugin": ("/plugin [tag]", "Toggle installed plugins by tag (e.g. mcp)"),
     "/agent": ("/agent list | <name> <task> | cancel <name>", "List agents, "
                "dispatch one to a task, or cancel one"),
     "/rename": ("/rename <name>", "Rename this session's messaging handle"),

@@ -6,6 +6,8 @@ with a scripted provider; no turn reaches a real endpoint.
 
 from __future__ import annotations
 
+from unittest.mock import patch
+
 import pytest
 
 from ayder_cli.core.config import Config
@@ -101,3 +103,39 @@ async def test_disabling_a_plugin_unloads_its_active_skill(app):
         assert app.messages[-1]["role"] == "user"
         assert app.messages[-1]["content"].startswith(f"{UNLOADED_MARKER}plugin:demo-skill\n")
         assert active_skills(app.messages) == []
+
+
+ALL_BUILTINS = {"core", "metadata", "agents", "background", "env", "http"}
+
+
+@pytest.mark.anyio
+@pytest.mark.parametrize("base", [ALL_BUILTINS - {"metadata"}, {"core"}, None])
+async def test_picker_preserves_builtin_tags(app, base):
+    async with app.run_test() as pilot:
+        cfg = app.chat_loop.config
+        cfg.tool_tags = None if base is None else frozenset(base | {"demo"})
+        await _command(app, pilot, "/plugin")
+        assert app.screen.items == [("demo", "demo")]
+        assert app.screen.selected == {"demo"}
+        await pilot.press("space", "enter")
+        await _settle(app, pilot)
+        assert cfg.tool_tags == (base or ALL_BUILTINS)
+        if base is None:
+            cfg.tool_tags = None
+            await _command(app, pilot, "/plugin demo")
+            assert cfg.tool_tags == ALL_BUILTINS
+            names = {s["function"]["name"] for s in app.registry.get_schemas(cfg.tool_tags)}
+            assert {"bash", "fetch_web", "background_process", "manage_environment_vars"} <= names
+
+
+@pytest.mark.anyio
+@pytest.mark.parametrize("name", ["agents", "background", "http", "env"])
+async def test_builtin_is_not_a_plugin(app, name):
+    from ayder_cli.tui.widgets import ChatView
+
+    async with app.run_test() as pilot:
+        before = app.chat_loop.config.tool_tags
+        with patch.object(app.query_one(ChatView), "add_system_message") as message:
+            await _command(app, pilot, f"/plugin {name}")
+            assert "not a plugin" in str(message.call_args)
+        assert app.chat_loop.config.tool_tags == before

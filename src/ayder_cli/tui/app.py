@@ -57,6 +57,7 @@ from ayder_cli.tui.widgets import (
 )
 from ayder_cli.tui.commands import (
     COMMAND_MAP,
+    _available_plugin_tags,
     REMOVED_COMMANDS,
     command_offered,
     do_clear,
@@ -181,13 +182,7 @@ def _enable_installed_plugin_tags(tool_tags, plugin_defs, status_names) -> froze
     """
     if tool_tags is None:
         return None
-    extra = {
-        tag
-        for td in plugin_defs
-        for tag in td.tags
-        if tag not in ("core", "metadata")
-    }
-    extra.update(name for name in status_names if name not in ("core", "metadata"))
+    extra = set(_available_plugin_tags(plugin_defs, status_names))
     return frozenset(tool_tags | extra) if extra else tool_tags
 
 
