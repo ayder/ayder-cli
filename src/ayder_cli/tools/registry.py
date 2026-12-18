@@ -70,7 +70,7 @@ class ToolRegistry:
         TOOL_PERMISSIONS[tool_def.name] = tool_def.permission
 
     def freeze_agent_tools(
-        self, agent: AgentDefinition, tags: frozenset[str] | None
+        self, agent: AgentDefinition, tags: frozenset[str] | None, grants: set[str]
     ) -> None:
         """Fix this run's inventory after all dynamic tools are registered."""
         if self._agent_tools is not None:
@@ -79,7 +79,14 @@ class ToolRegistry:
         self._agent_tools = {
             td.name: td
             for td in self._selected_definitions(tags)
-            if agent.allows_tool(td.name) or td.name == "report_outcome"
+            if td.name == "report_outcome"
+            or (
+                agent.allows_tool(td.name)
+                and (
+                    td.permission in grants
+                    or (td.permission == "w" and td.path_parameters)
+                )
+            )
         }
 
     def agent_definition(self, name: str) -> ToolDefinition | None:

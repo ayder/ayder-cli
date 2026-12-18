@@ -383,3 +383,52 @@ async def test_live_write_toggle(tmp_path, monkeypatch, grant):
             assert app._agent_registry.read_result(1)["permission_denied"] == [
                 "file_editor (w)"
             ]
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("disable", [False, True])
+async def test_execute_grant_changes_next_start(
+    tmp_path, monkeypatch, install_global_plugins, disable
+):
+    from tests.agents.test_integration import READ, offered
+    from tests.loops.turn_fakes import Stall
+
+    env, _ = setup_case(tmp_path, monkeypatch, "default")
+    env.cfg.write_text(
+        env.cfg.read_text().replace("[app]", "[app]\nmax_concurrent_agents=1")
+    )
+    install_global_plugins(dict(name="demo", tags=("demo",)))
+    for name in ("a", "b"):
+        role(env.work / ".ayder/agents", name=name)
+    (env.work / "README.md").write_text("content")
+    stall = Stall()
+    main = ScriptedProvider([chunk("ack")])
+    child = ScriptedProvider([stall, calls(READ)], [chunk("first")], [chunk("second")])
+    with patch.object(
+        provider_orchestrator, "create", side_effect=[main, child, child]
+    ):
+        app = agent_app(main, permissions={"r"})
+        async with app.run_test() as pilot:
+            await _submit(app, pilot, "/agent a inspect")
+            try:
+                await asyncio.wait_for(stall.entered.wait(), 5)
+                handler = create_agent_handler(app._agent_registry)
+                reply = await asyncio.to_thread(
+                    handler, action="call", name="b", task="inspect"
+                )
+                assert "run #2" in reply
+                assert app._agent_registry.read_result(2)["status"] == "queued"
+                await _command(app, pilot, "/permission")
+                await pilot.press("down", "down", "space", "escape")
+                await pilot.pause()
+                assert "x" in app.chat_loop.config.permissions
+                if disable:
+                    await _command(app, pilot, "/plugin demo")
+            finally:
+                stall.release.set()
+            await wait_for_child(app, pilot, 2)
+    for i in (0, 1):
+        assert "bash" not in offered(child, i)
+        assert "demo_tool" in offered(child, i)
+    assert "bash" in offered(child, 2)
+    assert ("demo_tool" in offered(child, 2)) is not disable

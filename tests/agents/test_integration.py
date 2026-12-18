@@ -868,3 +868,32 @@ async def test_two_scratch_paths_run(tmp_path, monkeypatch, restore_tool_tables)
     messages, result = await run_path_plugin(tmp_path, monkeypatch, args)
     assert messages == ["ran move"]
     assert "permission_denied" not in result
+
+
+@pytest.mark.asyncio
+async def test_read_only_exact_tools(tmp_path, monkeypatch):
+    from ayder_cli.application.runtime_factory import AGENT_SHELL_BLOCK
+
+    folder, _, provider, request = session(
+        tmp_path,
+        monkeypatch,
+        [calls(("bash", {"command": "true"}))],
+        [chunk("review complete")],
+        grants={"r"},
+    )
+    role(folder)
+    await dispatch(request)
+    result = await result_of(request)
+    assert offered(provider) == {
+        "file_explorer",
+        "read_file",
+        "search_codebase",
+        "get_project_structure",
+        "skill",
+        "file_editor",
+        "report_outcome",
+    }
+    assert AGENT_SHELL_BLOCK not in provider.requests[0][0]["content"]
+    (error,) = tool_results(provider)
+    assert "bash" in error and "not given" in error
+    assert "permission_denied" not in result

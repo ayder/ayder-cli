@@ -320,7 +320,7 @@ def create_agent_runtime(
     recorder = outcome_recorder or OutcomeRecorder()
     tool_registry.register_dynamic_tool(REPORT_OUTCOME, recorder.record)
 
-    tool_registry.freeze_agent_tools(agent_config, tool_tags)
+    tool_registry.freeze_agent_tools(agent_config, tool_tags, permissions)
     available = set(tool_registry.get_registered_tools())
 
     # 5. Build agent system prompt

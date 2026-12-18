@@ -173,7 +173,8 @@ definitions = "should_not_import.py"
     assert load_plugin_definitions(tmp_path) == ((), {})
 
 
-def test_parent_and_agent_runtime_freeze_mcp_schemas(tmp_path, monkeypatch):
+@pytest.mark.parametrize("grants", [{"r"}, {"r", "http"}])
+def test_parent_and_agent_runtime_freeze_mcp_schemas(tmp_path, monkeypatch, grants):
     from ayder_cli.agents.definition import AgentDefinition
     from ayder_cli.application import runtime_factory
     from ayder_cli.core.config import Config
@@ -193,12 +194,13 @@ def test_parent_and_agent_runtime_freeze_mcp_schemas(tmp_path, monkeypatch):
         parent_config=parent.config,
         project_ctx=parent.project_ctx,
         process_manager=parent.process_manager,
-        permissions={"r"},
+        permissions=grants,
     )
     assert parent.tool_registry is not agent.tool_registry
-    for manager in managers:
+    for manager, enabled in zip(managers, (True, "http" in grants), strict=True):
         frozen_schemas = manager.freeze_system_prompt.call_args.args[1]
-        assert "remote_search" in {s["function"]["name"] for s in frozen_schemas}
+        names = {s["function"]["name"] for s in frozen_schemas}
+        assert ("remote_search" in names) is enabled
     client.connect_server.assert_called_once()
 
 
