@@ -1,8 +1,20 @@
-"""Multi-agent system: config, run, registry, runner, and tool."""
+"""Public agent types. File commands run before tool discovery."""
+
+from typing import Any
 
 from ayder_cli.agents.config import AgentConfig
 from ayder_cli.agents.run import AgentRun
-from ayder_cli.agents.runner import AgentRunner, AgentRunOutcome
-from ayder_cli.agents.registry import AgentRegistry
 
 __all__ = ["AgentConfig", "AgentRun", "AgentRunner", "AgentRunOutcome", "AgentRegistry"]
+
+
+def __getattr__(name: str) -> Any:
+    if name == "AgentRegistry":
+        from ayder_cli.agents.registry import AgentRegistry
+
+        return AgentRegistry
+    if name in {"AgentRunner", "AgentRunOutcome"}:
+        from ayder_cli.agents import runner
+
+        return getattr(runner, name)
+    raise AttributeError(name)
