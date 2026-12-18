@@ -90,3 +90,18 @@ def test_agent_list_folder_problem(tmp_path, folder):
     assert (
         "sentinel" not in output and "PRIVATE" not in output and "import" not in output
     )
+
+
+def test_agent_flag_empty_hint(tmp_path, monkeypatch, capsys):
+    env = make_cli_env(tmp_path)
+    with env.cfg.open("a") as f:
+        f.write("\n[agents.reviewer]\n")
+    provider = ScriptedProvider([chunk("pong")])
+    assert turn(env, monkeypatch, provider, "--agent", "ping") == 0
+    assert "ayder agent import" in capsys.readouterr().err
+    folder = env.work / ".ayder/agents"
+    folder.mkdir(parents=True)
+    (folder / "bad.md").write_text("---\n")
+    assert turn(env, monkeypatch, provider, "--agent", "ping") == 0
+    assert "ayder agent import" not in capsys.readouterr().err
+    assert "bad.md" in env.run("-c", str(env.cfg), "agent", "list").stdout

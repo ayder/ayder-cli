@@ -8,7 +8,7 @@ from ayder_cli.tui.screens import AgentListScreen
 def _make_registry(agents_with_status: dict[str, tuple[str, int]], model: str = "qwen3-coder:latest"):
     """Build a fake registry. Maps name -> (status, running_count)."""
     reg = MagicMock()
-    reg.agents = {name: MagicMock() for name in agents_with_status}
+    reg.list_payload.side_effect = lambda: {"agents": reg.list_agents()}
     reg.list_agents.return_value = [
         {
             "name": name,
@@ -60,7 +60,7 @@ def test_agent_list_screen_empty_registry_renders_placeholder():
     reg = _make_registry({})
     screen = AgentListScreen(registry=reg)
     rendered = screen._render_list().plain
-    assert "no agents" in rendered.lower()
+    assert "ayder agent import" in rendered
 
 
 def test_agent_list_screen_navigation_clamps():
@@ -78,6 +78,7 @@ def test_agent_list_screen_columns_align_with_varying_model_lengths():
     """Status column starts at the same offset on every row, even when model
     names differ in length (auto-fit column widths)."""
     reg = MagicMock()
+    reg.list_payload.side_effect = lambda: {"agents": reg.list_agents()}
     rows = [
         {"name": "code_reviewer", "model": "deepseek-v4-pro", "status": "idle",
          "description": "", "running_count": 0},
@@ -86,7 +87,6 @@ def test_agent_list_screen_columns_align_with_varying_model_lengths():
         {"name": "qa", "model": "kimi-k2.6:cloud", "status": "idle",
          "description": "", "running_count": 0},
     ]
-    reg.agents = {r["name"]: MagicMock() for r in rows}
     reg.list_agents.return_value = rows
 
     screen = AgentListScreen(registry=reg)

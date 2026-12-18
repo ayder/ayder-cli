@@ -605,15 +605,12 @@ def main():
 
     # --agent: warn early if the harness has nothing to orchestrate.
     if args.agent:
-        from ayder_cli.agents.catalog import AgentCatalog
+        from ayder_cli.agents.catalog import IMPORT_HINT, AgentCatalog
         from ayder_cli.core.context import ProjectContext
 
-        if not AgentCatalog(ProjectContext()).scan().present:
-            print(
-                "Warning: --agent set but no agents are configured in config.toml "
-                "([agents.*] sections). See docs/config.toml.example.",
-                file=sys.stderr,
-            )
+        snapshot = AgentCatalog(ProjectContext()).scan()
+        if not snapshot.present:
+            print(f"Warning: --agent: {snapshot.problem or IMPORT_HINT}", file=sys.stderr)
 
     # Handle task-related CLI options
     if args.tasks:

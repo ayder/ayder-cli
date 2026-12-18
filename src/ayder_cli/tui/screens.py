@@ -598,18 +598,25 @@ class AgentListScreen(AnswerOnceScreen[str | None]):
 
     REFRESH_INTERVAL = 1.0  # seconds; status pulled from registry
 
-    def __init__(self, registry):
+    def __init__(self, registry, initial: dict | None = None):
         super().__init__()
         self._registry = registry
         self._snapshot: list[dict] = []
         self.selected_index = 0
-        self._refresh_handle = None
+        from textual.timer import Timer
+
+        self._refresh_handle: Timer | None = None
         # Both live-refresh paths below run on a 1 s timer, so each records its
         # stack once and then switches itself off; a persistent failure must not
         # write one traceback per tick.
         self._snapshot_refresh_off = False
         self._display_refresh_off = False
-        self._refresh_snapshot()
+        self._problem: str | None = None
+        if initial is None:
+            self._refresh_snapshot()
+        else:
+            self._snapshot = initial["agents"]
+            self._problem = initial.get("problem")
 
     def _refresh_snapshot(self) -> None:
         """Pull the latest agent rows from the registry."""
@@ -619,7 +626,9 @@ class AgentListScreen(AnswerOnceScreen[str | None]):
         if self._snapshot_refresh_off:
             return                      # gave up refreshing; keep the last rows
         try:
-            self._snapshot = list(self._registry.list_agents())
+            payload = self._registry.list_payload()
+            self._snapshot = payload["agents"]
+            self._problem = payload.get("problem")
         except Exception:  # noqa: BLE001 - registry snapshot guard: a failing refresh disables itself instead of killing the screen
             self._snapshot_refresh_off = True
             logger.opt(exception=True).warning(
@@ -671,7 +680,9 @@ class AgentListScreen(AnswerOnceScreen[str | None]):
         """Render the agent list with live status icons."""
         result = Text()
         if not self._snapshot:
-            result.append("  (no agents configured)\n", style="dim")
+            from ayder_cli.agents.catalog import IMPORT_HINT
+
+            result.append(f"  {self._problem or IMPORT_HINT}\n", style="dim")
             return result
 
         total = len(self._snapshot)
@@ -697,7 +708,7 @@ class AgentListScreen(AnswerOnceScreen[str | None]):
             status = row.get("status", "unknown")
             count = int(row.get("running_count", 0) or 0)
             description = row.get("description", "") or ""
-            description = description.strip().splitlines()[0] if description else ""
+            description = description.strip().partition("\n")[0]
             if len(description) > 60:
                 description = description[:57] + "..."
 
@@ -721,7 +732,9 @@ class AgentListScreen(AnswerOnceScreen[str | None]):
             result.append(f"  {label}", style=label_style)
             if count > 1:
                 result.append(f" x{count}", style="bold yellow")
-            if description:
+            if row.get("problem"):
+                result.append(f"  — {row['problem']}", style="red")
+            elif description:
                 result.append(f"  — {description}", style="dim")
             result.append("\n")
 

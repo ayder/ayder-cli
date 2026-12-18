@@ -10,6 +10,9 @@ from ayder_cli.core import config
 from ayder_cli.core.context import ProjectContext, PathOutsideSandboxError
 
 
+IMPORT_HINT = "No project agents. Run `ayder agent import` to import from config.toml."
+
+
 @dataclass
 class Snapshot:
     definitions: dict[str, AgentDefinition] = field(default_factory=dict)

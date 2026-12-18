@@ -1370,14 +1370,22 @@ def handle_plugin(app: "AyderApp", args: str, chat_view: ChatView) -> None:
 
 def handle_agent(app: "AyderApp", args: str, chat_view: "ChatView") -> None:
     """Handle /agent command: dispatch, list, or cancel agents."""
+    from ayder_cli.agents.catalog import IMPORT_HINT, AgentCatalog
+
     parts = args.strip().split(None, 1)
-    if not parts:
-        if not hasattr(app, "_agent_registry") or app._agent_registry is None:
-            chat_view.add_system_message(
-                "No agents configured. Add [agents.*] sections to config.toml."
-            )
+    registry = app._agent_registry
+    if registry is None:
+        snapshot = AgentCatalog(app.registry.project_ctx).scan()
+        chat_view.add_system_message(snapshot.problem or IMPORT_HINT)
+        return
+
+    if not parts or parts[0] == "list":
+        payload = registry.list_payload()
+        if not payload["agents"]:
+            chat_view.add_system_message(payload.get("problem") or IMPORT_HINT)
             return
 
+    if not parts:
         def on_agent_selected(name: str | None) -> None:
             if not name:
                 return
@@ -1399,29 +1407,23 @@ def handle_agent(app: "AyderApp", args: str, chat_view: "ChatView") -> None:
                 )
 
         app.push_screen(
-            AgentListScreen(registry=app._agent_registry),
+            AgentListScreen(registry=registry, initial=payload),
             on_agent_selected,
         )
         return
 
     subcommand = parts[0]
 
-    if not hasattr(app, "_agent_registry") or app._agent_registry is None:
-        chat_view.add_system_message("No agents configured. Add [agents.*] sections to config.toml.")
-        return
-
     if subcommand == "list":
-        agents = app._agent_registry.list_agents()
-        if not agents:
-            chat_view.add_system_message("No agents configured.")
-            return
+        agents = payload["agents"]
         lines = ["**Agents**", ""]
         for row in agents:
             name = row["name"]
             status = row["status"]
             count = row["running_count"]
             instances = f" ({count} instances)" if count > 1 else ""
-            lines.append(f"- {_code(name)} — {status}{instances}")
+            problem = f" — {_code(row['problem'])}" if row.get("problem") else ""
+            lines.append(f"- {_code(name)} — {status}{instances}{problem}")
         chat_view.add_command_output("\n".join(lines))
         return
 
@@ -1430,7 +1432,7 @@ def handle_agent(app: "AyderApp", args: str, chat_view: "ChatView") -> None:
         if not cancel_name:
             chat_view.add_system_message("Usage: /agent cancel <name>")
             return
-        if app._agent_registry.cancel(cancel_name):
+        if registry.cancel(cancel_name):
             chat_view.add_system_message(f"Cancelling agent '{cancel_name}'...")
         else:
             chat_view.add_system_message(f"Agent '{cancel_name}' is not running.")
@@ -1444,14 +1446,14 @@ def handle_agent(app: "AyderApp", args: str, chat_view: "ChatView") -> None:
         return
 
     # Create the run (runs on the event loop) and show it in the chat
-    result = app._agent_registry.create_run(agent_name, task)
+    result = registry.create_run(agent_name, task)
 
     if isinstance(result, int):
         # Success — run_id returned
         run_id = result
         try:
             chat_view.agent_event(
-                run_id, agent_name, "dispatch", None, app._agent_registry.run_label(run_id)
+                run_id, agent_name, "dispatch", None, registry.run_label(run_id)
             )
         except Exception:  # noqa: BLE001 - agent panel guard: showing the new run is cosmetic and must not kill the app
             # agent_name is validated by the catalog.
