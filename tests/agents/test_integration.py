@@ -18,6 +18,12 @@ from tests.agents.test_catalog import matrix, setup_project
 from tests.loops.turn_fakes import ScriptedProvider, Stall, chunk, delta
 
 
+@pytest.fixture(autouse=True)
+def _isolate_global_plugins(install_global_plugins):
+    """Replace import-time plugins before each test adds its own fixtures."""
+    install_global_plugins()
+
+
 def session(
     tmp_path, monkeypatch, *scripts, slots=1, cloud=False, grants=None, tags=None
 ):
@@ -791,10 +797,15 @@ async def test_read_only_denial_and_scratch(tmp_path, monkeypatch, end):
 
 
 @pytest.mark.asyncio
-@pytest.mark.parametrize("link", [True, False])
-async def test_scratch_boundary(tmp_path, monkeypatch, link):
+@pytest.mark.parametrize("case", ["symlink", "no_scratch", "traversal", "absolute"])
+async def test_scratch_boundary(tmp_path, monkeypatch, case):
     scratch = tmp_path / "scratch"
-    candidate = scratch / "link/out" if link else scratch / "out"
+    candidate = {
+        "symlink": scratch / "link/out",
+        "no_scratch": scratch / "out",
+        "traversal": scratch / "../project/out",
+        "absolute": tmp_path / "project/out",
+    }[case]
     folder, reg, provider, request = session(
         tmp_path,
         monkeypatch,
@@ -802,9 +813,9 @@ async def test_scratch_boundary(tmp_path, monkeypatch, link):
         [chunk("review complete")],
         grants={"r"},
     )
-    if link:
+    if case == "symlink":
         (scratch / "link").symlink_to(tmp_path / "project")
-    else:
+    elif case == "no_scratch":
         reg._project_ctx.scratch_dir = None
     role(folder)
     await dispatch(request)
