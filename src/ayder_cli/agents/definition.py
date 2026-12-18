@@ -2,6 +2,7 @@
 
 import re
 import tomllib
+from fnmatch import fnmatchcase
 from typing import Any, Literal, Self
 
 import tomlkit
@@ -19,6 +20,11 @@ from ayder_cli.core.reasoning import ReasoningEffort, ThinkOption
 AGENT_NAME = re.compile(r"[A-Za-z0-9_-]+")
 CONNECTION_KEYS = frozenset({"base_url", "api_key", "driver"})
 RESERVED_AGENT_TOOLS = frozenset({"agent", "create_agent", "report_outcome"})
+
+
+def matches_tool(name: str, pattern: str) -> bool:
+    """Only * is special. Quote the other fnmatch metacharacters."""
+    return fnmatchcase(name, pattern.replace("[", "[[]").replace("?", "[?]"))
 
 
 def split_header(text: str) -> tuple[dict[str, Any], str]:
@@ -82,6 +88,13 @@ class AgentDefinition(BaseModel):
             issue = exc.errors(include_input=False)[0]
             field = ".".join(map(str, issue["loc"]))
             raise ValueError(f"{filename}: {field}: {issue['msg']}") from exc
+
+    def allows_tool(self, name: str) -> bool:
+        if name in RESERVED_AGENT_TOOLS:
+            return False
+        if self.tools is not None and not any(matches_tool(name, p) for p in self.tools):
+            return False
+        return not any(matches_tool(name, p) for p in self.deny_tools or ())
 
     def render(self) -> str:
         """Serialize to TOML front matter followed by the exact prompt."""

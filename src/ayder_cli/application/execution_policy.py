@@ -176,6 +176,11 @@ class ExecutionPolicy:
         """
         from ayder_cli.application.validation import ValidationAuthority
         from ayder_cli.tools.normalization import canonicalize_arguments
+        from ayder_cli.tools.registry import ungiven_tool_error
+
+        refusal = ungiven_tool_error(registry, request.name)
+        if refusal is not None:
+            return ExecutionResult(success=False, error=refusal)
 
         if not isinstance(request.arguments, dict):
             return ExecutionResult(

@@ -251,6 +251,11 @@ def _maybe_wrap_with_retry(
 SessionTags = frozenset[str] | None | Literal["profile"]
 
 
+AGENT_SHELL_BLOCK = (
+    "Use shell commands such as git diff, git log and git status to inspect changes.\n"
+)
+
+
 def create_agent_runtime(
     *,
     agent_config: "AgentDefinition",
@@ -315,18 +320,23 @@ def create_agent_runtime(
     recorder = outcome_recorder or OutcomeRecorder()
     tool_registry.register_dynamic_tool(REPORT_OUTCOME, recorder.record)
 
+    tool_registry.freeze_agent_tools(agent_config, tool_tags)
+    available = set(tool_registry.get_registered_tools())
+
     # 5. Build agent system prompt
     identity_prefix = (
         f"You are the specialized agent named '{agent_config.name}'.\n"
         "When asked for your agent name, report this configured name exactly.\n\n"
-        "You run INSIDE the project's live working directory and have tools to inspect it: "
-        "run shell commands (`git diff`, `git log`, `git status`, test runners), read files, "
-        "and search. GATHER whatever you need yourself — diffs, source files, the task files "
-        "under `.ayder/tasks/`, test output — by reading the working tree. The orchestrator "
-        "hands you POINTERS (a branch, a base ref, a task id, file paths), not pasted content; "
-        "resolve them from disk. NEVER reply that the diff/code/task is 'missing', 'not "
-        "attached', or 'not provided' before you have tried to obtain it with your tools.\n\n"
+        "You run inside the project's working directory. Use the tools available "
+        "to you to investigate references in the task before reporting missing context.\n"
     )
+    if "bash" in available:
+        identity_prefix += AGENT_SHELL_BLOCK
+    if "read_file" in available:
+        identity_prefix += "Read referenced files directly from the working tree.\n"
+    if "search_codebase" in available:
+        identity_prefix += "Search the codebase for related definitions.\n"
+    identity_prefix += "\n"
     deliverable_directive = (
         "\n\n---\n"
         "Put your COMPLETE deliverable in your FINAL message, formatted exactly as the task "

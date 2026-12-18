@@ -10,11 +10,12 @@ import importlib
 from pathlib import Path
 from typing import Any, Callable, Dict, List
 
+from ayder_cli.agents.definition import AgentDefinition
 from ayder_cli.core.context import ProjectContext
 from ayder_cli.core.result import ToolError, ToolResult
 from ayder_cli.core.skills import LoadedPlugin
 from ayder_cli.log import get_logger
-from ayder_cli.tools.definition import TOOL_DEFINITIONS
+from ayder_cli.tools.definition import TOOL_DEFINITIONS, ToolDefinition
 from ayder_cli.tools.execution import execute_tool
 from ayder_cli.tools.hooks import HookManager
 from ayder_cli.tools.normalization import normalize_arguments as normalize_arguments  # re-export: callers/tests use registry.normalize_arguments
@@ -45,6 +46,8 @@ class ToolRegistry:
         self.project_plugins: list[LoadedPlugin] = []  # loaded project plugins, in order
         self._registry: Dict[str, Callable] = {}
         self._dynamic_definitions: list = []
+        self._agent_tools: dict[str, ToolDefinition] | None = None
+        self._agent_tags: frozenset[str] | None = None
         self.hooks = HookManager()
 
     def register(self, name: str, func: Callable) -> None:
@@ -66,8 +69,26 @@ class ToolRegistry:
         register_dynamic_definition(tool_def)
         TOOL_PERMISSIONS[tool_def.name] = tool_def.permission
 
+    def freeze_agent_tools(
+        self, agent: AgentDefinition, tags: frozenset[str] | None
+    ) -> None:
+        """Fix this run's inventory after all dynamic tools are registered."""
+        if self._agent_tools is not None:
+            raise RuntimeError("Agent tools already frozen")
+        self._agent_tags = tags
+        self._agent_tools = {
+            td.name: td
+            for td in self._selected_definitions(tags)
+            if agent.allows_tool(td.name) or td.name == "report_outcome"
+        }
+
+    def agent_definition(self, name: str) -> ToolDefinition | None:
+        return self._agent_tools.get(name) if self._agent_tools is not None else None
+
     def _selected_definitions(self, tags: frozenset | None) -> list:
         """Definitions the model may see: tag-selected and not excluded."""
+        if self._agent_tools is not None:
+            return list(self._agent_tools.values())
         all_defs = list(TOOL_DEFINITIONS) + self._dynamic_definitions
         return [
             td
@@ -80,6 +101,9 @@ class ToolRegistry:
         return [td.to_openai_schema() for td in self._selected_definitions(tags)]
 
     def execute(self, name: str, arguments: Any) -> ToolResult:
+        error = ungiven_tool_error(self, name)
+        if error is not None:
+            return error
         if name in self.excluded_tools:
             return ToolError(f"Error: Unknown tool '{name}'", "validation")
         tool_func = self._registry.get(name)
@@ -99,6 +123,8 @@ class ToolRegistry:
     def get_system_prompts(self, tags: frozenset | None = None) -> str:
         """Concatenated system_prompt blocks for enabled tools, then the
         skill catalog when the skill tool is enabled; both follow ``tags``."""
+        if self._agent_tools is not None:
+            tags = self._agent_tags
         defs = self._selected_definitions(tags)
         prompts = "".join(td.system_prompt for td in defs if td.system_prompt)
         if self.skill_scope is not None and any(td.name == "skill" for td in defs):
@@ -108,6 +134,8 @@ class ToolRegistry:
         return prompts
 
     def get_registered_tools(self) -> list:
+        if self._agent_tools is not None:
+            return list(self._agent_tools)
         return list(self._registry.keys())
 
     # -- Hook convenience delegates ------------------------------------------
@@ -135,6 +163,14 @@ class ToolRegistry:
 
     def remove_post_execute_callback(self, cb: Callable) -> None:
         self.hooks.remove_post_callback(cb)
+
+
+def ungiven_tool_error(registry: Any, name: str) -> ToolError | None:
+    """Reject before validation or confirmation, only on frozen agent registries."""
+    tools = getattr(registry, "_agent_tools", None)
+    if isinstance(tools, dict) and name not in tools:
+        return ToolError(f"Tool '{name}' was not given to this agent", "validation")
+    return None
 
 
 def _resolve_func_ref(func_ref: str) -> Callable:

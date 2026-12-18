@@ -18,7 +18,9 @@ from tests.agents.test_catalog import matrix, setup_project
 from tests.loops.turn_fakes import ScriptedProvider, Stall, chunk, delta
 
 
-def session(tmp_path, monkeypatch, *scripts, slots=1, cloud=False):
+def session(
+    tmp_path, monkeypatch, *scripts, slots=1, cloud=False, grants=None, tags=None
+):
     ctx = setup_project(tmp_path, monkeypatch)
     provider = ScriptedProvider(*scripts)
     with config.CONFIG_PATH.open("a") as file:
@@ -39,7 +41,8 @@ def session(tmp_path, monkeypatch, *scripts, slots=1, cloud=False):
         parent_config=load_config(),
         project_ctx=ctx,
         process_manager=MagicMock(),
-        permissions={"r", "w"},
+        permissions={"r", "w", "x", "http"} if grants is None else grants,
+        read_tags=lambda: tags,
         max_concurrent_agents=slots,
     )
     registry.set_loop(asyncio.get_running_loop())
@@ -198,10 +201,14 @@ async def test_definition_while_queued(tmp_path, monkeypatch, delete):
 
 
 @pytest.mark.asyncio
-async def test_definition_settings_are_inert_for_runs(tmp_path, monkeypatch):
+async def test_tools_apply_but_context_is_still_inert(tmp_path, monkeypatch):
     stall = Stall()
     folder, registry, provider, request = session(
-        tmp_path, monkeypatch, [stall, chunk("first result")], [chunk("second result")]
+        tmp_path,
+        monkeypatch,
+        [stall, chunk("first result")],
+        [chunk("second result")],
+        grants={"r", "w"},
     )
     folder.mkdir(parents=True)
     (folder / "r.md").write_text(
@@ -228,7 +235,7 @@ async def test_definition_settings_are_inert_for_runs(tmp_path, monkeypatch):
         assert [m["content"] for m in messages if m["role"] == "user"] == [task]
         assert "first result" not in str(messages)
         names = {s["function"]["name"] for s in schemas}
-        assert {"bash", "read_file"} <= names and "agent" not in names
+        assert names == {"read_file", "report_outcome"}
 
 
 ECHO = "task_id: TASK-1\ntask_preview: inspect"
@@ -553,3 +560,149 @@ async def test_queued_file_uses_current_profile(tmp_path, monkeypatch):
     await collect(request, 2, "review complete")
     assert "Review." in provider.requests[1][0]["content"]
     assert provider.models == ["L", "R"]
+
+
+def write(path):
+    return "file_editor", {
+        "operation": "write",
+        "file_path": str(path),
+        "content": "mark",
+    }
+
+
+def tool_results(provider, i=1):
+    return [msg["content"] for msg in provider.requests[i] if msg["role"] == "tool"]
+
+
+@pytest.mark.asyncio
+async def test_file_patterns_control_offers_and_execution(
+    tmp_path, monkeypatch, install_global_plugins
+):
+    from ayder_cli.agents.definition import AgentDefinition
+    from ayder_cli.application.runtime_factory import create_agent_runtime
+    from ayder_cli.core.context_manager_factory import context_manager_factory
+    from ayder_cli.tools.definition import TOOL_DEFINITIONS_BY_NAME
+
+    install_global_plugins(
+        dict(name="demo", tags=("demo",), system_prompt="DEMO_BLOCK"),
+        dict(name="bad", tags=("bad",), system_prompt="BAD_BLOCK"),
+    )
+    frozen = []
+    create = context_manager_factory.create
+
+    def record(cfg):
+        manager = create(cfg)
+        freeze = manager.freeze_system_prompt
+
+        def capture(prompt, schemas):
+            frozen.append((prompt, schemas))
+            return freeze(prompt, schemas)
+
+        manager.freeze_system_prompt = capture
+        return manager
+
+    monkeypatch.setattr(context_manager_factory, "create", record)
+    rejected = [
+        write("victim"),
+        ("bad_tool", {}),
+        ("agent", {"action": "list"}),
+        ("invented", {}),
+    ]
+    folder, reg, provider, request = session(
+        tmp_path, monkeypatch, [calls(*rejected)], [chunk("review complete")]
+    )
+    role(
+        folder,
+        'tools=["file_*","read*","*tool","skill"]\ndeny_tools=["*editor","bad_*"]',
+    )
+    await dispatch(request)
+    result = await result_of(request)
+    expected = {"file_explorer", "read_file", "demo_tool", "skill", "report_outcome"}
+    assert offered(provider) == offered(provider, 1) == expected
+    assert provider.schemas[0] == provider.schemas[1] == frozen[0][1]
+    prompt = provider.requests[0][0]["content"]
+    assert prompt == frozen[0][0] == provider.requests[1][0]["content"]
+    block = TOOL_DEFINITIONS_BY_NAME["skill"].system_prompt
+    assert block and block in prompt
+    assert "DEMO_BLOCK" in prompt and "BAD_BLOCK" not in prompt
+    for (name, _), error in zip(rejected, tool_results(provider), strict=True):
+        assert name in error and "not given" in error
+    assert not (tmp_path / "project/victim").exists()
+    assert "permission_denied" not in result
+    rt = create_agent_runtime(
+        agent_config=AgentDefinition.parse("a.md", (folder / "a.md").read_text()),
+        parent_config=load_config(),
+        project_ctx=reg._project_ctx,
+        process_manager=MagicMock(),
+        permissions={"r", "w"},
+        session_tags=None,
+    )
+    assert set(rt.tool_registry.get_registered_tools()) == expected
+    refusal = rt.tool_registry.execute("file_editor", {})
+    assert isinstance(refusal, ToolError) and "not given" in refusal
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize(
+    "header,extra",
+    [
+        ("tools=[]", set()),
+        ('tools=["read?file","[b]ash"]', set()),
+        ('deny_tools=["*"]', set()),
+        ('tools=["read*_file","*ash"]', {"read_file", "bash"}),
+    ],
+)
+async def test_empty_and_literal_patterns(tmp_path, monkeypatch, header, extra):
+    folder, _, provider, request = session(
+        tmp_path, monkeypatch, [chunk("review complete")]
+    )
+    role(folder, header)
+    await dispatch(request)
+    await collect(request, 1, "review complete")
+    assert offered(provider) == extra | {"report_outcome"}
+
+
+EXCLUSIONS = ['tools=["read_file"]', 'deny_tools=["bash"]']
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("header", EXCLUSIONS)
+async def test_bash_exclusion(tmp_path, monkeypatch, header):
+    folder, _, provider, request = session(
+        tmp_path, monkeypatch, [chunk("review complete")]
+    )
+    role(folder, header)
+    await dispatch(request)
+    await collect(request, 1, "review complete")
+    assert "bash" not in offered(provider)
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("header", ["", 'tools=["*"]'])
+async def test_default_fleet_has_all_session_tools(tmp_path, monkeypatch, header):
+    from ayder_cli.tools.definition import _BUILTIN_DEFINITIONS
+
+    folder, _, provider, request = session(
+        tmp_path, monkeypatch, [chunk("review complete")]
+    )
+    role(folder, header)
+    await dispatch(request)
+    await collect(request, 1, "review complete")
+    assert offered(provider) == {td.name for td in _BUILTIN_DEFINITIONS} | {
+        "report_outcome"
+    }
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("header", ["", *EXCLUSIONS])
+async def test_shell_block_tracks_bash(tmp_path, monkeypatch, header):
+    from ayder_cli.application.runtime_factory import AGENT_SHELL_BLOCK
+
+    folder, _, provider, request = session(
+        tmp_path, monkeypatch, [chunk("review complete")]
+    )
+    role(folder, header)
+    await dispatch(request)
+    await collect(request, 1, "review complete")
+    assert AGENT_SHELL_BLOCK
+    assert (AGENT_SHELL_BLOCK in provider.requests[0][0]["content"]) == (not header)

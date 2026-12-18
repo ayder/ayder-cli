@@ -1116,7 +1116,11 @@ class ChatLoop:
                 # tool call while putting the real content in reasoning.
                 parsed_call = parsed_by_call[id(tc)]
                 args, arg_status = parsed_call.args, parsed_call.status
+                from ayder_cli.tools.registry import ungiven_tool_error
+
                 refusal = _argument_refusal(tc.function.name, arg_status)
+                if refusal is None:
+                    refusal = ungiven_tool_error(self.registry, tc.function.name)
                 if refusal is not None:
                     rd = {
                         "tool_call_id": tc.id,
