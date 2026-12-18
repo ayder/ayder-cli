@@ -625,6 +625,7 @@ def test_a_sub_agent_starts_without_the_parents_cookies(site, tmp_path, monkeypa
     agent = runtime_factory.create_agent_runtime(
         agent_config=AgentDefinition(name="a", system_prompt="Agent base."),
         parent_config=Config(), project_ctx=project,
+        session_tags=frozenset({"core", "http"}),
         process_manager=MagicMock(), permissions={"r", "http"},
     )
     _fetch(parent, site.url("/set?sid=p1"))
@@ -990,6 +991,7 @@ def test_a_sub_agent_saves_into_its_own_scratch_dir(tmp_path, page, monkeypatch)
     agent = runtime_factory.create_agent_runtime(
         agent_config=AgentDefinition(name="a", system_prompt="Agent base."),
         parent_config=Config(), project_ctx=project,
+        session_tags=frozenset({"core", "http"}),
         process_manager=MagicMock(), permissions={"r", "http"},
     ).tool_registry
     _html(page, "body")
@@ -1167,6 +1169,7 @@ def test_a_sub_agent_spills_into_its_own_scratch_dir(tmp_path, page, monkeypatch
     agent = runtime_factory.create_agent_runtime(
         agent_config=AgentDefinition(name="a", system_prompt="Agent base."),
         parent_config=Config(), project_ctx=project,
+        session_tags=frozenset({"core", "http"}),
         process_manager=MagicMock(), permissions={"r", "http"},
     ).tool_registry
     _html(page, "a" * 30000)

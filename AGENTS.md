@@ -96,7 +96,7 @@ ayder-cli/
 │   │   ├── runner.py           # AgentRunner (one isolated ChatLoop per dispatch)
 │   │   ├── callbacks.py        # AgentCallbacks (ChatCallbacks for agents)
 │   │   ├── worktree.py         # Git worktree isolation for agents
-│   │   └── tool.py             # The `agent` tool definition + handler
+│   │   └── tool.py             # Main `agent` and agent-only `report_outcome` handlers
 │   │
 │   ├── application/            # Shared application layer (CLI + TUI)
 │   │   ├── execution_policy.py # ExecutionPolicy, PermissionDeniedError
@@ -501,6 +501,8 @@ TOOL_DEFINITIONS: tuple[ToolDefinition, ...] = (
 | **Background Processes** | `background` | `background_process` |
 | **Web** | `http` | `fetch_web` |
 | **Environment** | `env` | `manage_environment_vars` |
+
+Each agent also has a private `report_outcome` tool to report `refused` or `error` before its final message. It is outside the main session's tool table.
 
 **Tag System:** Tools are filtered by tags. Default enabled tags: `["core", "metadata"]`. A project agent file or `--agent` also enables `agents`. Configure built-in tags in `tool_tags`. Use `/plugin` for installed plugins.
 

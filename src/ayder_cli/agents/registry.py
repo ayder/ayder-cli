@@ -27,6 +27,7 @@ from ayder_cli.agents.worktree import (
     remove_worktree,
     slugify_branch,
 )
+from ayder_cli.application.execution_policy import permission_flags
 from ayder_cli.core.context import ProjectContext
 from ayder_cli.core.result import ToolError
 from ayder_cli.log import emit_event, get_logger
@@ -130,6 +131,10 @@ class AgentRegistry:
         on_progress: Callable[[int, str, str, Any], None] | None = None,
         on_complete: Callable[[int, AgentRun], None] | None = None,
         session_id: str | None = None,
+        read_config: Callable[[], Any] | None = None,
+        read_permissions: Callable[[], set[str]] | None = None,
+        read_tags: Callable[[], frozenset[str] | None] | None = None,
+        read_inventory: Callable[[frozenset[str] | None], set[str]] | None = None,
     ) -> None:
         self.catalog = catalog
         self._parent_config = parent_config
@@ -138,7 +143,10 @@ class AgentRegistry:
         self._session_id = session_id
         self._project_ctx = project_ctx
         self._process_manager = process_manager
-        self._permissions = permissions
+        self._read_config = read_config or (lambda: self._parent_config)
+        self._read_permissions = read_permissions or (lambda: permissions)
+        self._read_tags = read_tags or self._profile_tags
+        self._read_inventory = read_inventory
         self._agent_timeout = agent_timeout
         self._max_concurrent = max_concurrent_agents
         self._semaphore = asyncio.Semaphore(max_concurrent_agents)
@@ -150,6 +158,7 @@ class AgentRegistry:
         self._runs: dict[int, AgentRun] = {}
         self._current_generation: int = 0
         self._settled: dict[str, str] = {}
+        self._provider_failures: dict[str, str] = {}
         self._session_worktrees: set[str] = set()  # worktrees THIS session created
         atexit.register(self._prune_session_worktrees)
 
@@ -169,12 +178,16 @@ class AgentRegistry:
     def current_generation(self) -> int:
         return self._current_generation
 
+    def _profile_tags(self) -> frozenset[str] | None:
+        tags = getattr(self._read_config(), "tool_tags", None)
+        return frozenset(tags) if tags else None
+
     def set_parent_config(self, config: Any) -> None:
         """Update defaults for future runs without mutating active agents."""
         self._parent_config = config
 
     def new_generation(self) -> int:
-        """Bump the conversation generation and reset the re-dispatch guard.
+        """Bump the conversation generation and reset display status.
         Does NOT drop _runs: active agents keep running and are simply filtered
         out of delivery (snapshot/read/nudge) for the new conversation."""
         self._current_generation += 1
@@ -227,15 +240,30 @@ class AgentRegistry:
         """Count of currently active instances of the named agent."""
         return sum(1 for r in self._active.values() if r.agent_name == name)
 
+    def _inventory(self) -> set[str]:
+        if self._read_inventory is not None:
+            return self._read_inventory(self._read_tags())
+        # Standalone registries have no main loop or project plugin inventory.
+        from ayder_cli.tools.definition import TOOL_DEFINITIONS
+
+        tags = self._read_tags()
+        return {td.name for td in TOOL_DEFINITIONS if tags is None or tags.intersection(td.tags)}
+
     def list_payload(self) -> dict[str, Any]:
         """Combine a single snapshot with loop-owned run state."""
         snapshot = self.catalog.scan()
-        rows = snapshot.rows(self._parent_config)
+        rows = snapshot.rows(self._read_config())
+        inventory = self._inventory()
         for row in rows:
             name = row["name"]
+            if definition := snapshot.definitions.get(name):
+                if warnings := definition.tool_warnings(inventory):
+                    row["warnings"] = warnings
             row["status"] = self._status(name)
             row["running_count"] = self.get_running_count(name)
         payload: dict[str, Any] = {"agents": rows, "profiles": sorted(snapshot.profiles)}
+        if flags := permission_flags(self._read_permissions()):
+            payload["permission_flags"] = flags
         if snapshot.problem:
             payload["problem"] = snapshot.problem
         return payload
@@ -278,10 +306,12 @@ class AgentRegistry:
                 "Error: Agent '{name}' not found. No agents configured.".format(name=name),
                 "validation",
             )
-        if name in self._settled and self._settled[name] in ("error", "timeout"):
-            return ToolError(f"Error: Agent '{name}' failed in this cycle "
-                             f"(status: {self._settled[name]}). Handle the task directly.",
-                             "execution")
+        if name in self._provider_failures:
+            return ToolError(
+                f"Error: Cannot dispatch '{name}' until the user responds. "
+                f"{self._provider_failures[name]}",
+                "execution",
+            )
 
         # Resolve task_id against .ayder/tasks/. Fail fast (no dispatch) if it
         # doesn't exist — the orchestrator referenced a task that isn't there.
@@ -339,7 +369,9 @@ class AgentRegistry:
         run = AgentRun(run_id=run_id, generation=self._current_generation,
                        agent_name=name, started_at=time.monotonic(), status="queued",
                        task_id=resolved_task_id, branch_name=branch, task_preview=task_preview,
-                       timeout=effective_timeout)
+                       timeout=effective_timeout,
+                       permission_flags=permission_flags(self._read_permissions()),
+                       warnings=definition.tool_warnings(self._inventory()))
         self._runs[run_id] = run
         logger.debug("agent dispatch: run #{} agent='{}' gen={} task_id={} branch={}",
                      run_id, name, self._current_generation, resolved_task_id or "-", branch or "-")
@@ -398,10 +430,13 @@ class AgentRegistry:
                                 # notes_ctx stays the parent so the note survives removal
                     if outcome is None:
                         runner = AgentRunner(
-                            agent_config=definition, parent_config=self._parent_config,
+                            agent_config=definition, parent_config=self._read_config(),
                             project_ctx=project_ctx, notes_ctx=notes_ctx,
                             process_manager=self._process_manager,
-                            permissions=self._permissions,
+                            permissions=set(self._read_permissions()),
+                            session_tags=self._read_tags(),
+                            read_permissions=self._read_permissions,
+                            record_denial=run.record_denial,
                             timeout=run.timeout if run.timeout is not None else self._agent_timeout,
                             run_id=run.run_id, generation=run.generation,
                             on_progress=self._on_progress,
@@ -466,6 +501,13 @@ class AgentRegistry:
                 run.result = outcome.content
                 run.error = outcome.error
                 run.note_path = outcome.note_path
+                run.error_kind = outcome.error_kind
+                if run.error_kind == "provider":
+                    run.result = (
+                        f"Provider failed: {run.error}\nBring this problem to the user."
+                        + (f"\n\n{run.result}" if run.result else "")
+                    )
+                    self._provider_failures[run.agent_name] = run.result
             run.finished_at = time.monotonic()
             emit_event(
                 "agent", "agent_run",
@@ -492,6 +534,11 @@ class AgentRegistry:
         run = self._runs.get(run_id)
         return run.panel_label() if run is not None else None
 
+    def dispatch_details(self, run_id: int) -> tuple[list[str], list[str]]:
+        """Use the preview from dispatch even if the queued run starts later."""
+        run = self._runs[run_id]
+        return run.warnings.copy(), run.permission_flags.copy()
+
     def snapshot(self) -> list[dict]:
         now = time.monotonic()
         runs = [r for r in self._runs.values() if r.generation == self._current_generation]
@@ -507,6 +554,10 @@ class AgentRegistry:
         payload = {"run_id": run.run_id, "name": run.agent_name, "status": run.status,
                    "result": run.result, "note_path": run.note_path,
                    "working_time_s": run.working_time(now=time.monotonic()), "error": run.error}
+        if denied := run.permission_denied():
+            payload["permission_denied"] = denied
+        if run.error_kind:
+            payload["error_kind"] = run.error_kind
         if run.task_id:
             payload["task_id"] = run.task_id
         if run.task_preview:
@@ -542,7 +593,7 @@ class AgentRegistry:
     def pending_nudge(self) -> list[AgentRun]:
         return [r for r in self._runs.values()
                 if r.generation == self._current_generation
-                and r.status in ("done", "error") and not r.drained and not r.nudged]
+                and r.has_unread_result and not r.nudged]
 
     def mark_nudged(self, runs: list[AgentRun]) -> None:
         for r in runs:
@@ -582,6 +633,10 @@ class AgentRegistry:
         for wt in list(self._session_worktrees):
             remove_worktree(repo_root, wt)
             self._session_worktrees.discard(wt)
+
+    def clear_provider_blocks(self) -> None:
+        """Only a new user input can lift a provider failure."""
+        self._provider_failures.clear()
 
     def reset_settled(self) -> None:
         """Clear the settled tracker. Call on new user message cycle."""

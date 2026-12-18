@@ -77,18 +77,6 @@ class TestToolLevelFailuresAreToolErrors:
         assert result.category == "validation"
 
     @pytest.mark.anyio
-    async def test_failed_in_this_cycle_is_an_execution_error(self, tmp_path):
-        registry = _registry(tmp_path)
-        registry.set_loop(asyncio.get_running_loop())
-        registry._settled["reviewer"] = "error"
-        result = await _call(
-            create_agent_handler(registry), action="call", name="reviewer", task="x"
-        )
-        assert isinstance(result, ToolError), result
-        assert result.category == "execution"
-        assert "failed in this cycle" in result
-
-    @pytest.mark.anyio
     async def test_a_successful_dispatch_is_not_an_error(self, tmp_path):
         """Preservation: the dispatch text is unchanged and not an error."""
         registry = _registry(tmp_path)

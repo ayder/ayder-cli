@@ -388,6 +388,10 @@ class AyderApp(App):
                 project_ctx=project,
                 process_manager=processes,
                 permissions=self.permissions,
+                read_config=lambda: self.config,
+                read_permissions=lambda: self.chat_loop.config.permissions,
+                read_tags=lambda: self.chat_loop.config.tool_tags,
+                read_inventory=lambda tags: tools.selected_names(tags),
                 agent_timeout=cfg.agent_timeout,
                 max_concurrent_agents=cfg.max_concurrent_agents,
                 on_progress=_agent_progress,
@@ -1042,6 +1046,8 @@ class AyderApp(App):
         so message order across messages and commands is unambiguous.
         """
         user_input = event.value
+        if user_input.startswith(("/", "!")) and self._agent_registry:
+            self._agent_registry.clear_provider_blocks()
         if user_input.startswith("/"):
             self._handle_command(user_input)
             return
@@ -1057,6 +1063,7 @@ class AyderApp(App):
 
         def _prepare(text=user_input):
             if self._agent_registry:
+                self._agent_registry.clear_provider_blocks()
                 self._agent_registry.reset_settled()   # finding 5: at turn-prep, not submit
             self.messages.append({"role": "user", "content": text})
 

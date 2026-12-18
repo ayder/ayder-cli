@@ -365,18 +365,6 @@ class TestAgentRegistry:
         # Agent should be removed from _active
         assert rid not in reg._active
 
-    def test_settled_blocks_failed_agent_redispatch(self, registry):
-        """Cannot re-create a run for an agent that errored in this cycle."""
-        registry._settled = {"reviewer": "error"}
-        result = registry.create_run("reviewer", "try again")
-        assert "failed in this cycle" in result.lower() and "handle the task directly" in result.lower()
-
-    def test_settled_blocks_timed_out_agent_redispatch(self, registry):
-        """Cannot re-create a run for an agent that timed out in this cycle."""
-        registry._settled = {"reviewer": "timeout"}
-        result = registry.create_run("reviewer", "try again")
-        assert "failed in this cycle" in result.lower() and "handle the task directly" in result.lower()
-
     @pytest.mark.anyio
     async def test_settled_allows_completed_agent_redispatch(self, registry):
         """Can re-create a run for an agent that completed successfully."""

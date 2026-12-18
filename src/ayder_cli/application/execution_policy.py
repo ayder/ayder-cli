@@ -10,6 +10,7 @@ from enum import Enum
 from typing import Any, Optional
 
 from ayder_cli.application.validation import ToolRequest, ValidationError  # noqa: F401
+from ayder_cli.core.context import ProjectContext
 from ayder_cli.core.result import ToolError
 from ayder_cli.tools.schemas import TOOL_PERMISSIONS
 
@@ -24,15 +25,53 @@ class RuntimeContext:
 # ---------------------------------------------------------------------------
 
 
+def permission_flags(grants: set[str]) -> list[str]:
+    """Return the session's restrictions in display order."""
+    flags = (("w", "readOnly"), ("x", "noExecute"), ("http", "noHttp"))
+    return [flag for grant, flag in flags if grant not in grants]
+
+
+def _scratch_paths(
+    project: ProjectContext, paths: tuple[str, ...], arguments: dict
+) -> bool:
+    """Validate every supplied path and pass the resolved targets to execution."""
+    if project.scratch_dir is None:
+        return False
+    resolved = {}
+    for key in paths:
+        if key not in arguments:
+            continue
+        value = arguments[key]
+        if not isinstance(value, str) or not value.strip():
+            return False
+        try:
+            target = project.validate_path(value)
+        except (ValueError, OSError, RuntimeError):
+            return False
+        if not target.is_relative_to(project.scratch_dir):
+            return False
+        resolved[key] = str(target)
+    arguments.update(resolved)
+    return bool(resolved)
+
+
 class PermissionDeniedError(Exception):
     """Raised when a tool requires a permission that has not been granted."""
 
-    def __init__(self, tool_name: str, required_permission: str) -> None:
+    def __init__(
+        self, tool_name: str, required_permission: str, flags: list[str] | None = None
+    ) -> None:
+        self.flags = flags
         self.tool_name = tool_name
         self.required_permission = required_permission
         super().__init__(str(self))
 
     def __str__(self) -> str:
+        if self.flags is not None:
+            return (
+                f"Permission denied for '{self.tool_name}': "
+                f"requires '{self.required_permission}' (session: {', '.join(self.flags)})"
+            )
         flag = f"--{self.required_permission}" if len(self.required_permission) > 1 else f"-{self.required_permission}"
         return (
             f"Permission denied for '{self.tool_name}': "
@@ -115,7 +154,10 @@ class ExecutionPolicy:
     References ValidationAuthority to ensure validation is not bypassed.
     """
 
-    def __init__(self, granted_permissions: Optional[set] = None) -> None:
+    def __init__(
+        self, granted_permissions: Optional[set] = None, *, agent: bool = False
+    ) -> None:
+        self.agent = agent
         self.granted_permissions: set = granted_permissions if granted_permissions is not None else set()
 
     def check_permission(
@@ -176,6 +218,11 @@ class ExecutionPolicy:
         """
         from ayder_cli.application.validation import ValidationAuthority
         from ayder_cli.tools.normalization import canonicalize_arguments
+        from ayder_cli.tools.registry import ungiven_tool_error
+
+        refusal = ungiven_tool_error(registry, request.name)
+        if refusal is not None:
+            return ExecutionResult(success=False, error=refusal)
 
         if not isinstance(request.arguments, dict):
             return ExecutionResult(
@@ -196,7 +243,25 @@ class ExecutionPolicy:
         if not valid:
             return ExecutionResult(success=False, error=err)
 
-        if not pre_approved:
+        if self.agent:
+            definition = registry.agent_definition(request.name)
+            required = (
+                definition.permission if definition else _required_permission(request.name)
+            )
+            if required not in self.granted_permissions and not (
+                required == "w"
+                and definition is not None
+                and _scratch_paths(
+                    registry.project_ctx, definition.path_parameters, v_request.arguments
+                )
+            ):
+                return ExecutionResult(
+                    success=False,
+                    error=PermissionDeniedError(
+                        request.name, required, permission_flags(self.granted_permissions)
+                    ),
+                )
+        elif not pre_approved:
             perm_err = self.check_permission(request.name, context)
             if perm_err is not None:
                 return ExecutionResult(success=False, error=perm_err)

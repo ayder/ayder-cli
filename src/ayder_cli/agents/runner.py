@@ -14,27 +14,29 @@ from typing import Any, Callable
 
 from ayder_cli.agents.callbacks import AgentCallbacks
 from ayder_cli.agents.definition import AgentDefinition
-from ayder_cli.application.runtime_factory import create_agent_runtime
+from ayder_cli.application.runtime_factory import SessionTags, create_agent_runtime
 from ayder_cli.log import get_logger
+from ayder_cli.providers import ProviderUnavailableError
 from ayder_cli.loops.chat_loop import ChatLoop, ChatLoopConfig
 
 logger = get_logger("agent")
 
-# Lines an agent is REQUIRED to emit (the task_id/task_preview echo) or that
-# carry no deliverable content (the verdict tag). A response that is only these
-# lines is vacuous — the agent did no real work (seen in real runs as empty or
-# echo-only deliverables that were nonetheless reported "done").
+# Only the mandatory task echoes can be ignored. A verdict is a deliverable.
 _ECHO_LINE = re.compile(r"^\s*(task_id|task_preview)\s*:", re.IGNORECASE)
-_VERDICT_LINE = re.compile(r"^\s*VERDICT\s*:", re.IGNORECASE)
 
 
 @dataclass
 class AgentRunOutcome:
     """What an AgentRunner produces; the registry applies it to its AgentRun."""
-    status: str          # "done" | "error" | "cancelled"
+    status: str          # "done" | "error" | "refused" | "cancelled"
     content: str
     error: str | None
     note_path: str | None
+    error_kind: str | None = None
+
+    def __post_init__(self) -> None:
+        if self.error_kind is None and self.status in ("error", "timeout", "refused"):
+            self.error_kind = "run"
 
 
 class AgentRunner:
@@ -53,6 +55,9 @@ class AgentRunner:
         on_progress: Callable[[int, str, str, Any], None] | None = None,
         notes_ctx: Any = None,
         session_id: str | None = None,
+        session_tags: SessionTags = "profile",
+        read_permissions: Callable[[], set[str]] | None = None,
+        record_denial: Callable[[str, str], None] | None = None,
     ) -> None:
         self._agent_config = agent_config
         self._parent_config = parent_config
@@ -60,6 +65,9 @@ class AgentRunner:
         self._notes_ctx = notes_ctx if notes_ctx is not None else project_ctx
         self._process_manager = process_manager
         self._permissions = permissions
+        self._session_tags = session_tags
+        self._read_permissions = read_permissions or (lambda: self._permissions)
+        self._record_denial = record_denial
         self._timeout = timeout
         self.run_id = run_id
         # Inherited from the parent session, never generated here: an agent's
@@ -118,12 +126,10 @@ class AgentRunner:
 
     @staticmethod
     def _is_vacuous(content: str) -> bool:
-        """True if the deliverable has no substance beyond the mandated
-        task_id/task_preview echo and a VERDICT tag (empty, echo-only, or
-        verdict-only). Such a run did no real work and must settle 'error'."""
+        """True when only whitespace and mandatory task echoes remain."""
         body = "\n".join(
             ln for ln in (content or "").splitlines()
-            if not _ECHO_LINE.match(ln) and not _VERDICT_LINE.match(ln)
+            if not _ECHO_LINE.match(ln)
         ).strip()
         return not body
 
@@ -146,12 +152,17 @@ class AgentRunner:
         )
 
         try:
+            from ayder_cli.agents.tool import OutcomeRecorder
+
+            report = OutcomeRecorder()
             rt = create_agent_runtime(
+                outcome_recorder=report,
                 agent_config=self._agent_config,
                 parent_config=self._parent_config,
                 project_ctx=self._project_ctx,
                 process_manager=self._process_manager,
                 permissions=self._permissions,
+                session_tags=self._session_tags,
             )
 
             callbacks = AgentCallbacks(
@@ -173,7 +184,9 @@ class AgentRunner:
                 max_output_tokens=rt.config.max_output_tokens,
                 stop_sequences=list(rt.config.stop_sequences) if rt.config.stop_sequences else [],
                 permissions=self._permissions,
-                tool_tags=frozenset(rt.config.tool_tags) if rt.config.tool_tags else None,
+                tool_tags=rt.tool_tags,
+                agent_permissions=self._read_permissions,
+                record_denial=self._record_denial,
                 max_history=rt.config.max_history_messages,
                 max_iterations=self._agent_config.max_iterations or 0,
                 session_id=self._session_id,
@@ -229,17 +242,6 @@ class AgentRunner:
             outcome: Any = getattr(chat_loop, "outcome", None)
             turn_status = getattr(outcome, "status", None)
 
-            # The loop reports how its turn ended; read it rather than the text of a message.
-            if turn_status == "failed":
-                self.status = "error"
-                err = outcome.message or ""
-                logger.error(
-                    "run failed (turn outcome): agent='{}' run_id={} error_chars={}",
-                    self.agent_name, self.run_id, len(err),
-                )
-                content = self._final_message(messages)
-                return AgentRunOutcome("error", content, err, self._persist_note(task, "error", content, err))
-
             # Cancelled by cancel(): not an error, and not nudged (R8).
             if self._cancelled and (woken or turn_status == "cancelled"):
                 self.status = "cancelled"
@@ -252,10 +254,35 @@ class AgentRunner:
                     "cancelled", content, err, self._persist_note(task, "cancelled", content, err)
                 )
 
-            # Loop returned. A vacuous deliverable (empty / echo-only / verdict-
-            # only) means the agent did no real work — settle 'error' so the
-            # orchestrator re-dispatches instead of accepting a hollow "done".
-            content = self._final_message(messages)
+            if report.status is not None:
+                self.status = report.status
+                err = report.reason
+                if turn_status == "failed" and outcome.message:
+                    err += "\n" + outcome.message
+                content = (
+                    "" if turn_status == "failed" else self._final_message(messages[-1:])
+                )
+                return AgentRunOutcome(
+                    report.status, content, err,
+                    self._persist_note(task, report.status, content, err),
+                )
+
+            # The loop reports how its turn ended; read it rather than the text of a message.
+            if turn_status == "failed":
+                self.status = "error"
+                err = outcome.message or ""
+                logger.error(
+                    "run failed (turn outcome): agent='{}' run_id={} error_chars={}",
+                    self.agent_name, self.run_id, len(err),
+                )
+                content = self._final_message(messages)
+                return AgentRunOutcome(
+                    "error", content, err, self._persist_note(task, "error", content, err),
+                    "provider" if outcome.stage == "llm" else "run",
+                )
+
+            # A blank final must not resurrect prose from an earlier tool call.
+            content = self._final_message(messages[-1:])
             if self._is_vacuous(content):
                 self.status = "error"
                 err = "Agent produced no deliverable (empty or echo-only response)."
@@ -278,5 +305,8 @@ class AgentRunner:
         except Exception as e:
             self.status = "error"
             logger.exception("Agent '{}' failed", self.agent_name)
-            return AgentRunOutcome("error", "Agent encountered an error.", str(e),
-                                   self._persist_note(task, "error", "Agent encountered an error.", str(e)))
+            content = "Agent encountered an error."
+            return AgentRunOutcome(
+                "error", content, str(e), self._persist_note(task, "error", content, str(e)),
+                "provider" if isinstance(e, ProviderUnavailableError) else "run",
+            )

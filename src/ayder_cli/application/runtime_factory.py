@@ -11,14 +11,16 @@ import re
 from dataclasses import dataclass, field
 from datetime import datetime
 from pathlib import Path
-from typing import TYPE_CHECKING, Any, Callable
+from typing import TYPE_CHECKING, Any, Callable, Literal
 
+from ayder_cli.application.execution_policy import permission_flags
 from ayder_cli.core.config import Config, load_config, load_config_for_provider
 from ayder_cli.core.reasoning import validate_effort
 from ayder_cli.core.context_manager_factory import context_manager_factory
 
 if TYPE_CHECKING:
     from ayder_cli.agents.definition import AgentDefinition
+    from ayder_cli.agents.tool import OutcomeRecorder
 from ayder_cli.core.context import ProjectContext, new_scratch_dir, reusable_scratch_dir
 from ayder_cli.core.skills import LoadedPlugin, build_scope
 from ayder_cli.providers import AIProvider, evren, provider_orchestrator
@@ -246,6 +248,15 @@ def _maybe_wrap_with_retry(
     )
 
 
+# None explicitly means unfiltered. Standalone callers may omit the session.
+SessionTags = frozenset[str] | None | Literal["profile"]
+
+
+AGENT_SHELL_BLOCK = (
+    "Use shell commands such as git diff, git log and git status to inspect changes.\n"
+)
+
+
 def create_agent_runtime(
     *,
     agent_config: "AgentDefinition",
@@ -253,6 +264,8 @@ def create_agent_runtime(
     project_ctx: "ProjectContext",
     process_manager: "ProcessManager",
     permissions: set[str],
+    session_tags: SessionTags = "profile",
+    outcome_recorder: OutcomeRecorder | None = None,
 ) -> RuntimeComponents:
     """Assemble runtime components for a single agent run.
 
@@ -265,7 +278,8 @@ def create_agent_runtime(
         parent_config: Parent's Config for inheriting provider/model defaults.
         project_ctx: Shared project context (same project for all agents).
         process_manager: Shared process manager (global process limit).
-        permissions: Global permission set from ExecutionPolicy.
+        permissions: Grants at run start.
+        session_tags: Frozen session tags, or use profile tags when omitted.
 
     Returns:
         RuntimeComponents with agent-specific wiring.
@@ -294,32 +308,42 @@ def create_agent_runtime(
         process_manager=process_manager,
         context_manager=context_mgr,
     )
+    tool_tags = _config_tags(cfg) if isinstance(session_tags, str) else session_tags
     # An agent reads its own setting, then its provider profile's; never [app].
     skills_setting = agent_config.skills if agent_config.skills is not None else cfg.profile_skills
     apply_skill_setting(
         tool_registry, project_ctx, skills_setting,
-        tool_tags=functools.partial(_config_tags, cfg),
+        tool_tags=lambda: tool_tags,
     )
+
+    from ayder_cli.agents.tool import REPORT_OUTCOME, OutcomeRecorder
+
+    recorder = outcome_recorder or OutcomeRecorder()
+    tool_registry.register_dynamic_tool(REPORT_OUTCOME, recorder.record)
+
+    tool_registry.freeze_agent_tools(agent_config, tool_tags, permissions)
+    available = set(tool_registry.get_registered_tools())
 
     # 5. Build agent system prompt
     identity_prefix = (
         f"You are the specialized agent named '{agent_config.name}'.\n"
         "When asked for your agent name, report this configured name exactly.\n\n"
-        "You run INSIDE the project's live working directory and have tools to inspect it: "
-        "run shell commands (`git diff`, `git log`, `git status`, test runners), read files, "
-        "and search. GATHER whatever you need yourself — diffs, source files, the task files "
-        "under `.ayder/tasks/`, test output — by reading the working tree. The orchestrator "
-        "hands you POINTERS (a branch, a base ref, a task id, file paths), not pasted content; "
-        "resolve them from disk. NEVER reply that the diff/code/task is 'missing', 'not "
-        "attached', or 'not provided' before you have tried to obtain it with your tools.\n\n"
+        "You run inside the project's working directory. Use the tools available "
+        "to you to investigate references in the task before reporting missing context.\n"
     )
+    if "bash" in available:
+        identity_prefix += AGENT_SHELL_BLOCK
+    if "read_file" in available:
+        identity_prefix += "Read referenced files directly from the working tree.\n"
+    if "search_codebase" in available:
+        identity_prefix += "Search the codebase for related definitions.\n"
+    identity_prefix += "\n"
     deliverable_directive = (
         "\n\n---\n"
         "Put your COMPLETE deliverable in your FINAL message, formatted exactly as the task "
         "requests. Only your final message is returned to the caller — intermediate messages and "
         "tool output are not. Do not truncate it and do not add a separate summary block."
     )
-    tool_tags = frozenset(cfg.tool_tags) if cfg.tool_tags else None
     tool_prompts = tool_registry.get_system_prompts(tags=tool_tags)
     # Each run gets its own directory inside the session's scratch directory,
     # which the shared ProjectContext already admits.
@@ -331,7 +355,8 @@ def create_agent_runtime(
             # fetch_web's relative save_to and spill files go to the agent's own directory.
             tool_registry.web_state.scratch_dir = agent_scratch.resolve()
     environment_prompt = build_environment_prompt(
-        project_ctx.root, datetime.now().astimezone(), agent_scratch
+        project_ctx.root, datetime.now().astimezone(), agent_scratch,
+        flags=permission_flags(permissions),
     )
     system_prompt = (
         identity_prefix + agent_config.system_prompt + environment_prompt
@@ -352,4 +377,6 @@ def create_agent_runtime(
         tool_registry=tool_registry,
         system_prompt=system_prompt,
         context_manager=context_mgr,
+        environment_prompt=environment_prompt,
+        tool_tags=tool_tags,
     )

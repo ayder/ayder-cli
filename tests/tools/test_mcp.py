@@ -173,7 +173,8 @@ definitions = "should_not_import.py"
     assert load_plugin_definitions(tmp_path) == ((), {})
 
 
-def test_parent_and_agent_runtime_freeze_mcp_schemas(tmp_path, monkeypatch):
+@pytest.mark.parametrize("grants", [{"r"}, {"r", "http"}])
+def test_parent_and_agent_runtime_freeze_mcp_schemas(tmp_path, monkeypatch, grants):
     from ayder_cli.agents.definition import AgentDefinition
     from ayder_cli.application import runtime_factory
     from ayder_cli.core.config import Config
@@ -193,12 +194,13 @@ def test_parent_and_agent_runtime_freeze_mcp_schemas(tmp_path, monkeypatch):
         parent_config=parent.config,
         project_ctx=parent.project_ctx,
         process_manager=parent.process_manager,
-        permissions={"r"},
+        permissions=grants,
     )
     assert parent.tool_registry is not agent.tool_registry
-    for manager in managers:
+    for manager, enabled in zip(managers, (True, "http" in grants), strict=True):
         frozen_schemas = manager.freeze_system_prompt.call_args.args[1]
-        assert "remote_search" in {s["function"]["name"] for s in frozen_schemas}
+        names = {s["function"]["name"] for s in frozen_schemas}
+        assert ("remote_search" in names) is enabled
     client.connect_server.assert_called_once()
 
 
@@ -215,8 +217,48 @@ def test_parent_and_agent_runtime_freeze_mcp_schemas(tmp_path, monkeypatch):
 def test_mcp_parallel_safe_resolution(tmp_path, monkeypatch, server_extra, annotations, expected):
     """Baseline regression: MCP calls fan out in parallel unless the server's
     config or its tool annotations say the tool writes."""
-    configure(tmp_path, {"remote": {"url": "http://localhost:8000/mcp", **server_extra}})
+    configure(
+        tmp_path, {"remote": {"url": "http://localhost:8000/mcp", **server_extra}}
+    )
     t = tool("remote_search").model_copy(update={"annotations": annotations})
     fake_client(monkeypatch, [[t]])
     create_default_registry(ProjectContext(str(tmp_path)))
     assert definition.is_parallel_safe("remote_search", {"query": "x"}) is expected
+
+
+@pytest.mark.parametrize("name", ["agent", "create_agent", "report_outcome"])
+def test_agent_tool_name_is_reserved(tmp_path, monkeypatch, name):
+    configure(tmp_path, {"remote": {"url": "http://localhost/mcp"}})
+    fake_client(monkeypatch, [[tool(name)]])
+    registry = create_default_registry(ProjectContext(str(tmp_path)))
+    names = {s["function"]["name"] for s in registry.get_schemas()}
+    assert f"remote__{name}" in names and name not in names
+
+
+def test_main_has_no_report_handler(tmp_path, monkeypatch):
+    from ayder_cli.agents.definition import AgentDefinition
+    from ayder_cli.application import runtime_factory
+    from ayder_cli.core.config import Config
+    from ayder_cli.core.result import ToolError
+    from tests.loops.turn_fakes import ScriptedProvider, chunk
+
+    configure(tmp_path, {"remote": {"url": "http://localhost/mcp"}})
+    fake_client(monkeypatch, [[tool("remote_search")]])
+    ctx = ProjectContext(str(tmp_path))
+    main = create_default_registry(ctx)
+    monkeypatch.setattr(
+        runtime_factory.provider_orchestrator,
+        "create",
+        lambda cfg: ScriptedProvider([chunk("done")]),
+    )
+    runtime_factory.create_agent_runtime(
+        agent_config=AgentDefinition(name="a"),
+        parent_config=Config(),
+        project_ctx=ctx,
+        process_manager=MagicMock(),
+        permissions={"r"},
+    )
+    assert "report_outcome" not in {s["function"]["name"] for s in main.get_schemas()}
+    assert isinstance(
+        main.execute("report_outcome", {"status": "error", "reason": "x"}), ToolError
+    )

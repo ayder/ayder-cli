@@ -4,6 +4,7 @@ from __future__ import annotations
 
 import asyncio
 from dataclasses import dataclass, field
+from threading import Lock
 
 
 @dataclass
@@ -12,7 +13,7 @@ class AgentRun:
     generation: int
     agent_name: str
     started_at: float                       # monotonic() at dispatch
-    status: str = "working"                 # "queued" | "working" | "done" | "error" | "cancelled"
+    status: str = "working"                 # "queued" | "working" | "done" | "error" | "refused" | "cancelled"
     result: str = ""                        # final message; "" until finished
     error: str | None = None
     note_path: str | None = None
@@ -25,6 +26,21 @@ class AgentRun:
     drained: bool = False
     nudged: bool = False
     done_event: asyncio.Event = field(default_factory=asyncio.Event)
+    error_kind: str | None = None
+    warnings: list[str] = field(default_factory=list)
+    permission_flags: list[str] = field(default_factory=list)
+
+    _denied: list[str] = field(default_factory=list, init=False, repr=False)
+    _denied_lock: Lock = field(default_factory=Lock, init=False, repr=False, compare=False)
+
+    def record_denial(self, name: str, permission: str) -> None:
+        """Workers may finish concurrently or while the loop reads status."""
+        with self._denied_lock:
+            self._denied.append(f"{name} ({permission})")
+
+    def permission_denied(self) -> list[str]:
+        with self._denied_lock:
+            return self._denied.copy()
 
     def working_time(self, *, now: float) -> int:
         return int((self.finished_at if self.finished_at is not None else now) - self.started_at)
@@ -39,7 +55,7 @@ class AgentRun:
 
     @property
     def has_unread_result(self) -> bool:
-        return self.status in ("done", "error") and not self.drained
+        return self.status in ("done", "error", "refused") and not self.drained
 
     def to_status_dict(self, *, now: float) -> dict:
         d = {
@@ -59,4 +75,8 @@ class AgentRun:
             d["branch_name"] = self.branch_name
         if self.worktree_path:
             d["worktree_path"] = self.worktree_path
+        if denied := self.permission_denied():
+            d["permission_denied"] = denied
+        if self.error_kind:
+            d["error_kind"] = self.error_kind
         return d

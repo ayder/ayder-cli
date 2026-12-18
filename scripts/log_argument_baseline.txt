@@ -133,7 +133,6 @@
 {"class":"R-name","site":{"arg_index":"pos:0","expr":"self._model","message":"Context: model '{}' did not report context_length, using configured num_ctx={}","method":"info","path":"core/ollama_context_manager.py","qualname":"OllamaContextManager.detect_context_length"}}
 {"class":"R-count","site":{"arg_index":"pos:0","expr":"self._refused_count","message":"Refused {} unattributable tool-call fragment(s) ({} chars)","method":"warning","path":"loops/chat_loop.py","qualname":"_ToolCallAssembler.refusals"}}
 {"class":"R-path","site":{"arg_index":"pos:0","expr":"self._sock_path","message":"Messaging inbox listening at {}","method":"info","path":"services/messaging_inbox.py","qualname":"MessagingInbox.start"}}
-{"class":"R-name","site":{"arg_index":"pos:0","expr":"self.agent_name","message":"Agent '{}' auto-approving tool: {}","method":"debug","path":"agents/callbacks.py","qualname":"AgentCallbacks.request_confirmation"}}
 {"class":"R-name","site":{"arg_index":"pos:0","expr":"self.agent_name","message":"Agent '{}' failed","method":"exception","path":"agents/runner.py","qualname":"AgentRunner.run"}}
 {"class":"R-name","site":{"arg_index":"pos:0","expr":"self.agent_name","message":"agent token_usage: agent='{}' run_id={} tokens={}","method":"debug","path":"agents/callbacks.py","qualname":"AgentCallbacks.on_token_usage"}}
 {"class":"R-name","site":{"arg_index":"pos:0","expr":"self.agent_name","message":"agent tool_complete: agent='{}' run_id={} call_id='{}' result_chars={}","method":"trace","path":"agents/callbacks.py","qualname":"AgentCallbacks.on_tool_complete"}}
@@ -204,7 +203,6 @@
 {"class":"R-count","site":{"arg_index":"pos:1","expr":"message_chars","message":"Qwen streaming error: status={} message_chars={}","method":"error","path":"providers/impl/qwen.py","qualname":"QwenNativeProvider.stream_with_tools"}}
 {"class":"R-name","site":{"arg_index":"pos:1","expr":"missing","message":"Tool '{}' called with missing args {} ({} chars raw, keys={})","method":"warning","path":"loops/chat_loop.py","qualname":"ChatLoop._execute_tool_calls"}}
 {"class":"R-name","site":{"arg_index":"pos:1","expr":"model","message":"Driver {} self-claimed {!r}","method":"debug","path":"providers/impl/ollama_drivers/registry.py","qualname":"DriverRegistry.resolve"}}
-{"class":"R-name","site":{"arg_index":"pos:1","expr":"name","message":"Agent '{}' auto-approving tool: {}","method":"debug","path":"agents/callbacks.py","qualname":"AgentCallbacks.request_confirmation"}}
 {"class":"R-name","site":{"arg_index":"pos:1","expr":"name","message":"Discovered {} tools from {}","method":"debug","path":"tools/definition.py","qualname":"_discover_definitions"}}
 {"class":"R-name","site":{"arg_index":"pos:1","expr":"name","message":"Tool call id {} in one response; generated a new id for '{}'","method":"warning","path":"loops/chat_loop.py","qualname":"_ToolCallAssembler.settle_ids"}}
 {"class":"R-name","site":{"arg_index":"pos:1","expr":"name","message":"agent dispatch: run #{} agent='{}' gen={} task_id={} branch={}","method":"debug","path":"agents/registry.py","qualname":"AgentRegistry.create_run"}}

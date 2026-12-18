@@ -2,6 +2,7 @@
 
 import re
 import tomllib
+from fnmatch import fnmatchcase
 from typing import Any, Literal, Self
 
 import tomlkit
@@ -18,7 +19,12 @@ from ayder_cli.core.reasoning import ReasoningEffort, ThinkOption
 
 AGENT_NAME = re.compile(r"[A-Za-z0-9_-]+")
 CONNECTION_KEYS = frozenset({"base_url", "api_key", "driver"})
-_RESERVED = {"agent", "create_agent", "report_outcome"}
+RESERVED_AGENT_TOOLS = frozenset({"agent", "create_agent", "report_outcome"})
+
+
+def matches_tool(name: str, pattern: str) -> bool:
+    """Only * is special. Quote the other fnmatch metacharacters."""
+    return fnmatchcase(name, pattern.replace("[", "[[]").replace("?", "[?]"))
 
 
 def split_header(text: str) -> tuple[dict[str, Any], str]:
@@ -83,6 +89,21 @@ class AgentDefinition(BaseModel):
             field = ".".join(map(str, issue["loc"]))
             raise ValueError(f"{filename}: {field}: {issue['msg']}") from exc
 
+    def tool_warnings(self, names: set[str]) -> list[str]:
+        """Preview allow patterns before this agent's denies and permission filter."""
+        return [
+            f"Warning: tool pattern '{pattern}' matches no session tool."
+            for pattern in self.tools or ()
+            if not any(matches_tool(name, pattern) for name in names - RESERVED_AGENT_TOOLS)
+        ]
+
+    def allows_tool(self, name: str) -> bool:
+        if name in RESERVED_AGENT_TOOLS:
+            return False
+        if self.tools is not None and not any(matches_tool(name, p) for p in self.tools):
+            return False
+        return not any(matches_tool(name, p) for p in self.deny_tools or ())
+
     def render(self) -> str:
         """Serialize to TOML front matter followed by the exact prompt."""
         header = self.model_dump(
@@ -99,7 +120,7 @@ class AgentDefinition(BaseModel):
     @classmethod
     def _check_tools(cls, names: list[str] | None) -> list[str] | None:
         for name in names or ():
-            if name in _RESERVED:
+            if name in RESERVED_AGENT_TOOLS:
                 raise ValueError(f"reserved agent tool {name}")
         return names
 

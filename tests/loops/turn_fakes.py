@@ -231,6 +231,11 @@ class RecordingRegistry:
         self.raises = dict(raises or {})
         self.default = default
 
+    def agent_definition(self, name: str):
+        from ayder_cli.tools.definition import TOOL_DEFINITIONS_BY_NAME
+
+        return TOOL_DEFINITIONS_BY_NAME.get(name)
+
     def execute(self, name: str, arguments: dict) -> Any:
         self.calls.append((name, dict(arguments)))
         if name in self.raises:

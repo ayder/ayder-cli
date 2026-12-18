@@ -283,6 +283,7 @@ def test_call_threads_base_branch_to_create_run(monkeypatch):
                             base_branch=base_branch, timeout=timeout)
             return 1
         def run_label(self, rid): return None
+        def dispatch_details(self, rid): return [], []
     handler = create_agent_handler(_Reg())
     handler(action="call", name="coder", task="x",
             branch_name="agent/x", base_branch="dev")
@@ -318,3 +319,18 @@ async def test_worktree_agent_keeps_the_session_scratch_dir(tmp_path, monkeypatc
     await reg.await_run(rid, timeout_s=10)
 
     assert seen["scratch"] == scratch.resolve()
+
+
+@needs_git
+@pytest.mark.asyncio
+async def test_no_commit_is_a_run_failure(tmp_path, monkeypatch):
+    from tests.agents.test_integration import dispatch, result_of, role, session
+    from tests.loops.turn_fakes import chunk
+
+    folder, _, _, request = session(tmp_path, monkeypatch, [chunk("review complete")])
+    _init_repo(tmp_path / "project")
+    role(folder)
+    await dispatch(request, branch_name="agent/empty", base_branch="main")
+    payload = await result_of(request)
+    assert payload["error"] == "no commit on branch"
+    assert payload.get("error_kind") == "run"

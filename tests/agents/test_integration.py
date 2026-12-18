@@ -2,6 +2,7 @@
 
 import asyncio
 import json
+import sys
 from unittest.mock import MagicMock
 
 import pytest
@@ -9,31 +10,57 @@ import pytest
 from ayder_cli.agents.catalog import AgentCatalog
 from ayder_cli.agents.registry import AgentRegistry
 from ayder_cli.agents.tool import create_agent_handler
+from ayder_cli.core import config
 from ayder_cli.core.config import load_config, load_config_for_provider
 from ayder_cli.core.result import ToolError
 from ayder_cli.providers import provider_orchestrator
 from tests.agents.test_catalog import matrix, setup_project
-from tests.loops.turn_fakes import ScriptedProvider, Stall, chunk
+from tests.loops.turn_fakes import ScriptedProvider, Stall, chunk, delta
 
 
-def session(tmp_path, monkeypatch, *scripts):
+@pytest.fixture(autouse=True)
+def _isolate_global_plugins(install_global_plugins):
+    """Replace import-time plugins before each test adds its own fixtures."""
+    install_global_plugins()
+
+
+def session(
+    tmp_path, monkeypatch, *scripts, slots=1, cloud=False, grants=None, tags=None
+):
     ctx = setup_project(tmp_path, monkeypatch)
     provider = ScriptedProvider(*scripts)
-    monkeypatch.setattr(provider_orchestrator, "create", lambda cfg: provider)
+    with config.CONFIG_PATH.open("a") as file:
+        file.write("\n[retry]\nenabled=false\n")
+        if cloud:
+            file.write('[llm.cloud]\ndriver="anthropic"\nmodel="C"\napi_key="dummy"\n')
+            monkeypatch.setitem(sys.modules, "anthropic", None)
+    create = provider_orchestrator.create
+
+    def scripted(cfg):
+        if cloud and cfg.provider == "cloud":
+            return create(cfg)
+        return provider
+
+    monkeypatch.setattr(provider_orchestrator, "create", scripted)
+    from ayder_cli.tools.registry import create_default_registry
+
+    main = create_default_registry(ctx)
     registry = AgentRegistry(
         catalog=AgentCatalog(ctx),
         parent_config=load_config(),
         project_ctx=ctx,
         process_manager=MagicMock(),
-        permissions={"r", "w"},
-        max_concurrent_agents=1,
+        permissions={"r", "w", "x", "http"} if grants is None else grants,
+        read_tags=lambda: tags,
+        read_inventory=main.selected_names,
+        max_concurrent_agents=slots,
     )
     registry.set_loop(asyncio.get_running_loop())
     handler = create_agent_handler(registry)
 
-    async def request(action="list", **kwargs):
+    async def request(action="list", *, raw=False, **kwargs):
         result = await asyncio.to_thread(handler, action=action, **kwargs)
-        if action == "call":
+        if raw or action == "call":
             return result
         return json.loads(result)
 
@@ -184,10 +211,14 @@ async def test_definition_while_queued(tmp_path, monkeypatch, delete):
 
 
 @pytest.mark.asyncio
-async def test_definition_settings_are_inert_for_runs(tmp_path, monkeypatch):
+async def test_tools_apply_but_context_is_still_inert(tmp_path, monkeypatch):
     stall = Stall()
     folder, registry, provider, request = session(
-        tmp_path, monkeypatch, [stall, chunk("first result")], [chunk("second result")]
+        tmp_path,
+        monkeypatch,
+        [stall, chunk("first result")],
+        [chunk("second result")],
+        grants={"r", "w"},
     )
     folder.mkdir(parents=True)
     (folder / "r.md").write_text(
@@ -214,4 +245,707 @@ async def test_definition_settings_are_inert_for_runs(tmp_path, monkeypatch):
         assert [m["content"] for m in messages if m["role"] == "user"] == [task]
         assert "first result" not in str(messages)
         names = {s["function"]["name"] for s in schemas}
-        assert {"bash", "read_file"} <= names and "agent" not in names
+        assert names == {"read_file", "report_outcome"}
+
+
+ECHO = "task_id: TASK-1\ntask_preview: inspect"
+
+
+def calls(*tools, text=""):
+    return chunk(
+        text,
+        calls=[
+            delta(f"call_{i}", name, json.dumps(args))
+            for i, (name, args) in enumerate(tools)
+        ],
+    )
+
+
+READ = ("read_file", {"file_path": "README.md"})
+
+
+def role(folder, header="", name="a"):
+    folder.mkdir(parents=True, exist_ok=True)
+    prefix = f"---\n{header}\n---\n" if header else ""
+    (folder / f"{name}.md").write_text(prefix + "Review.")
+
+
+async def dispatch(request, number=1, name="a", **kwargs):
+    reply = await request("call", name=name, task="inspect", **kwargs)
+    assert f"run #{number}" in reply, reply
+    return reply
+
+
+async def result_of(request, number=1, *, raw=False):
+    return await request("read_result", run_id=number, wait=True, timeout_s=5, raw=raw)
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize(
+    "reply,header,kind",
+    [
+        ([RuntimeError("auth 401")], "", "provider"),
+        ([], "", "provider"),
+        ([chunk(ECHO)], "", "run"),
+        ([chunk("   ")], "", "run"),
+        ([calls(READ)], "max_iterations=1", "run"),
+    ],
+)
+async def test_failure_kind_reaches_result(tmp_path, monkeypatch, reply, header, kind):
+    folder, _, _, request = session(tmp_path, monkeypatch, reply)
+    role(folder, header)
+    await dispatch(request)
+    payload = await result_of(request)
+    assert payload["status"] == "error"
+    assert payload.get("error_kind") == kind
+    if kind == "provider":
+        assert payload["error"] in payload["result"]
+        assert payload["result"].strip() != payload["error"]
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("prefix", ["", ECHO + "\n"])
+async def test_verdict_is_a_deliverable(tmp_path, monkeypatch, prefix):
+    answer = prefix + "VERDICT: REJECTED"
+    folder, _, _, request = session(tmp_path, monkeypatch, [chunk(answer)])
+    role(folder)
+    await dispatch(request)
+    payload = await result_of(request)
+    assert payload["status"] == "done"
+    assert payload["result"] == answer
+    assert "error_kind" not in payload
+
+
+@pytest.mark.asyncio
+async def test_blank_final_does_not_return_tool_prose(tmp_path, monkeypatch):
+    folder, _, _, request = session(
+        tmp_path, monkeypatch, [calls(READ, text="working")], [chunk("   ")]
+    )
+    role(folder)
+    await dispatch(request)
+    payload = await result_of(request)
+    assert payload["status"] == "error"
+    assert payload.get("error_kind") == "run"
+
+
+@pytest.mark.asyncio
+async def test_cancelled_result_omits_kind(tmp_path, monkeypatch):
+    stall = Stall()
+    folder, registry, _, request = session(tmp_path, monkeypatch, [stall])
+    role(folder)
+    await dispatch(request)
+    await asyncio.wait_for(stall.entered.wait(), 5)
+    registry.cancel("a")
+    await asyncio.wait_for(registry._runs[1].done_event.wait(), 5)
+    assert not registry.snapshot()[0]["has_unread_result"]
+    assert not registry.pending_nudge()
+    payload = await result_of(request)
+    assert payload["status"] == "cancelled"
+    assert "error_kind" not in payload
+
+
+@pytest.mark.asyncio
+async def test_unavailable_sdk_is_provider_failure(tmp_path, monkeypatch):
+    folder, _, _, request = session(tmp_path, monkeypatch, [chunk("ok")], cloud=True)
+    role(folder, 'provider="cloud"')
+    await dispatch(request)
+    payload = await result_of(request)
+    assert "ayder-cli[anthropic]" in payload["error"]
+    assert payload.get("error_kind") == "provider"
+    assert payload["error"] in payload["result"]
+    assert payload["result"].strip() != payload["error"]
+
+
+CALL_A = ("agent", {"action": "call", "name": "a", "task": "inspect"})
+WAIT_A = ("agent", {"action": "read_result", "run_id": 1, "wait": True})
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("case", ["echo", "limit", "timeout"])
+async def test_soft_failure_allows_retry(tmp_path, monkeypatch, case):
+    first = {"echo": chunk(ECHO), "limit": calls(READ), "timeout": Stall()}[case]
+    folder, _, _, request = session(tmp_path, monkeypatch, [first], [chunk("fixed")])
+    role(folder, "max_iterations=1" if case == "limit" else "")
+    await dispatch(request, timeout_s=1)
+    assert (await result_of(request))["error_kind"] == "run"
+    await dispatch(request, 2)
+    await collect(request, 2, "fixed")
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("case", ["sdk", "stream", "empty"])
+async def test_only_provider_failure_blocks_its_name(tmp_path, monkeypatch, case):
+    scripts = (
+        []
+        if case == "sdk"
+        else [[RuntimeError("auth 401")] if case == "stream" else []]
+    )
+    folder, registry, _, request = session(
+        tmp_path, monkeypatch, *scripts, [chunk("other")], cloud=case == "sdk"
+    )
+    role(folder, 'provider="cloud"' if case == "sdk" else "")
+    role(folder, name="b")
+    await dispatch(request)
+    payload = await result_of(request)
+    refusal = await request("call", name="a", task="retry")
+    assert isinstance(refusal, ToolError) and refusal.category == "execution"
+    assert payload["error"] in refusal
+    assert len(registry.snapshot()) == 1
+    await dispatch(request, 2, "b")
+    await collect(request, 2, "other")
+
+
+@pytest.mark.asyncio
+async def test_later_success_does_not_clear_provider_block(tmp_path, monkeypatch):
+    stall = Stall()
+    folder, _, _, request = session(
+        tmp_path,
+        monkeypatch,
+        [stall, chunk("done")],
+        [RuntimeError("auth 401")],
+        slots=2,
+    )
+    role(folder)
+    await dispatch(request)
+    await asyncio.wait_for(stall.entered.wait(), 5)
+    try:
+        await dispatch(request, 2)
+        assert (await result_of(request, 2))["error_kind"] == "provider"
+    finally:
+        stall.release.set()
+    await collect(request, 1, "done")
+    assert "auth 401" in await request("call", name="a", task="retry")
+
+
+def report(status="refused", reason="needs edits"):
+    return "report_outcome", {"status": status, "reason": reason}
+
+
+def offered(provider, i=0):
+    return {schema["function"]["name"] for schema in provider.schemas[i]}
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize(
+    "status,reason", [("refused", "needs edits"), ("error", "bad input")]
+)
+async def test_reported_status_is_collectable(tmp_path, monkeypatch, status, reason):
+    folder, registry, provider, request = session(
+        tmp_path,
+        monkeypatch,
+        [calls(report(status, reason))],
+        [chunk("cannot proceed")],
+        [chunk("fixed")],
+    )
+    role(folder)
+    await dispatch(request)
+    await asyncio.wait_for(registry._runs[1].done_event.wait(), 5)
+    row = (await request("status"))["agents"][0]
+    assert row["status"] == status and row["has_unread_result"]
+    assert "report_outcome" in offered(provider)
+    assert provider.requests[1][-1]["content"]
+    pending = registry.pending_nudge()
+    assert [r.run_id for r in pending] == [1]
+    registry.mark_nudged(pending)
+    assert not registry.pending_nudge()
+    raw = await result_of(request, raw=True)
+    assert isinstance(raw, ToolError) and raw.category == "execution"
+    payload = json.loads(raw)
+    assert (payload["error"], payload["result"]) == (reason, "cannot proceed")
+    assert payload["error_kind"] == "run"
+    assert "cannot proceed" in (folder.parent.parent / payload["note_path"]).read_text()
+    assert not registry.snapshot()[0]["has_unread_result"]
+    await dispatch(request, 2)
+    await collect(request, 2, "fixed")
+
+
+@pytest.mark.asyncio
+async def test_last_valid_report_wins(tmp_path, monkeypatch):
+    folder, _, provider, request = session(
+        tmp_path,
+        monkeypatch,
+        [
+            calls(
+                report("error", "first"),
+                report("refused", "second"),
+                report("done", "invalid"),
+            )
+        ],
+        [chunk("final")],
+    )
+    role(folder)
+    await dispatch(request)
+    result = await result_of(request)
+    assert (result["status"], result["error"]) == ("refused", "second")
+    assert provider.requests[1][-1]["content"] != provider.requests[1][-2]["content"]
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize(
+    "status,case",
+    [
+        ("refused", "blank"),
+        ("refused", "empty"),
+        ("refused", "request"),
+        ("refused", "limit"),
+        ("error", "request"),
+    ],
+)
+async def test_report_survives_blank_or_failed_final(
+    tmp_path, monkeypatch, status, case
+):
+    followup = {
+        "blank": [[chunk("   ")]],
+        "empty": [[]],
+        "request": [[RuntimeError("auth 401")]],
+        "limit": [],
+    }
+    folder, _, _, request = session(
+        tmp_path,
+        monkeypatch,
+        [calls(report(status), text="working")],
+        *followup[case],
+        [chunk("fixed")],
+    )
+    role(folder, "max_iterations=1" if case == "limit" else "")
+    await dispatch(request)
+    result = await result_of(request)
+    assert result["status"] == status and result["error_kind"] == "run"
+    assert result["result"] == ""
+    assert "needs edits" in result["error"]
+    if case == "blank":
+        assert result["error"] == "needs edits"
+    else:
+        expected = {
+            "empty": "empty response",
+            "request": "auth 401",
+            "limit": "max_iterations",
+        }
+        assert expected[case] in result["error"]
+    await dispatch(request, 2)
+    await collect(request, 2, "fixed")
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("stop", [True, False])
+async def test_stop_and_timeout_override_report(tmp_path, monkeypatch, stop):
+    stall = Stall()
+    folder, registry, provider, request = session(
+        tmp_path, monkeypatch, [calls(report())], [stall], [chunk("fixed")]
+    )
+    role(folder)
+    await dispatch(request, timeout_s=1)
+    await asyncio.wait_for(stall.entered.wait(), 5)
+    if stop:
+        registry.cancel("a")
+    result = await result_of(request)
+    assert "report_outcome" in offered(provider)
+    assert provider.requests[1][-1]["content"]
+    assert "needs edits" not in result["error"]
+    if stop:
+        assert result["status"] == "cancelled" and "error_kind" not in result
+    else:
+        assert result["status"] == "error" and result["error_kind"] == "run"
+        assert "timeout" in result["error"]
+    await dispatch(request, 2)
+    await collect(request, 2, "fixed")
+
+
+@pytest.mark.asyncio
+async def test_queued_file_uses_current_profile(tmp_path, monkeypatch):
+    stall = Stall()
+    folder, reg, provider, request = session(
+        tmp_path, monkeypatch, [stall, chunk("busy")], [chunk("review complete")]
+    )
+    role(folder, name="b")
+    role(folder)
+    await dispatch(request, name="b")
+    try:
+        await asyncio.wait_for(stall.entered.wait(), 5)
+        await dispatch(request, 2)
+        (folder / "a.md").write_text("REPLACEMENT")
+        reg.set_parent_config(load_config_for_provider("remote"))
+    finally:
+        stall.release.set()
+    await collect(request, 2, "review complete")
+    assert "Review." in provider.requests[1][0]["content"]
+    assert provider.models == ["L", "R"]
+
+
+def write(path):
+    return "file_editor", {
+        "operation": "write",
+        "file_path": str(path),
+        "content": "mark",
+    }
+
+
+def tool_results(provider, i=1):
+    return [msg["content"] for msg in provider.requests[i] if msg["role"] == "tool"]
+
+
+@pytest.mark.asyncio
+async def test_file_patterns_control_offers_and_execution(
+    tmp_path, monkeypatch, install_global_plugins
+):
+    from ayder_cli.agents.definition import AgentDefinition
+    from ayder_cli.application.runtime_factory import create_agent_runtime
+    from ayder_cli.core.context_manager_factory import context_manager_factory
+    from ayder_cli.tools.definition import TOOL_DEFINITIONS_BY_NAME
+
+    install_global_plugins(
+        dict(name="demo", tags=("demo",), system_prompt="DEMO_BLOCK"),
+        dict(name="bad", tags=("bad",), system_prompt="BAD_BLOCK"),
+    )
+    frozen = []
+    create = context_manager_factory.create
+
+    def record(cfg):
+        manager = create(cfg)
+        freeze = manager.freeze_system_prompt
+
+        def capture(prompt, schemas):
+            frozen.append((prompt, schemas))
+            return freeze(prompt, schemas)
+
+        manager.freeze_system_prompt = capture
+        return manager
+
+    monkeypatch.setattr(context_manager_factory, "create", record)
+    rejected = [
+        write("victim"),
+        ("bad_tool", {}),
+        ("agent", {"action": "list"}),
+        ("invented", {}),
+    ]
+    folder, reg, provider, request = session(
+        tmp_path, monkeypatch, [calls(*rejected)], [chunk("review complete")]
+    )
+    role(
+        folder,
+        'tools=["file_*","read*","*tool","skill"]\ndeny_tools=["*editor","bad_*"]',
+    )
+    await dispatch(request)
+    result = await result_of(request)
+    expected = {"file_explorer", "read_file", "demo_tool", "skill", "report_outcome"}
+    assert offered(provider) == offered(provider, 1) == expected
+    assert provider.schemas[0] == provider.schemas[1] == frozen[0][1]
+    prompt = provider.requests[0][0]["content"]
+    assert prompt == frozen[0][0] == provider.requests[1][0]["content"]
+    block = TOOL_DEFINITIONS_BY_NAME["skill"].system_prompt
+    assert block and block in prompt
+    assert "DEMO_BLOCK" in prompt and "BAD_BLOCK" not in prompt
+    for (name, _), error in zip(rejected, tool_results(provider), strict=True):
+        assert name in error and "not given" in error
+    assert not (tmp_path / "project/victim").exists()
+    assert "permission_denied" not in result
+    rt = create_agent_runtime(
+        agent_config=AgentDefinition.parse("a.md", (folder / "a.md").read_text()),
+        parent_config=load_config(),
+        project_ctx=reg._project_ctx,
+        process_manager=MagicMock(),
+        permissions={"r", "w"},
+        session_tags=None,
+    )
+    assert set(rt.tool_registry.get_registered_tools()) == expected
+    refusal = rt.tool_registry.execute("file_editor", {})
+    assert isinstance(refusal, ToolError) and "not given" in refusal
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize(
+    "header,extra",
+    [
+        ("tools=[]", set()),
+        ('tools=["read?file","[b]ash"]', set()),
+        ('deny_tools=["*"]', set()),
+        ('tools=["read*_file","*ash"]', {"read_file", "bash"}),
+    ],
+)
+async def test_empty_and_literal_patterns(tmp_path, monkeypatch, header, extra):
+    folder, _, provider, request = session(
+        tmp_path, monkeypatch, [chunk("review complete")]
+    )
+    role(folder, header)
+    await dispatch(request)
+    await collect(request, 1, "review complete")
+    assert offered(provider) == extra | {"report_outcome"}
+
+
+EXCLUSIONS = ['tools=["read_file"]', 'deny_tools=["bash"]']
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("header", EXCLUSIONS)
+async def test_bash_exclusion(tmp_path, monkeypatch, header):
+    folder, _, provider, request = session(
+        tmp_path, monkeypatch, [chunk("review complete")]
+    )
+    role(folder, header)
+    await dispatch(request)
+    await collect(request, 1, "review complete")
+    assert "bash" not in offered(provider)
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("header", ["", 'tools=["*"]'])
+async def test_default_fleet_has_all_session_tools(tmp_path, monkeypatch, header):
+    from ayder_cli.tools.definition import _BUILTIN_DEFINITIONS
+
+    folder, _, provider, request = session(
+        tmp_path, monkeypatch, [chunk("review complete")]
+    )
+    role(folder, header)
+    await dispatch(request)
+    await collect(request, 1, "review complete")
+    assert offered(provider) == {td.name for td in _BUILTIN_DEFINITIONS} | {
+        "report_outcome"
+    }
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("header", ["", *EXCLUSIONS])
+async def test_shell_block_tracks_bash(tmp_path, monkeypatch, header):
+    from ayder_cli.application.runtime_factory import AGENT_SHELL_BLOCK
+
+    folder, _, provider, request = session(
+        tmp_path, monkeypatch, [chunk("review complete")]
+    )
+    role(folder, header)
+    await dispatch(request)
+    await collect(request, 1, "review complete")
+    assert AGENT_SHELL_BLOCK
+    assert (AGENT_SHELL_BLOCK in provider.requests[0][0]["content"]) == (not header)
+
+
+@pytest.mark.asyncio
+async def test_unmatched_allow_is_advisory(tmp_path, monkeypatch):
+    folder, _, _, request = session(tmp_path, monkeypatch, [chunk("review complete")])
+    role(
+        folder,
+        'tools=["read*","absent_*","typo"]\ndeny_tools=["read_file","also_absent"]',
+    )
+    row = (await request())["agents"][0]
+    reply = await dispatch(request)
+    await collect(request, 1, "review complete")
+    for text in (str(row.get("warnings", [])), reply):
+        assert "absent_*" in text and "typo" in text
+        assert not any(
+            pattern in text for pattern in ("read*", "read_file", "also_absent")
+        )
+
+
+@pytest.mark.asyncio
+async def test_no_allow_warning_for_default(tmp_path, monkeypatch):
+    folder, _, _, request = session(tmp_path, monkeypatch, [chunk("review complete")])
+    role(folder)
+    assert not (await request())["agents"][0].get("warnings")
+    assert "warning" not in (await dispatch(request)).lower()
+    await collect(request, 1, "review complete")
+
+
+DENIAL = "Permission denied for 'file_editor': requires 'w' (session: readOnly, noExecute, noHttp)"
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("end", ["done", "refused", "timeout", "cancelled"])
+async def test_read_only_denial_and_scratch(tmp_path, monkeypatch, end):
+    stall = Stall()
+    target = tmp_path / "scratch/ok"
+    name, args = write(target)
+    args["path"] = args.pop("file_path")
+    tools = [write("project.txt"), (name, args)]
+    if end == "refused":
+        tools.append(report())
+    folder, reg, provider, request = session(
+        tmp_path,
+        monkeypatch,
+        [calls(*tools)],
+        [stall, chunk("review complete")],
+        grants={"r"},
+    )
+    role(folder)
+    await dispatch(request, timeout_s=1 if end == "timeout" else 10)
+    try:
+        await asyncio.wait_for(stall.entered.wait(), 5)
+        assert not (tmp_path / "project/project.txt").exists()
+        assert target.read_text() == "mark"
+        assert tool_results(provider)[0] == DENIAL
+        status = (await request("status"))["agents"][0]
+        assert status["status"] == "working"
+        assert status["permission_denied"] == ["file_editor (w)"]
+        assert (await request("read_result", run_id=1))["permission_denied"] == [
+            "file_editor (w)"
+        ]
+        if end == "cancelled":
+            reg.cancel("a")
+        elif end != "timeout":
+            stall.release.set()
+        result = await result_of(request)
+        assert result["permission_denied"] == ["file_editor (w)"]
+        assert (await request("read_result", run_id=1))["permission_denied"] == [
+            "file_editor (w)"
+        ]
+        assert result["status"] == ("error" if end == "timeout" else end)
+        if end == "done":
+            assert (
+                "review complete"
+                in (folder.parent.parent / result["note_path"]).read_text()
+            )
+    finally:
+        stall.release.set()
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("case", ["symlink", "no_scratch", "traversal", "absolute"])
+async def test_scratch_boundary(tmp_path, monkeypatch, case):
+    scratch = tmp_path / "scratch"
+    candidate = {
+        "symlink": scratch / "link/out",
+        "no_scratch": scratch / "out",
+        "traversal": scratch / "../project/out",
+        "absolute": tmp_path / "project/out",
+    }[case]
+    folder, reg, provider, request = session(
+        tmp_path,
+        monkeypatch,
+        [calls(write(candidate))],
+        [chunk("review complete")],
+        grants={"r"},
+    )
+    if case == "symlink":
+        (scratch / "link").symlink_to(tmp_path / "project")
+    elif case == "no_scratch":
+        reg._project_ctx.scratch_dir = None
+    role(folder)
+    await dispatch(request)
+    result = await result_of(request)
+    assert tool_results(provider) == [DENIAL]
+    assert result["permission_denied"] == ["file_editor (w)"]
+    assert not candidate.exists()
+
+
+async def run_path_plugin(tmp_path, monkeypatch, args):
+    from tests.tools.plugin_fixtures import write_plugin
+
+    folder, _, provider, request = session(
+        tmp_path,
+        monkeypatch,
+        [calls(("move_tool", args))],
+        [chunk("review complete")],
+        grants={"r"},
+    )
+    role(folder)
+    plugin = write_plugin(folder.parent / "plugins", "move", tags=("core",))
+    definition = next(plugin.glob("*_defs.py"))
+    definition.write_text(
+        definition.read_text()
+        .replace(
+            "parameters=", "permission='w', path_parameters=('src', 'dst'), parameters="
+        )
+        .replace(
+            "'properties': {}",
+            "'properties': {'src': {'type': 'string'}, 'dst': {'type': 'string'}}",
+        )
+    )
+    implementation = next(plugin.glob("*_impl.py"))
+    implementation.write_text(
+        implementation.read_text().replace("run()", "run(src=None, dst=None)")
+    )
+    await dispatch(request)
+    result = await result_of(request)
+    assert "move_tool" in offered(provider)
+    return tool_results(provider), result
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("case", ["none", "empty", "mixed"])
+async def test_all_supplied_write_paths_must_be_scratch(
+    tmp_path, monkeypatch, restore_tool_tables, case
+):
+    args = {
+        "none": {},
+        "empty": {"src": ""},
+        "mixed": {"src": str(tmp_path / "scratch/in"), "dst": "project.txt"},
+    }[case]
+    messages, result = await run_path_plugin(tmp_path, monkeypatch, args)
+    assert messages == [DENIAL.replace("file_editor", "move_tool")]
+    assert result["permission_denied"] == ["move_tool (w)"]
+
+
+@pytest.mark.asyncio
+async def test_two_scratch_paths_run(tmp_path, monkeypatch, restore_tool_tables):
+    args = {key: str(tmp_path / "scratch" / key) for key in ["src", "dst"]}
+    messages, result = await run_path_plugin(tmp_path, monkeypatch, args)
+    assert messages == ["ran move"]
+    assert "permission_denied" not in result
+
+
+@pytest.mark.asyncio
+async def test_read_only_exact_tools(tmp_path, monkeypatch):
+    from ayder_cli.application.runtime_factory import AGENT_SHELL_BLOCK
+
+    folder, _, provider, request = session(
+        tmp_path,
+        monkeypatch,
+        [calls(("bash", {"command": "true"}))],
+        [chunk("review complete")],
+        grants={"r"},
+    )
+    role(folder)
+    await dispatch(request)
+    result = await result_of(request)
+    assert offered(provider) == {
+        "file_explorer",
+        "read_file",
+        "search_codebase",
+        "get_project_structure",
+        "skill",
+        "file_editor",
+        "report_outcome",
+    }
+    assert AGENT_SHELL_BLOCK not in provider.requests[0][0]["content"]
+    (error,) = tool_results(provider)
+    assert "bash" in error and "not given" in error
+    assert "permission_denied" not in result
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize(
+    "grants,expected",
+    [
+        ({"r"}, ["readOnly", "noExecute", "noHttp"]),
+        ({"r", "x"}, ["readOnly", "noHttp"]),
+        ({"r", "w", "http"}, ["noExecute"]),
+        ({"r", "w", "x", "http"}, []),
+    ],
+)
+async def test_permission_flags_at_list_call_and_start(
+    tmp_path, monkeypatch, grants, expected
+):
+    from ayder_cli.prompts import (
+        ENVIRONMENT_PROMPT,
+        READ_ONLY_GUIDANCE,
+        agent_permission_block,
+    )
+
+    folder, _, provider, request = session(
+        tmp_path, monkeypatch, [chunk("review complete")], grants=grants
+    )
+    role(folder)
+    payload = await request()
+    reply = await dispatch(request)
+    await collect(request, 1, "review complete")
+    assert payload.get("permission_flags", []) == expected
+    flags = ["readOnly", "noExecute", "noHttp"]
+    assert [flag for flag in flags if flag in reply] == expected
+    prompt = provider.requests[0][0]["content"]
+    block = agent_permission_block(expected)
+    if expected:
+        assert block and block in prompt
+        assert prompt.index(ENVIRONMENT_PROMPT.split("{")[0]) < prompt.index(block)
+        assert ", ".join(expected) in block
+    else:
+        assert not block and agent_permission_block(flags) not in prompt
+    assert [flag for flag in flags if flag in prompt] == expected
+    assert (READ_ONLY_GUIDANCE in prompt) == ("w" not in grants)

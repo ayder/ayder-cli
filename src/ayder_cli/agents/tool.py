@@ -9,10 +9,11 @@ from __future__ import annotations
 
 import asyncio
 import json
+from dataclasses import dataclass
 from typing import TYPE_CHECKING, Callable
 
 from ayder_cli.agents.registry import _LOOP_ANSWER_MARGIN_S, RegistryLoopTimeout
-from ayder_cli.core.result import ToolError
+from ayder_cli.core.result import ToolError, ToolSuccess
 from ayder_cli.tools.definition import ToolDefinition, parallel_safe_when
 
 if TYPE_CHECKING:
@@ -48,7 +49,8 @@ _AGENT_USAGE = "\n".join([
     "once to collect them.",
     "",
     "**Rules:** dispatch the same agent multiple times if useful; only use an agent "
-    "whose specialty matches; on failure, handle the task yourself.",
+    "whose specialty matches. Bring provider failures to the user. For other failures, "
+    "adjust the task or call and retry when appropriate.",
 ])
 
 AGENT_TOOL_DEFINITION = ToolDefinition(
@@ -151,7 +153,43 @@ def register_agent_tool(
 
 
 # Terminal statuses that mean the run failed; collecting one is a ToolError.
-_FAILED_STATUSES = ("error", "timeout", "cancelled")
+_FAILED_STATUSES = ("error", "timeout", "cancelled", "refused")
+
+
+REPORT_OUTCOME = ToolDefinition(
+    name="report_outcome",
+    description=(
+        "Report refused if the task requires something you cannot do, or error "
+        "if you cannot complete it. Follow with your final message."
+    ),
+    parameters={
+        "type": "object",
+        "properties": {
+            "status": {"type": "string", "enum": ["refused", "error"]},
+            "reason": {"type": "string", "description": "Why you cannot finish."},
+        },
+        "required": ["status", "reason"],
+    },
+    system_prompt=(
+        "\nIf the task requires a tool or permission you lack, call report_outcome "
+        "with status refused and a reason, then give your final answer. "
+        "Use status error for other failures.\n"
+    ),
+)
+
+
+@dataclass
+class OutcomeRecorder:
+    """One agent run's last valid report, independent of the turn outcome."""
+
+    status: str | None = None
+    reason: str = ""
+
+    def record(self, status: str, reason: str) -> ToolSuccess | ToolError:
+        if status not in ("refused", "error"):
+            return ToolError("Status must be refused or error.", "validation")
+        self.status, self.reason = status, reason
+        return ToolSuccess("Outcome recorded. End with your final message now.")
 
 
 def create_agent_handler(registry: AgentRegistry) -> Callable[..., str]:
@@ -233,11 +271,18 @@ def create_agent_handler(registry: AgentRegistry) -> Callable[..., str]:
             )
             if isinstance(result, int):
                 label = registry._on_loop(lambda: registry.run_label(result))
+                warnings, flags = registry._on_loop(
+                    lambda: registry.dispatch_details(result)
+                )
+                permissions = f" Permissions: {', '.join(flags)}." if flags else ""
+                details = " ".join(warnings)
                 bound = f" for {label}" if label else ""
                 return (
                     f"Dispatched '{name}' as run #{result}{bound}. "
                     f'Poll with agent(action="status"); collect with '
                     f'agent(action="read_result", run_id={result}).'
+                    + permissions
+                    + (f" {details}" if details else "")
                 )
             return result
 
