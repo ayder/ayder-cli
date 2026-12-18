@@ -92,12 +92,17 @@ class AgentDefinition(BaseModel):
                 key not in cls.model_fields and key != "thinking"
             ):
                 raise ValueError(f"{filename}: unknown header key {key}")
+        return cls.from_fields(filename, name=name, system_prompt=body, **header)
+
+    @classmethod
+    def from_fields(cls, label: str, **fields: Any) -> Self:
+        """Validate a file or session definition without echoing input values."""
         try:
-            return cls(name=name, system_prompt=body, **header)
+            return cls.model_validate(fields)
         except ValidationError as exc:
             issue = exc.errors(include_input=False)[0]
             field = ".".join(map(str, issue["loc"]))
-            raise ValueError(f"{filename}: {field}: {issue['msg']}") from exc
+            raise ValueError(f"{label}: {field}: {issue['msg']}") from exc
 
     def tool_warnings(self, names: set[str]) -> list[str]:
         """Preview allow patterns before this agent's denies and permission filter."""

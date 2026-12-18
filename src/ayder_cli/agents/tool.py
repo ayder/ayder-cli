@@ -12,6 +12,7 @@ import json
 from dataclasses import dataclass
 from typing import TYPE_CHECKING, Callable
 
+from ayder_cli.agents.definition import AGENT_NAME, AgentDefinition
 from ayder_cli.agents.registry import _LOOP_ANSWER_MARGIN_S, RegistryLoopTimeout
 from ayder_cli.core.result import ToolError, ToolSuccess
 from ayder_cli.tools.definition import ToolDefinition, parallel_safe_when
@@ -328,3 +329,45 @@ def create_agent_handler(registry: AgentRegistry) -> Callable[..., str]:
         )
 
     return handle_agent
+
+
+def make_create_agent_handler(registry: AgentRegistry) -> Callable[..., str]:
+    """Bind session creation to the same loop-owned catalog as dispatch."""
+
+    def create_agent(
+        *,
+        name: str,
+        description: str,
+        system_prompt: str,
+        provider: str | None = None,
+        model: str | None = None,
+        tools: list[str] | None = None,
+        deny_tools: list[str] | None = None,
+        context: str = "temp",
+    ) -> str:
+        if not AGENT_NAME.fullmatch(name):
+            return ToolError("Invalid agent name", "validation")
+        if not description.strip():
+            return ToolError("Missing description", "validation")
+        if not system_prompt.strip():
+            return ToolError("Missing system_prompt", "validation")
+        try:
+            item = AgentDefinition.from_fields(
+                name,
+                name=name,
+                description=description,
+                system_prompt=system_prompt,
+                provider=provider,
+                model=model,
+                tools=tools,
+                deny_tools=deny_tools,
+                context=context,
+            )
+            registry._on_loop(lambda: registry.catalog.create(item))
+        except ValueError as exc:
+            return ToolError(str(exc), "validation")
+        except RegistryLoopTimeout as exc:
+            return ToolError(f"{exc}. Check the agent list before retrying.", "execution")
+        return ToolSuccess(f"Created session agent '{name}'.")
+
+    return create_agent

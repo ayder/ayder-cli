@@ -1,4 +1,4 @@
-"""Project agent discovery and display data."""
+"""Project and session agent discovery and display data."""
 
 import tomllib
 from dataclasses import dataclass, field
@@ -20,6 +20,19 @@ class Snapshot:
     problem: str | None = None
     profiles: dict[str, str] = field(default_factory=dict)
     active: str = "openai"
+    session_names: set[str] = field(default_factory=set)
+
+    def add(self, item: AgentDefinition, *, session: bool = False) -> None:
+        """Keep ownership even when the selected profile is unavailable."""
+        if session:
+            self.session_names.add(item.name)
+        if item.provider is not None and item.provider not in self.profiles:
+            label = item.name if session else f"{item.name}.md"
+            self.problems[item.name] = (
+                f"{label}: missing provider profile {item.provider!r}"
+            )
+        else:
+            self.definitions[item.name] = item
 
     @property
     def present(self) -> bool:
@@ -37,7 +50,7 @@ class Snapshot:
                 model = self.profiles.get(provider, "")
             row = {
                 "name": name,
-                "source": "project",
+                "source": "session" if name in self.session_names else "project",
                 "description": (item and item.description) or "(no description)",
                 "provider": provider if item else "",
                 "model": (item.model or model) if item else "",
@@ -70,6 +83,22 @@ def profile_models(raw: dict[str, Any]) -> dict[str, str]:
 class AgentCatalog:
     def __init__(self, ctx: ProjectContext):
         self.ctx = ctx
+        self._session: dict[str, AgentDefinition] = {}
+
+    def create(self, item: AgentDefinition) -> None:
+        """Check current ownership and insert on the registry's event loop."""
+        snap = self.scan()
+        if snap.problem:
+            raise ValueError(snap.problem)
+        name = item.name
+        if name in snap.session_names:
+            raise ValueError(f"Name held by session agent '{name}'")
+        if name in snap.definitions or name in snap.problems:
+            raise ValueError(f"Name held by project file {name}.md")
+        snap.add(item, session=True)
+        if name in snap.problems:
+            raise ValueError(snap.problems[name])
+        self._session[name] = item
 
     def directory(self) -> Path:
         """Confine both components to the project even with scratch enabled."""
@@ -134,10 +163,8 @@ class AgentCatalog:
             except ValueError as exc:
                 snap.problems[name] = str(exc)
                 continue
-            if item.provider is not None and item.provider not in snap.profiles:
-                snap.problems[name] = (
-                    f"{name}.md: missing provider profile {item.provider!r}"
-                )
-            else:
-                snap.definitions[name] = item
+            snap.add(item)
+        for name, item in self._session.items():
+            if name not in snap.definitions and name not in snap.problems:
+                snap.add(item, session=True)
         return snap
