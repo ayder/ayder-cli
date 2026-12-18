@@ -228,3 +228,87 @@ async def test_refused_box_picker_and_nudge(tmp_path, monkeypatch):
             shown = app.screen._render_list().plain
             assert "✗ a" in shown and "refused" in shown
             assert main.calls == 1 and not app._agent_registry.pending_nudge()
+
+
+@pytest.mark.asyncio
+async def test_plugin_switch_affects_next_agent_only(
+    tmp_path, monkeypatch, install_global_plugins
+):
+    from tests.agents.test_integration import READ, offered
+    from tests.loops.turn_fakes import Stall
+
+    env, _ = setup_case(tmp_path, monkeypatch, "default")
+    install_global_plugins(
+        dict(
+            name="demo",
+            tags=("demo",),
+            skills=("demo-skill",),
+            system_prompt="DEMO_BLOCK",
+        )
+    )
+    role(env.work / ".ayder/agents", 'provider="remote"')
+    (env.work / "README.md").write_text("content")
+    stall = Stall()
+    main = ScriptedProvider([chunk("ack")])
+    child = ScriptedProvider([stall, calls(READ)], [chunk("first")], [chunk("second")])
+    with patch.object(
+        provider_orchestrator, "create", side_effect=[main, child, child]
+    ):
+        app = agent_app(main)
+        async with app.run_test() as pilot:
+            await _submit(app, pilot, "/agent a inspect")
+            try:
+                await asyncio.wait_for(stall.entered.wait(), 5)
+                assert "demo" in app.chat_loop.config.tool_tags
+                await _command(app, pilot, "/plugin demo")
+                assert "demo" not in app.chat_loop.config.tool_tags
+            finally:
+                stall.release.set()
+            await wait_for_child(app, pilot, 1)
+            await _submit(app, pilot, "/agent a inspect")
+            await wait_for_child(app, pilot, 2)
+    assert child.models == ["R"] * 3
+    for i, enabled in enumerate([True, True, False]):
+        assert ("demo_tool" in offered(child, i)) is enabled
+        prompt = child.requests[i][0]["content"]
+        for marker in ("DEMO_BLOCK", "plugin:demo-skill"):
+            assert (marker in prompt) is enabled
+
+
+@pytest.mark.asyncio
+async def test_report_survives_metadata_only_tags(tmp_path, monkeypatch):
+    from tests.agents.test_integration import offered, report
+
+    env, _ = setup_case(tmp_path, monkeypatch, "file")
+    role(env.work / ".ayder/agents")
+    main = ScriptedProvider([chunk("ack")])
+    child = ScriptedProvider([calls(report(reason="no edits"))], [chunk("cannot edit")])
+    with patch.object(provider_orchestrator, "create", side_effect=[main, child]):
+        app = agent_app(main)
+        async with app.run_test() as pilot:
+            await _submit(app, pilot, "/agent a inspect")
+            await wait_for_child(app, pilot, 1)
+            assert app._agent_registry.read_result(1)["status"] == "refused"
+    for i in range(2):
+        assert "report_outcome" in offered(child, i)
+
+
+@pytest.mark.asyncio
+async def test_main_model_switch_leaves_agent_on_profile(tmp_path, monkeypatch):
+    import json
+
+    env, _ = setup_case(tmp_path, monkeypatch, "default")
+    role(env.work / ".ayder/agents")
+    main = ScriptedProvider([chunk("ack")])
+    child = ScriptedProvider([chunk("review complete")])
+    with patch.object(provider_orchestrator, "create", side_effect=[main, child]):
+        app = agent_app(main)
+        async with app.run_test() as pilot:
+            await _submit(app, pilot, "/model M2")
+            assert app.chat_loop.config.model == "M2"
+            handler = create_agent_handler(app._agent_registry)
+            rows = json.loads(await asyncio.to_thread(handler, action="list"))["agents"]
+            assert next(row for row in rows if row["name"] == "a")["model"] == "L"
+            await _submit(app, pilot, "/agent a inspect")
+            await wait_for_child(app, pilot, 1)
+            assert child.models == ["L"]

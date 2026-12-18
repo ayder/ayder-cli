@@ -532,3 +532,24 @@ async def test_stop_and_timeout_override_report(tmp_path, monkeypatch, stop):
         assert "timeout" in result["error"]
     await dispatch(request, 2)
     await collect(request, 2, "fixed")
+
+
+@pytest.mark.asyncio
+async def test_queued_file_uses_current_profile(tmp_path, monkeypatch):
+    stall = Stall()
+    folder, reg, provider, request = session(
+        tmp_path, monkeypatch, [stall, chunk("busy")], [chunk("review complete")]
+    )
+    role(folder, name="b")
+    role(folder)
+    await dispatch(request, name="b")
+    try:
+        await asyncio.wait_for(stall.entered.wait(), 5)
+        await dispatch(request, 2)
+        (folder / "a.md").write_text("REPLACEMENT")
+        reg.set_parent_config(load_config_for_provider("remote"))
+    finally:
+        stall.release.set()
+    await collect(request, 2, "review complete")
+    assert "Review." in provider.requests[1][0]["content"]
+    assert provider.models == ["L", "R"]

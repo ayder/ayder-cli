@@ -130,6 +130,9 @@ class AgentRegistry:
         on_progress: Callable[[int, str, str, Any], None] | None = None,
         on_complete: Callable[[int, AgentRun], None] | None = None,
         session_id: str | None = None,
+        read_config: Callable[[], Any] | None = None,
+        read_permissions: Callable[[], set[str]] | None = None,
+        read_tags: Callable[[], frozenset[str] | None] | None = None,
     ) -> None:
         self.catalog = catalog
         self._parent_config = parent_config
@@ -138,7 +141,9 @@ class AgentRegistry:
         self._session_id = session_id
         self._project_ctx = project_ctx
         self._process_manager = process_manager
-        self._permissions = permissions
+        self._read_config = read_config or (lambda: self._parent_config)
+        self._read_permissions = read_permissions or (lambda: permissions)
+        self._read_tags = read_tags or self._profile_tags
         self._agent_timeout = agent_timeout
         self._max_concurrent = max_concurrent_agents
         self._semaphore = asyncio.Semaphore(max_concurrent_agents)
@@ -169,6 +174,10 @@ class AgentRegistry:
     @property
     def current_generation(self) -> int:
         return self._current_generation
+
+    def _profile_tags(self) -> frozenset[str] | None:
+        tags = getattr(self._read_config(), "tool_tags", None)
+        return frozenset(tags) if tags else None
 
     def set_parent_config(self, config: Any) -> None:
         """Update defaults for future runs without mutating active agents."""
@@ -231,7 +240,7 @@ class AgentRegistry:
     def list_payload(self) -> dict[str, Any]:
         """Combine a single snapshot with loop-owned run state."""
         snapshot = self.catalog.scan()
-        rows = snapshot.rows(self._parent_config)
+        rows = snapshot.rows(self._read_config())
         for row in rows:
             name = row["name"]
             row["status"] = self._status(name)
@@ -401,10 +410,11 @@ class AgentRegistry:
                                 # notes_ctx stays the parent so the note survives removal
                     if outcome is None:
                         runner = AgentRunner(
-                            agent_config=definition, parent_config=self._parent_config,
+                            agent_config=definition, parent_config=self._read_config(),
                             project_ctx=project_ctx, notes_ctx=notes_ctx,
                             process_manager=self._process_manager,
-                            permissions=self._permissions,
+                            permissions=set(self._read_permissions()),
+                            session_tags=self._read_tags(),
                             timeout=run.timeout if run.timeout is not None else self._agent_timeout,
                             run_id=run.run_id, generation=run.generation,
                             on_progress=self._on_progress,

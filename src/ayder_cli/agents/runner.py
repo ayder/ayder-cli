@@ -14,7 +14,7 @@ from typing import Any, Callable
 
 from ayder_cli.agents.callbacks import AgentCallbacks
 from ayder_cli.agents.definition import AgentDefinition
-from ayder_cli.application.runtime_factory import create_agent_runtime
+from ayder_cli.application.runtime_factory import SessionTags, create_agent_runtime
 from ayder_cli.log import get_logger
 from ayder_cli.providers import ProviderUnavailableError
 from ayder_cli.loops.chat_loop import ChatLoop, ChatLoopConfig
@@ -55,6 +55,7 @@ class AgentRunner:
         on_progress: Callable[[int, str, str, Any], None] | None = None,
         notes_ctx: Any = None,
         session_id: str | None = None,
+        session_tags: SessionTags = "profile",
     ) -> None:
         self._agent_config = agent_config
         self._parent_config = parent_config
@@ -62,6 +63,7 @@ class AgentRunner:
         self._notes_ctx = notes_ctx if notes_ctx is not None else project_ctx
         self._process_manager = process_manager
         self._permissions = permissions
+        self._session_tags = session_tags
         self._timeout = timeout
         self.run_id = run_id
         # Inherited from the parent session, never generated here: an agent's
@@ -156,6 +158,7 @@ class AgentRunner:
                 project_ctx=self._project_ctx,
                 process_manager=self._process_manager,
                 permissions=self._permissions,
+                session_tags=self._session_tags,
             )
 
             callbacks = AgentCallbacks(
@@ -177,7 +180,7 @@ class AgentRunner:
                 max_output_tokens=rt.config.max_output_tokens,
                 stop_sequences=list(rt.config.stop_sequences) if rt.config.stop_sequences else [],
                 permissions=self._permissions,
-                tool_tags=frozenset(rt.config.tool_tags) if rt.config.tool_tags else None,
+                tool_tags=rt.tool_tags,
                 max_history=rt.config.max_history_messages,
                 max_iterations=self._agent_config.max_iterations or 0,
                 session_id=self._session_id,

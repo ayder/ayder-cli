@@ -11,7 +11,7 @@ import re
 from dataclasses import dataclass, field
 from datetime import datetime
 from pathlib import Path
-from typing import TYPE_CHECKING, Any, Callable
+from typing import TYPE_CHECKING, Any, Callable, Literal
 
 from ayder_cli.core.config import Config, load_config, load_config_for_provider
 from ayder_cli.core.reasoning import validate_effort
@@ -247,6 +247,10 @@ def _maybe_wrap_with_retry(
     )
 
 
+# None explicitly means unfiltered. Standalone callers may omit the session.
+SessionTags = frozenset[str] | None | Literal["profile"]
+
+
 def create_agent_runtime(
     *,
     agent_config: "AgentDefinition",
@@ -254,6 +258,7 @@ def create_agent_runtime(
     project_ctx: "ProjectContext",
     process_manager: "ProcessManager",
     permissions: set[str],
+    session_tags: SessionTags = "profile",
     outcome_recorder: OutcomeRecorder | None = None,
 ) -> RuntimeComponents:
     """Assemble runtime components for a single agent run.
@@ -267,7 +272,8 @@ def create_agent_runtime(
         parent_config: Parent's Config for inheriting provider/model defaults.
         project_ctx: Shared project context (same project for all agents).
         process_manager: Shared process manager (global process limit).
-        permissions: Global permission set from ExecutionPolicy.
+        permissions: Grants at run start.
+        session_tags: Frozen session tags, or use profile tags when omitted.
 
     Returns:
         RuntimeComponents with agent-specific wiring.
@@ -296,11 +302,12 @@ def create_agent_runtime(
         process_manager=process_manager,
         context_manager=context_mgr,
     )
+    tool_tags = _config_tags(cfg) if isinstance(session_tags, str) else session_tags
     # An agent reads its own setting, then its provider profile's; never [app].
     skills_setting = agent_config.skills if agent_config.skills is not None else cfg.profile_skills
     apply_skill_setting(
         tool_registry, project_ctx, skills_setting,
-        tool_tags=functools.partial(_config_tags, cfg),
+        tool_tags=lambda: tool_tags,
     )
 
     from ayder_cli.agents.tool import REPORT_OUTCOME, OutcomeRecorder
@@ -326,7 +333,6 @@ def create_agent_runtime(
         "requests. Only your final message is returned to the caller — intermediate messages and "
         "tool output are not. Do not truncate it and do not add a separate summary block."
     )
-    tool_tags = frozenset(cfg.tool_tags) if cfg.tool_tags else None
     tool_prompts = tool_registry.get_system_prompts(tags=tool_tags)
     # Each run gets its own directory inside the session's scratch directory,
     # which the shared ProjectContext already admits.
@@ -359,4 +365,5 @@ def create_agent_runtime(
         tool_registry=tool_registry,
         system_prompt=system_prompt,
         context_manager=context_mgr,
+        tool_tags=tool_tags,
     )
