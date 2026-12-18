@@ -10,6 +10,7 @@ from typing import TYPE_CHECKING, Any
 
 from mcp.types import Tool
 
+from ayder_cli.agents.definition import RESERVED_AGENT_TOOLS
 from ayder_cli.log import get_logger
 from ayder_cli.tools.definition import ToolDefinition
 from ayder_cli.tools.mcp_client import MCPClient
@@ -101,8 +102,8 @@ def register_mcp_tools(registry: ToolRegistry) -> None:
         client, discovered = cached
 
     taken = set(registry.get_registered_tools())
-    # The dispatcher and the private outcome tool are registered later.
-    taken.update({"agent", "report_outcome"})
+    # Agent tools can be registered after MCP discovery.
+    taken.update(RESERVED_AGENT_TOOLS)
     for server, permission, parallel_safe, tool in discovered:
         name = _resolve_name(tool.name, server, taken)
         taken.add(name)

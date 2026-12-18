@@ -226,12 +226,13 @@ def test_mcp_parallel_safe_resolution(tmp_path, monkeypatch, server_extra, annot
     assert definition.is_parallel_safe("remote_search", {"query": "x"}) is expected
 
 
-def test_report_name_is_reserved(tmp_path, monkeypatch):
+@pytest.mark.parametrize("name", ["agent", "create_agent", "report_outcome"])
+def test_agent_tool_name_is_reserved(tmp_path, monkeypatch, name):
     configure(tmp_path, {"remote": {"url": "http://localhost/mcp"}})
-    fake_client(monkeypatch, [[tool("report_outcome")]])
+    fake_client(monkeypatch, [[tool(name)]])
     registry = create_default_registry(ProjectContext(str(tmp_path)))
     names = {s["function"]["name"] for s in registry.get_schemas()}
-    assert "remote__report_outcome" in names and "report_outcome" not in names
+    assert f"remote__{name}" in names and name not in names
 
 
 def test_main_has_no_report_handler(tmp_path, monkeypatch):
