@@ -261,7 +261,7 @@ def test_ok_read_has_no_prefix():
 
 
 @pytest.mark.parametrize("run_id, where", [(None, "[app] max_iterations"),
-                                           (1, "[agents.<name>] max_iterations")])
+                                           (1, "max_iterations in .ayder/agents/<name>.md")])
 def test_cap_message_says_how_to_continue(run_id, where):
     """Review (I2): the stop named the setting but gave no next step."""
     loop = _loop(_Provider(_tool()), max_iterations=2, run_id=run_id)

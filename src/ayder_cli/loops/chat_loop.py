@@ -660,7 +660,10 @@ class ChatLoop:
                                 "(0 = unlimited)."
                             )
                         else:
-                            remedy = "Raise [agents.<name>] max_iterations (0 = unlimited) to allow more."
+                            remedy = (
+                                "Raise max_iterations in .ayder/agents/<name>.md "
+                                "(0 = unlimited) to allow more."
+                            )
                         llm_log.error("Turn stopped after {} LLM calls (max_iterations)", cap)
                         self._fail(
                             end,
