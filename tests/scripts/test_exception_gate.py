@@ -376,7 +376,7 @@ def test_full_tree_census_is_frozen():
     # and one handler fewer.
     code, out = _run()
     assert "broad=127" in out, out
-    assert "files=124/124" in out, out
+    assert "files=125/125" in out, out
     code, out = _run("--expect-broad", "137")
     assert code == 1
     assert "census: found 127" in out
