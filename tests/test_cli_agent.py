@@ -14,13 +14,18 @@ from tests.tui.test_agent_visibility import CASES, setup_case, check_pair
 from tests.loops.turn_fakes import ScriptedProvider, chunk
 
 
-def turn(env, monkeypatch, provider, *args):
+def turn(env, monkeypatch, provider, *args, child=None):
     with (
         process_hook_isolation(),
         monkeypatch.context() as mp,
         patch.object(cli, "setup_logging"),
         patch.object(cli, "set_log_dir"),
-        patch.object(provider_orchestrator, "create", return_value=provider),
+        patch.object(
+            provider_orchestrator,
+            "create",
+            return_value=provider,
+            side_effect=[provider, child] if child else None,
+        ),
     ):
         mp.chdir(env.work)
         mp.setenv("HOME", str(env.home))
@@ -200,3 +205,17 @@ def test_task_agent_flag_offers_agent(tmp_path, monkeypatch, flags):
         else TASK_EXECUTION_PROMPT_TEMPLATE.format(task_path=task)
     )
     assert user["content"] == expected
+
+
+def test_one_shot_provider_block_lasts_through_retry(tmp_path, monkeypatch):
+    from tests.agents.test_integration import CALL_A, WAIT_A, calls, role
+
+    env, _ = setup_case(tmp_path, monkeypatch, "default")
+    role(env.work / ".ayder/agents")
+    main = ScriptedProvider(
+        [calls(CALL_A)], [calls(WAIT_A)], [calls(CALL_A)], [chunk("ack")]
+    )
+    child = ScriptedProvider([RuntimeError("auth 401")])
+    assert turn(env, monkeypatch, main, "-r", "inspect", child=child) == 0
+    assert child.calls == 1
+    assert "auth 401" in main.requests[-1][-1]["content"]

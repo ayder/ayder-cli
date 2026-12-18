@@ -337,3 +337,64 @@ async def test_unavailable_sdk_is_provider_failure(tmp_path, monkeypatch):
     assert payload.get("error_kind") == "provider"
     assert payload["error"] in payload["result"]
     assert payload["result"].strip() != payload["error"]
+
+
+CALL_A = ("agent", {"action": "call", "name": "a", "task": "inspect"})
+WAIT_A = ("agent", {"action": "read_result", "run_id": 1, "wait": True})
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("case", ["echo", "limit", "timeout"])
+async def test_soft_failure_allows_retry(tmp_path, monkeypatch, case):
+    first = {"echo": chunk(ECHO), "limit": calls(READ), "timeout": Stall()}[case]
+    folder, _, _, request = session(tmp_path, monkeypatch, [first], [chunk("fixed")])
+    role(folder, "max_iterations=1" if case == "limit" else "")
+    await dispatch(request, timeout_s=1)
+    assert (await result_of(request))["error_kind"] == "run"
+    await dispatch(request, 2)
+    await collect(request, 2, "fixed")
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("case", ["sdk", "stream", "empty"])
+async def test_only_provider_failure_blocks_its_name(tmp_path, monkeypatch, case):
+    scripts = (
+        []
+        if case == "sdk"
+        else [[RuntimeError("auth 401")] if case == "stream" else []]
+    )
+    folder, registry, _, request = session(
+        tmp_path, monkeypatch, *scripts, [chunk("other")], cloud=case == "sdk"
+    )
+    role(folder, 'provider="cloud"' if case == "sdk" else "")
+    role(folder, name="b")
+    await dispatch(request)
+    payload = await result_of(request)
+    refusal = await request("call", name="a", task="retry")
+    assert isinstance(refusal, ToolError) and refusal.category == "execution"
+    assert payload["error"] in refusal
+    assert len(registry.snapshot()) == 1
+    await dispatch(request, 2, "b")
+    await collect(request, 2, "other")
+
+
+@pytest.mark.asyncio
+async def test_later_success_does_not_clear_provider_block(tmp_path, monkeypatch):
+    stall = Stall()
+    folder, _, _, request = session(
+        tmp_path,
+        monkeypatch,
+        [stall, chunk("done")],
+        [RuntimeError("auth 401")],
+        slots=2,
+    )
+    role(folder)
+    await dispatch(request)
+    await asyncio.wait_for(stall.entered.wait(), 5)
+    try:
+        await dispatch(request, 2)
+        assert (await result_of(request, 2))["error_kind"] == "provider"
+    finally:
+        stall.release.set()
+    await collect(request, 1, "done")
+    assert "auth 401" in await request("call", name="a", task="retry")

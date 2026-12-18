@@ -1,17 +1,21 @@
 """The agent schema and its tool prompt are visible together at first freeze."""
 
+import asyncio
+import os
 from unittest.mock import patch
 
 import pytest
 
-from ayder_cli.agents.tool import AGENT_TOOL_DEFINITION
+from ayder_cli.agents.tool import AGENT_TOOL_DEFINITION, create_agent_handler
+from ayder_cli.core.result import ToolError
 from ayder_cli.core.context_manager_factory import context_manager_factory
 from ayder_cli.providers import provider_orchestrator
 from ayder_cli.tui.app import AyderApp
 from tests.agents.test_catalog import CONFIG, agent_files
+from tests.agents.test_integration import CALL_A, calls, role
 from tests.cli_harness import make_cli_env
 from tests.loops.turn_fakes import ScriptedProvider, chunk
-from tests.tui.test_plugin_toggle_skills import _command, _submit
+from tests.tui.test_plugin_toggle_skills import _command, _settle, _submit
 
 CASES = [
     "empty",
@@ -123,3 +127,80 @@ async def test_late_file_dispatch(tmp_path, monkeypatch):
             check_pair(
                 app.messages[0]["content"], app.registry.get_schemas(tags), False
             )
+
+
+async def wait_for_child(app, pilot, number):
+    registry = app._agent_registry
+    await asyncio.wait_for(registry._runs[number].done_event.wait(), 5)
+    await _settle(app, pilot)
+
+
+def agent_app(main, **kwargs):
+    app = AyderApp(**kwargs)
+    app.chat_loop.llm = main
+    return app
+
+
+@pytest.mark.asyncio
+async def test_model_skill_and_nudge_keep_provider_block(tmp_path, monkeypatch):
+    from tests.tools.test_skill_tool import _write_skill
+
+    env, _ = setup_case(tmp_path, monkeypatch, "default")
+    role(env.work / ".ayder/agents")
+    _write_skill(env.work, "alpha")
+    env.cfg.write_text(env.cfg.read_text().replace("[app]", '[app]\nskills=["alpha"]'))
+    main = ScriptedProvider(
+        [calls(CALL_A)],
+        [calls(("skill", {"action": "load", "name": "alpha"}))],
+        [calls(CALL_A)],
+        [chunk("ack")],
+    )
+    child = ScriptedProvider([RuntimeError("auth 401")], [chunk("unexpected")])
+    with patch.object(
+        provider_orchestrator, "create", side_effect=[main, child, child]
+    ):
+        app = agent_app(main)
+        async with app.run_test() as pilot:
+            before = app._agent_registry.current_generation
+            await _submit(app, pilot, "/agent a inspect")
+            await wait_for_child(app, pilot, 1)
+            assert app._agent_registry.current_generation > before
+            assert child.calls == 1
+            for i in (1, 3):
+                assert "auth 401" in main.requests[i][-1]["content"]
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize(
+    "line", ["/help", "/agent a inspect", "retry", "!echo hi", "!broken"]
+)
+async def test_user_input_clears_provider_block(tmp_path, monkeypatch, line):
+    env, _ = setup_case(tmp_path, monkeypatch, "default")
+    role(env.work / ".ayder/agents")
+    main = ScriptedProvider([chunk("ack")])
+    child = ScriptedProvider([RuntimeError("auth 401")], [chunk("fixed")])
+    with patch.object(
+        provider_orchestrator, "create", side_effect=[main, child, child]
+    ):
+        app = agent_app(main, permissions={"r", "x"})
+        async with app.run_test() as pilot:
+            await _submit(app, pilot, "/agent a inspect")
+            await wait_for_child(app, pilot, 1)
+            reg = app._agent_registry
+            handler = create_agent_handler(reg)
+            assert isinstance(await asyncio.to_thread(handler, **CALL_A[1]), ToolError)
+            if line == "!broken":
+                shell = tmp_path / "bash"
+                shell.write_text("#!/no/such/interpreter\n")
+                shell.chmod(0o700)
+                monkeypatch.setenv("PATH", str(tmp_path), prepend=os.pathsep)
+            n = main.calls
+            await _submit(app, pilot, line)
+            if line == "!broken":
+                assert main.calls == n and "broken" in app.messages[-1]["content"]
+            if not line.startswith("/agent"):
+                response = await asyncio.to_thread(handler, **CALL_A[1])
+                assert "run #2" in response
+            assert len(reg.snapshot()) == 2
+            await wait_for_child(app, pilot, 2)
+            assert reg.read_result(2)["result"] == "fixed"

@@ -48,7 +48,8 @@ _AGENT_USAGE = "\n".join([
     "once to collect them.",
     "",
     "**Rules:** dispatch the same agent multiple times if useful; only use an agent "
-    "whose specialty matches; on failure, handle the task yourself.",
+    "whose specialty matches. Bring provider failures to the user. For other failures, "
+    "adjust the task or call and retry when appropriate.",
 ])
 
 AGENT_TOOL_DEFINITION = ToolDefinition(

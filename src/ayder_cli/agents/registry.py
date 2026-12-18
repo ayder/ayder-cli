@@ -150,6 +150,7 @@ class AgentRegistry:
         self._runs: dict[int, AgentRun] = {}
         self._current_generation: int = 0
         self._settled: dict[str, str] = {}
+        self._provider_failures: dict[str, str] = {}
         self._session_worktrees: set[str] = set()  # worktrees THIS session created
         atexit.register(self._prune_session_worktrees)
 
@@ -174,7 +175,7 @@ class AgentRegistry:
         self._parent_config = config
 
     def new_generation(self) -> int:
-        """Bump the conversation generation and reset the re-dispatch guard.
+        """Bump the conversation generation and reset display status.
         Does NOT drop _runs: active agents keep running and are simply filtered
         out of delivery (snapshot/read/nudge) for the new conversation."""
         self._current_generation += 1
@@ -278,10 +279,12 @@ class AgentRegistry:
                 "Error: Agent '{name}' not found. No agents configured.".format(name=name),
                 "validation",
             )
-        if name in self._settled and self._settled[name] in ("error", "timeout"):
-            return ToolError(f"Error: Agent '{name}' failed in this cycle "
-                             f"(status: {self._settled[name]}). Handle the task directly.",
-                             "execution")
+        if name in self._provider_failures:
+            return ToolError(
+                f"Error: Cannot dispatch '{name}' until the user responds. "
+                f"{self._provider_failures[name]}",
+                "execution",
+            )
 
         # Resolve task_id against .ayder/tasks/. Fail fast (no dispatch) if it
         # doesn't exist — the orchestrator referenced a task that isn't there.
@@ -472,6 +475,7 @@ class AgentRegistry:
                         f"Provider failed: {run.error}\nBring this problem to the user."
                         + (f"\n\n{run.result}" if run.result else "")
                     )
+                    self._provider_failures[run.agent_name] = run.result
             run.finished_at = time.monotonic()
             emit_event(
                 "agent", "agent_run",
@@ -590,6 +594,10 @@ class AgentRegistry:
         for wt in list(self._session_worktrees):
             remove_worktree(repo_root, wt)
             self._session_worktrees.discard(wt)
+
+    def clear_provider_blocks(self) -> None:
+        """Only a new user input can lift a provider failure."""
+        self._provider_failures.clear()
 
     def reset_settled(self) -> None:
         """Clear the settled tracker. Call on new user message cycle."""
