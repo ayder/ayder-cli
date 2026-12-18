@@ -334,6 +334,8 @@ def create_agent_handler(registry: AgentRegistry) -> Callable[..., str]:
 def make_create_agent_handler(registry: AgentRegistry) -> Callable[..., str]:
     """Bind session creation to the same loop-owned catalog as dispatch."""
 
+    dispatch = create_agent_handler(registry)
+
     def create_agent(
         *,
         name: str,
@@ -346,6 +348,7 @@ def make_create_agent_handler(registry: AgentRegistry) -> Callable[..., str]:
         context: str = "temp",
         replace: bool = False,
         save: bool = False,
+        task: str | None = None,
     ) -> str:
         if not description.strip():
             return ToolError("Missing description", "validation")
@@ -373,6 +376,13 @@ def make_create_agent_handler(registry: AgentRegistry) -> Callable[..., str]:
         except OSError as exc:
             return ToolError(f"Cannot save {name}.md: {exc.strerror}", "execution")
         source = "project" if save else "session"
-        return ToolSuccess(f"Created {source} agent '{name}'.")
+        created = f"Created {source} agent '{name}'."
+        if task is None:
+            return ToolSuccess(created)
+        result = dispatch(action="call", name=name, task=task)
+        reply = f"{created}\n{result}"
+        if isinstance(result, ToolError):
+            return ToolError(reply, result.category)
+        return ToolSuccess(reply)
 
     return create_agent

@@ -2,6 +2,7 @@
 
 import asyncio
 import json
+import re
 import sys
 from unittest.mock import MagicMock
 
@@ -1289,3 +1290,41 @@ async def test_save_outside_refused(tmp_path, monkeypatch, parent):
         original.rename(link)
     assert [r["name"] for r in (await request())["agents"]] == ["a"]
     assert registry.catalog.scan().definitions["a"].system_prompt == "ROLE_A"
+
+
+@pytest.mark.asyncio
+async def test_create_with_task(tmp_path, monkeypatch):
+    _, registry, provider, request = session(
+        tmp_path, monkeypatch, [chunk("review complete")], grants={"r"}
+    )
+    reply = await create(registry, task="inspect")
+    assert len(registry.snapshot()) == 1
+    await collect(request, 1, "review complete")
+    first, _, dispatch_reply = reply.partition("\n")
+    assert re.search(r"\ba\b", first) and "run #1" in dispatch_reply
+    assert "ROLE_A" in provider.requests[0][0]["content"]
+    assert [m["content"] for m in provider.requests[0] if m["role"] == "user"] == [
+        "inspect"
+    ]
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("task", ["", "  ", "inspect"])
+async def test_create_dispatch_refusal(tmp_path, monkeypatch, task):
+    _, registry, provider, request = session(
+        tmp_path, monkeypatch, [RuntimeError("auth 401")], grants={"r"}
+    )
+    blocked = task == "inspect"
+    if blocked:
+        await create(registry)
+        await dispatch(request)
+        assert (await result_of(request))["error_kind"] == "provider"
+    reply = await create(registry, task=task, replace=blocked, system_prompt="ROLE_B")
+    assert isinstance(reply, ToolError)
+    refusal = await request("call", name="a", task=task)
+    assert isinstance(refusal, ToolError) and reply.category == refusal.category
+    first, _, rest = reply.partition("\n")
+    assert re.search(r"\ba\b", first) and rest == refusal
+    assert [r["name"] for r in (await request())["agents"]] == ["a"]
+    assert registry.catalog.scan().definitions["a"].system_prompt == "ROLE_B"
+    assert len(registry.snapshot()) == provider.calls == int(blocked)
