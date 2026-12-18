@@ -310,9 +310,72 @@ def test_delete_refuses_the_session_profile(config_path):
         editor.delete_profile(editor.load_document(), "anthropic", session_provider="anthropic")
 
 
-def test_delete_refuses_a_profile_agents_use(config_path):
+def _project_config(config_path, tmp_path, monkeypatch):
+    project = tmp_path / "project"
+    folder = project / ".ayder/agents"
+    folder.mkdir(parents=True)
+    monkeypatch.chdir(project)
+    legacy = HAND_WRITTEN[HAND_WRITTEN.index("[agents.reviewer]"):HAND_WRITTEN.index("[llm.cloud]")]
+    config_path.write_text(_without(HAND_WRITTEN, legacy))
+    return folder
+
+
+def test_delete_refuses_a_profile_agents_use(config_path, tmp_path, monkeypatch):
+    folder = _project_config(config_path, tmp_path, monkeypatch)
+    file = folder / "reviewer.md"
+    file.write_text('---\nprovider="cloud"\n---')
+    doc = editor.load_document()
+    before = doc.as_string()
     with pytest.raises(ProfileEditError, match="reviewer"):
-        editor.delete_profile(editor.load_document(), "cloud", session_provider="local")
+        editor.delete_profile(doc, "cloud", session_provider="local")
+    assert doc.as_string() == before
+    file.unlink()
+    editor.delete_profile(doc, "cloud", session_provider="local")
+    assert "cloud" not in doc["llm"]
+
+
+@pytest.mark.parametrize("name,extra", [
+    ("reviewer", "unknown=1"), ("reviewer", 'context="forever"'), ("bad.name", "")
+])
+def test_readable_header_protects_profile_despite_other_errors(
+    config_path, tmp_path, monkeypatch, name, extra
+):
+    folder = _project_config(config_path, tmp_path, monkeypatch)
+    (folder / f"{name}.md").write_text(f'---\nprovider="cloud"\n{extra}\n---')
+    doc = editor.load_document()
+    with pytest.raises(ProfileEditError) as error:
+        editor.delete_profile(doc, "cloud", session_provider="local")
+    assert name in str(error.value) and "cloud" in doc["llm"]
+
+
+@pytest.mark.parametrize("text", [
+    b'provider="cloud"', b'---\nprovider="cloud"', b'---\nprovider="cloud"\nx=[\n---',
+    b'---\nprovider="cloud"\n\xff\n---', None,
+])
+def test_unreadable_header_does_not_protect_profile(config_path, tmp_path, monkeypatch, text):
+    folder = _project_config(config_path, tmp_path, monkeypatch)
+    path = folder / "reviewer.md"
+    if text is None:
+        outside = tmp_path / "other.md"
+        outside.write_text('---\nprovider="cloud"\n---')
+        path.symlink_to(outside)
+    else:
+        path.write_bytes(text)
+    doc = editor.load_document()
+    editor.delete_profile(doc, "cloud", session_provider="local")
+    assert "cloud" not in doc["llm"]
+
+
+def test_legacy_reference_does_not_block_delete(config_path, tmp_path, monkeypatch):
+    monkeypatch.chdir(tmp_path)
+    doc = editor.load_document()
+    try:
+        editor.delete_profile(doc, "cloud", session_provider="local")
+    except ProfileEditError as exc:
+        pytest.fail(f"Legacy reference prevented deletion: {exc}")
+    assert "cloud" not in doc["llm"]
+    legacy = HAND_WRITTEN[HAND_WRITTEN.index("[agents.reviewer]"):HAND_WRITTEN.index("[llm.cloud]")]
+    assert legacy in doc.as_string()
 
 
 def test_delete_refuses_the_last_profile(config_path):

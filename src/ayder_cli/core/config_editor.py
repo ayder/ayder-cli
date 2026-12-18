@@ -26,8 +26,11 @@ from pydantic import ValidationError
 from tomlkit.exceptions import TOMLKitError
 from tomlkit.toml_document import TOMLDocument
 
+from ayder_cli.agents.catalog import AgentCatalog
+from ayder_cli.agents.definition import split_header
 from ayder_cli.core import config as config_module
 from ayder_cli.core.config import DEFAULTS, Config
+from ayder_cli.core.context import ProjectContext
 
 # Profile names are written as bare TOML keys: [llm.<name>].
 PROFILE_NAME = re.compile(r"[A-Za-z0-9_-]+")
@@ -223,18 +226,28 @@ def validate(doc: TOMLDocument, *, active: str) -> Config:
         ) from e
 
 
-def _agents_using(doc: TOMLDocument, name: str) -> list[str]:
-    agents = doc.get("agents")
-    if not isinstance(agents, Mapping):
+def _agents_using(project_root: Path | None, name: str) -> list[str]:
+    """A readable provider reference counts even in an otherwise invalid file."""
+    catalog = AgentCatalog(ProjectContext(str(project_root or Path.cwd())))
+    try:
+        files, _ = catalog.files()
+    except ValueError:
         return []
-    return [
-        agent
-        for agent, section in agents.items()
-        if isinstance(section, Mapping) and _plain(section.get("provider")) == name
-    ]
+    agents = []
+    for agent, text in files.items():
+        try:
+            header, _ = split_header(text)
+        except ValueError:
+            continue
+        if header.get("provider") == name:
+            agents.append(agent)
+    return sorted(agents)
 
 
-def delete_profile(doc: TOMLDocument, name: str, *, session_provider: str | None) -> None:
+def delete_profile(
+    doc: TOMLDocument, name: str, *, session_provider: str | None,
+    project_root: Path | None = None,
+) -> None:
     """Remove ``[llm.<name>]`` unless a delete rule forbids it."""
     profiles = _profiles(doc)
     if name not in profiles:
@@ -247,7 +260,7 @@ def delete_profile(doc: TOMLDocument, name: str, *, session_provider: str | None
         raise ProfileEditError(
             f"'{name}' is the profile this session is using; switch with /provider first."
         )
-    agents = _agents_using(doc, name)
+    agents = _agents_using(project_root, name)
     if agents:
         raise ProfileEditError(f"'{name}' is used by agents: {', '.join(agents)}.")
     del doc["llm"][name]  # type: ignore[union-attr]

@@ -164,6 +164,7 @@ def open_config_wizard(
     """Push the config wizard; its provider switches go through _apply_provider_switch."""
     app.push_screen(
         ConfigWizardScreen(
+            project_root=app.registry.project_ctx.root,
             session_provider=lambda: app.config.provider,
             on_switch=lambda name: _apply_provider_switch(app, name, chat_view),
             first_run=first_run,
