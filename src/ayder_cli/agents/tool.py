@@ -164,7 +164,7 @@ def create_agent_handler(registry: AgentRegistry) -> Callable[..., str]:
 
         if act == "list":
             return json.dumps(
-                {"agents": registry._on_loop(lambda: registry.list_agents())}, indent=2
+                registry._on_loop(registry.list_payload), indent=2
             )
 
         if act == "status":

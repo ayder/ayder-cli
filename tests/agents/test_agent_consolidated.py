@@ -38,7 +38,11 @@ class TestDispatch:
     def test_list_returns_agents_json(self):
         reg = _reg()
         reg.list_agents.return_value = [{"name": "reviewer"}]
+        reg.list_payload.return_value = {
+            "agents": [{"name": "reviewer"}], "profiles": ["local", "remote"]
+        }
         assert json.loads(create_agent_handler(reg)(action="list")) == {
+            "profiles": ["local", "remote"],
             "agents": [{"name": "reviewer"}]
         }
 

@@ -7,18 +7,15 @@ import subprocess
 
 import pytest
 
+from ayder_cli.core.config import Config
+from tests.agents.test_catalog import agent_files
+
 from ayder_cli.agents.registry import AgentRegistry
 from ayder_cli.agents.runner import AgentRunOutcome
 from ayder_cli.core.context import ProjectContext
 from ayder_cli.tools.builtins.notes import write_agent_note
 
 needs_git = pytest.mark.skipif(shutil.which("git") is None, reason="needs git")
-
-
-class _Cfg:
-    name = "coder"
-    model = "test-model"
-    system_prompt = "x"
 
 
 def _init_repo(path):
@@ -36,7 +33,7 @@ def _init_repo(path):
 
 def _registry(pctx, cap=2):
     return AgentRegistry(
-        agents={"coder": _Cfg()}, parent_config=_Cfg(), project_ctx=pctx,
+        catalog=agent_files(pctx.root, coder="x"), parent_config=Config(model='test-model'), project_ctx=pctx,
         process_manager=None, permissions={"r", "w", "x"},
         agent_timeout=30, max_concurrent_agents=cap,
     )

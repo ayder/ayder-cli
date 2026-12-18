@@ -39,12 +39,14 @@ def test_status_returns_snapshot_json():
 def test_list_marshals_through_loop():
     # finding 3: list_agents reads _active/_settled, so it must go through _on_loop.
     reg = MagicMock()
-    reg.list_agents.return_value = [{"name": "r"}]
+    payload = {"agents": [{"name": "reviewer"}], "profiles": ["local", "remote"]}
+    reg.list_agents.return_value = payload["agents"]
+    reg.list_payload.return_value = payload
     calls = []
     reg._on_loop.side_effect = lambda fn: (calls.append("on_loop"), fn())[1]
     data = json.loads(create_agent_handler(reg)(action="list"))
     assert calls == ["on_loop"]                 # marshalled, not a direct read
-    assert data["agents"][0]["name"] == "r"
+    assert data == payload
 
 
 @pytest.mark.asyncio
@@ -62,22 +64,17 @@ async def test_read_result_wait_blocks_then_returns():
     assert json.loads(out)["result"] == "DONE"
 
 
-def test_cli_registers_pull_tools(monkeypatch):
-    import ayder_cli.cli_runner as cli
-    registered = []
-    fake_reg = MagicMock()
-    fake_reg.get_capability_prompts.return_value = ""
-    fake_registry_obj = MagicMock()
-    fake_registry_obj.register_dynamic_tool = lambda defn, h: registered.append(defn.name)
-    rt = MagicMock()
-    rt.config = MagicMock(agents={"r": object()}, model="m", provider="p", num_ctx=1,
-                          max_output_tokens=1, stop_sequences=[], tool_tags=None, max_history_messages=30,
-                          verbose=False)
-    rt.tool_registry = fake_registry_obj
-    monkeypatch.setattr(cli, "create_runtime", lambda **k: rt)
-    monkeypatch.setattr(cli, "AgentRegistry", lambda **k: fake_reg)
-    monkeypatch.setattr(cli, "ChatLoop", MagicMock())
-    monkeypatch.setattr(cli.asyncio, "run", lambda coro: coro.close())
-    cli._run_loop("hi", permissions={"r"})
-    assert {"agent"} <= set(registered)
+def test_cli_registers_pull_tools(tmp_path, monkeypatch):
+    from tests.cli_harness import make_cli_env
+    from tests.loops.turn_fakes import ScriptedProvider, chunk
+    from tests.test_cli_agent import turn
+
+    env = make_cli_env(tmp_path)
+    folder = env.work / ".ayder/agents"
+    folder.mkdir(parents=True)
+    (folder / "r.md").touch()
+    provider = ScriptedProvider([chunk("ok")])
+    assert turn(env, monkeypatch, provider, "hello") == 0
+    registered = [s["function"]["name"] for s in provider.schemas[0]]
+    assert registered.count("agent") == 1
     assert {"call_agent", "list_agents", "agent_status", "read_agent_result"}.isdisjoint(registered)

@@ -1411,14 +1411,15 @@ def handle_agent(app: "AyderApp", args: str, chat_view: "ChatView") -> None:
         return
 
     if subcommand == "list":
-        agents = app._agent_registry.agents
+        agents = app._agent_registry.list_agents()
         if not agents:
             chat_view.add_system_message("No agents configured.")
             return
         lines = ["**Agents**", ""]
-        for name in agents:
-            status = app._agent_registry.get_status(name)
-            count = app._agent_registry.get_running_count(name)
+        for row in agents:
+            name = row["name"]
+            status = row["status"]
+            count = row["running_count"]
             instances = f" ({count} instances)" if count > 1 else ""
             lines.append(f"- {_code(name)} — {status}{instances}")
         chat_view.add_command_output("\n".join(lines))
@@ -1442,10 +1443,6 @@ def handle_agent(app: "AyderApp", args: str, chat_view: "ChatView") -> None:
         chat_view.add_system_message(f"Usage: /agent {agent_name} <task description>")
         return
 
-    if agent_name not in app._agent_registry.agents:
-        chat_view.add_system_message(f"Unknown agent: '{agent_name}'")
-        return
-
     # Create the run (runs on the event loop) and show it in the chat
     result = app._agent_registry.create_run(agent_name, task)
 
@@ -1457,7 +1454,7 @@ def handle_agent(app: "AyderApp", args: str, chat_view: "ChatView") -> None:
                 run_id, agent_name, "dispatch", None, app._agent_registry.run_label(run_id)
             )
         except Exception:  # noqa: BLE001 - agent panel guard: showing the new run is cosmetic and must not kill the app
-            # agent_name is a validated key of the configured agents mapping.
+            # agent_name is validated by the catalog.
             logger.opt(exception=True).debug(
                 "Agent panel could not show run {} of agent {}", run_id, agent_name
             )

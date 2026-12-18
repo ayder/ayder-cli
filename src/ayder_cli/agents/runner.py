@@ -13,7 +13,7 @@ from datetime import datetime
 from typing import Any, Callable
 
 from ayder_cli.agents.callbacks import AgentCallbacks
-from ayder_cli.agents.config import AgentConfig
+from ayder_cli.agents.definition import AgentDefinition
 from ayder_cli.application.runtime_factory import create_agent_runtime
 from ayder_cli.log import get_logger
 from ayder_cli.loops.chat_loop import ChatLoop, ChatLoopConfig
@@ -42,7 +42,7 @@ class AgentRunner:
 
     def __init__(
         self,
-        agent_config: AgentConfig,
+        agent_config: AgentDefinition,
         parent_config: Any,
         project_ctx: Any,
         process_manager: Any,

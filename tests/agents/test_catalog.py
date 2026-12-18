@@ -165,3 +165,12 @@ def test_profile_rows_follow_selected_config(tmp_path, monkeypatch):
     assert "ghost" in rows[-1]["problem"] and "PRIVATE" not in str(rows)
     config.CONFIG_PATH.write_text(CONFIG + '\n[llm.ghost]\nmodel="G"\n')
     assert "missing" in catalog.scan().definitions
+
+
+def agent_files(root, **files):
+    ctx = ProjectContext(str(root))
+    folder = ctx.harness_dir("agents")
+    folder.mkdir(parents=True, exist_ok=True)
+    for name, text in files.items():
+        (folder / f"{name}.md").write_text(text)
+    return AgentCatalog(ctx)

@@ -12,6 +12,7 @@ import asyncio
 import sys
 from pathlib import Path
 
+from ayder_cli.agents.catalog import AgentCatalog
 from ayder_cli.agents.registry import AgentRegistry
 from ayder_cli.agents.tool import (
     AGENT_TOOL_DEFINITION,
@@ -84,9 +85,12 @@ def _run_loop(
     session_id = new_session_id()
 
     agent_registry: AgentRegistry | None = None
-    if hasattr(rt.config, "agents") and isinstance(rt.config.agents, dict) and rt.config.agents:
+    catalog = AgentCatalog(rt.project_ctx)
+    snapshot = catalog.scan()
+    if snapshot.present:
+        names = sorted(snapshot.definitions)
         agent_registry = AgentRegistry(
-            agents=rt.config.agents,
+            catalog=catalog,
             parent_config=rt.config,
             project_ctx=rt.project_ctx,
             process_manager=rt.process_manager,
@@ -104,8 +108,8 @@ def _run_loop(
             messages[0]["content"] += cap_prompts
             logger.info(
                 "Registered {} agent(s): {}",
-                len(rt.config.agents),
-                ", ".join(rt.config.agents.keys()),
+                len(names),
+                ", ".join(names),
             )
 
     config = ChatLoopConfig(

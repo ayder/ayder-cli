@@ -4,6 +4,9 @@ import asyncio
 
 import pytest
 
+from ayder_cli.core.config import Config
+from tests.agents.test_catalog import agent_files
+
 from ayder_cli.agents.registry import _RUNAWAY_CEILING, AgentRegistry
 from ayder_cli.agents.runner import AgentRunOutcome
 
@@ -13,16 +16,12 @@ from ayder_cli.agents.runner import AgentRunOutcome
 _CONFIG_MAX_CONCURRENT = 20
 
 
-class _Cfg:
-    model = "test-model"
-    system_prompt = "x"
-
-
-def _registry(cap):
+def _registry(tmp_path, cap):
+    files = agent_files(tmp_path, coder='x')
     return AgentRegistry(
-        agents={"coder": _Cfg()},
-        parent_config=_Cfg(),
-        project_ctx=None,
+        catalog=files,
+        parent_config=Config(model='test-model'),
+        project_ctx=files.ctx,
         process_manager=None,
         permissions={"r"},
         agent_timeout=30,
@@ -52,8 +51,8 @@ def _fake_runner(events):
 
 
 @pytest.mark.asyncio
-async def test_never_exceeds_cap_others_queue(monkeypatch):
-    reg = _registry(2)
+async def test_never_exceeds_cap_others_queue(monkeypatch, tmp_path):
+    reg = _registry(tmp_path, 2)
     reg.set_loop(asyncio.get_running_loop())
     ev = {"live": 0, "peak": 0, "ran": [], "gate": asyncio.Event()}
     monkeypatch.setattr("ayder_cli.agents.registry.AgentRunner", _fake_runner(ev))
@@ -73,8 +72,8 @@ async def test_never_exceeds_cap_others_queue(monkeypatch):
 
 
 @pytest.mark.asyncio
-async def test_read_result_on_queued_does_not_drain(monkeypatch):
-    reg = _registry(1)
+async def test_read_result_on_queued_does_not_drain(monkeypatch, tmp_path):
+    reg = _registry(tmp_path, 1)
     reg.set_loop(asyncio.get_running_loop())
     ev = {"live": 0, "peak": 0, "ran": [], "gate": asyncio.Event()}
     monkeypatch.setattr("ayder_cli.agents.registry.AgentRunner", _fake_runner(ev))
@@ -91,10 +90,10 @@ async def test_read_result_on_queued_does_not_drain(monkeypatch):
 
 
 @pytest.mark.asyncio
-async def test_queued_run_has_no_runner_until_slot_frees(monkeypatch):
+async def test_queued_run_has_no_runner_until_slot_frees(monkeypatch, tmp_path):
     # After the refactor, the AgentRunner is built inside _run_and_queue once a
     # slot frees — so a queued run must NOT yet appear in registry._active.
-    reg = _registry(1)
+    reg = _registry(tmp_path, 1)
     reg.set_loop(asyncio.get_running_loop())
     ev = {"live": 0, "peak": 0, "ran": [], "gate": asyncio.Event()}
     monkeypatch.setattr("ayder_cli.agents.registry.AgentRunner", _fake_runner(ev))
@@ -112,8 +111,8 @@ async def test_queued_run_has_no_runner_until_slot_frees(monkeypatch):
 
 
 @pytest.mark.asyncio
-async def test_cancel_queued_run_skips_execution(monkeypatch):
-    reg = _registry(1)
+async def test_cancel_queued_run_skips_execution(monkeypatch, tmp_path):
+    reg = _registry(tmp_path, 1)
     reg.set_loop(asyncio.get_running_loop())
     ev = {"live": 0, "peak": 0, "ran": [], "gate": asyncio.Event()}
     monkeypatch.setattr("ayder_cli.agents.registry.AgentRunner", _fake_runner(ev))
@@ -131,8 +130,8 @@ async def test_cancel_queued_run_skips_execution(monkeypatch):
 
 
 @pytest.mark.asyncio
-async def test_runaway_ceiling_rejects_overdispatch(monkeypatch):
-    reg = _registry(2)
+async def test_runaway_ceiling_rejects_overdispatch(monkeypatch, tmp_path):
+    reg = _registry(tmp_path, 2)
     reg.set_loop(asyncio.get_running_loop())
 
     class _Blocked:
@@ -159,11 +158,11 @@ async def test_runaway_ceiling_rejects_overdispatch(monkeypatch):
 
 
 @pytest.mark.asyncio
-async def test_queue_engages_at_configured_max(monkeypatch):
+async def test_queue_engages_at_configured_max(monkeypatch, tmp_path):
     # With the cap at the config maximum, dispatching one over the cap must QUEUE
     # the extra (not hit the runaway ceiling) — so the ceiling must exceed the max.
     assert _RUNAWAY_CEILING > _CONFIG_MAX_CONCURRENT
-    reg = _registry(_CONFIG_MAX_CONCURRENT)
+    reg = _registry(tmp_path, _CONFIG_MAX_CONCURRENT)
     reg.set_loop(asyncio.get_running_loop())
     ev = {"live": 0, "peak": 0, "ran": [], "gate": asyncio.Event()}
     monkeypatch.setattr("ayder_cli.agents.registry.AgentRunner", _fake_runner(ev))
@@ -180,11 +179,11 @@ async def test_queue_engages_at_configured_max(monkeypatch):
 
 
 @pytest.mark.asyncio
-async def test_await_run_blocks_through_queue_until_done(monkeypatch):
+async def test_await_run_blocks_through_queue_until_done(monkeypatch, tmp_path):
     # await_run on a still-QUEUED run must treat it as pending: time out while
     # queued, then block through the queue to completion once a slot frees
     # (guards the queued-as-pending fix in await_run).
-    reg = _registry(1)
+    reg = _registry(tmp_path, 1)
     reg.set_loop(asyncio.get_running_loop())
     ev = {"live": 0, "peak": 0, "ran": [], "gate": asyncio.Event()}
     monkeypatch.setattr("ayder_cli.agents.registry.AgentRunner", _fake_runner(ev))

@@ -13,9 +13,11 @@ from pathlib import Path
 from unittest.mock import AsyncMock, MagicMock, patch
 
 import pytest
+
+from ayder_cli.core.config import Config
+from tests.agents.test_catalog import agent_files
 from loguru import logger
 
-from ayder_cli.agents.config import AgentConfig
 from ayder_cli.agents.registry import AgentRegistry
 from ayder_cli.agents.runner import AgentRunOutcome
 from ayder_cli.core.default_context_manager import DefaultContextManager
@@ -460,10 +462,11 @@ def test_every_reachable_strategy_is_one_of_the_frozen_four(tmp_path):
 async def test_completed_agent_run_emits_agent_run_with_the_parent_session_id(tmp_path):
     """The event must exist AND carry the id of the session that spawned it."""
     _setup(tmp_path)
+    files = agent_files(tmp_path, coder="x")
     registry = AgentRegistry(
-        agents={"coder": AgentConfig(name="coder", system_prompt="You code.")},
-        parent_config=MagicMock(),
-        project_ctx=MagicMock(),
+        catalog=files,
+        parent_config=Config(),
+        project_ctx=files.ctx,
         process_manager=MagicMock(),
         permissions={"r"},
         agent_timeout=5,

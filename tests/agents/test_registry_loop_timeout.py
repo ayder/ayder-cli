@@ -15,18 +15,21 @@ from unittest.mock import MagicMock
 
 import pytest
 
-from ayder_cli.agents.config import AgentConfig
+from ayder_cli.core.config import Config
+from tests.agents.test_catalog import agent_files
+
 from ayder_cli.agents.registry import AgentRegistry
 from ayder_cli.agents.tool import create_agent_handler
 from ayder_cli.core.result import ToolError
 
 
 @pytest.fixture
-def stalled_handler():
+def stalled_handler(tmp_path):
+    files = agent_files(tmp_path, reviewer="x")
     registry = AgentRegistry(
-        agents={"reviewer": AgentConfig(name="reviewer", system_prompt="You review code.")},
-        parent_config=MagicMock(),
-        project_ctx=MagicMock(),
+        catalog=files,
+        parent_config=Config(),
+        project_ctx=files.ctx,
         process_manager=MagicMock(),
         permissions={"r"},
     )

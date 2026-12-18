@@ -118,7 +118,7 @@ class TestFactorySystemPromptOverride:
 class TestFactoryTUIIntegration:
     """Test TUI uses factory-built dependencies."""
 
-    def test_tui_uses_factory_components(self):
+    def test_tui_uses_factory_components(self, tmp_path):
         """TUI app uses factory-built dependencies.
 
         Validates that AyderApp initializes using create_runtime() for core deps.
@@ -137,6 +137,9 @@ class TestFactoryTUIIntegration:
             mock_components.config.tool_tags = ["core", "metadata"]
             mock_components.config.driver = "openai"
             mock_components.config.agents = {}
+            mock_components.project_ctx = ProjectContext(str(tmp_path))
+            mock_components.config.agent_timeout = 600
+            mock_components.config.max_concurrent_agents = 5
             mock_components.config.logging_level = None
             mock_components.config.logging_channels = {}
             mock_components.config.logging_trace_enabled = False
@@ -167,7 +170,7 @@ class TestFactoryTUIIntegration:
             assert app.registry is not None
             assert app.chat_loop is not None
 
-    def test_tui_passes_explicit_model_to_runtime_factory(self):
+    def test_tui_passes_explicit_model_to_runtime_factory(self, tmp_path):
         """AyderApp(model=...) must override config model, used by --resume."""
         with patch('ayder_cli.tui.app.create_runtime') as mock_create_runtime:
             mock_components = Mock()
@@ -181,6 +184,9 @@ class TestFactoryTUIIntegration:
             mock_components.config.tool_tags = ["core", "metadata"]
             mock_components.config.driver = "openai"
             mock_components.config.agents = {}
+            mock_components.project_ctx = ProjectContext(str(tmp_path))
+            mock_components.config.agent_timeout = 600
+            mock_components.config.max_concurrent_agents = 5
             mock_components.config.max_history_messages = 0
             mock_components.config.logging_level = None
             mock_components.config.logging_channels = {}
@@ -213,7 +219,7 @@ class TestFactoryTUIIntegration:
             )
             assert app.model == "saved-model"
 
-    def test_tui_system_prompt_override(self):
+    def test_tui_system_prompt_override(self, tmp_path):
         """AyderApp(system_prompt_override=...) uses it as the base, skipping prompts.py."""
         with patch('ayder_cli.tui.app.create_runtime') as mock_create_runtime, \
              patch('ayder_cli.prompts.get_system_prompt') as mock_get_prompt:
@@ -229,6 +235,9 @@ class TestFactoryTUIIntegration:
             mock_components.config.tool_tags = ["core", "metadata"]
             mock_components.config.driver = "openai"
             mock_components.config.agents = {}
+            mock_components.project_ctx = ProjectContext(str(tmp_path))
+            mock_components.config.agent_timeout = 600
+            mock_components.config.max_concurrent_agents = 5
             mock_components.config.logging_level = None
             mock_components.config.logging_channels = {}
             mock_components.config.logging_trace_enabled = False

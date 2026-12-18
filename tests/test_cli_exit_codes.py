@@ -25,8 +25,18 @@ from tests.loops.test_chat_loop_errors import _Raising
 from tests.loops.test_chat_loop_guards import _Context, _Provider, _Registry
 
 
+@pytest.fixture(autouse=True)
+def project(tmp_path, monkeypatch):
+    monkeypatch.chdir(tmp_path)
+
+
 def _runtime(provider) -> MagicMock:
+    from ayder_cli.core.context import ProjectContext
+
     rt = MagicMock()
+    rt.project_ctx = ProjectContext()
+    rt.config.agent_timeout = 600
+    rt.config.max_concurrent_agents = 5
     rt.config.model = "m"
     rt.config.provider = "ollama"
     rt.config.num_ctx = 4096

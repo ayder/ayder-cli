@@ -24,6 +24,9 @@ from unittest.mock import MagicMock, patch
 
 import pytest
 
+from ayder_cli.core.config import Config
+from tests.agents.test_catalog import agent_files
+
 import ayder_cli.agents.runner as runner_module
 from ayder_cli.agents.config import AgentConfig
 from ayder_cli.agents.registry import AgentRegistry
@@ -379,10 +382,11 @@ async def test_the_registry_shows_a_run_cancelled_not_working_after_a_stale_canc
     monkeypatch.setattr(
         runner_module, "create_agent_runtime", lambda **kwargs: _runtime(provider)
     )
+    files = agent_files(tmp_path, coder="x")
     registry = AgentRegistry(
-        agents={"coder": AgentConfig(name="coder", system_prompt="x")},
-        parent_config=MagicMock(),
-        project_ctx=ProjectContext(str(tmp_path)),
+        catalog=files,
+        parent_config=Config(),
+        project_ctx=files.ctx,
         process_manager=MagicMock(),
         permissions={"r"},
         agent_timeout=30,
@@ -457,10 +461,11 @@ class _BranchRun:
         monkeypatch.setattr(
             runner_module, "create_agent_runtime", lambda **kwargs: _runtime(provider, self.tool)
         )
+        files = agent_files(tmp_path, coder="x")
         self.registry = AgentRegistry(
-            agents={"coder": AgentConfig(name="coder", system_prompt="x")},
-            parent_config=MagicMock(),
-            project_ctx=ProjectContext(str(tmp_path)),
+            catalog=files,
+            parent_config=Config(),
+            project_ctx=files.ctx,
             process_manager=MagicMock(),
             permissions={"r"},
             agent_timeout=30,

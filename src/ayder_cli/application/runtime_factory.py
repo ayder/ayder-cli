@@ -18,7 +18,7 @@ from ayder_cli.core.reasoning import validate_effort
 from ayder_cli.core.context_manager_factory import context_manager_factory
 
 if TYPE_CHECKING:
-    from ayder_cli.agents.config import AgentConfig
+    from ayder_cli.agents.definition import AgentDefinition
 from ayder_cli.core.context import ProjectContext, new_scratch_dir, reusable_scratch_dir
 from ayder_cli.core.skills import LoadedPlugin, build_scope
 from ayder_cli.providers import AIProvider, evren, provider_orchestrator
@@ -229,7 +229,7 @@ def _maybe_wrap_with_retry(
 
 def create_agent_runtime(
     *,
-    agent_config: "AgentConfig",
+    agent_config: "AgentDefinition",
     parent_config: Config,
     project_ctx: "ProjectContext",
     process_manager: "ProcessManager",
@@ -258,9 +258,7 @@ def create_agent_runtime(
     else:
         cfg = parent_config
 
-    # 2. Apply per-agent overrides (model, base_url, api_key, num_ctx, …).
-    # Without this, fields under [agents.<name>] beyond provider/model are
-    # silently ignored and the agent inherits the parent profile's endpoint.
+    # 2. Apply the file's overrides to the selected profile.
     overrides = agent_config.overrides()
     if overrides:
         cfg = cfg.model_copy(update=overrides)

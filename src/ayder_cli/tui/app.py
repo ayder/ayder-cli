@@ -44,6 +44,7 @@ from ayder_cli.tui.theme_manager import (
 from ayder_cli.themes.ayder import AYDER_TEXTUAL_THEMES
 from ayder_cli.tui.types import ConfirmResult
 from ayder_cli.tui.screens import CLIConfirmScreen, CLIHelpScreen
+from ayder_cli.agents.catalog import AgentCatalog
 from ayder_cli.agents.registry import AgentRegistry
 from ayder_cli.agents.tool import (
     AGENT_TOOL_DEFINITION,
@@ -394,7 +395,8 @@ class AyderApp(App):
 
         # Initialize agent registry if agents are configured (Part 1)
         self._agent_registry: AgentRegistry | None = None
-        if self.config.agents:
+        catalog = AgentCatalog(rt.project_ctx)
+        if catalog.scan().present:
             # Agent progress fires once per streamed chunk. A persistent failure
             # would otherwise write one traceback per chunk, so the first
             # unexpected error records its stack and then switches this purely
@@ -453,7 +455,7 @@ class AyderApp(App):
                 self._maybe_nudge()                 # event-driven nudge (spec §7)
 
             self._agent_registry = AgentRegistry(
-                agents=self.config.agents,
+                catalog=catalog,
                 parent_config=self.config,
                 project_ctx=rt.project_ctx,
                 process_manager=self._process_manager,

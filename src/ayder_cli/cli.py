@@ -604,12 +604,16 @@ def main():
         granted.update({"w", "x", "http"})
 
     # --agent: warn early if the harness has nothing to orchestrate.
-    if args.agent and not (isinstance(cfg.agents, dict) and cfg.agents):
-        print(
-            "Warning: --agent set but no agents are configured in config.toml "
-            "([agents.*] sections). See docs/config.toml.example.",
-            file=sys.stderr,
-        )
+    if args.agent:
+        from ayder_cli.agents.catalog import AgentCatalog
+        from ayder_cli.core.context import ProjectContext
+
+        if not AgentCatalog(ProjectContext()).scan().present:
+            print(
+                "Warning: --agent set but no agents are configured in config.toml "
+                "([agents.*] sections). See docs/config.toml.example.",
+                file=sys.stderr,
+            )
 
     # Handle task-related CLI options
     if args.tasks:

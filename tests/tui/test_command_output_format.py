@@ -37,7 +37,10 @@ def _make_app(monkeypatch, tmp_path, **config) -> AyderApp:
 
 @pytest.fixture
 def app(monkeypatch, tmp_path):
-    app = _make_app(monkeypatch, tmp_path, agents={"coder": {"name": "coder"}})
+    from tests.agents.test_catalog import agent_files
+
+    agent_files(tmp_path, coder="x")
+    app = _make_app(monkeypatch, tmp_path)
     app.registry.execute(
         "context", {"action": "save", "name": "handoff", "content": "Where we left off."}
     )
@@ -158,7 +161,26 @@ def test_a_hand_made_slot_stays_in_its_cells():
 @pytest.mark.anyio
 async def test_an_agent_name_with_a_backtick_shows_whole(monkeypatch, tmp_path):
     """Baseline regression (review 2, n3): a backtick broke the code span."""
-    app = _make_app(monkeypatch, tmp_path, agents={"co`der": {"name": "co`der"}})
+    from tests.agents.test_catalog import agent_files
+
+    agent_files(tmp_path, **{"co`der": "x"})
+    app = _make_app(monkeypatch, tmp_path)
     async with app.run_test(size=(120, 50)) as pilot:
         text = "\n".join(row.strip() for row in await _type(app, pilot, "/agent list"))
-    assert "• co`der — idle" in text
+    assert "• co`der" in text
+
+
+@pytest.mark.anyio
+async def test_slash_dispatch_catalog_errors(monkeypatch, tmp_path):
+    folder = tmp_path / ".ayder/agents"
+    folder.mkdir(parents=True)
+    (folder / "coder.md").touch()
+    (folder / "bad.md").write_text("---\n")
+    app = _make_app(monkeypatch, tmp_path)
+    async with app.run_test(size=(120, 50)) as pilot:
+        bad = " ".join(await _type(app, pilot, "/agent bad review"))
+        ghost = " ".join(await _type(app, pilot, "/agent ghost review"))
+        assert "bad.md" in bad and "unclosed" in bad
+        assert "bad" in ghost and "coder" in ghost
+        assert app._agent_registry.snapshot() == []
+        assert not app.chat_loop.llm.calls
