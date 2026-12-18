@@ -325,7 +325,7 @@ def test_exception_in_preprocessing_settles_history_once(monkeypatch):
     refused = _ToolCall(id="id_null", type="function",
                         function=_FunctionCall(name="read_file", arguments="null"))
 
-    def boom(name):
+    def boom(name, arguments):
         raise RuntimeError("policy exploded")
 
     monkeypatch.setattr(chat, "_tool_needs_confirmation", boom)

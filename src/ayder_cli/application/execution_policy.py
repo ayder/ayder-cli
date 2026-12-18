@@ -133,14 +133,19 @@ class ExecutionResult:
     result: Optional[str] = None
 
 
-def _required_permission(tool_name: str) -> str:
+def _required_permission(tool_name: str, arguments: dict | None = None) -> str:
     """Return the required permission token for a tool.
 
     Delegates to the canonical TOOL_PERMISSIONS registry — single source of truth.
     """
     if not tool_name:
         return "restricted"
-    return TOOL_PERMISSIONS.get(tool_name, "r")
+    permission = TOOL_PERMISSIONS.get(tool_name, "r")
+    if isinstance(permission, str):
+        return permission
+    from ayder_cli.tools.normalization import canonicalize_arguments
+
+    return permission(canonicalize_arguments(tool_name, arguments or {}))
 
 
 # ---------------------------------------------------------------------------
@@ -164,16 +169,20 @@ class ExecutionPolicy:
         self,
         tool_name: str,
         context: Optional[RuntimeContext] = None,
+        *,
+        arguments: dict | None = None,
     ) -> Optional[PermissionDeniedError]:
         """Return PermissionDeniedError if permission is missing, else None."""
-        required = _required_permission(tool_name)
+        required = _required_permission(tool_name, arguments)
         if required not in self.granted_permissions:
             return PermissionDeniedError(tool_name=tool_name, required_permission=required)
         return None
 
-    def get_confirmation_requirement(self, tool_name: str) -> ConfirmationRequirement:
+    def get_confirmation_requirement(
+        self, tool_name: str, *, arguments: dict | None = None
+    ) -> ConfirmationRequirement:
         """Return whether this tool needs user confirmation."""
-        required = _required_permission(tool_name)
+        required = _required_permission(tool_name, arguments)
         if required not in self.granted_permissions:
             return ConfirmationRequirement.REQUIRED
         return ConfirmationRequirement.NONE
@@ -187,7 +196,7 @@ class ExecutionPolicy:
 
         Validation is centralized through ValidationAuthority (see validation.py).
         """
-        error = self.check_permission(request.name, context)
+        error = self.check_permission(request.name, context, arguments=request.arguments)
         if error is not None:
             return ExecutionResult(success=False, was_confirmed=False, error=error)
         return ExecutionResult(success=True, was_confirmed=False)
@@ -245,8 +254,11 @@ class ExecutionPolicy:
 
         if self.agent:
             definition = registry.agent_definition(request.name)
+            # The frozen agent inventory contains only static permissions.
             required = (
-                definition.permission if definition else _required_permission(request.name)
+                definition.permission
+                if definition and isinstance(definition.permission, str)
+                else _required_permission(request.name, canonical)
             )
             if required not in self.granted_permissions and not (
                 required == "w"
@@ -262,7 +274,7 @@ class ExecutionPolicy:
                     ),
                 )
         elif not pre_approved:
-            perm_err = self.check_permission(request.name, context)
+            perm_err = self.check_permission(request.name, context, arguments=canonical)
             if perm_err is not None:
                 return ExecutionResult(success=False, error=perm_err)
 

@@ -386,3 +386,46 @@ def make_create_agent_handler(registry: AgentRegistry) -> Callable[..., str]:
         return ToolSuccess(reply)
 
     return create_agent
+
+
+CREATE_AGENT_TOOL_DEFINITION = ToolDefinition(
+    name="create_agent",
+    description="Define a session agent, optionally save it and give it a task.",
+    parameters={
+        "type": "object",
+        "properties": {
+            "name": {"type": "string", "description": "Letters, digits, _ or -."},
+            "description": {"type": "string", "description": "When to use the agent."},
+            "system_prompt": {"type": "string", "description": "The agent's role."},
+            "provider": {"type": "string", "description": "Configured profile name."},
+            "model": {"type": "string", "description": "Override the profile model."},
+            "tools": {
+                "type": "array",
+                "items": {"type": "string"},
+                "description": "Allow these tool names or * patterns.",
+            },
+            "deny_tools": {
+                "type": "array",
+                "items": {"type": "string"},
+                "description": "Deny these names or * patterns after allowing tools.",
+            },
+            "context": {"type": "string", "enum": ["temp", "preserved"]},
+            "save": {"type": "boolean", "description": "Write a new project file."},
+            "replace": {"type": "boolean", "description": "Replace a session agent."},
+            "task": {"type": "string", "description": "Dispatch this task immediately."},
+        },
+        "required": ["name", "description", "system_prompt"],
+    },
+    tags=("agents",),
+    permission=lambda args: "w" if args.get("save") is True else "r",
+    system_prompt=(
+        "\n## Creating agents\n"
+        "Use create_agent to define a specialist for this session. Check names and "
+        "provider profiles with agent(action=\"list\"). Supply the full role in "
+        "system_prompt. Omit provider and model to inherit session defaults. "
+        "Use replace=true to redefine a session agent. Save a new project file "
+        "with save=true only when requested. Existing files cannot be replaced. "
+        "Pass a concrete task to dispatch immediately, or call the agent later. "
+        "If dispatch is refused after creation, the agent still exists.\n"
+    ),
+)

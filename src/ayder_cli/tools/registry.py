@@ -81,7 +81,8 @@ class ToolRegistry:
             for td in self._selected_definitions(tags)
             if td.name == "report_outcome"
             or (
-                agent.allows_tool(td.name)
+                isinstance(td.permission, str)
+                and agent.allows_tool(td.name)
                 and (
                     td.permission in grants
                     or (td.permission == "w" and td.path_parameters)

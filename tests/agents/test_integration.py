@@ -1328,3 +1328,85 @@ async def test_create_dispatch_refusal(tmp_path, monkeypatch, task):
     assert [r["name"] for r in (await request())["agents"]] == ["a"]
     assert registry.catalog.scan().definitions["a"].system_prompt == "ROLE_B"
     assert len(registry.snapshot()) == provider.calls == int(blocked)
+
+
+def creation_tools(registry):
+    from ayder_cli.agents.tool import (
+        AGENT_TOOL_DEFINITION,
+        CREATE_AGENT_TOOL_DEFINITION,
+        make_create_agent_handler,
+    )
+    from ayder_cli.tools.registry import create_default_registry
+
+    tools = create_default_registry(registry.catalog.ctx)
+    tools.register_dynamic_tool(AGENT_TOOL_DEFINITION, create_agent_handler(registry))
+    tools.register_dynamic_tool(
+        CREATE_AGENT_TOOL_DEFINITION, make_create_agent_handler(registry)
+    )
+    return tools
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("save", [True, "true"])
+async def test_create_permission_from_request(tmp_path, monkeypatch, save):
+    from ayder_cli.application.execution_policy import (
+        ExecutionPolicy,
+        PermissionDeniedError,
+        ToolRequest,
+    )
+
+    folder, registry, _, request = session(tmp_path, monkeypatch, [], grants={"r"})
+    tools = creation_tools(registry)
+    policy = ExecutionPolicy({"r"})
+    write_request = ToolRequest("create_agent", CREATION | {"save": save})
+    denied = await asyncio.to_thread(policy.execute_with_registry, write_request, tools)
+    assert not denied.success and isinstance(denied.error, PermissionDeniedError)
+    assert denied.error.required_permission == "w"
+    assert not policy.execute(write_request).success
+    assert policy.get_confirmation_requirement(
+        "create_agent", arguments=write_request.arguments
+    ).requires_confirmation
+    assert not (await request())["agents"] and not (folder / "a.md").exists()
+    for name, options in (("b", {}), ("c", {"save": False}), ("d", {"save": "false"})):
+        args = CREATION | {"name": name} | options
+        assert not policy.get_confirmation_requirement(
+            "create_agent", arguments=args
+        ).requires_confirmation
+        result = await asyncio.to_thread(
+            policy.execute_with_registry, ToolRequest("create_agent", args), tools
+        )
+        assert result.success and not (folder / f"{name}.md").exists()
+    policy = ExecutionPolicy({"r", "w"})
+    result = await asyncio.to_thread(policy.execute_with_registry, write_request, tools)
+    assert result.success and (folder / "a.md").is_file()
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("options", [{}, {"save": False}, {"save": True}])
+async def test_cut_off_creation_requires_resend(tmp_path, monkeypatch, options):
+    from tests.loops.turn_fakes import make_loop, tool_messages
+
+    grants = {"r", "w"}
+    folder, registry, _, _ = session(tmp_path, monkeypatch, [], grants=grants)
+    args = CREATION | options
+    listing = ("agent", {"action": "list"})
+    main = ScriptedProvider(
+        [chunk(calls=[delta("cut", "create_agent", json.dumps(args)[:-1])])],
+        [calls(listing)],
+        [calls(("create_agent", args))],
+        [calls(listing)],
+        [chunk("ack")],
+    )
+    loop = make_loop(
+        main,
+        registry=creation_tools(registry),
+        permissions=grants,
+        tool_tags=frozenset({"agents"}),
+    )
+    await loop.run()
+    messages = tool_messages(loop)
+    assert json.loads(messages[1]["content"])["agents"] == []
+    rows = json.loads(messages[3]["content"])["agents"]
+    saved = options.get("save", False)
+    assert [row["source"] for row in rows] == ["project" if saved else "session"]
+    assert (folder / "a.md").exists() is saved

@@ -1169,7 +1169,7 @@ class ChatLoop:
                     continue
 
                 runnable.append(tc)
-                if self._tool_needs_confirmation(tc.function.name):
+                if self._tool_needs_confirmation(tc.function.name, parsed_call.arguments()):
                     confirm_ids.add(tc.id)
                 if self._guarded(
                     "parallel_safe predicate", is_parallel_safe, tc.function.name,
@@ -1523,12 +1523,16 @@ class ChatLoop:
             "if the result did not change, change approach or ask the user."
         )
 
-    def _tool_needs_confirmation(self, tool_name: str) -> bool:
+    def _tool_needs_confirmation(
+        self, tool_name: str, arguments: dict | None = None
+    ) -> bool:
         """Delegate to shared ExecutionPolicy — same check for CLI and TUI."""
         if self.config.agent_permissions is not None:
             return False
         policy = ExecutionPolicy(self.config.permissions)
-        return policy.get_confirmation_requirement(tool_name).requires_confirmation
+        return policy.get_confirmation_requirement(
+            tool_name, arguments=arguments
+        ).requires_confirmation
 
 
 def _plan_tool_segments(

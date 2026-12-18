@@ -92,7 +92,8 @@ class TestConvergenceIntegration:
         from ayder_cli.tools.schemas import TOOL_PERMISSIONS
 
         for tool, expected_perm in TOOL_PERMISSIONS.items():
-            assert _required_permission(tool) == expected_perm
+            expected = expected_perm({}) if callable(expected_perm) else expected_perm
+            assert _required_permission(tool) == expected
 
     def test_schema_validator_uses_live_registry(self):
         """SchemaValidator recognises all tools in the live registry and no others."""
