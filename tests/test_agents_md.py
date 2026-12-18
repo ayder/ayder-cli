@@ -13,7 +13,7 @@ from pathlib import Path
 
 import pytest
 
-from ayder_cli.agents.tool import AGENT_TOOL_DEFINITION
+from ayder_cli.agents.tool import AGENT_TOOL_DEFINITION, CREATE_AGENT_TOOL_DEFINITION
 from ayder_cli.tools.definition import TOOL_DEFINITIONS
 
 ROOT = Path(__file__).resolve().parents[1]
@@ -60,7 +60,8 @@ def _table_rows(text: str) -> list[list[str]]:
 
 def _builtin_tools() -> dict[str, tuple[str, ...]]:
     tools = {td.name: td.tags for td in TOOL_DEFINITIONS if td.func_ref.startswith("ayder_cli.")}
-    tools[AGENT_TOOL_DEFINITION.name] = AGENT_TOOL_DEFINITION.tags
+    for definition in (AGENT_TOOL_DEFINITION, CREATE_AGENT_TOOL_DEFINITION):
+        tools[definition.name] = definition.tags
     return tools
 
 

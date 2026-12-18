@@ -6,7 +6,11 @@ from unittest.mock import patch
 
 import pytest
 
-from ayder_cli.agents.tool import AGENT_TOOL_DEFINITION, create_agent_handler
+from ayder_cli.agents.tool import (
+    AGENT_TOOL_DEFINITION,
+    CREATE_AGENT_TOOL_DEFINITION,
+    create_agent_handler,
+)
 from ayder_cli.core.result import ToolError
 from ayder_cli.core.context_manager_factory import context_manager_factory
 from ayder_cli.providers import provider_orchestrator
@@ -75,10 +79,12 @@ def setup_case(tmp_path, monkeypatch, case):
 
 
 def check_pair(prompt, schemas, enabled):
-    block = AGENT_TOOL_DEFINITION.system_prompt
     names = [s["function"]["name"] for s in schemas]
-    assert names.count("agent") == int(enabled)
-    assert block and prompt.count(block) == int(enabled)
+    assert AGENT_TOOL_DEFINITION.system_prompt != CREATE_AGENT_TOOL_DEFINITION.system_prompt
+    for definition in (AGENT_TOOL_DEFINITION, CREATE_AGENT_TOOL_DEFINITION):
+        block = definition.system_prompt
+        assert names.count(definition.name) == int(enabled)
+        assert block and prompt.count(block) == int(enabled)
     assert "sentinel.md" not in prompt
 
 
@@ -464,3 +470,54 @@ async def test_picker_and_call_toml_position(tmp_path, monkeypatch):
             assert refusal in shown and "bad.md" in refusal
             assert "line 4" in refusal and "Invalid value" in refusal
             assert "PRIVATE" not in shown and not registry.snapshot()
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize(
+    "save,write,approve",
+    [
+        (True, False, False),
+        (True, False, True),
+        ("true", False, False),
+        ("true", False, True),
+        (True, True, None),
+        (None, False, None),
+        (False, False, None),
+        ("false", False, None),
+    ],
+)
+async def test_create_save_confirmation(tmp_path, monkeypatch, save, write, approve):
+    from ayder_cli.tui.screens import CLIConfirmScreen
+    from ayder_cli.tui.widgets import _SubmitTextArea
+    from tests.agents.test_integration import CREATION
+
+    env, _ = setup_case(tmp_path, monkeypatch, "tag")
+    path = env.work / ".ayder/agents/a.md"
+    args = CREATION if save is None else CREATION | {"save": save}
+    main = ScriptedProvider([calls(("create_agent", args))], [chunk("ack")])
+    with patch.object(provider_orchestrator, "create", return_value=main):
+        app = agent_app(main, permissions={"r", "w"} if write else {"r"})
+        async with app.run_test(size=(120, 50)) as pilot:
+            box = app.query_one("#chat-input", _SubmitTextArea)
+            box.focus()
+            await pilot.pause()
+            box.text = "inspect"
+            await pilot.press("enter")
+            for _ in range(100):
+                await pilot.pause()
+                if isinstance(app.screen, CLIConfirmScreen) or main.calls >= 2:
+                    break
+            rows = app._agent_registry.list_agents
+            assert isinstance(app.screen, CLIConfirmScreen) is (approve is not None)
+            if approve is not None:
+                assert not rows() and not path.exists()
+                if not approve:
+                    await pilot.press("down")
+                await pilot.press("enter")
+            await _settle(app, pilot)
+            saved = save in (True, "true") and approve is not False
+            expected = "project" if saved else "session"
+            assert [r["source"] for r in rows()] == (
+                [] if approve is False else [expected]
+            )
+            assert path.exists() is saved

@@ -14,7 +14,7 @@ from tests.tui.test_agent_visibility import CASES, setup_case, check_pair
 from tests.loops.turn_fakes import ScriptedProvider, chunk
 
 
-def turn(env, monkeypatch, provider, *args, child=None):
+def turn(env, monkeypatch, provider, *args, child=None, profiles=None):
     with (
         process_hook_isolation(),
         monkeypatch.context() as mp,
@@ -25,7 +25,7 @@ def turn(env, monkeypatch, provider, *args, child=None):
             "create",
             return_value=provider,
             side_effect=[provider, child] if child else None,
-        ),
+        ) as factory,
     ):
         mp.chdir(env.work)
         mp.setenv("HOME", str(env.home))
@@ -34,6 +34,8 @@ def turn(env, monkeypatch, provider, *args, child=None):
         mp.setattr(sys, "argv", ["ayder", "-c", str(env.cfg), *args])
         with pytest.raises(SystemExit) as exc:
             cli.main()
+    if profiles is not None:
+        profiles.extend(call.args[0].provider for call in factory.call_args_list)
     return exc.value.code
 
 
@@ -174,7 +176,7 @@ def test_one_shot_hidden_registry(tmp_path, monkeypatch):
 
     monkeypatch.setattr(cli_runner, "create_runtime", capture)
     assert turn(env, monkeypatch, provider, "hello") == 0
-    assert "agent" in registries[0].get_registered_tools()
+    assert {"agent", "create_agent"} <= set(registries[0].get_registered_tools())
     check_pair(provider.requests[0][0]["content"], provider.schemas[0], False)
 
 
@@ -275,3 +277,75 @@ def test_agent_list_toml_position(tmp_path):
     assert proc.returncode == 0
     assert "bad.md" in proc.stdout and "line 4" in proc.stdout
     assert "Invalid value" in proc.stdout and "PRIVATE" not in proc.stdout
+
+
+def test_create_then_call_one_batch(tmp_path, monkeypatch, install_global_plugins):
+    from ayder_cli.agents.tool import CREATE_AGENT_TOOL_DEFINITION
+    from tests.agents.test_integration import (
+        CALL_A,
+        CREATION,
+        WAIT_A,
+        calls,
+        offered,
+        tool_results,
+    )
+
+    install_global_plugins()
+    env, _ = setup_case(tmp_path, monkeypatch, "default")
+    fields = CREATION | dict(provider="remote", model="M-unknown", tools=["*"])
+    main = ScriptedProvider(
+        [calls(("create_agent", fields), CALL_A)], [calls(WAIT_A)], [chunk("ack")]
+    )
+    child = ScriptedProvider([chunk("review complete")])
+    profiles = []
+    assert (
+        turn(env, monkeypatch, main, "-r", "inspect", child=child, profiles=profiles)
+        == 0
+    )
+    assert len(child.requests) == 1
+    assert profiles == ["local", "remote"] and child.models == ["M-unknown"]
+    created, dispatched = tool_results(main)
+    assert created and "run #1" in dispatched
+    schema = next(
+        s["function"]["parameters"]
+        for s in main.schemas[0]
+        if s["function"]["name"] == "create_agent"
+    )
+    assert set(schema["required"]) == set(CREATION)
+    assert set(schema["properties"]) == set(CREATION) | {
+        "provider",
+        "model",
+        "tools",
+        "deny_tools",
+        "context",
+        "save",
+        "replace",
+        "task",
+    }
+    messages = child.requests[0]
+    assert "ROLE_A" in messages[0]["content"]
+    assert [m["content"] for m in messages if m["role"] == "user"] == ["inspect"]
+    assert "create_agent" not in offered(child)
+    assert CREATE_AGENT_TOOL_DEFINITION.system_prompt not in messages[0]["content"]
+
+
+def test_one_shot_create_save(tmp_path, monkeypatch):
+    import json
+
+    from ayder_cli.agents.definition import AgentDefinition
+    from tests.agents.test_integration import CREATION, calls, tool_results
+
+    env, _ = setup_case(tmp_path, monkeypatch, "default")
+    main = ScriptedProvider(
+        [calls(("create_agent", CREATION | {"save": True}))],
+        [calls(("agent", {"action": "list"}))],
+        [chunk("ack")],
+    )
+    assert turn(env, monkeypatch, main, "-r", "inspect") == 0
+    path = env.work / ".ayder/agents/a.md"
+    assert path.is_file()
+    assert AgentDefinition.parse(path.name, path.read_text()) == AgentDefinition(
+        **CREATION
+    )
+    rows = json.loads(tool_results(main, 2)[-1])["agents"]
+    assert any(r["name"] == "a" and r["source"] == "project" for r in rows)

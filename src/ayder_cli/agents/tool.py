@@ -146,8 +146,11 @@ def register_agent_tool(
     tags: frozenset[str] | None,
     enabled: bool,
 ) -> frozenset[str] | None:
-    """Always register the handler. Only filtered sessions need a visibility tag."""
+    """Always register both main-session handlers. Only filtered sessions need a visibility tag."""
     tools.register_dynamic_tool(AGENT_TOOL_DEFINITION, create_agent_handler(registry))
+    tools.register_dynamic_tool(
+        CREATE_AGENT_TOOL_DEFINITION, make_create_agent_handler(registry)
+    )
     if tags is not None and enabled:
         return tags | {"agents"}
     return tags
