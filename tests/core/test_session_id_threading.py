@@ -131,9 +131,19 @@ def test_config_has_run_id_defaulting_to_none():
 
 
 def test_session_id_and_run_id_are_appended_last():
-    """R-17: appended after `pre_iteration_hook`, nothing reordered."""
-    fields = list(inspect.signature(ChatLoopConfig).parameters)
-    assert fields[-3:] == ["pre_iteration_hook", "session_id", "run_id"], fields
+    """R-17: keep the positional signature intact through both correlation IDs."""
+    params = inspect.signature(ChatLoopConfig).parameters
+    positional = [
+        name for name, param in params.items()
+        if param.kind == inspect.Parameter.POSITIONAL_OR_KEYWORD
+    ]
+    assert positional == [
+        "model", "provider", "num_ctx", "max_output_tokens", "stop_sequences",
+        "permissions", "tool_tags", "max_history", "max_iterations", "verbose",
+        "pre_iteration_hook", "session_id", "run_id",
+    ]
+    for name in ("agent_permissions", "record_denial"):
+        assert params[name].kind == inspect.Parameter.KEYWORD_ONLY
 
 
 def test_new_session_id_is_short_and_unique():

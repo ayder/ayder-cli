@@ -64,8 +64,8 @@ class ChatLoopConfig:
     pre_iteration_hook: Any | None = None  # async callable(messages) -> None
     session_id: str | None = None
     run_id: int | None = None  # set only for agent loops; None for parent loops
-    agent_permissions: Callable[[], set[str]] | None = None
-    record_denial: Callable[[str, str], None] | None = None
+    agent_permissions: Callable[[], set[str]] | None = field(default=None, kw_only=True)
+    record_denial: Callable[[str, str], None] | None = field(default=None, kw_only=True)
 
 
 @dataclass(frozen=True)
