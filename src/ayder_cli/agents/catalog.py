@@ -10,7 +10,7 @@ from ayder_cli.core import config
 from ayder_cli.core.context import ProjectContext, PathOutsideSandboxError
 
 
-IMPORT_HINT = "No project agents. Run `ayder agent import` to import from config.toml."
+IMPORT_HINT = "No project agents. Run `ayder agent import` to import from the config."
 
 
 @dataclass

@@ -4,6 +4,8 @@ import os
 import tempfile
 from pathlib import Path
 
+from pydantic import ValidationError
+
 from ayder_cli.agents.catalog import AgentCatalog, profile_models, read_config
 from ayder_cli.agents.definition import AGENT_NAME, CONNECTION_KEYS, AgentDefinition
 
@@ -32,11 +34,11 @@ def import_agents(catalog: AgentCatalog, names: list[str], force: bool) -> int:
     try:
         raw = read_config()
     except (ValueError, OSError):
-        print("Cannot read config.toml")
+        print("Cannot read the config")
         return 1
     tables = raw.get("agents", {})
     if not isinstance(tables, dict):
-        print("Expected an agents table in config.toml")
+        print("Expected an agents table in the config")
         return 1
     if not tables and not names:
         print("Nothing to import.")
@@ -44,9 +46,10 @@ def import_agents(catalog: AgentCatalog, names: list[str], force: bool) -> int:
 
     profiles = profile_models(raw)
     result = 0
+    folder_blocked = False
     for name in names or list(tables):
         if name not in tables:
-            print(f"{name}: no such agent in config.toml")
+            print(f"{name}: no such agent in the config")
             result = 1
             continue
         if not AGENT_NAME.fullmatch(name):
@@ -54,8 +57,19 @@ def import_agents(catalog: AgentCatalog, names: list[str], force: bool) -> int:
             result = 1
             continue
 
+        # An unsafe folder blocks every write. Still check later names.
+        if folder_blocked:
+            continue
         try:
-            path = catalog.directory() / f"{name}.md"
+            directory = catalog.directory()
+        except ValueError as exc:
+            print(exc)
+            folder_blocked = True
+            result = 1
+            continue
+
+        path = directory / f"{name}.md"
+        try:
             if not force and os.path.lexists(path):
                 print(f"Skipped existing {path.name}")
                 continue
@@ -68,11 +82,14 @@ def import_agents(catalog: AgentCatalog, names: list[str], force: bool) -> int:
                 raise ValueError(f"move {keys} to a provider profile before importing")
             fields = {**values, "name": name}
             fields.pop("tools", None)
-            try:
-                definition = AgentDefinition.model_validate(fields)
-            except ValueError as exc:
-                raise ValueError("invalid agent settings") from exc
+            definition = AgentDefinition.model_validate(fields)
             _write_file(path, definition.render(), force)
+        except ValidationError as exc:
+            # Validator messages may include the rejected value.
+            field = exc.errors(include_input=False)[0]["loc"][0]
+            print(f"{name}: invalid value for {field}")
+            result = 1
+            continue
         except ValueError as exc:
             print(f"{name}: {exc}")
             result = 1

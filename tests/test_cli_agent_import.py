@@ -196,3 +196,55 @@ def test_agent_commands_skip_discovery(tmp_path, command):
     assert not marker.exists()
     assert env.run("plugin", "list").returncode == 0
     assert marker.exists()
+
+
+@pytest.mark.parametrize("link", [".ayder", ".ayder/agents"])
+def test_import_reports_unsafe_folder_once(tmp_path, link):
+    env, _ = setup(tmp_path, '[agents.a]\n[agents.b]\n[agents."bad.name"]')
+    outside = tmp_path / "outside"
+    outside.mkdir()
+    path = env.work / link
+    path.parent.mkdir(exist_ok=True)
+    path.symlink_to(outside)
+
+    out = run(env, "a", "b", "missing", "bad.name", code=1)
+    assert out.count(f"{link}: outside project") == 1
+    assert "missing: no such agent" in out and "bad.name: invalid agent name" in out
+    assert not list(outside.iterdir())
+
+
+@pytest.mark.parametrize(
+    "field,value",
+    [
+        ("max_iterations", '"PRIVATE"'),
+        ("model", '["PRIVATE"]'),
+        ("deny_tools", '["report_outcome"]'),
+    ],
+)
+def test_import_invalid_value_names_field_without_value(tmp_path, field, value):
+    env, folder = setup(tmp_path, f"[agents.broken]\n{field}={value}\n[agents.valid]")
+    out = run(env, code=1)
+    assert "broken" in out and field in out
+    assert "PRIVATE" not in out and "report_outcome" not in out
+    assert list(folder.iterdir()) == [folder / "valid.md"]
+
+
+@pytest.mark.parametrize(
+    "contents,problem",
+    [
+        ("[agents.bad", "Cannot read"),
+        ('agents = "bad"', "Expected an agents table"),
+        (CONFIG, "missing: no such agent"),
+    ],
+)
+def test_import_diagnostics_honor_alternate_config(tmp_path, contents, problem):
+    env, folder = setup(tmp_path, "[agents.missing]")
+    alt = tmp_path / "other.toml"
+    alt.write_text(contents)
+    before = alt.read_bytes()
+    proc = env.run("-c", str(alt), "agent", "import", "missing")
+    assert proc.returncode == 1
+    out = proc.stdout + proc.stderr
+    assert problem in out and "config.toml" not in out
+    assert "other.toml" in out or "the config" in out
+    assert alt.read_bytes() == before and not folder.exists()
