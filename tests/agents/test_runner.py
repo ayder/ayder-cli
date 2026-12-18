@@ -295,9 +295,9 @@ def test_is_vacuous_detects_empty_and_echo_only():
     # empty / whitespace
     assert AgentRunner._is_vacuous("") is True
     assert AgentRunner._is_vacuous("   \n\t ") is True
-    # echo-only (the mandated task_id/task_preview lines and a lone verdict)
+    # Only the task echoes are vacuous.
     assert AgentRunner._is_vacuous("task_id: none") is True
-    assert AgentRunner._is_vacuous("task_id: TASK-1\nVERDICT: APPROVED") is True
+    assert AgentRunner._is_vacuous("task_id: TASK-1\nVERDICT: APPROVED") is False
     assert AgentRunner._is_vacuous("task_preview: x\ntask_id: none") is True
     # real deliverable -> not vacuous
     assert AgentRunner._is_vacuous("task_id: TASK-1\nLGTM, ships.\nVERDICT: APPROVED") is False

@@ -466,6 +466,12 @@ class AgentRegistry:
                 run.result = outcome.content
                 run.error = outcome.error
                 run.note_path = outcome.note_path
+                run.error_kind = outcome.error_kind
+                if run.error_kind == "provider":
+                    run.result = (
+                        f"Provider failed: {run.error}\nBring this problem to the user."
+                        + (f"\n\n{run.result}" if run.result else "")
+                    )
             run.finished_at = time.monotonic()
             emit_event(
                 "agent", "agent_run",
@@ -507,6 +513,8 @@ class AgentRegistry:
         payload = {"run_id": run.run_id, "name": run.agent_name, "status": run.status,
                    "result": run.result, "note_path": run.note_path,
                    "working_time_s": run.working_time(now=time.monotonic()), "error": run.error}
+        if run.error_kind:
+            payload["error_kind"] = run.error_kind
         if run.task_id:
             payload["task_id"] = run.task_id
         if run.task_preview:

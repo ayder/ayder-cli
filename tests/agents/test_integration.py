@@ -2,6 +2,7 @@
 
 import asyncio
 import json
+import sys
 from unittest.mock import MagicMock
 
 import pytest
@@ -9,31 +10,44 @@ import pytest
 from ayder_cli.agents.catalog import AgentCatalog
 from ayder_cli.agents.registry import AgentRegistry
 from ayder_cli.agents.tool import create_agent_handler
+from ayder_cli.core import config
 from ayder_cli.core.config import load_config, load_config_for_provider
 from ayder_cli.core.result import ToolError
 from ayder_cli.providers import provider_orchestrator
 from tests.agents.test_catalog import matrix, setup_project
-from tests.loops.turn_fakes import ScriptedProvider, Stall, chunk
+from tests.loops.turn_fakes import ScriptedProvider, Stall, chunk, delta
 
 
-def session(tmp_path, monkeypatch, *scripts):
+def session(tmp_path, monkeypatch, *scripts, slots=1, cloud=False):
     ctx = setup_project(tmp_path, monkeypatch)
     provider = ScriptedProvider(*scripts)
-    monkeypatch.setattr(provider_orchestrator, "create", lambda cfg: provider)
+    with config.CONFIG_PATH.open("a") as file:
+        file.write("\n[retry]\nenabled=false\n")
+        if cloud:
+            file.write('[llm.cloud]\ndriver="anthropic"\nmodel="C"\napi_key="dummy"\n')
+            monkeypatch.setitem(sys.modules, "anthropic", None)
+    create = provider_orchestrator.create
+
+    def scripted(cfg):
+        if cloud and cfg.provider == "cloud":
+            return create(cfg)
+        return provider
+
+    monkeypatch.setattr(provider_orchestrator, "create", scripted)
     registry = AgentRegistry(
         catalog=AgentCatalog(ctx),
         parent_config=load_config(),
         project_ctx=ctx,
         process_manager=MagicMock(),
         permissions={"r", "w"},
-        max_concurrent_agents=1,
+        max_concurrent_agents=slots,
     )
     registry.set_loop(asyncio.get_running_loop())
     handler = create_agent_handler(registry)
 
-    async def request(action="list", **kwargs):
+    async def request(action="list", *, raw=False, **kwargs):
         result = await asyncio.to_thread(handler, action=action, **kwargs)
-        if action == "call":
+        if raw or action == "call":
             return result
         return json.loads(result)
 
@@ -215,3 +229,111 @@ async def test_definition_settings_are_inert_for_runs(tmp_path, monkeypatch):
         assert "first result" not in str(messages)
         names = {s["function"]["name"] for s in schemas}
         assert {"bash", "read_file"} <= names and "agent" not in names
+
+
+ECHO = "task_id: TASK-1\ntask_preview: inspect"
+
+
+def calls(*tools, text=""):
+    return chunk(
+        text,
+        calls=[
+            delta(f"call_{i}", name, json.dumps(args))
+            for i, (name, args) in enumerate(tools)
+        ],
+    )
+
+
+READ = ("read_file", {"file_path": "README.md"})
+
+
+def role(folder, header="", name="a"):
+    folder.mkdir(parents=True, exist_ok=True)
+    prefix = f"---\n{header}\n---\n" if header else ""
+    (folder / f"{name}.md").write_text(prefix + "Review.")
+
+
+async def dispatch(request, number=1, name="a", **kwargs):
+    reply = await request("call", name=name, task="inspect", **kwargs)
+    assert f"run #{number}" in reply, reply
+    return reply
+
+
+async def result_of(request, number=1, *, raw=False):
+    return await request("read_result", run_id=number, wait=True, timeout_s=5, raw=raw)
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize(
+    "reply,header,kind",
+    [
+        ([RuntimeError("auth 401")], "", "provider"),
+        ([], "", "provider"),
+        ([chunk(ECHO)], "", "run"),
+        ([chunk("   ")], "", "run"),
+        ([calls(READ)], "max_iterations=1", "run"),
+    ],
+)
+async def test_failure_kind_reaches_result(tmp_path, monkeypatch, reply, header, kind):
+    folder, _, _, request = session(tmp_path, monkeypatch, reply)
+    role(folder, header)
+    await dispatch(request)
+    payload = await result_of(request)
+    assert payload["status"] == "error"
+    assert payload.get("error_kind") == kind
+    if kind == "provider":
+        assert payload["error"] in payload["result"]
+        assert payload["result"].strip() != payload["error"]
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("prefix", ["", ECHO + "\n"])
+async def test_verdict_is_a_deliverable(tmp_path, monkeypatch, prefix):
+    answer = prefix + "VERDICT: REJECTED"
+    folder, _, _, request = session(tmp_path, monkeypatch, [chunk(answer)])
+    role(folder)
+    await dispatch(request)
+    payload = await result_of(request)
+    assert payload["status"] == "done"
+    assert payload["result"] == answer
+    assert "error_kind" not in payload
+
+
+@pytest.mark.asyncio
+async def test_blank_final_does_not_return_tool_prose(tmp_path, monkeypatch):
+    folder, _, _, request = session(
+        tmp_path, monkeypatch, [calls(READ, text="working")], [chunk("   ")]
+    )
+    role(folder)
+    await dispatch(request)
+    payload = await result_of(request)
+    assert payload["status"] == "error"
+    assert payload.get("error_kind") == "run"
+
+
+@pytest.mark.asyncio
+async def test_cancelled_result_omits_kind(tmp_path, monkeypatch):
+    stall = Stall()
+    folder, registry, _, request = session(tmp_path, monkeypatch, [stall])
+    role(folder)
+    await dispatch(request)
+    await asyncio.wait_for(stall.entered.wait(), 5)
+    registry.cancel("a")
+    await asyncio.wait_for(registry._runs[1].done_event.wait(), 5)
+    assert not registry.snapshot()[0]["has_unread_result"]
+    assert not registry.pending_nudge()
+    payload = await result_of(request)
+    assert payload["status"] == "cancelled"
+    assert "error_kind" not in payload
+
+
+@pytest.mark.asyncio
+async def test_unavailable_sdk_is_provider_failure(tmp_path, monkeypatch):
+    folder, _, _, request = session(tmp_path, monkeypatch, [chunk("ok")], cloud=True)
+    role(folder, 'provider="cloud"')
+    await dispatch(request)
+    payload = await result_of(request)
+    assert "ayder-cli[anthropic]" in payload["error"]
+    assert payload.get("error_kind") == "provider"
+    assert payload["error"] in payload["result"]
+    assert payload["result"].strip() != payload["error"]

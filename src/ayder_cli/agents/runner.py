@@ -16,16 +16,13 @@ from ayder_cli.agents.callbacks import AgentCallbacks
 from ayder_cli.agents.definition import AgentDefinition
 from ayder_cli.application.runtime_factory import create_agent_runtime
 from ayder_cli.log import get_logger
+from ayder_cli.providers import ProviderUnavailableError
 from ayder_cli.loops.chat_loop import ChatLoop, ChatLoopConfig
 
 logger = get_logger("agent")
 
-# Lines an agent is REQUIRED to emit (the task_id/task_preview echo) or that
-# carry no deliverable content (the verdict tag). A response that is only these
-# lines is vacuous — the agent did no real work (seen in real runs as empty or
-# echo-only deliverables that were nonetheless reported "done").
+# Only the mandatory task echoes can be ignored. A verdict is a deliverable.
 _ECHO_LINE = re.compile(r"^\s*(task_id|task_preview)\s*:", re.IGNORECASE)
-_VERDICT_LINE = re.compile(r"^\s*VERDICT\s*:", re.IGNORECASE)
 
 
 @dataclass
@@ -35,6 +32,11 @@ class AgentRunOutcome:
     content: str
     error: str | None
     note_path: str | None
+    error_kind: str | None = None
+
+    def __post_init__(self) -> None:
+        if self.error_kind is None and self.status in ("error", "timeout"):
+            self.error_kind = "run"
 
 
 class AgentRunner:
@@ -118,12 +120,10 @@ class AgentRunner:
 
     @staticmethod
     def _is_vacuous(content: str) -> bool:
-        """True if the deliverable has no substance beyond the mandated
-        task_id/task_preview echo and a VERDICT tag (empty, echo-only, or
-        verdict-only). Such a run did no real work and must settle 'error'."""
+        """True when only whitespace and mandatory task echoes remain."""
         body = "\n".join(
             ln for ln in (content or "").splitlines()
-            if not _ECHO_LINE.match(ln) and not _VERDICT_LINE.match(ln)
+            if not _ECHO_LINE.match(ln)
         ).strip()
         return not body
 
@@ -238,7 +238,10 @@ class AgentRunner:
                     self.agent_name, self.run_id, len(err),
                 )
                 content = self._final_message(messages)
-                return AgentRunOutcome("error", content, err, self._persist_note(task, "error", content, err))
+                return AgentRunOutcome(
+                    "error", content, err, self._persist_note(task, "error", content, err),
+                    "provider" if outcome.stage == "llm" else "run",
+                )
 
             # Cancelled by cancel(): not an error, and not nudged (R8).
             if self._cancelled and (woken or turn_status == "cancelled"):
@@ -252,10 +255,8 @@ class AgentRunner:
                     "cancelled", content, err, self._persist_note(task, "cancelled", content, err)
                 )
 
-            # Loop returned. A vacuous deliverable (empty / echo-only / verdict-
-            # only) means the agent did no real work — settle 'error' so the
-            # orchestrator re-dispatches instead of accepting a hollow "done".
-            content = self._final_message(messages)
+            # A blank final must not resurrect prose from an earlier tool call.
+            content = self._final_message(messages[-1:])
             if self._is_vacuous(content):
                 self.status = "error"
                 err = "Agent produced no deliverable (empty or echo-only response)."
@@ -278,5 +279,8 @@ class AgentRunner:
         except Exception as e:
             self.status = "error"
             logger.exception("Agent '{}' failed", self.agent_name)
-            return AgentRunOutcome("error", "Agent encountered an error.", str(e),
-                                   self._persist_note(task, "error", "Agent encountered an error.", str(e)))
+            content = "Agent encountered an error."
+            return AgentRunOutcome(
+                "error", content, str(e), self._persist_note(task, "error", content, str(e)),
+                "provider" if isinstance(e, ProviderUnavailableError) else "run",
+            )

@@ -25,6 +25,7 @@ class AgentRun:
     drained: bool = False
     nudged: bool = False
     done_event: asyncio.Event = field(default_factory=asyncio.Event)
+    error_kind: str | None = None
 
     def working_time(self, *, now: float) -> int:
         return int((self.finished_at if self.finished_at is not None else now) - self.started_at)
@@ -59,4 +60,6 @@ class AgentRun:
             d["branch_name"] = self.branch_name
         if self.worktree_path:
             d["worktree_path"] = self.worktree_path
+        if self.error_kind:
+            d["error_kind"] = self.error_kind
         return d
