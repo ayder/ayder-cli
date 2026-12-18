@@ -14,7 +14,7 @@ def test_call_return_leads_with_run_id():
     reg._on_loop.side_effect = lambda fn: fn()
     reg.create_run.return_value = 7
     reg.run_label.return_value = None
-    reg.dispatch_details.return_value = ""
+    reg.dispatch_details.return_value = ([], [])
     out = create_agent_handler(reg)(action="call", name="reviewer", task="do it")
     assert "run #7" in out and "read_result" in out
 

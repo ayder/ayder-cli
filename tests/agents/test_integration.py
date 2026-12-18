@@ -897,3 +897,44 @@ async def test_read_only_exact_tools(tmp_path, monkeypatch):
     (error,) = tool_results(provider)
     assert "bash" in error and "not given" in error
     assert "permission_denied" not in result
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize(
+    "grants,expected",
+    [
+        ({"r"}, ["readOnly", "noExecute", "noHttp"]),
+        ({"r", "x"}, ["readOnly", "noHttp"]),
+        ({"r", "w", "http"}, ["noExecute"]),
+        ({"r", "w", "x", "http"}, []),
+    ],
+)
+async def test_permission_flags_at_list_call_and_start(
+    tmp_path, monkeypatch, grants, expected
+):
+    from ayder_cli.prompts import (
+        ENVIRONMENT_PROMPT,
+        READ_ONLY_GUIDANCE,
+        agent_permission_block,
+    )
+
+    folder, _, provider, request = session(
+        tmp_path, monkeypatch, [chunk("review complete")], grants=grants
+    )
+    role(folder)
+    payload = await request()
+    reply = await dispatch(request)
+    await collect(request, 1, "review complete")
+    assert payload.get("permission_flags", []) == expected
+    flags = ["readOnly", "noExecute", "noHttp"]
+    assert [flag for flag in flags if flag in reply] == expected
+    prompt = provider.requests[0][0]["content"]
+    block = agent_permission_block(expected)
+    if expected:
+        assert block and block in prompt
+        assert prompt.index(ENVIRONMENT_PROMPT.split("{")[0]) < prompt.index(block)
+        assert ", ".join(expected) in block
+    else:
+        assert not block and agent_permission_block(flags) not in prompt
+    assert [flag for flag in flags if flag in prompt] == expected
+    assert (READ_ONLY_GUIDANCE in prompt) == ("w" not in grants)

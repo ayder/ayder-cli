@@ -219,3 +219,47 @@ def test_one_shot_provider_block_lasts_through_retry(tmp_path, monkeypatch):
     assert turn(env, monkeypatch, main, "-r", "inspect", child=child) == 0
     assert child.calls == 1
     assert "auth 401" in main.requests[-1][-1]["content"]
+
+
+@pytest.mark.parametrize(
+    "args", [("inspect",), ("--implement", "1"), ("--implement-all",)]
+)
+@pytest.mark.parametrize("full", [False, True])
+def test_one_shot_agent_permissions(tmp_path, monkeypatch, args, full):
+    from ayder_cli.prompts import agent_permission_block
+    from tests.agents.test_integration import (
+        CALL_A,
+        WAIT_A,
+        DENIAL,
+        calls,
+        role,
+        tool_results,
+        write,
+    )
+
+    env, _ = setup_case(tmp_path, monkeypatch, "default")
+    role(env.work / ".ayder/agents")
+    task = env.work / ".ayder/tasks/TASK-001-test.md"
+    task.parent.mkdir(parents=True)
+    task.write_text("# Test\n")
+    main = ScriptedProvider([calls(CALL_A)], [calls(WAIT_A)], [chunk("ack")])
+    child = ScriptedProvider([calls(write("child"))], [chunk("review complete")])
+    options = ["-r", "--agent"] if full else ["-r"]
+    assert turn(env, monkeypatch, main, *options, *args, child=child) == 0
+    restricted = agent_permission_block(["readOnly", "noExecute", "noHttp"])
+    assert restricted and (restricted in child.requests[0][0]["content"]) is not full
+    assert (tool_results(child) == [DENIAL]) is not full
+    path = env.work / "child"
+    if full:
+        assert path.read_text() == "mark"
+    else:
+        assert not path.exists()
+
+
+def test_one_shot_main_still_approves(tmp_path, monkeypatch):
+    from tests.agents.test_integration import calls, write
+
+    env, _ = setup_case(tmp_path, monkeypatch, "default")
+    main = ScriptedProvider([calls(write("main"))], [chunk("ack")])
+    assert turn(env, monkeypatch, main, "-r", "inspect") == 0
+    assert (env.work / "main").read_text() == "mark"

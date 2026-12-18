@@ -13,6 +13,7 @@ from datetime import datetime
 from pathlib import Path
 from typing import TYPE_CHECKING, Any, Callable, Literal
 
+from ayder_cli.application.execution_policy import permission_flags
 from ayder_cli.core.config import Config, load_config, load_config_for_provider
 from ayder_cli.core.reasoning import validate_effort
 from ayder_cli.core.context_manager_factory import context_manager_factory
@@ -354,7 +355,8 @@ def create_agent_runtime(
             # fetch_web's relative save_to and spill files go to the agent's own directory.
             tool_registry.web_state.scratch_dir = agent_scratch.resolve()
     environment_prompt = build_environment_prompt(
-        project_ctx.root, datetime.now().astimezone(), agent_scratch
+        project_ctx.root, datetime.now().astimezone(), agent_scratch,
+        flags=permission_flags(permissions),
     )
     system_prompt = (
         identity_prefix + agent_config.system_prompt + environment_prompt
@@ -375,5 +377,6 @@ def create_agent_runtime(
         tool_registry=tool_registry,
         system_prompt=system_prompt,
         context_manager=context_mgr,
+        environment_prompt=environment_prompt,
         tool_tags=tool_tags,
     )

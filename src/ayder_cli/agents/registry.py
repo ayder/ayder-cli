@@ -27,6 +27,7 @@ from ayder_cli.agents.worktree import (
     remove_worktree,
     slugify_branch,
 )
+from ayder_cli.application.execution_policy import permission_flags
 from ayder_cli.core.context import ProjectContext
 from ayder_cli.core.result import ToolError
 from ayder_cli.log import emit_event, get_logger
@@ -261,6 +262,8 @@ class AgentRegistry:
             row["status"] = self._status(name)
             row["running_count"] = self.get_running_count(name)
         payload: dict[str, Any] = {"agents": rows, "profiles": sorted(snapshot.profiles)}
+        if flags := permission_flags(self._read_permissions()):
+            payload["permission_flags"] = flags
         if snapshot.problem:
             payload["problem"] = snapshot.problem
         return payload
@@ -367,6 +370,7 @@ class AgentRegistry:
                        agent_name=name, started_at=time.monotonic(), status="queued",
                        task_id=resolved_task_id, branch_name=branch, task_preview=task_preview,
                        timeout=effective_timeout,
+                       permission_flags=permission_flags(self._read_permissions()),
                        warnings=definition.tool_warnings(self._inventory()))
         self._runs[run_id] = run
         logger.debug("agent dispatch: run #{} agent='{}' gen={} task_id={} branch={}",
@@ -530,9 +534,10 @@ class AgentRegistry:
         run = self._runs.get(run_id)
         return run.panel_label() if run is not None else None
 
-    def dispatch_details(self, run_id: int) -> str:
+    def dispatch_details(self, run_id: int) -> tuple[list[str], list[str]]:
         """Use the preview from dispatch even if the queued run starts later."""
-        return " ".join(self._runs[run_id].warnings)
+        run = self._runs[run_id]
+        return run.warnings.copy(), run.permission_flags.copy()
 
     def snapshot(self) -> list[dict]:
         now = time.monotonic()

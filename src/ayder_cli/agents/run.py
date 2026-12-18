@@ -28,6 +28,7 @@ class AgentRun:
     done_event: asyncio.Event = field(default_factory=asyncio.Event)
     error_kind: str | None = None
     warnings: list[str] = field(default_factory=list)
+    permission_flags: list[str] = field(default_factory=list)
 
     _denied: list[str] = field(default_factory=list, init=False, repr=False)
     _denied_lock: Lock = field(default_factory=Lock, init=False, repr=False, compare=False)

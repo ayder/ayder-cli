@@ -390,6 +390,7 @@ async def test_live_write_toggle(tmp_path, monkeypatch, grant):
 async def test_execute_grant_changes_next_start(
     tmp_path, monkeypatch, install_global_plugins, disable
 ):
+    from ayder_cli.prompts import agent_permission_block
     from tests.agents.test_integration import READ, offered
     from tests.loops.turn_fakes import Stall
 
@@ -432,3 +433,12 @@ async def test_execute_grant_changes_next_start(
         assert "demo_tool" in offered(child, i)
     assert "bash" in offered(child, 2)
     assert ("demo_tool" in offered(child, 2)) is not disable
+
+    initial = ["readOnly", "noExecute", "noHttp"]
+    assert ", ".join(initial) in reply
+    assert agent_permission_block(initial) in child.requests[0][0]["content"]
+    assert (
+        agent_permission_block(["readOnly", "noHttp"])
+        in child.requests[2][0]["content"]
+    )
+    assert "noExecute" not in child.requests[2][0]["content"]

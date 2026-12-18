@@ -56,7 +56,7 @@ class TestDispatch:
         reg = _reg()
         reg.create_run.return_value = 7
         reg.run_label.return_value = "TASK-003"
-        reg.dispatch_details.return_value = ""
+        reg.dispatch_details.return_value = ([], [])
         out = create_agent_handler(reg)(action="call", name="coder", task="do it")
         assert "run #7" in out and "read_result" in out and "TASK-003" in out
         assert "(working)" not in out
