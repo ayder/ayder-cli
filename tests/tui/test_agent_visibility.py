@@ -204,3 +204,27 @@ async def test_user_input_clears_provider_block(tmp_path, monkeypatch, line):
             assert len(reg.snapshot()) == 2
             await wait_for_child(app, pilot, 2)
             assert reg.read_result(2)["result"] == "fixed"
+
+
+@pytest.mark.asyncio
+async def test_refused_box_picker_and_nudge(tmp_path, monkeypatch):
+    from ayder_cli.tui.screens import AgentListScreen
+    from ayder_cli.tui.widgets import AgentBox
+    from tests.agents.test_integration import report
+
+    env, _ = setup_case(tmp_path, monkeypatch, "default")
+    role(env.work / ".ayder/agents")
+    main = ScriptedProvider([chunk("ack")])
+    child = ScriptedProvider([calls(report())], [chunk("cannot proceed")])
+    with patch.object(provider_orchestrator, "create", side_effect=[main, child]):
+        app = agent_app(main)
+        async with app.run_test(size=(120, 50)) as pilot:
+            await _submit(app, pilot, "/agent a inspect")
+            await wait_for_child(app, pilot, 1)
+            box = app.query_one(AgentBox)
+            assert "refused" in str(box.content) and box.has_class("-error")
+            await _command(app, pilot, "/agent")
+            assert isinstance(app.screen, AgentListScreen)
+            shown = app.screen._render_list().plain
+            assert "✗ a" in shown and "refused" in shown
+            assert main.calls == 1 and not app._agent_registry.pending_nudge()

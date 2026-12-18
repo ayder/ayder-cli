@@ -449,6 +449,8 @@ class AgentBox(_Expandable):
             state = (f"running {secs}", "$warning")
         elif self.status in ("done", "completed"):
             state = (f"✓ done {secs}", "$success")
+        elif self.status == "refused":
+            state = (f"✗ refused {secs}", "$error")
         elif self.status == "cancelled":
             state = (f"○ cancelled {secs}", "$warning")
         else:

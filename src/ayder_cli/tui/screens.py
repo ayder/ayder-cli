@@ -755,8 +755,8 @@ class AgentListScreen(AnswerOnceScreen[str | None]):
             return ("✓", "bold green", "completed", "green")
         if status == "timeout":
             return ("⏱", "bold yellow", "timeout", "yellow")
-        if status == "error":
-            return ("✗", "bold red", "error", "red")
+        if status in ("error", "refused"):
+            return ("✗", "bold red", status, "red")
         return ("·", "dim", status, "dim")
 
     def _update_display(self) -> None:
