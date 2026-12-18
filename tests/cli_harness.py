@@ -1,4 +1,4 @@
-"""Run ayder's ``main()`` in a fresh interpreter, isolated under a temp folder.
+"""Isolate CLI tests in a subprocess or around an in-process turn.
 
 Tool discovery runs once per interpreter, and ``main()`` reads ``sys.argv``,
 the home folder and the working directory, so CLI tests run it in a
@@ -12,9 +12,11 @@ instead of reaching a model. No network (environment: local-faked).
 """
 from __future__ import annotations
 
+import contextlib
 import os
 import subprocess
 import sys
+from collections.abc import Iterator
 from dataclasses import dataclass
 from pathlib import Path
 
@@ -81,6 +83,46 @@ def run_ayder(tmp_path: Path, *argv: str):
     env = make_cli_env(tmp_path)
     proc = env.run(f"--config={env.cfg}", *argv)
     return proc, env.log_text, env.home
+
+
+@contextlib.contextmanager
+def process_hook_isolation() -> Iterator[None]:
+    """Snapshot and restore everything ``install_exception_hooks`` mutates.
+
+    ``main()`` installs the excepthook and both signal wrappers process-wide, so
+    a test that calls it leaks them into every later test — and into every later
+    file in the same pytest process. Snapshot the three hook objects and the two
+    ``diagnostics`` flags, clear only the flags so an in-test install is
+    observable, and put all five back afterwards.
+
+    The flags are RESTORED to their entering values rather than reset to False,
+    so a process that legitimately entered with hooks installed leaves this
+    context with its wrappers and its flags still agreeing.
+
+    pytest (and each xdist worker) runs tests on the main thread, so the
+    teardown ``signal.signal`` calls cannot raise ``ValueError``; a genuine
+    failure surfaces as a visible teardown error instead of being swallowed.
+    """
+    import signal
+
+    import ayder_cli.diagnostics as d
+
+    saved_hook = sys.excepthook
+    saved_sigint = signal.getsignal(signal.SIGINT)
+    saved_sigterm = signal.getsignal(signal.SIGTERM)
+    saved_hooks_installed = d._hooks_installed
+    saved_signals_installed = d._signals_installed
+
+    d._hooks_installed = False
+    d._signals_installed = False
+    try:
+        yield
+    finally:
+        sys.excepthook = saved_hook
+        signal.signal(signal.SIGINT, saved_sigint)
+        signal.signal(signal.SIGTERM, saved_sigterm)
+        d._hooks_installed = saved_hooks_installed
+        d._signals_installed = saved_signals_installed
 
 
 def session_factory(rt):

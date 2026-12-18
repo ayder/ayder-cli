@@ -9,23 +9,48 @@ from ayder_cli import cli
 from ayder_cli.core import config
 from ayder_cli.providers import provider_orchestrator
 from tests.agents.test_catalog import CONFIG
-from tests.cli_harness import make_cli_env
+from tests.cli_harness import make_cli_env, process_hook_isolation
 from tests.tui.test_agent_visibility import CASES, setup_case, check_pair
 from tests.loops.turn_fakes import ScriptedProvider, chunk
 
 
 def turn(env, monkeypatch, provider, *args):
-    monkeypatch.chdir(env.work)
-    monkeypatch.setenv("HOME", str(env.home))
-    monkeypatch.setattr(config, "CONFIG_PATH", env.cfg)
-    monkeypatch.setattr(config, "CONFIG_DIR", env.cfg.parent)
-    monkeypatch.setattr(sys, "argv", ["ayder", "-c", str(env.cfg), *args])
     with (
+        process_hook_isolation(),
+        monkeypatch.context() as mp,
+        patch.object(cli, "setup_logging"),
+        patch.object(cli, "set_log_dir"),
         patch.object(provider_orchestrator, "create", return_value=provider),
-        pytest.raises(SystemExit) as exc,
     ):
-        cli.main()
+        mp.chdir(env.work)
+        mp.setenv("HOME", str(env.home))
+        mp.setattr(config, "CONFIG_PATH", env.cfg)
+        mp.setattr(config, "CONFIG_DIR", env.cfg.parent)
+        mp.setattr(sys, "argv", ["ayder", "-c", str(env.cfg), *args])
+        with pytest.raises(SystemExit) as exc:
+            cli.main()
     return exc.value.code
+
+
+def test_turn_restores_process_hooks(tmp_path, monkeypatch, default_sigint_handler):
+    """Inspect state before fixture teardown so worker order cannot hide a leak."""
+    import signal
+
+    from ayder_cli import diagnostics
+
+    def state():
+        return {
+            "excepthook": sys.excepthook,
+            "SIGINT": signal.getsignal(signal.SIGINT),
+            "SIGTERM": signal.getsignal(signal.SIGTERM),
+            "hooks_installed": diagnostics._hooks_installed,
+            "signals_installed": diagnostics._signals_installed,
+        }
+
+    before = state()
+    provider = ScriptedProvider([chunk("ok")])
+    assert turn(make_cli_env(tmp_path), monkeypatch, provider, "hello") == 0
+    assert state() == before
 
 
 def test_help_points_to_agent_help(tmp_path):
