@@ -493,7 +493,7 @@ def exit_project(tmp_path, monkeypatch):
     return env
 
 
-def headless(monkeypatch, child, scenario, *, resume=None, hold=None):
+def headless(monkeypatch, child, scenario, *, resume=None, hold=None, after_unmount=None):
     """Drive the actual run_tui constructor, app lifecycle and exit writer."""
     from ayder_cli import tui
     from ayder_cli.tui.app import AyderApp
@@ -512,6 +512,8 @@ def headless(monkeypatch, child, scenario, *, resume=None, hold=None):
                 async with self.run_test() as pilot:
                     await scenario(self, pilot)
                     self.exit()
+                if after_unmount is not None:
+                    await after_unmount(self)
 
             async def drive():
                 if hold is None:
@@ -743,8 +745,10 @@ def test_resume_context_scratch(tmp_path, monkeypatch, case):
     headless(monkeypatch, child, resume, resume=path.stem)
 
 
-def test_quit_leaves_started_tool_running(tmp_path, monkeypatch, restore_tool_tables):
-    """Neither event loop shutdown nor interpreter exit should join a held tool."""
+def test_quit_snapshots_cancelled_run_before_tool_returns(
+    tmp_path, monkeypatch, restore_tool_tables
+):
+    """The registry settles the run before the executor joins the worker."""
     import sys
     import threading
     from types import ModuleType
@@ -757,17 +761,17 @@ def test_quit_leaves_started_tool_running(tmp_path, monkeypatch, restore_tool_ta
     plugin = write_plugin(env.work / ".ayder/plugins", "blocking", tags=("core",))
     control = ModuleType("blocking_control")
     control.release = threading.Event()
+    control.returned = threading.Event()
     control.entered = asyncio.Event()
     monkeypatch.setitem(sys.modules, control.__name__, control)
     (plugin / "blocking_impl.py").write_text(
         "import blocking_control as ctl\n"
-        "import threading\n"
         "from ayder_cli.core.result import ToolSuccess\n\n"
         "def run():\n"
-        "    ctl.worker = threading.current_thread()\n"
         "    ctl.loop.call_soon_threadsafe(ctl.entered.set)\n"
         "    if not ctl.release.wait(15):\n"
         "        raise TimeoutError('held past test teardown')\n"
+        "    ctl.returned.set()\n"
         "    return ToolSuccess('late answer')\n"
     )
     child = ScriptedProvider([calls(("blocking_tool", {}))])
@@ -776,19 +780,19 @@ def test_quit_leaves_started_tool_running(tmp_path, monkeypatch, restore_tool_ta
         control.loop = asyncio.get_running_loop()
         await dispatch(app)
         await entered(control)
-        # Python joins non-daemon threads before the process can exit.
-        if not control.worker.daemon:
-            control.release.set()
-        assert control.worker.daemon
 
-    try:
-        app = headless(monkeypatch, child, start)
-        assert control.worker.is_alive()
-        assert app._agent_registry.read_result(1)["status"] == "cancelled"
-        history = json.loads(saved(env, app).read_text())["agent_contexts"][0]["messages"]
-        check_pairs(history)
-        assert "late answer" not in str(history)
-    finally:
-        control.release.set()
-        if control.entered.is_set():
-            control.worker.join(5)
+    async def check_snapshot(app):
+        try:
+            assert app._agent_registry.read_result(1)["status"] == "cancelled"
+            history = app.settled_contexts[0].messages
+            check_pairs(history)
+            assert history[-1]["role"] == "tool"
+            assert "late answer" not in str(history)
+            assert not control.returned.is_set()
+        finally:
+            control.release.set()
+
+    app = headless(monkeypatch, child, start, after_unmount=check_snapshot)
+    assert control.returned.is_set()
+    history = json.loads(saved(env, app).read_text())["agent_contexts"][0]["messages"]
+    assert history == app.settled_contexts[0].messages

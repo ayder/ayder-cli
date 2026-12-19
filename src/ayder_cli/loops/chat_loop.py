@@ -13,14 +13,12 @@ from __future__ import annotations
 
 import asyncio
 import contextlib
-import contextvars
 import copy
 import json
 import sys
 import threading
 import time
 from collections.abc import Mapping
-from concurrent.futures import Future
 from dataclasses import dataclass, field
 from typing import TYPE_CHECKING, Any, Callable, List, Protocol, runtime_checkable
 
@@ -45,37 +43,6 @@ tool_log = get_logger("tool")
 if TYPE_CHECKING:
     from ayder_cli.providers import AIProvider
     from ayder_cli.tools.registry import ToolRegistry
-
-
-class _WorkerResult(Future[dict]):
-    """Transfer worker exceptions to the normal tool error boundary on the loop."""
-
-    def __enter__(self) -> bool:
-        return self.set_running_or_notify_cancel()
-
-    def __exit__(self, exc_type, exc, traceback) -> bool:
-        if exc is not None:
-            self.set_exception(exc)
-        return True
-
-
-async def _agent_worker(run: Callable[[], dict]) -> dict:
-    """Allow quit to leave a stuck tool behind after its turn is settled.
-
-    Both asyncio.run and interpreter exit join the default executor. A daemon
-    worker stays independent of those joins. The batch latch and the run's
-    tool tracker still govern cancellation, scratch deletion and safe reuse.
-    """
-    result = _WorkerResult()
-    context = contextvars.copy_context()
-
-    def work() -> None:
-        with result as started:
-            if started:
-                result.set_result(context.run(run))
-
-    threading.Thread(target=work, name="agent-tool", daemon=True).start()
-    return await asyncio.wrap_future(result)
 
 
 @dataclass
@@ -1495,11 +1462,6 @@ class ChatLoop:
             self._emit_tool_call(name, args, started, exec_result)
             return rd
 
-        # Destroy can be waiting on the very same outstanding agent worker.
-        if self.config.run_id is not None or (
-            name == "agent" and str(args.get("action", "")).strip().lower() == "destroy"
-        ):
-            return await _agent_worker(run)
         return await asyncio.to_thread(run)
 
     def _settle_tool_batch(
