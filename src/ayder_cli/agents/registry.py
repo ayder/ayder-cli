@@ -441,6 +441,8 @@ class AgentRegistry:
         self._runs[run_id] = run
         logger.debug("agent dispatch: run #{} agent='{}' gen={} task_id={} branch={}",
                      run_id, name, self._current_generation, resolved_task_id or "-", branch or "-")
+        if self._on_progress:
+            self._on_progress(run_id, name, "dispatch", None)
         self._tasks[run_id] = asyncio.create_task(
             self._run_and_queue(run, definition, prompt, base_branch)
         )
@@ -462,6 +464,8 @@ class AgentRegistry:
                 acquired = True
             async with self._semaphore:
                 run.status = "working"
+                if self._on_progress:
+                    self._on_progress(run.run_id, run.agent_name, "working", None)
                 project_ctx = self._project_ctx
                 notes_ctx = self._project_ctx
                 if run.branch_name:

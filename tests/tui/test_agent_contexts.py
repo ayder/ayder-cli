@@ -1,0 +1,182 @@
+"""Agent conversations through real Textual command and tool paths."""
+
+import asyncio
+import json
+
+import pytest
+from textual.widgets import TextArea
+
+from ayder_cli.agents.tool import create_agent_handler
+from ayder_cli.core.result import ToolError
+from ayder_cli.providers import provider_orchestrator
+from ayder_cli.tui.widgets import ChatView
+from tests.agents.test_integration import CREATION, KEPT, calls, create, role
+from tests.agents.test_worktree_isolation import _init_repo, needs_git
+from tests.loops.turn_fakes import ScriptedProvider, Stall, chunk
+from tests.tui.test_agent_visibility import agent_app, setup_case, wait_for_child
+from tests.tui.test_plugin_toggle_skills import _command, _settle, _submit
+
+
+@pytest.fixture(autouse=True)
+def isolate(install_global_plugins):
+    install_global_plugins()
+
+
+def project(tmp_path, monkeypatch, child, main=None, slots=1, grants="rw", skill=False):
+    env, _ = setup_case(tmp_path, monkeypatch, "tag")
+    settings = f"max_concurrent_agents={slots}"
+    if skill:
+        from tests.tools.test_skill_tool import _write_skill
+
+        _write_skill(env.work, "alpha")
+        settings += '\nskills=["alpha"]'
+    env.cfg.write_text(env.cfg.read_text().replace("[app]", "[app]\n" + settings))
+    main = main or ScriptedProvider([chunk("ack")])
+    monkeypatch.setattr(provider_orchestrator, "create", lambda cfg: main)
+    app = agent_app(main, permissions=set(grants))
+    monkeypatch.setattr(provider_orchestrator, "create", lambda cfg: child)
+    return env, app
+
+
+async def agent(app, action="list", **args):
+    call = create_agent_handler(app._agent_registry)
+    reply = await asyncio.to_thread(call, action=action, **args)
+    assert not isinstance(reply, ToolError), reply
+    return reply if action == "call" else json.loads(reply)
+
+
+async def dispatch(app, name="a", task="first", **args):
+    await agent(app, "call", name=name, task=task, **args)
+    return app._agent_registry.snapshot()[0].get("context_id")
+
+
+async def entered(stall):
+    await asyncio.wait_for(stall.entered.wait(), 5)
+
+
+def visible(app):
+    return " ".join(s.text for s in app.screen._compositor.render_strips())
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("new", [False, True])
+async def test_model_dispatch_has_queued_box(tmp_path, monkeypatch, new):
+    first, second = Stall(), Stall()
+    tool = (
+        ("create_agent", dict(CREATION, name="c", task="second")) if new
+        else ("agent", dict(action="call", name="b", task="second"))
+    )
+    main = ScriptedProvider([calls(tool)], [chunk("ack")])
+    child = ScriptedProvider([first, chunk("one")], [second, chunk("two")])
+    env, app = project(tmp_path, monkeypatch, child, main)
+    role(env.work / ".ayder/agents", KEPT)
+    role(env.work / ".ayder/agents", name="b")
+    async with app.run_test() as pilot:
+        try:
+            await _command(app, pilot, "/agent a first")
+            await entered(first)
+            await _submit(app, pilot, "delegate")
+            boxes = app.query_one(ChatView)._agent_boxes
+            assert app._agent_registry.snapshot()[0]["status"] == "queued"
+            assert 2 in boxes
+            box = boxes[2]
+            assert "second" in box.assignment and "queued" in box._build(100).plain
+            first.release.set()
+            await entered(second)
+            await pilot.pause()
+            assert boxes[2] is box and "running" in box._build(100).plain
+        finally:
+            first.release.set()
+            second.release.set()
+        await wait_for_child(app, pilot, 2)
+        assert boxes[2] is box and box.status == "done"
+        assert list(boxes) == [1, 2]
+
+
+@needs_git
+@pytest.mark.asyncio
+@pytest.mark.parametrize("branch", [None, "agent/x"])
+async def test_context_rows_in_both_views(tmp_path, monkeypatch, branch):
+    stall = Stall()
+    child = ScriptedProvider([chunk("one")], [stall, chunk("reviewed")])
+    env, app = project(tmp_path, monkeypatch, child)
+    folder = env.work / ".ayder/agents"
+    role(folder, KEPT)
+    role(folder, name="b")
+    role(folder, name="stop")
+    if branch:
+        _init_repo(env.work)
+    async with app.run_test(size=(165, 58)) as pilot:
+        key = await dispatch(app, branch_name=branch, base_branch="main")
+        await wait_for_child(app, pilot, 1)
+        try:
+            await dispatch(app, "b", "review", context_id=key)
+            await entered(stall)
+            row = (await agent(app))["agents"][0]["contexts"][0]
+            expected = [key, branch or "project", f"{row['message_count']} messages",
+                        f"{row['characters']} chars", "shared with b", "run #2", "stop.md"]
+            await _command(app, pilot, "/agent list")
+            text = visible(app)
+            assert key in text
+            assert all(part in text for part in expected), text
+            await _command(app, pilot, "/agent")
+            picker = app.screen
+            text = picker._render_list().plain
+            assert all(part in text for part in expected), text
+        finally:
+            stall.release.set()
+        await wait_for_child(app, pilot, 2)
+        picker._on_tick()
+        assert "run #2" not in picker._render_list().plain
+        await pilot.press("down", "down", "enter")
+        if app.screen is picker:
+            await pilot.press("escape")
+        assert "/agent stop" not in app.query_one("#chat-input", TextArea).text
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("session", [False, True])
+async def test_slash_stop_and_destroy(tmp_path, monkeypatch, session):
+    stall = Stall()
+    env, app = project(tmp_path, monkeypatch, ScriptedProvider([stall]))
+    registry = app._agent_registry
+    folder = env.work / ".ayder/agents"
+    async with app.run_test() as pilot:
+        if session:
+            await create(registry, context="preserved")
+        else:
+            role(folder, KEPT)
+        try:
+            key = await dispatch(app)
+            await entered(stall)
+            await dispatch(app, task="queued", context_id=key)
+            scratch = registry._contexts[key].history.scratch_dir
+            await _submit(app, pilot, "/agent stop a")
+            assert registry.read_result(2)["status"] == "cancelled"
+            await wait_for_child(app, pilot, 1)
+            assert registry.read_result(1)["status"] == "cancelled"
+            assert scratch.is_dir() and key in registry._contexts
+            await _submit(app, pilot, "/agent destroy a")
+            await app.workers.wait_for_complete()
+            assert not scratch.exists() and key not in registry._contexts
+            assert bool(registry.list_agents()) is not session
+            assert (folder / "a.md").exists() is not session
+        finally:
+            stall.release.set()
+
+
+@pytest.mark.asyncio
+async def test_cancel_alias(tmp_path, monkeypatch):
+    stall = Stall()
+    env, app = project(tmp_path, monkeypatch, ScriptedProvider([stall]))
+    role(env.work / ".ayder/agents", KEPT)
+    async with app.run_test() as pilot:
+        try:
+            key = await dispatch(app)
+            await entered(stall)
+            await _submit(app, pilot, "/agent cancel a")
+            await wait_for_child(app, pilot, 1)
+            assert app._agent_registry.read_result(1)["status"] == "cancelled"
+            assert key in app._agent_registry._contexts
+        finally:
+            stall.release.set()

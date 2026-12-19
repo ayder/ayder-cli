@@ -446,7 +446,7 @@ class AgentBox(_Expandable):
         n = len(self.tool_ids)
         tools = f" · {n} tool{'s' if n != 1 else ''}"
         if self.finished is None:
-            state = (f"running {secs}", "$warning")
+            state = (f"{self.status} {secs}", "$warning")
         elif self.status in ("done", "completed"):
             state = (f"✓ done {secs}", "$success")
         elif self.status == "refused":
@@ -635,7 +635,13 @@ class ChatView(VerticalScroll):
         """An agent progress event; the first one for a run mounts its box.
         ``assignment`` is the run's label; the first one given is kept."""
         box = self._agent_box(run_id, name)
+        if not box.live:
+            return
         box.set_assignment(assignment)
+        status = "queued" if event == "dispatch" else "running"
+        if box.status != status:
+            box.status = status
+            box.refresh_item()
         if event == "tool_start" and isinstance(data, dict):
             box.note_tool(str(data.get("call_id") or data.get("name") or ""))
         elif event == "system_message" and isinstance(data, str):

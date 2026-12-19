@@ -587,6 +587,21 @@ class TaskEditScreen(ModalScreen[str | None]):
         self.dismiss(None)
 
 
+def context_lines(row: dict) -> list[str]:
+    """Plain context details shared by the picker and chat listing."""
+    lines = []
+    for entry in row.get("contexts", []):
+        peers = ", ".join(entry["other_agents"])
+        run = f"run #{entry['run_id']}" if entry["run_id"] is not None else "idle"
+        place = (entry["branch"] or "project").replace("\n", " ").replace("\r", " ")
+        lines.append(
+            f"{entry['id']} · {place} · {entry['message_count']} messages · "
+            f"{entry['characters']} chars · {run}"
+            + (f" · shared with {peers}" if peers else "")
+        )
+    return lines
+
+
 class AgentListScreen(AnswerOnceScreen[str | None]):
     """
     Modal popup listing all configured agents with live status.
@@ -653,9 +668,10 @@ class AgentListScreen(AnswerOnceScreen[str | None]):
                 classes="description",
                 markup=False,
             )
-            yield Static(self._render_list(), id="agent-list", classes="select-list")
+            with VerticalScroll(classes="select-list"):
+                yield Static(self._render_list(), id="agent-list")
             yield Label(
-                "↑↓ to navigate, Enter to fill /agent <name>, Esc to cancel",
+                "↑↓ select, PgUp/PgDn scroll details, Enter to fill /agent <name>, Esc cancel",
                 classes="hint",
             )
 
@@ -737,6 +753,8 @@ class AgentListScreen(AnswerOnceScreen[str | None]):
             elif description:
                 result.append(f"  — {description}", style="dim")
             result.append("\n")
+            for line in context_lines(row):
+                result.append(f"     {line}\n", style="dim")
 
         remaining = total - end
         if remaining > 0:

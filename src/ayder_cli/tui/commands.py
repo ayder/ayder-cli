@@ -1370,7 +1370,9 @@ def handle_plugin(app: "AyderApp", args: str, chat_view: ChatView) -> None:
 
 
 def handle_agent(app: "AyderApp", args: str, chat_view: "ChatView") -> None:
-    """Handle /agent command: dispatch, list, or cancel agents."""
+    """Dispatch, list, stop or destroy agents."""
+    from ayder_cli.agents.definition import AGENT_NAME
+    from ayder_cli.tui.screens import context_lines
     from ayder_cli.agents.catalog import IMPORT_HINT
 
     parts = args.strip().split(None, 1)
@@ -1383,7 +1385,7 @@ def handle_agent(app: "AyderApp", args: str, chat_view: "ChatView") -> None:
 
     if not parts:
         def on_agent_selected(name: str | None) -> None:
-            if not name:
+            if not name or not AGENT_NAME.fullmatch(name):
                 return
             from textual.widgets import TextArea
 
@@ -1420,18 +1422,36 @@ def handle_agent(app: "AyderApp", args: str, chat_view: "ChatView") -> None:
             instances = f" ({count} instances)" if count > 1 else ""
             problem = f" — {_code(row['problem'])}" if row.get("problem") else ""
             lines.append(f"- {_code(name)} — {status}{instances}{problem}")
+            lines.extend(f"  - {_code(line)}" for line in context_lines(row))
         chat_view.add_command_output("\n".join(lines))
         return
 
-    if subcommand == "cancel":
-        cancel_name = parts[1].strip() if len(parts) > 1 else ""
-        if not cancel_name:
-            chat_view.add_system_message("Usage: /agent cancel <name>")
+    if subcommand in ("stop", "cancel", "destroy"):
+        target = parts[1].strip() if len(parts) > 1 else ""
+        if not target:
+            chat_view.add_system_message(f"Usage: /agent {subcommand} <name>")
             return
-        if registry.cancel(cancel_name):
-            chat_view.add_system_message(f"Cancelling agent '{cancel_name}'...")
+
+        async def destroy() -> None:
+            result = await registry.destroy(target)
+            if isinstance(result, ToolError):
+                chat_view.add_system_message(str(result))
+                return
+            dropped = ", ".join(result["dropped"]) or "none"
+            detail = result.get("message") or f"Dropped contexts: {dropped}."
+            chat_view.add_system_message(f"Destroyed '{target}'. {detail}")
+
+        if subcommand == "destroy":
+            app.run_worker(destroy(), exclusive=False)
         else:
-            chat_view.add_system_message(f"Agent '{cancel_name}' is not running.")
+            reply = registry.stop(target, None)
+            if isinstance(reply, ToolError):
+                chat_view.add_system_message(str(reply))
+            else:
+                chat_view.add_system_message(
+                    reply.get("message") or
+                    f"Cancelled {reply['cancelled']}. Stopping {reply['stopping']}."
+                )
         return
 
     # /agent <name> <task>
@@ -1458,7 +1478,7 @@ def handle_agent(app: "AyderApp", args: str, chat_view: "ChatView") -> None:
             )
 
         chat_view.add_system_message(
-            f"Agent '{agent_name}' dispatched as run #{run_id} (working).\n"
+            f"Agent '{agent_name}' dispatched as run #{run_id}.\n"
             'Use agent(action="status") / agent(action="read_result") to collect it.'
         )
     else:
@@ -1540,8 +1560,8 @@ COMMAND_HELP: dict[str, tuple[str, str]] = {
     "/skill": ("/skill <name> [request]", "Load a skill as a user message, "
                "or pick one"),
     "/plugin": ("/plugin [tag]", "Toggle installed plugins by tag (e.g. mcp)"),
-    "/agent": ("/agent list | <name> <task> | cancel <name>", "List agents, "
-               "dispatch one to a task, or cancel one"),
+    "/agent": ("/agent list | <name> <task> | stop/cancel/destroy <name>",
+               "List conversations, dispatch a task, stop runs or release contexts"),
     "/rename": ("/rename <name>", "Rename this session's messaging handle"),
 }
 
