@@ -2,11 +2,13 @@
 
 import asyncio
 import json
+import re
 import shutil
 import uuid
 from dataclasses import dataclass, field
 from pathlib import Path
 
+from ayder_cli.agents.definition import AGENT_NAME, AgentDefinition
 from ayder_cli.core.context import _owned_private_dir
 
 
@@ -17,6 +19,15 @@ class AgentContext:
     branch: str | None
     scratch_dir: Path | None
     messages: list[dict] = field(default_factory=list)
+
+    def to_record(self) -> dict:
+        """Keep the session schema independent of filesystem and runner state."""
+        return {
+            "id": self.id,
+            "names": sorted(self.names),
+            "branch": self.branch,
+            "messages": self.messages,
+        }
 
     def remove_scratch(self, parent: Path | None) -> None:
         """Only remove our real, direct child of the session scratch directory."""
@@ -76,3 +87,68 @@ def new_context(
         except OSError:
             pass  # As for a temp run, scratch is optional.
         return AgentContext(key, {name}, branch, scratch)
+
+
+def _records(data: dict, section: str) -> list[dict]:
+    records = data.get(section, [])
+    if not isinstance(records, list) or not all(isinstance(r, dict) for r in records):
+        raise ValueError(f"{section} must be an array of records")
+    return records
+
+
+def _valid_name(name: object) -> bool:
+    return isinstance(name, str) and AGENT_NAME.fullmatch(name) is not None
+
+
+def load_contexts(data: dict) -> list[AgentContext]:
+    """Read known fields only. Scratch is derived later from a trusted parent."""
+    contexts: dict[str, AgentContext] = {}
+    for index, record in enumerate(_records(data, "agent_contexts")):
+        label = f"agent_contexts[{index}]"
+        key = record.get("id")
+        if not isinstance(key, str) or not re.fullmatch(r"[0-9a-f]{4}-[0-9a-f]{4}", key):
+            raise ValueError(f"{label}.id is invalid")
+        if key in contexts:
+            raise ValueError(f"{label}.id is duplicated")
+        names = record.get("names")
+        if (
+            not isinstance(names, list) or not names
+            or not all(_valid_name(name) for name in names)
+            or len(set(names)) != len(names)
+        ):
+            raise ValueError(f"{label}.names must contain distinct agent names")
+        branch = record.get("branch")
+        if branch is not None and (not isinstance(branch, str) or not branch.strip()):
+            raise ValueError(f"{label}.branch must be a branch name or null")
+        messages = record.get("messages")
+        if not isinstance(messages, list) or not all(
+            isinstance(message, dict)
+            and message.get("role") in ("system", "assistant", "user", "tool")
+            for message in messages
+        ):
+            raise ValueError(f"{label}.messages must be an array of messages")
+        contexts[key] = AgentContext(key, set(names), branch, None, messages)
+    return list(contexts.values())
+
+
+def definition_record(item: AgentDefinition) -> dict:
+    """Omitted overrides inherit from the profile, even after a resume."""
+    fields = item.model_dump(mode="json", exclude_unset=True)
+    fields["system_prompt"] = item.system_prompt
+    return fields
+
+
+def load_definitions(data: dict) -> list[AgentDefinition]:
+    """A missing profile is a live catalog problem, not a corrupt record."""
+    items: dict[str, AgentDefinition] = {}
+    for index, record in enumerate(_records(data, "session_agents")):
+        label = f"session_agents[{index}]"
+        name = record.get("name")
+        if not _valid_name(name) or name in items:
+            raise ValueError(f"{label}.name is invalid or duplicated")
+        if "system_prompt" not in record:
+            raise ValueError(f"{label}.system_prompt is missing")
+        fields = {k: v for k, v in record.items() if k in AgentDefinition.model_fields}
+        item = AgentDefinition.from_fields(label, **fields)
+        items[item.name] = item
+    return list(items.values())

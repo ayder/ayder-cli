@@ -10,9 +10,17 @@ from __future__ import annotations
 
 import json
 import uuid
-from dataclasses import dataclass
+from dataclasses import dataclass, field
 from datetime import datetime
 from pathlib import Path
+
+from ayder_cli.agents.contexts import (
+    AgentContext,
+    definition_record,
+    load_contexts,
+    load_definitions,
+)
+from ayder_cli.agents.definition import AgentDefinition
 
 
 class SessionError(Exception):
@@ -41,6 +49,8 @@ class SessionData:
     system_prompt_override: str | None = None
     provider: str | None = None
     scratch_dir: str | None = None
+    agent_contexts: list[AgentContext] = field(default_factory=list)
+    session_agents: list[AgentDefinition] = field(default_factory=list)
 
 
 def sessions_dir(root: Path | None = None) -> Path:
@@ -79,6 +89,8 @@ def save_session(
     system_prompt_override: str | None = None,
     provider: str | None = None,
     scratch_dir: Path | str | None = None,
+    agent_contexts: list[AgentContext] | None = None,
+    session_agents: list[AgentDefinition] | None = None,
 ) -> str:
     """Write *messages* + settings to .ayder/sessions/<id>.json; return the id.
 
@@ -118,6 +130,10 @@ def save_session(
         "message_count": len(messages),
         "messages": messages,
     }
+    if agent_contexts:
+        payload["agent_contexts"] = [ctx.to_record() for ctx in agent_contexts]
+    if session_agents:
+        payload["session_agents"] = [definition_record(item) for item in session_agents]
     path.write_text(json.dumps(payload, indent=2), encoding="utf-8")
     return session_id
 
@@ -153,7 +169,16 @@ def load_session(token: str, root: Path | None = None) -> SessionData:
         data = json.loads(path.read_text(encoding="utf-8"))
     except (OSError, json.JSONDecodeError) as exc:
         raise SessionError(f"could not read session {sid}: {exc}") from exc
+    if not isinstance(data, dict):
+        raise SessionError(f"session {sid} must be an object")
+    try:
+        contexts = load_contexts(data)
+        agents = load_definitions(data)
+    except ValueError as exc:
+        raise SessionError(f"invalid session {sid}: {exc}") from exc
     return SessionData(
+        agent_contexts=contexts,
+        session_agents=agents,
         session_id=data.get("session_id", sid),
         messages=data.get("messages", []),
         model=data.get("model"),
@@ -169,9 +194,16 @@ def load_session(token: str, root: Path | None = None) -> SessionData:
     )
 
 
-def should_save_session(messages: list[dict]) -> bool:
-    """True if the conversation has at least one user turn worth saving."""
-    return any(m.get("role") == "user" for m in messages)
+def should_save_session(
+    messages: list[dict],
+    *,
+    agent_contexts: list[AgentContext] | None = None,
+    session_agents: list[AgentDefinition] | None = None,
+) -> bool:
+    """Keep sessions with a user turn, a conversation or a session agent."""
+    return bool(agent_contexts or session_agents) or any(
+        m.get("role") == "user" for m in messages
+    )
 
 
 def resume_hint(session_id: str) -> str:
@@ -191,13 +223,17 @@ def persist_and_announce(
     system_prompt_override: str | None = None,
     provider: str | None = None,
     scratch_dir: Path | str | None = None,
+    agent_contexts: list[AgentContext] | None = None,
+    session_agents: list[AgentDefinition] | None = None,
     out=print,
 ) -> str | None:
     """Save the session on exit and print the resume hint.
 
     Returns the session id, or None when there is nothing worth saving.
     """
-    if not should_save_session(messages):
+    if not should_save_session(
+        messages, agent_contexts=agent_contexts, session_agents=session_agents
+    ):
         # Nothing to resume from an empty conversation — don't write a useless
         # file, but don't exit silently either (the user expects feedback).
         out("No conversation to save this session.")
@@ -213,6 +249,8 @@ def persist_and_announce(
         system_prompt_override=system_prompt_override,
         provider=provider,
         scratch_dir=scratch_dir,
+        agent_contexts=agent_contexts,
+        session_agents=session_agents,
     )
     out(resume_hint(sid))
     return sid
