@@ -50,8 +50,9 @@ class RuntimeComponents:
     tool_registry: ToolRegistry
     system_prompt: str
     context_manager: Any = field(default=None)  # ContextManagerProtocol
-    environment_prompt: str = ""  # frozen for the session; reused by TUI rebuilds
+    environment_prompt: str = ""
     tool_tags: frozenset[str] | None = None
+    started_at: datetime = field(default_factory=lambda: datetime.now().astimezone())
 
 
 def _loaded_plugins(tool_registry: ToolRegistry) -> list[LoadedPlugin]:
@@ -177,8 +178,10 @@ def create_runtime(
         tool_registry, project_ctx, cfg.session_skills(), tool_tags=lambda: tool_tags,
     )
 
+    started_at = datetime.now().astimezone()
     environment_prompt = build_environment_prompt(
-        project_ctx.root, datetime.now().astimezone(), project_ctx.scratch_dir
+        project_ctx.root, started_at, project_ctx.scratch_dir,
+        added_directories=project_ctx.added_paths,
     )
     system_prompt = session_prompt(
         cfg, system_prompt_override, environment_prompt, tool_registry, tool_tags
@@ -200,6 +203,7 @@ def create_runtime(
         context_manager=context_mgr,
         environment_prompt=environment_prompt,
         tool_tags=tool_tags,
+        started_at=started_at,
     )
 
 
@@ -360,9 +364,11 @@ def create_agent_runtime(
         agent_scratch = new_scratch_dir(project_ctx.root, parent=project_ctx.scratch_dir, label=label)
     if agent_scratch is not None:
         tool_registry.web_state.scratch_dir = agent_scratch.resolve()
+    added_paths = project_ctx.added_paths
+    started_at = datetime.now().astimezone()
     environment_prompt = build_environment_prompt(
-        project_ctx.root, datetime.now().astimezone(), agent_scratch,
-        flags=permission_flags(permissions),
+        project_ctx.root, started_at, agent_scratch,
+        flags=permission_flags(permissions), added_directories=added_paths,
     )
     system_prompt = (
         identity_prefix + agent_config.system_prompt + environment_prompt
@@ -376,6 +382,7 @@ def create_agent_runtime(
         inputs = (
             identity_prefix, agent_config.system_prompt, tool_schemas, tool_prompts,
             skills_setting, permission_flags(permissions), project_ctx.root, agent_scratch,
+            added_paths,
         )
         if context.prompt_inputs == inputs and context.history.messages:
             system_prompt = context.history.messages[0]["content"]
@@ -394,4 +401,5 @@ def create_agent_runtime(
         context_manager=context_mgr,
         environment_prompt=environment_prompt,
         tool_tags=tool_tags,
+        started_at=started_at,
     )

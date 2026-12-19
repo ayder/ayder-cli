@@ -23,8 +23,9 @@ import uuid
 from ayder_cli.application.execution_policy import ExecutionPolicy, ToolRequest
 from ayder_cli.application.runtime_factory import create_runtime, session_prompt
 from ayder_cli.core.config import Config, load_config_for_provider
-from ayder_cli.core.context import PathOutsideSandboxError
+from ayder_cli.core.context import AddedDirectories, PathOutsideSandboxError
 from ayder_cli.core.reasoning import get_effort_label
+from ayder_cli.prompts import build_environment_prompt
 from ayder_cli.diagnostics import install_asyncio_handler
 from ayder_cli.log import get_logger
 from ayder_cli.logging_config import (
@@ -236,6 +237,7 @@ class AyderApp(App):
         first_run: bool = False,
         agent_contexts: list[AgentContext] | None = None,
         session_agents: list[AgentDefinition] | None = None,
+        resume_added_directories: tuple[Path, ...] | None = None,
         **kwargs,
     ):
         """
@@ -252,6 +254,7 @@ class AyderApp(App):
             log_settings: Fully-resolved LoggingSettings from the CLI entry point.
                 When None, resolved from config via build_logging_settings (e.g.
                 when AyderApp is constructed directly in tests).
+            resume_added_directories: Saved paths to recheck for this session.
             first_run: When True (no config.toml existed at startup), open the
                 config wizard after mount.
         """
@@ -392,6 +395,8 @@ class AyderApp(App):
                 )
             self._maybe_nudge()                 # event-driven nudge (spec §7)
 
+        self.added_directories = AddedDirectories()
+
         def prepare_session(cfg, project, processes, tools, tags):
             from ayder_cli.tools import plugin_status
             from ayder_cli.tools.definition import _GLOBAL_PLUGIN_DEFS
@@ -399,6 +404,8 @@ class AyderApp(App):
             tags = _enable_installed_plugin_tags(
                 tags, (*_GLOBAL_PLUGIN_DEFS, *tools.project_plugins), plugin_status.get_all()
             )
+            self._directory_notices = self._restore_directories(resume_added_directories or ())
+            project.added_directories = self.added_directories
             catalog = AgentCatalog(project)
             self._agent_registry = AgentRegistry(
                 catalog=catalog,
@@ -433,6 +440,7 @@ class AyderApp(App):
         )
         self.config = rt.config
         self._environment_prompt = rt.environment_prompt
+        self._session_started_at = rt.started_at
         if self._log_settings is None:
             from ayder_cli.cli import build_logging_settings
 
@@ -546,6 +554,34 @@ class AyderApp(App):
                 chat_view.add_user_message(content)
             else:
                 chat_view.add_assistant_message(content)
+
+    def _restore_directories(self, saved: tuple[Path, ...]) -> list[str]:
+        """Restore canonical directories without following a redirected grant."""
+        restored = []
+        notices = []
+        for path in dict.fromkeys(saved):
+            try:
+                target = path.resolve()
+                if target != path:
+                    notices.append(f"Skipped {path} (now resolves to {target}).")
+                elif not path.is_dir():
+                    notices.append(f"Skipped {path} (missing or no longer a directory).")
+                else:
+                    restored.append(path)
+                    notices.append(f"Restored directory: {path}")
+            except (OSError, RuntimeError, ValueError) as exc:
+                notices.append(f"Skipped {path} ({exc}).")
+        self.added_directories.paths = tuple(restored)
+        return notices
+
+    def refresh_workspace(self) -> None:
+        """Apply a new grant to the main model's next request."""
+        project = self.registry.project_ctx
+        self._environment_prompt = build_environment_prompt(
+            project.root, self._session_started_at, project.scratch_dir,
+            added_directories=self.added_directories.paths,
+        )
+        self.update_system_prompt_model()
 
     def update_system_prompt_model(self) -> None:
         """Rebuild the system prompt (after /model, /provider, /plugin, and on resume).
@@ -759,6 +795,9 @@ class AyderApp(App):
         if self._resuming:
             chat_view.add_system_message(f"↻ Resumed session {self.resume_session_id}")
             self._replay_history(chat_view)
+
+        if self._directory_notices:
+            chat_view.add_system_message("\n".join(self._directory_notices))
 
         # After layout is computed, size the spacer to push the banner near the input
         self.call_after_refresh(self._position_banner)

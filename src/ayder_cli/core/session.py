@@ -51,6 +51,7 @@ class SessionData:
     scratch_dir: str | None = None
     agent_contexts: list[AgentContext] = field(default_factory=list)
     session_agents: list[AgentDefinition] = field(default_factory=list)
+    added_directories: tuple[Path, ...] = ()
 
 
 def sessions_dir(root: Path | None = None) -> Path:
@@ -91,6 +92,7 @@ def save_session(
     scratch_dir: Path | str | None = None,
     agent_contexts: list[AgentContext] | None = None,
     session_agents: list[AgentDefinition] | None = None,
+    added_directories: tuple[Path, ...] = (),
 ) -> str:
     """Write *messages* + settings to .ayder/sessions/<id>.json; return the id.
 
@@ -130,6 +132,8 @@ def save_session(
         "message_count": len(messages),
         "messages": messages,
     }
+    if added_directories:
+        payload["added_directories"] = [str(path) for path in added_directories]
     if agent_contexts:
         payload["agent_contexts"] = [ctx.to_record() for ctx in agent_contexts]
     if session_agents:
@@ -171,6 +175,14 @@ def load_session(token: str, root: Path | None = None) -> SessionData:
         raise SessionError(f"could not read session {sid}: {exc}") from exc
     if not isinstance(data, dict):
         raise SessionError(f"session {sid} must be an object")
+    directories = data.get("added_directories", [])
+    if not isinstance(directories, list) or not all(
+        isinstance(item, str) and "\0" not in item and Path(item).is_absolute()
+        for item in directories
+    ):
+        raise SessionError(
+            f"invalid session {sid}: added_directories must be a list of absolute paths"
+        )
     try:
         contexts = load_contexts(data)
         agents = load_definitions(data)
@@ -191,6 +203,7 @@ def load_session(token: str, root: Path | None = None) -> SessionData:
         system_prompt_override=data.get("system_prompt_override"),
         provider=data.get("provider"),
         scratch_dir=data.get("scratch_dir"),
+        added_directories=tuple(Path(item) for item in directories),
     )
 
 
@@ -225,6 +238,7 @@ def persist_and_announce(
     scratch_dir: Path | str | None = None,
     agent_contexts: list[AgentContext] | None = None,
     session_agents: list[AgentDefinition] | None = None,
+    added_directories: tuple[Path, ...] = (),
     out=print,
 ) -> str | None:
     """Save the session on exit and print the resume hint.
@@ -249,6 +263,7 @@ def persist_and_announce(
         system_prompt_override=system_prompt_override,
         provider=provider,
         scratch_dir=scratch_dir,
+        added_directories=added_directories,
         agent_contexts=agent_contexts,
         session_agents=session_agents,
     )

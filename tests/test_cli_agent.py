@@ -419,3 +419,45 @@ def test_resume_duplicate_context_branch(tmp_path, monkeypatch, capsys):
     assert all(part in error for part in ("agent_contexts", "1234-abcd", "2345-bcde", "agent/x"))
     assert path.read_bytes() == original
     launch.assert_not_called()
+
+
+def test_one_shot_keeps_workspace_prompt_and_refusal(tmp_path, monkeypatch):
+    from ayder_cli.prompts import ENVIRONMENT_PROMPT, ONE_SHOT_READING_RULE
+    from tests.agents.test_integration import CALL_A, WAIT_A, calls, role, tool_results
+
+    env, _ = setup_case(tmp_path, monkeypatch, "default")
+    role(env.work / ".ayder/agents")
+    outside = tmp_path / "outside.txt"
+    outside.write_text("private")
+    read = ("read_file", {"file_path": str(outside)})
+    main = ScriptedProvider(
+        [calls(read)], [calls(CALL_A)], [calls(WAIT_A)], [chunk("done")]
+    )
+    child = ScriptedProvider([calls(read)], [chunk("review complete")])
+    assert turn(env, monkeypatch, main, "inspect", child=child) == 0
+    assert ONE_SHOT_READING_RULE.strip()
+    for provider in (main, child):
+        prompt = provider.requests[0][0]["content"]
+        refusal = tool_results(provider)[0]
+        assert ENVIRONMENT_PROMPT.split("{")[0] in prompt
+        assert ONE_SHOT_READING_RULE in prompt
+        assert "Security Error" in refusal and str(outside) in refusal
+        assert "/addir" not in prompt and "/addir" not in refusal
+
+
+@pytest.mark.parametrize("bad", [None, 7, "/tmp", {}, [False], ["/tmp", "relative"]])
+def test_bad_added_directories_refuse_resume(tmp_path, monkeypatch, capsys, bad):
+    from tests.core.test_session import session_file
+
+    env, _ = setup_case(tmp_path, monkeypatch, "tag")
+    path = session_file(env.work, added_directories=bad)
+    before = path.read_bytes()
+    with patch("ayder_cli.tui.run_tui") as launch:
+        status = 0
+        try:
+            resume_cli(path.stem)
+        except SystemExit as exc:
+            status = exc.code
+    assert status == 1 and "added_directories" in capsys.readouterr().err
+    assert path.read_bytes() == before
+    launch.assert_not_called()

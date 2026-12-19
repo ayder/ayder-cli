@@ -45,20 +45,27 @@ EXTENDED_SYSTEM_PROMPT = STANDARD_SYSTEM_PROMPT
 # Used by: runtime_factory.create_runtime() / create_agent_runtime(), after the
 # base prompt and before the tool prompts, for every tier and override.
 # REASON: Without the project's absolute path a model guessed one (the home
-# directory, from a skill header) and ran `git init` there. Built once per
-# session so the frozen prompt and its cache prefix never change.
+# directory, from a skill header) and ran `git init` there. Keep the start time fixed
+# when /addir updates the workspace.
 
 ENVIRONMENT_PROMPT = """
 
 ## Environment
 Working directory: {working_directory}
-Session start: {started_at}{scratch_line}{permission_block}
+Session start: {started_at}{scratch_line}{added_lines}{permission_block}
 
 Your workspace is {workspace}.
-Outside it, read only paths the user names or the task requires, and create,
+{reading_rule}create,
 modify or initialize nothing (including `git init`) without the user's consent.{scratch_rule}
 Replies are rendered as Markdown. Separate paragraphs with a blank line; do not wrap lines at a fixed width.
 """
+
+ONE_SHOT_READING_RULE = "Outside it, read only paths the user names or the task requires, and "
+TUI_READING_RULE = (
+    "Outside it, read only paths the user names. If you intend to reach other directories, ask the user\n"
+    "to add their directory to the workspace with `/addir <directory>`.\n"
+    "Outside the workspace, "
+)
 
 # REASON: Models put temporary files in /tmp by habit. A per-session directory
 # there (core/context.py:new_scratch_dir) gives them a sanctioned place, and
@@ -85,6 +92,7 @@ def build_environment_prompt(
     scratch_dir: Path | None = None,
     *,
     flags: list[str] | None = None,
+    added_directories: tuple[Path, ...] | None = None,
 ) -> str:
     """Render the session environment section for the system prompt.
 
@@ -92,15 +100,22 @@ def build_environment_prompt(
     to the minute with its UTC offset (e.g. 2026-10-19T03:33+03:00).
     ``scratch_dir`` adds the scratch directory line and its rule.
     ``flags`` describes the restrictions at the start of an agent run.
+    ``added_directories`` is None for a one-shot run and a tuple in the TUI.
     """
+    roots = ["the working directory"]
+    if scratch_dir:
+        roots.append("the scratch directory")
+    if added_directories:
+        roots.append("the added directories")
+    workspace = roots[0]
+    if len(roots) > 1:
+        workspace = ", ".join(roots[:-1]) + " and " + roots[-1]
     return ENVIRONMENT_PROMPT.format(
         working_directory=working_directory,
         started_at=started_at.isoformat(timespec="minutes"),
-        workspace=(
-            "the working directory and the scratch directory"
-            if scratch_dir
-            else "the working directory"
-        ),
+        workspace=workspace,
+        added_lines="".join(f"\nAdded directory: {path}" for path in added_directories or ()),
+        reading_rule=ONE_SHOT_READING_RULE if added_directories is None else TUI_READING_RULE,
         scratch_line=SCRATCH_LINE.format(scratch_dir=scratch_dir) if scratch_dir else "",
         permission_block=agent_permission_block(flags or []),
         scratch_rule=SCRATCH_RULE if scratch_dir else "",

@@ -647,7 +647,9 @@ class AgentRegistry:
                         self._session_worktrees[wt_dir] = checkout
                         self._branch_revision += 1
                         project_ctx = ProjectContext(
-                            wt_dir, scratch_dir=self._project_ctx.scratch_dir
+                            wt_dir,
+                            scratch_dir=self._project_ctx.scratch_dir,
+                            added_directories=self._project_ctx.added_directories,
                         )
                         run.start_commit = await asyncio.to_thread(
                             branch_head, repo_root, run.branch_name
