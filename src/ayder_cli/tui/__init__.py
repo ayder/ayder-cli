@@ -32,6 +32,7 @@ from ayder_cli.log import get_logger
 from ayder_cli.logging_config import get_log_dir
 
 logger = get_logger("ui")
+_RUNTIME_APP = AyderApp
 
 
 class _StderrCapture:
@@ -197,6 +198,15 @@ def run_tui(
         except Exception as exc:  # noqa: BLE001 - exit-path boundary: never let a save failure mask the exit
             logger.opt(exception=True).warning("Session auto-save failed on exit")
             print(f"Warning: could not save session: {exc}", file=sys.stderr)
+
+        # Only real apps own an executor and an agent registry. Report after
+        # restoring the terminal and saving the snapshot, including on crashes.
+        if isinstance(app, _RUNTIME_APP):
+            try:
+                for failure in app.finish_agent_worktrees():
+                    print(f"Warning: {failure}", file=sys.stderr)
+            except (OSError, ValueError, RuntimeError) as exc:
+                print(f"Warning: worktree cleanup failed: {exc}", file=sys.stderr)
 
     if app.return_code:
         # Textual prints a crash traceback through sys.stderr while the capture

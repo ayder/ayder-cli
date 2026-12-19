@@ -1105,6 +1105,10 @@ class AyderApp(App):
             self._inbox = inbox
         self._show_session_name()
 
+    def finish_agent_worktrees(self) -> list[str]:
+        """Called by run_tui after the app and its tool executor have stopped."""
+        return self._agent_registry.cleanup_after_loop()
+
     async def on_unmount(self) -> None:
         """Snapshot settled agents before the loop closes and remove the inbox."""
         try:

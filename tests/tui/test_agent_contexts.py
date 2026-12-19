@@ -1171,3 +1171,75 @@ async def test_slash_destroy_counts_last_release(tmp_path, monkeypatch):
                 for m in chat.messages[before:]
             )
             assert path.exists() == (name == "checker")
+
+
+@needs_git
+@pytest.mark.parametrize("kept", [False, True])
+def test_exit_defers_checkout_until_worker_returns(
+    tmp_path, monkeypatch, install_global_plugins, kept
+):
+    from tests.agents.test_worktree_isolation import _git, _late_writer
+
+    env = exit_project(tmp_path, monkeypatch)
+    _init_repo(env.work)
+    role(env.work / ".ayder/agents")
+    control = _late_writer(monkeypatch, install_global_plugins)
+    busy = Stall()
+    child = ScriptedProvider([busy, calls(("latewrite_tool", {}), text="Working.")])
+
+    async def start(app, pilot):
+        await dispatch(
+            app, branch_name="agent/x", context="preserved" if kept else "temp"
+        )
+        await entered(busy)
+        path = env.work / app._agent_registry.read_result(1)["worktree_path"]
+        control.marker = path / "late"
+        busy.release.set()
+        await asyncio.to_thread(control.entered.wait)
+
+    async def unmounted(app):
+        try:
+            result = app._agent_registry.read_result(1)
+            assert result["status"] == "cancelled" and result["worktree_state"] == "pending"
+            assert bool(app.settled_contexts) == kept
+            assert control.marker.parent.is_dir() and not control.written.is_set()
+        finally:
+            control.release.set()
+
+    try:
+        app = headless(monkeypatch, child, start, after_unmount=unmounted)
+    finally:
+        busy.release.set()
+        control.release.set()
+    assert control.written.is_set()
+    assert not control.marker.parent.exists()
+    assert str(control.marker.parent) not in _git(env.work, "worktree", "list")
+    assert app._agent_registry.read_result(1).get("uncommitted") == ["late"]
+
+
+@needs_git
+def test_exit_leaves_changed_and_locked_paths(tmp_path, monkeypatch, capsys):
+    from tests.agents.test_worktree_isolation import _git
+
+    env = exit_project(tmp_path, monkeypatch)
+    _init_repo(env.work)
+    role(env.work / ".ayder/agents", KEPT)
+    paths = []
+
+    async def start(app, pilot):
+        for n, branch in enumerate(("changed", "locked"), 1):
+            await dispatch(app, branch_name="agent/" + branch)
+            await wait_for_child(app, pilot, n)
+            paths.append(env.work / app._agent_registry.read_result(n)["worktree_path"])
+        _git(paths[0], "checkout", "-b", "other")
+        _git(env.work, "worktree", "lock", str(paths[1]))
+        capsys.readouterr()
+
+    app = headless(monkeypatch, ScriptedProvider([chunk("ok")]), start)
+    error = capsys.readouterr().err
+    assert all(path.is_dir() for path in paths)
+    _git(env.work, "worktree", "unlock", str(paths[1]))
+    assert all(path.name in error for path in paths), error
+    assert "other" in error and "lock" in error.lower()
+    app._agent_registry._prune_session_worktrees()
+    assert paths[0].is_dir() and not paths[1].exists()

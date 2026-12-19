@@ -199,6 +199,7 @@ class AgentRegistry:
         self._provider_failures: dict[str, str] = {}
         self._session_worktrees: dict[str, Checkout] = {}
         self._retained: dict[str, Checkout] = {}
+        self._exit_failures: dict[str, str] = {}
         atexit.register(self._prune_session_worktrees)
 
     def set_loop(self, loop: asyncio.AbstractEventLoop) -> None:
@@ -1051,7 +1052,9 @@ class AgentRegistry:
         }
         for checkout in list(self._session_worktrees.values()):
             if checkout.relative not in busy:
-                await self._discard(checkout)
+                removal = await self._discard(checkout)
+                if removal.error:
+                    self._exit_failures[checkout.path] = removal.error
         return (
             [copy.deepcopy(live.history) for live in self._contexts.values()],
             copy.deepcopy(self.catalog.session_definitions()),
@@ -1122,11 +1125,47 @@ class AgentRegistry:
             self._forget(checkout)
         return result
 
-    def _prune_session_worktrees(self) -> None:
-        """Synchronous backstop after the loop and tool workers have exited."""
+    def cleanup_after_loop(self, *, retry: bool = False) -> list[str]:
+        """Finish deferred checkouts once the event loop and executor have exited.
+
+        A finalizer cancelled while awaiting a worker still has a pending result.
+        Git operations already handed to the executor are joined by _off_loop.
+        On exceptional shutdown, leave a busy path for the exit backstop.
+        """
+        if retry:
+            self._exit_failures.clear()
         for checkout in list(self._session_worktrees.values()):
-            if self._remove_owned(checkout).error is None:
+            if checkout.path in self._exit_failures:
+                continue
+            pending = [
+                run for run in self._runs.values()
+                if run.planned_worktree_path == checkout.relative
+                and not run.finalized.is_set()
+            ]
+            if any(
+                run.tools_pending()
+                or (run.run_id in self._tasks and not self._tasks[run.run_id].done())
+                for run in pending
+            ):
+                self._exit_failures[checkout.path] = f"Still in use: {checkout.relative}"
+                continue
+            for run in pending:
+                if run.worktree_state == "pending" and run.measurement is None:
+                    run.measurement = measure(checkout, run.start_commit)
+                    self._branch_revision += 1
+                    run.worktree_error = run.measurement.error
+                    run.worktree_state = "unknown" if run.worktree_error else None
+                self._finalized(run)
+            removal = self._remove_owned(checkout)
+            if removal.error:
+                self._exit_failures[checkout.path] = removal.error
+            else:
                 self._forget(checkout)
+        return list(self._exit_failures.values())
+
+    def _prune_session_worktrees(self) -> None:
+        """One-shot cleanup and last retry of paths reported by the TUI."""
+        self.cleanup_after_loop(retry=True)
 
     def clear_provider_blocks(self) -> None:
         """Only a new user input can lift a provider failure."""
