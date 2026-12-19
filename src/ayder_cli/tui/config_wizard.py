@@ -830,12 +830,18 @@ class ConfigWizardScreen(ModalScreen[None]):
         name = self._highlighted()
         if name is None:
             return
-        try:
+
+        def delete(*, save: bool) -> None:
             doc = load_document()
             delete_profile(
                 doc, name, session_provider=self._session_provider(),
                 project_root=self._project_root,
             )
+            if save:
+                save_document(doc)
+
+        try:
+            delete(save=False)
         except ProfileEditError as e:
             self._status(str(e))
             return
@@ -845,7 +851,7 @@ class ConfigWizardScreen(ModalScreen[None]):
                 self._status(f"Kept '{name}'.")
                 return
             try:
-                save_document(doc)
+                delete(save=True)
             except ProfileEditError as e:
                 self._status(str(e))
                 return

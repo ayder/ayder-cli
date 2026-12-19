@@ -173,9 +173,6 @@ class AgentCatalog:
             raise ValueError(f"{label}: outside {root} or inaccessible") from exc
         return directory
 
-    def files(self) -> FileLayer:
-        return self._read_files(self.directory())
-
     def layers(self) -> tuple[dict[str, FileLayer], dict[str, str]]:
         """Read each distinct folder once, preserving shadowed headers for the wizard."""
         layers = {}

@@ -229,18 +229,16 @@ def validate(doc: TOMLDocument, *, active: str) -> Config:
 def _agents_using(project_root: Path | None, name: str) -> list[str]:
     """A readable provider reference counts even in an otherwise invalid file."""
     catalog = AgentCatalog(ProjectContext(str(project_root or Path.cwd())))
-    try:
-        files, _ = catalog.files()
-    except ValueError:
-        return []
-    agents = []
-    for agent, text in files.items():
-        try:
-            header, _ = split_header(text)
-        except ValueError:
-            continue
-        if header.get("provider") == name:
-            agents.append(agent)
+    layers, _ = catalog.layers()
+    agents: set[str] = set()
+    for files, _ in layers.values():
+        for agent, text in files.items():
+            try:
+                header, _ = split_header(text)
+            except ValueError:
+                continue
+            if header.get("provider") == name:
+                agents.add(agent)
     return sorted(agents)
 
 
