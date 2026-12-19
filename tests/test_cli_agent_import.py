@@ -248,3 +248,10 @@ def test_import_diagnostics_honor_alternate_config(tmp_path, contents, problem):
     assert problem in out and "config.toml" not in out
     assert "other.toml" in out or "the config" in out
     assert alt.read_bytes() == before and not folder.exists()
+
+
+def test_reserved_command_import(tmp_path):
+    env, folder = setup(tmp_path, '\n[agents.stop]\nsystem_prompt="ROLE_A"\n')
+    output = run(env, "stop", "--force", code=1)
+    assert "stop" in output and "name" in output
+    assert not (folder / "stop.md").exists()

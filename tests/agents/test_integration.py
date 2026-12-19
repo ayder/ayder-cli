@@ -1410,3 +1410,20 @@ async def test_cut_off_creation_requires_resend(tmp_path, monkeypatch, options):
     saved = options.get("save", False)
     assert [row["source"] for row in rows] == ["project" if saved else "session"]
     assert (folder / "a.md").exists() is saved
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("name", ["list", "cancel", "stop", "destroy"])
+async def test_reserved_agent_names(tmp_path, monkeypatch, name):
+    folder, registry, provider, request = session(tmp_path, monkeypatch, [chunk("ok")])
+    role(folder, name=name)
+    row, = (await request())["agents"]
+    assert f"{name}.md" in row.get("problem", "")
+    assert isinstance(await request("call", name=name, task="inspect"), ToolError)
+    path = folder / f"{name}.md"
+    path.unlink()
+    for save in (False, True):
+        result = await create(registry, name=name, save=save)
+        assert isinstance(result, ToolError) and result.category == "validation"
+        assert not path.exists()
+    assert not registry.snapshot() and not provider.calls

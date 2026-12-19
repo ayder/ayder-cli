@@ -17,7 +17,8 @@ from pydantic import (
 from ayder_cli.core.config import _coerce_skills_setting
 from ayder_cli.core.reasoning import ReasoningEffort, ThinkOption
 
-AGENT_NAME = re.compile(r"[A-Za-z0-9_-]+")
+# These names are commands in /agent, including in picker-prefilled input.
+AGENT_NAME = re.compile(r"(?!(?:list|cancel|stop|destroy)$)[A-Za-z0-9_-]+")
 CONNECTION_KEYS = frozenset({"base_url", "api_key", "driver"})
 RESERVED_AGENT_TOOLS = frozenset({"agent", "create_agent", "report_outcome"})
 
