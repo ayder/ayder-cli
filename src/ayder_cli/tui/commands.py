@@ -1067,7 +1067,12 @@ def do_clear(app: AyderApp, chat_view: ChatView) -> None:
 
         agents = getattr(app, "_agent_registry", None)
         if agents is not None:
-            await agents.clear_session()
+            failure = await agents.clear_session()
+            if isinstance(failure, ToolError):
+                chat_view.add_system_message(
+                    f"Could not clear all agent contexts. {failure}"
+                )
+                return
             agents.new_generation()
             app.query_one("#activity-bar", ActivityBar).set_agents_running(0)
             app._maybe_stop_activity_timer()
@@ -1448,11 +1453,24 @@ def handle_agent(app: "AyderApp", args: str, chat_view: "ChatView") -> None:
         async def destroy() -> None:
             result = await registry.destroy(target)
             if isinstance(result, ToolError):
-                chat_view.add_system_message(str(result))
-                return
+                if not result.startswith("{"):
+                    chat_view.add_system_message(str(result))
+                    return
+                result = json.loads(result)
             dropped = ", ".join(result["dropped"]) or "none"
             detail = result.get("message") or f"Dropped contexts: {dropped}."
-            chat_view.add_system_message(f"Destroyed '{target}'. {detail}")
+            for entry in result.get("shared", []):
+                owners = ", ".join(entry["agents"])
+                detail += f" Context {entry['id']} remains with {owners}."
+            for key, count in result.get("uncommitted", {}).items():
+                noun = "file" if count == 1 else "files"
+                detail += f" Removed {key} with {count} uncommitted {noun}."
+            failures = result.get("failures", {})
+            if failures:
+                detail += " " + " ".join(failures.values())
+                chat_view.add_system_message(f"Could not fully destroy '{target}'. {detail}")
+            else:
+                chat_view.add_system_message(f"Destroyed '{target}'. {detail}")
 
         if subcommand == "destroy":
             app.run_worker(destroy(), exclusive=False)
@@ -1494,8 +1512,7 @@ def handle_agent(app: "AyderApp", args: str, chat_view: "ChatView") -> None:
             f"Agent '{agent_name}' dispatched as run #{run_id}.\n"
             'Use agent(action="status") / agent(action="read_result") to collect it.'
         )
-    else:
-        # Error — error string returned
+    elif isinstance(result, str):
         chat_view.add_system_message(result)
 
     # Update activity bar with agent count and start timer

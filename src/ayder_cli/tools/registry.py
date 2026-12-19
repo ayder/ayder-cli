@@ -196,6 +196,8 @@ def create_default_registry(
     process_manager: Any = None,
     context_manager: Any = None,
     app: Any = None,
+    *,
+    include_project: bool = True,
 ) -> ToolRegistry:
     """Create a ToolRegistry with all tools from TOOL_DEFINITIONS auto-registered."""
     from ayder_cli.tools.definition import _PLUGIN_HANDLERS
@@ -214,6 +216,9 @@ def create_default_registry(
             # Builtin — resolve func_ref as before
             func = _resolve_func_ref(td.func_ref)
             reg.register(td.name, func)
+
+    if not include_project:
+        return reg
 
     # Phase 2: Load project-local plugins
     project_path = project_ctx.root

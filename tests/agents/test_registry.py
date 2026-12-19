@@ -2,6 +2,9 @@
 
 import asyncio
 import pytest
+
+from tests.agents.test_worktree_isolation import _branch_session, needs_git
+from tests.agents.test_integration import result_of
 from unittest.mock import AsyncMock, MagicMock, patch
 
 from ayder_cli.core.config import Config
@@ -27,7 +30,7 @@ class TestComposeAgentPrompt:
         assert "TASK-003" in out
         assert "SPEC BODY" in out                         # file embedded in full
         assert ".ayder/tasks/TASK-003-add-auth.md" in out  # provenance for re-reads
-        assert "agent/add-auth" in out and "COMMIT" in out
+        assert "agent/add-auth" in out
         assert "focus on the edge cases" in out
 
     def test_branch_only(self):
@@ -115,36 +118,22 @@ class TestAgentRegistry:
         assert registry._runs == {} and registry._run_counter == 0
 
     @pytest.mark.anyio
-    async def test_create_run_task_id_embeds_file_and_records(self, registry, monkeypatch):
-        """A resolved task_id embeds the file in the prompt and is recorded on the run."""
-        registry.set_loop(asyncio.get_running_loop())
-        monkeypatch.setattr(
-            "ayder_cli.agents.registry.read_task",
-            lambda ctx, ident: ("TASK-003", ".ayder/tasks/TASK-003-add-auth.md", "DO THE AUTH WORK"),
+    @needs_git
+    async def test_create_run_task_id_embeds_file_and_records(self, tmp_path, monkeypatch):
+        repo, _, provider, request = _branch_session(tmp_path, monkeypatch)
+        tasks = repo / ".ayder/tasks"
+        tasks.mkdir(exist_ok=True)
+        (tasks / "TASK-003-add-auth.md").write_text("DO THE AUTH WORK")
+        reply = await request(
+            "call", name="a", task="", task_id="3", branch_name="agent/add-auth"
         )
-        # branch_name now triggers the worktree path; stub the git helpers so this
-        # prompt-composition test stays hermetic (worktree behavior is covered in
-        # tests/agents/test_worktree_isolation.py).
-        monkeypatch.setattr("ayder_cli.agents.registry.is_git_repo", lambda root: True)
-        monkeypatch.setattr("ayder_cli.agents.registry.detect_base_branch", lambda root: "main")
-        monkeypatch.setattr("ayder_cli.agents.registry.add_worktree",
-                            lambda repo, wt, br, base: None)
-        monkeypatch.setattr("ayder_cli.agents.registry.remove_worktree", lambda repo, wt: None)
-        with patch("ayder_cli.agents.registry.AgentRunner") as MockRunner:
-            mock_runner = MockRunner.return_value
-            mock_runner.agent_name = "reviewer"
-            mock_runner.run = AsyncMock(return_value=AgentRunOutcome("done", "ok", None, None))
-            # task may be empty when task_id carries the work.
-            rid = registry.create_run("reviewer", "", task_id="3", branch_name="agent/add-auth")
-            assert isinstance(rid, int)
-            await registry._runs[rid].done_event.wait()
-
-        prompt = mock_runner.run.call_args.args[0]
-        assert "TASK-003" in prompt
-        assert "DO THE AUTH WORK" in prompt          # the file is embedded, not just referenced
-        assert "agent/add-auth" in prompt            # branch directive folded in
-        assert registry._runs[rid].task_id == "TASK-003"
-        assert registry._runs[rid].branch_name == "agent/add-auth"
+        assert "run #1" in reply
+        result = await result_of(request)
+        prompt = provider.requests[0][-1]["content"]
+        assert "TASK-003" in prompt and "DO THE AUTH WORK" in prompt
+        assert "agent/add-auth" in prompt
+        assert result["task_id"] == "TASK-003"
+        assert result["branch_name"] == "agent/add-auth"
 
     @pytest.mark.anyio
     async def test_create_run_records_task_preview_and_run_label(self, registry):

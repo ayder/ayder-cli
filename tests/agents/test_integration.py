@@ -1538,10 +1538,11 @@ async def test_continue_then_share(tmp_path, monkeypatch):
     await kept_call(request, "review", name="b", key=key)
     await collect(request, 3, "done")
     three = provider.requests[2]
-    assert three[1:] == two[1:] + [
+    assert three[1:-1] == two[1:] + [
         {"role": "assistant", "content": "second answer"},
-        {"role": "user", "content": "review"},
     ]
+    assert three[-1]["role"] == "user"
+    assert_switch(three[-1]["content"], "review", "a", "b")
     assert "Review." not in three[0]["content"]
     assert "ROLE_B" in three[0]["content"] and "ROLE_B" not in two[0]["content"]
     assert provider.models[2] == "R" and offered(provider, 2) == {"read_file", "report_outcome"}
@@ -1626,7 +1627,9 @@ async def test_continue_after_non_success(tmp_path, monkeypatch, end):
     assert result["status"] == ("refused" if end == "refused" else "error")
     await kept_call(request, "review", name="b", key=key)
     await collect(request, 2, "done")
-    assert users(provider.requests[-1]) == ["first", "review"]
+    turns = users(provider.requests[-1])
+    assert turns[:-1] == ["first"]
+    assert_switch(turns[-1], "review", "a", "b")
     assert tool_results(provider, 2)
     check_pairs(provider.requests[-1])
     if end == "stream":
@@ -1654,10 +1657,14 @@ async def test_context_waiter_uses_no_slot(tmp_path, monkeypatch):
             assert (await request("read_result", run_id=n))["status"] == "queued"
         first.release.set()
         await asyncio.wait_for(second.entered.wait(), 5)
-        assert users(provider.requests[-1]) == ["first", "second"]
+        turns = users(provider.requests[-1])
+        assert turns[:-1] == ["first"]
+        assert_switch(turns[-1], "second", "a", "b")
         second.release.set()
         await collect(request, 3, "three")
-        assert users(provider.requests[-1]) == ["first", "second", "third"]
+        final = users(provider.requests[-1])
+        assert final[:-1] == turns
+        assert_switch(final[-1], "third", "b", "a")
     finally:
         for gate in (first, free, second):
             gate.release.set()
@@ -1942,7 +1949,9 @@ async def test_stopped_tool_delays_reuse_only(
     await collect(request, 3, "free result")
     await collect(request, 2, "follow-up")
     assert control.marker.read_text() == "finished"
-    assert users(provider.requests[-1]) == ["first", "review"]
+    turns = users(provider.requests[-1])
+    assert turns[:-1] == ["first"]
+    assert_switch(turns[-1], "review", "a", "b")
     assert len(tool_results(provider, 2)) == 1
     assert "late answer" not in tool_results(provider, 2)[0]
     check_pairs(provider.requests[-1])
@@ -2157,3 +2166,88 @@ async def test_reappearing_owner(tmp_path, monkeypatch):
     await collect(request, 2, "ok")
     assert "RESTORED" in provider.requests[-1][0]["content"]
     assert users(provider.requests[-1]) == ["first", "again"]
+
+
+def assert_switch(content, task, previous, current):
+    line, _, rest = content.partition("\n")
+    assert rest == task
+    for name in (previous, current):
+        assert re.search(rf"\b{name}\b", line)
+
+
+@pytest.mark.asyncio
+async def test_turn_author_changes_at_append(tmp_path, monkeypatch):
+    replies = ["one", "two", "three", "four"]
+    folder, _, provider, request = session(
+        tmp_path, monkeypatch, *([chunk(reply)] for reply in replies)
+    )
+    role(folder, KEPT, "advisor")
+    role(folder, name="checker")
+    key = None
+    history = []
+    for n, name in enumerate(["advisor", "checker", "checker", "advisor"], 1):
+        task = f"task {n}"
+        key = await kept_call(request, task, name=name, key=key)
+        await collect(request, n, replies[n - 1])
+        turns = users(provider.requests[-1])
+        assert turns[:-1] == history
+        if n in (2, 4):
+            assert_switch(turns[-1], task, "advisor", "checker")
+        else:
+            assert turns[-1] == task
+        history = turns
+
+
+@pytest.mark.asyncio
+async def test_stopped_author_before_and_after_append(tmp_path, monkeypatch):
+    first, third = Stall(), Stall()
+    folder, _, provider, request = session(
+        tmp_path, monkeypatch, [first, chunk("ok")], [chunk("ok")], [third], [chunk("ok")]
+    )
+    role(folder, KEPT, "advisor")
+    role(folder, name="checker")
+    try:
+        key = await kept_call(request, name="advisor")
+        await first.entered.wait()
+        await kept_call(request, "queued", name="checker", key=key)
+        assert (await request("stop", run_id=2))["cancelled"] == [2]
+        first.release.set()
+        await collect(request, 1, "ok")
+        await kept_call(request, "again", name="advisor", key=key)
+        await collect(request, 3, "ok")
+        assert users(provider.requests[-1]) == ["first", "again"]
+        await kept_call(request, "started", name="checker", key=key)
+        await third.entered.wait()
+        await request("stop", run_id=4)
+        assert (await result_of(request, 4))["status"] == "cancelled"
+        await destroy(request, "checker", context_id=key)
+        await kept_call(request, "final", name="advisor", key=key)
+        await collect(request, 5, "ok")
+        assert_switch(users(provider.requests[-1])[-1], "final", "checker", "advisor")
+    finally:
+        first.release.set()
+        third.release.set()
+
+
+@pytest.mark.asyncio
+async def test_destroy_reports_mixed_releases(tmp_path, monkeypatch):
+    folder, _, _, request = session(tmp_path, monkeypatch, [chunk("ok")])
+    role(folder, KEPT)
+    role(folder, name="b")
+    role(folder, name="c")
+    private = await kept_call(request)
+    await collect(request, 1, "ok")
+    shared = await kept_call(request)
+    await collect(request, 2, "ok")
+    for n, name in enumerate(("c", "b"), 3):
+        await kept_call(request, "review", name=name, key=shared)
+        await collect(request, n, "ok")
+
+    reply = await destroy(request)
+    assert reply["dropped"] == [private]
+    assert reply.get("shared") == [{"id": shared, "agents": ["b", "c"]}]
+    reply = await destroy(request, "b", context_id=shared)
+    assert reply["dropped"] == []
+    assert reply.get("shared") == [{"id": shared, "agents": ["c"]}]
+    reply = await destroy(request, "c")
+    assert reply["dropped"] == [shared] and not reply.get("shared")

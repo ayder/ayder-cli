@@ -9,11 +9,13 @@ from __future__ import annotations
 
 import asyncio
 import json
+import subprocess
 from dataclasses import dataclass
 from typing import TYPE_CHECKING, Callable
 
 from ayder_cli.agents.definition import AgentDefinition
 from ayder_cli.agents.registry import _LOOP_ANSWER_MARGIN_S, RegistryLoopTimeout
+from ayder_cli.agents.worktree import BranchBinding, check_branch
 from ayder_cli.core.result import ToolError, ToolSuccess
 from ayder_cli.tools.definition import ToolDefinition, parallel_safe_when
 
@@ -126,14 +128,14 @@ AGENT_TOOL_DEFINITION = ToolDefinition(
             "branch_name": {
                 "type": "string",
                 "description": (
-                    "[call] Optional git branch the agent must work and COMMIT on, e.g. "
-                    "'agent/add-auth'. Folded into the agent's instructions."
+                    "[call] Local branch for an isolated Git worktree, e.g. "
+                    "'agent/add-auth'. The harness creates it if missing."
                 ),
             },
             "base_branch": {
                 "type": "string",
                 "description": (
-                    "[call] Optional base ref the worktree branch forks from "
+                    "[call] Starting commit for a new branch only "
                     "(default: the repo's detected default branch)."
                 ),
             },
@@ -299,27 +301,58 @@ def create_agent_handler(registry: AgentRegistry) -> Callable[..., str]:
                     '(use agent(action="list") to discover names).',
                     "validation",
                 )
-            result = registry._on_loop(
-                lambda: registry.create_run(
-                    name, task, task_id=task_id,
-                    context=context, context_id=context_id,
-                    branch_name=branch_name, base_branch=base_branch,
-                    timeout=timeout_s,
+            branch = (branch_name or "").strip() or None
+            base = (base_branch or "").strip() or None
+            binding = None
+            if branch or context_id is not None:
+                binding = registry._on_loop(
+                    lambda: registry.branch_binding(context_id, branch)
                 )
-            )
+            while True:
+                checked = None
+                if isinstance(binding, ToolError):
+                    return binding
+                if binding is not None:
+                    try:
+                        checked = check_branch(binding, base)
+                    except (ValueError, OSError, subprocess.SubprocessError) as exc:
+                        fresh = registry._on_loop(
+                            lambda: registry.branch_binding(context_id, branch)
+                        )
+                        if (isinstance(fresh, BranchBinding) and fresh == binding
+                                and fresh.revision != binding.revision):
+                            binding = fresh
+                            continue
+                        return ToolError(f"Branch check failed: {exc}", "validation")
+                result = registry._on_loop(
+                    lambda: registry.create_run(
+                        name, task, task_id=task_id,
+                        context=context, context_id=context_id,
+                        branch_name=branch, base_branch=base, checked=checked,
+                        timeout=timeout_s,
+                    )
+                )
+                if not isinstance(result, BranchBinding):
+                    break
+                binding = result
             if isinstance(result, int):
                 label = registry._on_loop(lambda: registry.run_label(result))
                 warnings, flags, key = registry._on_loop(
                     lambda: registry.dispatch_details(result)
                 )
+                location = notice = ""
+                if checked and checked.binding.branch:
+                    path, notice = registry._on_loop(lambda: registry.branch_details(result))
+                    location = f", worktree {path}"
                 permissions = f" Permissions: {', '.join(flags)}." if flags else ""
                 details = " ".join(warnings)
                 kept = f" on context {key} (kept)" if key else ""
                 bound = f" for {label}" if label else ""
                 return (
-                    f"Dispatched '{name}' as run #{result}{bound}{kept}. "
+                    f"Dispatched '{name}' as run #{result}{bound}{kept}{location}. "
                     f'Poll with agent(action="status"); collect with '
                     f'agent(action="read_result", run_id={result}).'
+                    + notice
                     + permissions
                     + (f" {details}" if details else "")
                 )

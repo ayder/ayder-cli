@@ -315,3 +315,14 @@ def test_empty_resume_does_not_overwrite(tmp_path):
     original = path.read_bytes()
     assert persist_and_announce(_msgs()[:1], root=tmp_path, session_id=path.stem) is None
     assert path.read_bytes() == original
+
+
+@pytest.mark.parametrize("bad", [7, "bad/name"])
+def test_invalid_last_agent_refuses_resume(tmp_path, bad):
+    from ayder_cli.core.session import SessionError
+
+    path = session_file(tmp_path, agent_contexts=[dict(AGENT_RECORD, last_agent=bad)])
+    original = path.read_bytes()
+    with pytest.raises(SessionError, match="last_agent"):
+        load_session(path.stem, tmp_path)
+    assert path.read_bytes() == original

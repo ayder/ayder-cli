@@ -197,19 +197,21 @@ inactive until the user unblocks them (then `update_status` to `pending`). For
 each ready task, mark it `in_progress` and dispatch by id:
 `agent(action="call", name="senior_coder", task_id="TASK-NNN",
 branch_name="agent/<slug>", base_branch="<target>")`. The harness runs the agent
-in an isolated worktree forked from `base_branch` and commits its branch, so
-during execution you stay on the target branch and never check out; up to the
-configured concurrency run at once, each on its own branch. Collect each result,
-verify its `task_id`, and confirm a commit landed (`git log -1 agent/<slug>`) --
-the worktree is discarded at run end, so uncommitted work is lost; treat a
-missing commit as a failed run and re-dispatch. Run `[validation_commands]` if
+in an isolated worktree. A new branch starts at `base_branch`. The agent must
+commit its changes. Stay on the target branch during execution. Collect each
+result and verify its `task_id`. If the worktree state is pending, read the
+result again after the tools finish. Check `commits` and `uncommitted` before
+integration. Resolve unknown state or outstanding edits in the reported folder
+before closing the session. Run `[validation_commands]` if
 defined after each branch merges and once after the last, using
 `background_process` for long-running checks (servers, watchers).
 
 **Phase 5 - Review and Integrate.** Dispatch `code_reviewer` per completed
 branch (read-only; it diffs `<target>..agent/<slug>`) with the task's acceptance
 criteria, then act on the verdict:
-- `APPROVED` -> `git rebase <target> agent/<slug>`, then
+- `APPROVED` -> check that the branch is clean and released from its worktree.
+  Resolve any remaining edits before releasing a preserved context.
+  Run `git rebase <target> agent/<slug>`, then
   `git checkout <target> && git merge --ff-only agent/<slug>`. STOP and ask
   before pushing (`git push origin <target>`): push on a clear yes, leave it
   local on a no, re-ask if ambiguous. On conflicts, `git rebase --abort`, stop,
@@ -217,8 +219,8 @@ criteria, then act on the verdict:
 - `CONDITIONAL` -> keep the branch and `task_id`; re-dispatch `senior_coder` with
   the reviewer's blockers in the `task` argument (it sees them alongside the task
   file); re-review.
-- `REJECTED` -> delete the branch (`git branch -D agent/<slug>`; its worktree is
-  already gone), log `note(action="create", note_id="rejected-TASK-NNN")`, and
+- `REJECTED` -> resolve outstanding edits and release the worktree before
+  deleting the branch (`git branch -D agent/<slug>`). Log `note(action="create", note_id="rejected-TASK-NNN")`, and
   re-dispatch `senior_coder` with the blockers.
 
 Close with a final report: what changed, validation results, open decisions.

@@ -165,7 +165,7 @@
 {"class":"R-class","site":{"arg_index":"pos:0","expr":"type(usage_obj).__name__","message":"Provider usage is malformed ({}); using the estimate","method":"warning","path":"loops/chat_loop.py","qualname":"ChatLoop.run"}}
 {"class":"R-count","site":{"arg_index":"pos:0","expr":"used","message":"Context: compaction triggered \u2014 {} tokens used, budget={}, threshold={:.0f}%","method":"info","path":"core/ollama_context_manager.py","qualname":"OllamaContextManager.should_compact"}}
 {"class":"R-name","site":{"arg_index":"pos:0","expr":"what","message":"{} raised; continuing without it","method":"warning","path":"loops/chat_loop.py","qualname":"ChatLoop._guarded"}}
-{"class":"R-path","site":{"arg_index":"pos:0","expr":"worktree_path","message":"worktree cleanup failed: {}","method":"exception","path":"agents/registry.py","qualname":"AgentRegistry._run_and_queue"}}
+{"class":"R-path","site":{"arg_index":"pos:0","expr":"worktree_path","message":"worktree cleanup failed: {}","method":"exception","path":"agents/registry.py","qualname":"AgentRegistry._remove_owned"}}
 {"class":"R-path","site":{"arg_index":"pos:0","expr":"worktree_path","message":"worktree remove/prune failed for {}","method":"warning","path":"agents/worktree.py","qualname":"remove_worktree"}}
 {"class":"R-name","site":{"arg_index":"pos:1","expr":"', '.join(names)","message":"Registered {} agent(s): {}","method":"info","path":"cli_runner.py","qualname":"_run_loop"}}
 {"class":"R-status","site":{"arg_index":"pos:1","expr":"', '.join(valid)","message":"Unsupported driver (value_chars={}); must be one of: {}. Fix the driver in your [llm.<provider>] profile.","method":"error","path":"core/config.py","qualname":"Config.validate_driver"}}

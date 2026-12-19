@@ -9,6 +9,7 @@ from dataclasses import dataclass, field
 from pathlib import Path
 
 from ayder_cli.agents.definition import AGENT_NAME, AgentDefinition
+from ayder_cli.agents.worktree import Checkout
 from ayder_cli.core.context import _owned_private_dir, new_scratch_dir
 
 
@@ -19,6 +20,7 @@ class AgentContext:
     branch: str | None
     scratch_dir: Path | None
     messages: list[dict] = field(default_factory=list)
+    last_agent: str | None = None
 
     def to_record(self) -> dict:
         """Keep the session schema independent of filesystem and runner state."""
@@ -27,6 +29,7 @@ class AgentContext:
             "names": sorted(self.names),
             "branch": self.branch,
             "messages": self.messages,
+            **({"last_agent": self.last_agent} if self.last_agent else {}),
         }
 
     def restore_scratch(self, parent: Path | None) -> None:
@@ -87,6 +90,11 @@ class LiveContext:
     history: AgentContext
     lock: asyncio.Lock = field(default_factory=asyncio.Lock)
     prompt_inputs: tuple | None = None
+    identity: object = field(default_factory=object)
+    creation_commit: str | None = None
+    setting_up: str | None = None
+    restored_branch: bool = False
+    checkout: Checkout | None = None
 
 
 def new_context(
@@ -124,6 +132,7 @@ def _valid_name(name: object) -> bool:
 def load_contexts(data: dict) -> list[AgentContext]:
     """Read known fields only. Scratch is derived later from a trusted parent."""
     contexts: dict[str, AgentContext] = {}
+    branches: dict[str, str] = {}
     for index, record in enumerate(_records(data, "agent_contexts")):
         label = f"agent_contexts[{index}]"
         key = record.get("id")
@@ -141,6 +150,13 @@ def load_contexts(data: dict) -> list[AgentContext]:
         branch = record.get("branch")
         if branch is not None and (not isinstance(branch, str) or not branch.strip()):
             raise ValueError(f"{label}.branch must be a branch name or null")
+        if branch is not None:
+            branch = branch.strip()
+            if branch in branches:
+                raise ValueError(
+                    f"{label}.branch {branch} is shared by {branches[branch]} and {key}"
+                )
+            branches[branch] = key
         messages = record.get("messages")
         if not isinstance(messages, list) or not all(
             isinstance(message, dict)
@@ -148,7 +164,10 @@ def load_contexts(data: dict) -> list[AgentContext]:
             for message in messages
         ):
             raise ValueError(f"{label}.messages must be an array of messages")
-        contexts[key] = AgentContext(key, set(names), branch, None, messages)
+        last_agent = record.get("last_agent")
+        if "last_agent" in record and not _valid_name(last_agent):
+            raise ValueError(f"{label}.last_agent is invalid")
+        contexts[key] = AgentContext(key, set(names), branch, None, messages, last_agent)
     return list(contexts.values())
 
 

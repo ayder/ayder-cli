@@ -115,6 +115,12 @@ async def test_context_rows_in_both_views(tmp_path, monkeypatch, branch):
             row = (await agent(app))["agents"][0]["contexts"][0]
             expected = [key, branch or "project", f"{row['message_count']} messages",
                         f"{row['characters']} chars", "shared with b", "run #2", "stop.md"]
+            if branch:
+                path = app._agent_registry.read_result(2)["worktree_path"]
+                assert row.get("worktree_path") == path
+                expected.append(path)
+            else:
+                assert "worktree_path" not in row
             await _command(app, pilot, "/agent list")
             text = visible(app)
             assert key in text
@@ -872,3 +878,368 @@ def test_quit_abandons_waiting_destroy(tmp_path, monkeypatch):
         assert result["dropped"] == [snapshot.id] and not snapshot.scratch_dir.exists()
 
     headless(monkeypatch, child, resume, resume=path.stem)
+
+
+def test_resume_attributes_departed_author(tmp_path, monkeypatch):
+    from tests.agents.test_integration import assert_switch, users
+
+    env = exit_project(tmp_path, monkeypatch)
+    folder = env.work / ".ayder/agents"
+    role(folder, KEPT, "advisor")
+    role(folder, name="checker")
+    child = ScriptedProvider([chunk("ok")])
+
+    async def start(app, pilot):
+        key = await dispatch(app, "advisor")
+        await wait_for_child(app, pilot, 1)
+        await dispatch(app, "checker", "inspect", context_id=key)
+        await wait_for_child(app, pilot, 2)
+        await agent(app, "destroy", name="checker")
+
+    path = saved(env, headless(monkeypatch, child, start))
+    record, = json.loads(path.read_text())["agent_contexts"]
+    assert record.get("last_agent") == "checker"
+    assert_switch(users(record["messages"])[-1], "inspect", "advisor", "checker")
+
+    async def resume(app, pilot):
+        await dispatch(app, "advisor", "again", context_id=record["id"])
+        await wait_for_child(app, pilot, 1)
+        turns = users(child.requests[-1])
+        assert turns[:-1] == users(record["messages"])
+        assert_switch(turns[-1], "again", "checker", "advisor")
+
+    headless(monkeypatch, child, resume, resume=path.stem)
+
+
+def test_resume_without_turn_author(tmp_path, monkeypatch):
+    from tests.core.test_session import AGENT_RECORD, session_file
+
+    env = exit_project(tmp_path, monkeypatch)
+    role(env.work / ".ayder/agents", name="b")
+    record = dict(AGENT_RECORD, branch=None)
+    path = session_file(env.work, agent_contexts=[record])
+    child = ScriptedProvider([chunk("ok")])
+
+    async def resume(app, pilot):
+        await dispatch(app, "b", "again", context_id=record["id"])
+        await wait_for_child(app, pilot, 1)
+        assert child.requests[0][1:-1] == record["messages"][1:]
+        assert child.requests[0][-1]["content"] == "again"
+
+    headless(monkeypatch, child, resume, resume=path.stem)
+
+
+@pytest.mark.asyncio
+async def test_slash_destroy_names_survivors(tmp_path, monkeypatch):
+    env, app = project(tmp_path, monkeypatch, ScriptedProvider([chunk("ok")]))
+    folder = env.work / ".ayder/agents"
+    role(folder, KEPT, "advisor")
+    role(folder, name="checker")
+    async with app.run_test() as pilot:
+        key = await dispatch(app, "advisor")
+        await wait_for_child(app, pilot, 1)
+        await dispatch(app, "checker", "review", context_id=key)
+        await wait_for_child(app, pilot, 2)
+        chat = app.query_one(ChatView)
+        before = len(chat.messages)
+        await _submit(app, pilot, "/agent destroy checker")
+        await app.workers.wait_for_complete()
+        assert any(
+            key in m["content"] and "advisor" in m["content"]
+            for m in chat.messages[before:]
+        )
+        await dispatch(app, "advisor", "again", context_id=key)
+        await wait_for_child(app, pilot, 3)
+        assert app._agent_registry.read_result(3)["status"] == "done"
+
+
+async def _branch_call(app, **options):
+    handler = create_agent_handler(app._agent_registry)
+    return await asyncio.to_thread(
+        handler, action="call", name="a", task="inspect", **options
+    )
+
+
+@needs_git
+def test_resume_claim_and_first_checkout(tmp_path, monkeypatch):
+    from tests.agents.test_integration import READ, tool_results, write
+
+    env = exit_project(tmp_path, monkeypatch)
+    _init_repo(env.work)
+    role(env.work / ".ayder/agents", KEPT)
+    written = Stall()
+    child = ScriptedProvider([calls(write("loose"))], [written, chunk("ok")])
+
+    async def start(app, pilot):
+        await dispatch(app, branch_name="agent/x")
+        try:
+            await entered(written)
+            checkout = env.work / app._agent_registry.read_result(1)["worktree_path"]
+            assert (checkout / "loose").read_text().strip() == "mark"
+        finally:
+            written.release.set()
+        await wait_for_child(app, pilot, 1)
+
+    path = saved(env, headless(monkeypatch, child, start))
+    record, = json.loads(path.read_text())["agent_contexts"]
+    key = record["id"]
+    ready = Stall()
+    resumed = ScriptedProvider([calls(READ)], [ready, chunk("ok")], [chunk("continued")])
+
+    async def resume(app, pilot):
+        entry, = (await agent(app))["agents"][0]["contexts"]
+        assert entry["branch"] == "agent/x" and not entry.get("worktree_path")
+        refused = await _branch_call(app, branch_name="agent/x", context="preserved")
+        assert isinstance(refused, ToolError) and key in refused
+        assert not app._agent_registry.snapshot() and not resumed.calls
+        reply = await agent(app, "call", name="a", context_id=key, task="again")
+        try:
+            assert "uncommitted" in reply and "gone" in reply
+            await entered(ready)
+            checkout = env.work / app._agent_registry.read_result(1)["worktree_path"]
+            assert (checkout / "README.md").is_file() and not (checkout / "loose").exists()
+            assert "seed" in tool_results(resumed)[-1]
+        finally:
+            ready.release.set()
+        await wait_for_child(app, pilot, 1)
+        reply = await agent(app, "call", name="a", context_id=key, task="once more")
+        assert "uncommitted" not in reply
+        await wait_for_child(app, pilot, 2)
+
+    headless(monkeypatch, resumed, resume, resume=path.stem)
+
+
+@needs_git
+@pytest.mark.parametrize("queued", [False, True])
+def test_resume_never_recreates_missing_branch(tmp_path, monkeypatch, queued):
+    from tests.agents.test_worktree_isolation import _git
+
+    env = exit_project(tmp_path, monkeypatch)
+    _init_repo(env.work)
+    role(env.work / ".ayder/agents", KEPT)
+    stall = Stall()
+    env.cfg.write_text(env.cfg.read_text().replace("[app]", "[app]\nmax_concurrent_agents=1"))
+    child = ScriptedProvider([stall] if queued else [chunk("ok")])
+
+    async def start(app, pilot):
+        if queued:
+            await dispatch(app, context="temp")
+            await entered(stall)
+        await dispatch(app, branch_name="agent/x")
+        if not queued:
+            await wait_for_child(app, pilot, 1)
+
+    try:
+        path = saved(env, headless(monkeypatch, child, start))
+    finally:
+        stall.release.set()
+    if not queued:
+        _git(env.work, "branch", "-D", "agent/x")
+    assert not _git(env.work, "branch", "--list", "agent/x")
+    record, = json.loads(path.read_text())["agent_contexts"]
+    resumed = ScriptedProvider([chunk("unexpected")])
+
+    async def resume(app, pilot):
+        error = await _branch_call(app, context_id=record["id"], base_branch="main")
+        assert isinstance(error, ToolError) and "branch not found: agent/x" in error
+        assert not app._agent_registry.snapshot() and not resumed.calls
+        assert not _git(env.work, "branch", "--list", "agent/x")
+        other = await _branch_call(app, context="preserved", branch_name="agent/x")
+        assert isinstance(other, ToolError) and record["id"] in other
+
+    headless(monkeypatch, resumed, resume, resume=path.stem)
+
+
+@needs_git
+@pytest.mark.asyncio
+async def test_clear_releases_kept_checkouts(tmp_path, monkeypatch):
+    from tests.agents.test_integration import tool_results, write
+
+    busy = Stall()
+    child = ScriptedProvider(
+        [calls(write("wip"))], [chunk("temp")], [chunk("kept")], [busy],
+        [calls(("read_file", {"file_path": "wip"}))], [chunk("seen")], [chunk("new")],
+    )
+    env, app = project(tmp_path, monkeypatch, child)
+    _init_repo(env.work)
+    role(env.work / ".ayder/agents")
+    registry = app._agent_registry
+    async with app.run_test() as pilot:
+        await dispatch(app, branch_name="agent/temp")
+        await wait_for_child(app, pilot, 1)
+        temp = registry.read_result(1)["worktree_path"]
+        await dispatch(app, branch_name="agent/kept", context="preserved")
+        await wait_for_child(app, pilot, 2)
+        path = env.work / registry.read_result(2)["worktree_path"]
+        assert path.is_dir()
+        try:
+            await dispatch(app)
+            await entered(busy)
+            finished = asyncio.Event()
+            app._handle_command("/clear")
+            app.request_turn(prepare=finished.set, run_loop=False)
+            await finished.wait()
+            assert registry._runs[3].status == "cancelled"
+        finally:
+            busy.release.set()
+        assert not path.exists() and (env.work / temp / "wip").exists()
+        await dispatch(app, branch_name="agent/temp")
+        await wait_for_child(app, pilot, 4)
+        assert "mark" in tool_results(child, -1)[-1]
+        await dispatch(app, branch_name="agent/kept")
+        await wait_for_child(app, pilot, 5)
+
+
+@needs_git
+def test_exit_reaps_owned_worktrees(tmp_path, monkeypatch):
+    from tests.agents.test_integration import write
+    from tests.agents.test_worktree_isolation import _git
+
+    env = exit_project(tmp_path, monkeypatch)
+    _init_repo(env.work)
+    role(env.work / ".ayder/agents")
+    other = tmp_path / "external"
+    _git(env.work, "worktree", "add", "-b", "external", str(other))
+    busy = Stall()
+    child = ScriptedProvider(
+        [calls(write("loose"))], [chunk("temp")],
+        [calls(write("loose"))], [chunk("kept")], [busy],
+    )
+    paths = []
+
+    async def start(app, pilot):
+        for n, branch in enumerate(("temp", "idle", "working"), 1):
+            await dispatch(
+                app, branch_name="agent/" + branch,
+                context="temp" if n == 1 else "preserved",
+            )
+            if n < 3:
+                await wait_for_child(app, pilot, n)
+            else:
+                await entered(busy)
+            paths.append(env.work / app._agent_registry.read_result(n)["worktree_path"])
+
+    try:
+        app = headless(monkeypatch, child, start)
+    finally:
+        busy.release.set()
+    assert app._agent_registry._runs[3].status == "cancelled"
+    assert not any(path.exists() for path in paths)
+    listing = _git(env.work, "worktree", "list")
+    assert str(other) in listing and ".ayder/worktrees" not in listing
+    path = saved(env, app)
+    records = json.loads(path.read_text())["agent_contexts"]
+    assert len(records) == 2 and all("worktree_path" not in row for row in records)
+    key = next(row["id"] for row in records if row["branch"] == "agent/idle")
+    ready = Stall()
+
+    async def resume(app, pilot):
+        try:
+            await dispatch(app, context_id=key)
+            await entered(ready)
+            checkout = env.work / app._agent_registry.read_result(1)["worktree_path"]
+            assert checkout.is_dir() and not (checkout / "loose").exists()
+        finally:
+            ready.release.set()
+
+    headless(monkeypatch, ScriptedProvider([ready, chunk("new")]), resume, resume=path.stem)
+
+
+@needs_git
+@pytest.mark.asyncio
+async def test_slash_destroy_counts_last_release(tmp_path, monkeypatch):
+    from tests.agents.test_integration import write
+
+    child = ScriptedProvider([calls(write("wip"))], [chunk("ready")], [chunk("ok")])
+    env, app = project(tmp_path, monkeypatch, child)
+    _init_repo(env.work)
+    role(env.work / ".ayder/agents", KEPT)
+    role(env.work / ".ayder/agents", name="checker")
+    async with app.run_test() as pilot:
+        key = await dispatch(app, branch_name="agent/x")
+        await wait_for_child(app, pilot, 1)
+        path = env.work / app._agent_registry.read_result(1)["worktree_path"]
+        await dispatch(app, "checker", context_id=key)
+        await wait_for_child(app, pilot, 2)
+        chat = app.query_one(ChatView)
+        for name, expected in (("checker", "remains with a"), ("a", "1 uncommitted")):
+            before = len(chat.messages)
+            await _submit(app, pilot, "/agent destroy " + name)
+            await app.workers.wait_for_complete()
+            assert any(
+                key in m["content"] and expected in m["content"]
+                for m in chat.messages[before:]
+            )
+            assert path.exists() == (name == "checker")
+
+
+@needs_git
+@pytest.mark.parametrize("kept", [False, True])
+def test_exit_defers_checkout_until_worker_returns(
+    tmp_path, monkeypatch, install_global_plugins, kept
+):
+    from tests.agents.test_worktree_isolation import _git, _late_writer
+
+    env = exit_project(tmp_path, monkeypatch)
+    _init_repo(env.work)
+    role(env.work / ".ayder/agents")
+    control = _late_writer(monkeypatch, install_global_plugins)
+    busy = Stall()
+    child = ScriptedProvider([busy, calls(("latewrite_tool", {}), text="Working.")])
+
+    async def start(app, pilot):
+        await dispatch(
+            app, branch_name="agent/x", context="preserved" if kept else "temp"
+        )
+        await entered(busy)
+        path = env.work / app._agent_registry.read_result(1)["worktree_path"]
+        control.marker = path / "late"
+        busy.release.set()
+        await asyncio.to_thread(control.entered.wait)
+
+    async def unmounted(app):
+        try:
+            result = app._agent_registry.read_result(1)
+            assert result["status"] == "cancelled" and result["worktree_state"] == "pending"
+            assert bool(app.settled_contexts) == kept
+            assert control.marker.parent.is_dir() and not control.written.is_set()
+        finally:
+            control.release.set()
+
+    try:
+        app = headless(monkeypatch, child, start, after_unmount=unmounted)
+    finally:
+        busy.release.set()
+        control.release.set()
+    assert control.written.is_set()
+    assert not control.marker.parent.exists()
+    assert str(control.marker.parent) not in _git(env.work, "worktree", "list")
+    assert app._agent_registry.read_result(1).get("uncommitted") == ["late"]
+
+
+@needs_git
+def test_exit_leaves_changed_and_locked_paths(tmp_path, monkeypatch, capsys):
+    from tests.agents.test_worktree_isolation import _git
+
+    env = exit_project(tmp_path, monkeypatch)
+    _init_repo(env.work)
+    role(env.work / ".ayder/agents", KEPT)
+    paths = []
+
+    async def start(app, pilot):
+        for n, branch in enumerate(("changed", "locked"), 1):
+            await dispatch(app, branch_name="agent/" + branch)
+            await wait_for_child(app, pilot, n)
+            paths.append(env.work / app._agent_registry.read_result(n)["worktree_path"])
+        _git(paths[0], "checkout", "-b", "other")
+        _git(env.work, "worktree", "lock", str(paths[1]))
+        capsys.readouterr()
+
+    app = headless(monkeypatch, ScriptedProvider([chunk("ok")]), start)
+    error = capsys.readouterr().err
+    assert all(path.is_dir() for path in paths)
+    _git(env.work, "worktree", "unlock", str(paths[1]))
+    assert all(path.name in error for path in paths), error
+    assert "other" in error and "lock" in error.lower()
+    app._agent_registry._prune_session_worktrees()
+    assert paths[0].is_dir() and not paths[1].exists()
