@@ -256,11 +256,25 @@ class AgentRegistry:
         snapshot = self.catalog.scan()
         rows = snapshot.rows(self._read_config())
         inventory = self._inventory()
+        working = {
+            run.context_id: run.run_id
+            for run in self._runs.values()
+            if run.context_id and run.status == "working"
+        }
+        by_name: dict[str, list[dict]] = {}
+        for live in self._contexts.values():
+            history = live.history
+            summary = history.summary(working.get(history.id))
+            for owner in history.names:
+                by_name.setdefault(owner, []).append(
+                    {**summary, "other_agents": sorted(history.names - {owner})}
+                )
         for row in rows:
             name = row["name"]
             if definition := snapshot.definitions.get(name):
                 if warnings := definition.tool_warnings(inventory):
                     row["warnings"] = warnings
+            row["contexts"] = by_name.get(name, [])
             row["status"] = self._status(name)
             row["running_count"] = self.get_running_count(name)
         payload: dict[str, Any] = {"agents": rows, "profiles": sorted(snapshot.profiles)}

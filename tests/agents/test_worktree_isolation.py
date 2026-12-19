@@ -360,3 +360,20 @@ async def test_bound_branch_followup(tmp_path, monkeypatch):
     reply = await request("call", name="a", task="move", context_id=key, branch_name="agent/y")
     assert isinstance(reply, ToolError) and "agent/x" in reply and key in reply
     assert len(registry.snapshot()) == 2
+
+
+@needs_git
+@pytest.mark.asyncio
+async def test_branch_in_context_list(tmp_path, monkeypatch):
+    from tests.agents.test_integration import KEPT, kept_call, result_of, role, session
+    from tests.loops.turn_fakes import chunk
+
+    folder, _, _, request = session(tmp_path, monkeypatch, [chunk("first answer")])
+    _init_repo(tmp_path / "project")
+    role(folder, KEPT)
+    key = await kept_call(request, branch_name="agent/x", base_branch="main")
+    await result_of(request)
+    row, = (await request())["agents"]
+    assert row.get("contexts")
+    entry, = row["contexts"]
+    assert entry["branch"] == "agent/x" and entry["id"] == key

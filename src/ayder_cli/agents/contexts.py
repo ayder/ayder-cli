@@ -1,6 +1,7 @@
 """Preserved agent conversations owned by one session registry."""
 
 import asyncio
+import json
 import uuid
 from dataclasses import dataclass, field
 from pathlib import Path
@@ -15,6 +16,17 @@ class AgentContext:
     branch: str | None
     scratch_dir: Path | None
     messages: list[dict] = field(default_factory=list)
+
+    def summary(self, run_id: int | None) -> dict:
+        """Measure the full history before any provider-specific trimming."""
+        encoded = json.dumps(self.messages, ensure_ascii=False, separators=(",", ":"))
+        return {
+            "id": self.id,
+            "branch": self.branch,
+            "message_count": len(self.messages),
+            "characters": len(encoded),
+            "run_id": run_id,
+        }
 
 
 @dataclass

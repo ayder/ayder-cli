@@ -101,6 +101,7 @@ async def test_files_to_create_run_flow(tmp_path, monkeypatch):
         tools=None,
         deny_tools=None,
         context="temp",
+        contexts=[],
         source="project",
         status="idle",
         running_count=0,
@@ -1673,3 +1674,35 @@ async def test_reject_context_mismatch(tmp_path, monkeypatch):
         if "branch_name" in args:
             assert key in reply and "project" in reply
     assert len(registry.snapshot()) == 1
+
+
+@pytest.mark.asyncio
+async def test_context_listing_matches_history(tmp_path, monkeypatch):
+    stall = Stall()
+    folder, _, provider, request = session(
+        tmp_path, monkeypatch, [calls(READ)], [chunk("réponse")],
+        [stall, chunk("reviewed")], [chunk("done")],
+    )
+    (tmp_path / "project/README.md").write_text("İzmir 🌿")
+    role(folder, KEPT)
+    role(folder, name="b")
+    key = await kept_call(request)
+    await collect(request, 1, "réponse")
+    try:
+        await kept_call(request, "review", name="b", key=key)
+        await asyncio.wait_for(stall.entered.wait(), 5)
+        await kept_call(request, "later", key=key)
+        messages = provider.requests[-1]
+        assert "İzmir" in str(messages)
+        size = len(json.dumps(messages, ensure_ascii=False, separators=(",", ":")))
+        rows = (await request())["agents"]
+        assert len(rows) == 2
+        for row, peer in zip(rows, ["b", "a"], strict=True):
+            assert row.get("contexts") == [{
+                "id": key, "branch": None, "message_count": len(messages),
+                "characters": size, "other_agents": [peer], "run_id": 2,
+            }]
+    finally:
+        stall.release.set()
+    await collect(request, 3, "done")
+    assert (await request())["agents"][0]["contexts"][0]["run_id"] is None
