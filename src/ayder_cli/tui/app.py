@@ -45,6 +45,8 @@ from ayder_cli.themes.ayder import AYDER_TEXTUAL_THEMES
 from ayder_cli.tui.types import ConfirmResult
 from ayder_cli.tui.screens import CLIConfirmScreen, CLIHelpScreen
 from ayder_cli.agents.catalog import AgentCatalog
+from ayder_cli.agents.contexts import AgentContext
+from ayder_cli.agents.definition import AgentDefinition
 from ayder_cli.agents.registry import AgentRegistry
 from ayder_cli.agents.tool import register_agent_tool
 from ayder_cli.tui.widgets import (
@@ -232,6 +234,8 @@ class AyderApp(App):
         resume_scratch_dir: str | None = None,
         log_settings=None,
         first_run: bool = False,
+        agent_contexts: list[AgentContext] | None = None,
+        session_agents: list[AgentDefinition] | None = None,
         **kwargs,
     ):
         """
@@ -321,6 +325,8 @@ class AyderApp(App):
         # unexpected error records its stack and then switches this purely
         # cosmetic mirroring off for the rest of the session.
         self._agent_registry: AgentRegistry
+        self.settled_contexts: list[AgentContext] = []
+        self.settled_agents: list[AgentDefinition] = []
         self._agent_ui_sync_off = False
 
         def _agent_progress(run_id, name, event, data):
@@ -410,9 +416,9 @@ class AyderApp(App):
                 on_complete=_agent_complete,
                 session_id=self._session_id,
             )
-            return register_agent_tool(
-                tools, self._agent_registry, tags, agent_mode or catalog.scan().present
-            )
+            self._agent_registry.restore_session(agent_contexts or [], session_agents or [])
+            enabled = agent_mode or bool(agent_contexts or session_agents) or catalog.scan().present
+            return register_agent_tool(tools, self._agent_registry, tags, enabled)
 
         # Build all shared runtime components via the factory. An explicit
         # model argument is used for resumed sessions so they continue with the
@@ -1100,10 +1106,13 @@ class AyderApp(App):
         self._show_session_name()
 
     async def on_unmount(self) -> None:
-        """Remove this session's inbox and discovery files on exit."""
-        if self._inbox is not None:
-            await self._inbox.stop()
-            self._inbox = None
+        """Snapshot settled agents before the loop closes and remove the inbox."""
+        try:
+            self.settled_contexts, self.settled_agents = await self._agent_registry.finish_session()
+        finally:
+            if self._inbox is not None:
+                await self._inbox.stop()
+                self._inbox = None
 
     def _on_peer_message(self, text: str) -> None:
         """Run a prompt received from a peer as an ordinary user turn.

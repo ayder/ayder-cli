@@ -9,7 +9,7 @@ from dataclasses import dataclass, field
 from pathlib import Path
 
 from ayder_cli.agents.definition import AGENT_NAME, AgentDefinition
-from ayder_cli.core.context import _owned_private_dir
+from ayder_cli.core.context import _owned_private_dir, new_scratch_dir
 
 
 @dataclass
@@ -29,12 +29,33 @@ class AgentContext:
             "messages": self.messages,
         }
 
+    def restore_scratch(self, parent: Path | None) -> None:
+        """Derive a child from a validated id and the runtime's resolved parent."""
+        self.scratch_dir = None
+        if parent is None or not re.fullmatch(r"[0-9a-f]{4}-[0-9a-f]{4}", self.id):
+            return
+        child = parent / self.id
+        try:
+            if not _owned_private_dir(parent):
+                return
+            try:
+                child.mkdir(mode=0o700)
+            except FileExistsError:
+                if not _owned_private_dir(child):
+                    # Leave an obstruction untouched and isolate this session.
+                    self.scratch_dir = new_scratch_dir(parent, parent=parent, label=self.id)
+                    return
+            self.scratch_dir = child
+        except OSError:
+            pass  # Scratch is optional, as on a fresh dispatch.
+
     def remove_scratch(self, parent: Path | None) -> None:
         """Only remove our real, direct child of the session scratch directory."""
         path = self.scratch_dir
         if (
             parent is None or path is None or path.parent != parent
-            or path.name != self.id or self.id in ("", ".", "..")
+            or not re.fullmatch(r"[0-9a-f]{4}-[0-9a-f]{4}", self.id)
+            or not re.fullmatch(rf"{self.id}(?:-[0-9a-f]{{6}})?", path.name)
         ):
             return
         try:

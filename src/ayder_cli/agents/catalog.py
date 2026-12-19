@@ -89,6 +89,13 @@ class AgentCatalog:
         self.ctx = ctx
         self._session: dict[str, AgentDefinition] = {}
 
+    def session_definitions(self) -> list[AgentDefinition]:
+        """Include copies currently shadowed by project files."""
+        return list(self._session.values())
+
+    def restore_session(self, items: list[AgentDefinition]) -> None:
+        self._session = {item.name: item for item in items}
+
     def clear_session(self) -> None:
         """Forget session agents including any hidden by project files."""
         self._session.clear()

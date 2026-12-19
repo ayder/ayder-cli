@@ -16,7 +16,7 @@ import time
 from typing import Any, Callable
 
 from ayder_cli.agents.catalog import AgentCatalog
-from ayder_cli.agents.contexts import LiveContext, new_context
+from ayder_cli.agents.contexts import AgentContext, LiveContext, new_context
 from ayder_cli.agents.definition import AgentDefinition
 from ayder_cli.agents.run import AgentRun
 from ayder_cli.agents.runner import AgentRunner, AgentRunOutcome
@@ -816,6 +816,23 @@ class AgentRegistry:
             self._destroying.remove(scope)
             if not self._destroying:
                 self._destroy_idle.set()
+
+    def restore_session(
+        self, contexts: list[AgentContext], agents: list[AgentDefinition]
+    ) -> None:
+        """Initialize a fresh registry before tools and prompts are selected."""
+        self.catalog.restore_session(agents)
+        for history in contexts:
+            history.restore_scratch(self._project_ctx.scratch_dir)
+            self._contexts[history.id] = LiveContext(history)
+
+    async def finish_session(self) -> tuple[list[AgentContext], list[AgentDefinition]]:
+        """Settle turns while the loop is alive. Quit leaves scratch in place."""
+        await self.stop_and_settle()
+        return (
+            [live.history for live in self._contexts.values()],
+            self.catalog.session_definitions(),
+        )
 
     async def stop_and_settle(self) -> None:
         """Close admission and settle every generation without waiting on tools."""

@@ -583,6 +583,8 @@ def main():
             initial_messages=sess.messages,
             resume_session_id=sess.session_id,
             resume_scratch_dir=sess.scratch_dir,
+            agent_contexts=sess.agent_contexts,
+            session_agents=sess.session_agents,
             session_name=getattr(args, "name", None),
             first_run=first_run,
             log_settings=log_settings,

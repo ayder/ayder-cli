@@ -478,3 +478,317 @@ async def test_clear_waits_for_pending_destroy(tmp_path, monkeypatch):
         assert (await removing)["dropped"] == [key]
         await asyncio.wait_for(finished.wait(), 5)
         assert not reg._contexts and reg.list_agents()[0]["name"] == "b"
+
+
+def exit_project(tmp_path, monkeypatch):
+    from ayder_cli.core import context
+
+    env, _ = setup_case(tmp_path, monkeypatch, "tag")
+    real = tmp_path / "real"
+    real.mkdir()
+    alias = tmp_path / "alias"
+    alias.symlink_to(real)
+    monkeypatch.setattr(context, "SCRATCH_BASE", alias / "scratch")
+    monkeypatch.setattr("ayder_cli.tui.get_log_dir", lambda: tmp_path)
+    return env
+
+
+def headless(monkeypatch, child, scenario, *, resume=None, hold=None):
+    """Drive the actual run_tui constructor, app lifecycle and exit writer."""
+    from ayder_cli import tui
+    from ayder_cli.tui.app import AyderApp
+    from tests.test_cli_agent import resume_cli
+
+    main = ScriptedProvider([chunk("ack")])
+    constructed = []
+
+    class Headless(AyderApp):
+        def run(self, **kwargs):
+            constructed.append(self)
+            self.chat_loop.llm = main
+            mp.setattr(provider_orchestrator, "create", lambda cfg: child)
+
+            async def run_app():
+                async with self.run_test() as pilot:
+                    await scenario(self, pilot)
+                    self.exit()
+
+            async def drive():
+                if hold is None:
+                    return await run_app()
+                exiting = asyncio.create_task(run_app())
+                stopping = asyncio.create_task(hold.stopping.wait())
+                try:
+                    await asyncio.wait([exiting, stopping], return_when=asyncio.FIRST_COMPLETED)
+                    if exiting.done():
+                        await exiting
+                    assert hold.stopping.is_set() and not exiting.done()
+                finally:
+                    hold.finish.set()
+                    hold.set()
+                    stopping.cancel()
+                await exiting
+
+            asyncio.run(drive())
+
+    with monkeypatch.context() as mp:
+        mp.setattr(tui, "AyderApp", Headless)
+        mp.setattr(provider_orchestrator, "create", lambda cfg: main)
+        if resume:
+            resume_cli(resume)
+        else:
+            tui.run_tui(permissions={"r", "w"})
+    return constructed[0]
+
+
+def saved(env, app):
+    path = env.work / ".ayder/sessions" / f"{app._transcript_id}.json"
+    assert path.is_file()
+    return path
+
+
+def metadata_only(env):
+    env.cfg.write_text(env.cfg.read_text().replace('["core","agents"]', '["metadata"]'))
+
+
+def restored_tools(app):
+    from tests.tui.test_agent_visibility import check_pair
+
+    assert not app._agent_registry.snapshot()
+    schemas = app.registry.get_schemas(app.chat_loop.config.tool_tags)
+    check_pair(app.messages[0]["content"], schemas, True)
+
+
+def test_quit_settles_before_snapshot(tmp_path, monkeypatch):
+    from tests.agents.test_integration import HoldCancellation, READ, check_pairs
+
+    env = exit_project(tmp_path, monkeypatch)
+    role(env.work / ".ayder/agents", KEPT)
+    (env.work / "README.md").write_text("marker")
+    stall = Stall()
+    hold = stall.release = HoldCancellation()
+    child = ScriptedProvider([calls(READ)], [stall])
+    keys = []
+
+    async def start(app, pilot):
+        key = await dispatch(app)
+        keys.append(key)
+        await entered(stall)
+        await dispatch(app, task="queued", context_id=key)
+
+    app = headless(monkeypatch, child, start, hold=hold)
+    assert [run["status"] for run in app._agent_registry.snapshot()] == ["cancelled"] * 2
+    path = saved(env, app)
+    history = json.loads(path.read_text())["agent_contexts"][0]["messages"]
+    check_pairs(history)
+    assert "marker" in history[-1]["content"]
+    assert [msg["content"] for msg in history if msg["role"] == "user"] == ["first"]
+    follow = ScriptedProvider([chunk("done")])
+
+    async def again(app, pilot):
+        assert await dispatch(app, task="again", context_id=keys[0]) == keys[0]
+        await wait_for_child(app, pilot, 1)
+        assert follow.requests[0][1:-1] == history[1:]
+
+    headless(monkeypatch, follow, again, resume=path.stem)
+
+
+@pytest.mark.parametrize("case", ["file", "session", "both"])
+def test_agent_only_exit_and_resume(tmp_path, monkeypatch, case):
+    env = exit_project(tmp_path, monkeypatch)
+    folder = env.work / ".ayder/agents"
+    stall = Stall()
+
+    async def start(app, pilot):
+        if case == "file":
+            role(folder, KEPT)
+        else:
+            await create(app._agent_registry, context="preserved")
+        if case != "session":
+            await _command(app, pilot, "/agent a first")
+            await entered(stall)
+
+    app = headless(monkeypatch, ScriptedProvider([stall]), start)
+    path = saved(env, app)
+    data = json.loads(path.read_text())
+    assert not any(m["role"] == "user" for m in data["messages"])
+    if case == "file":
+        (folder / "a.md").unlink()
+    if case != "session":
+        history = data["agent_contexts"][0]
+        history["messages"][0]["content"] = "STALE_ROLE"
+        path.write_text(json.dumps(data))
+    metadata_only(env)
+    original = path.read_bytes()
+    child = ScriptedProvider([chunk("done")])
+
+    async def resume(app, pilot):
+        restored_tools(app)
+        row, = (await agent(app))["agents"]
+        if case == "file":
+            assert row["problem"] == "file missing"
+        else:
+            assert row["source"] == "session"
+        if case == "both":
+            await dispatch(app, task="again", context_id=history["id"])
+            await wait_for_child(app, pilot, 1)
+            assert "STALE_ROLE" not in child.requests[0][0]["content"]
+            assert "first" in child.requests[0][1]["content"]
+        await _command(app, pilot, "/clear")
+        await clear_finished(app)
+        assert not app._agent_registry.list_agents()
+
+    headless(monkeypatch, child, resume, resume=path.stem)
+    assert path.read_bytes() == original
+
+
+async def clear_finished(app):
+    finished = asyncio.Event()
+    app.request_turn(prepare=finished.set, run_loop=False)
+    await asyncio.wait_for(finished.wait(), 5)
+
+
+@pytest.mark.parametrize("project_file", [False, True])
+def test_resume_file_precedence_and_missing_owners(tmp_path, monkeypatch, project_file):
+    from tests.core.test_session import AGENT_RECORD, DEFINITION, session_file
+
+    env = exit_project(tmp_path, monkeypatch)
+    metadata_only(env)
+    folder = env.work / ".ayder/agents"
+    definition = DEFINITION
+    if project_file:
+        folder.mkdir(parents=True, exist_ok=True)
+        (folder / "a.md").write_text("PROJECT_ROLE")
+    else:
+        definition = dict(DEFINITION, name="other", provider="gone")
+    record = dict(AGENT_RECORD, branch=None, names=["a"])
+    path = session_file(env.work, agent_contexts=[record], session_agents=[definition])
+    child = ScriptedProvider([chunk("done")])
+
+    async def resume(app, pilot):
+        rows = (await agent(app))["agents"]
+        assert rows and rows[0].get("contexts")
+        restored_tools(app)
+        if project_file:
+            await dispatch(app, task="again", context_id=record["id"])
+            await wait_for_child(app, pilot, 1)
+            assert "PROJECT_ROLE" in child.requests[0][0]["content"]
+            assert child.requests[0][1:-1] == record["messages"][1:]
+            (folder / "a.md").unlink()
+            assert (await agent(app))["agents"][0]["source"] == "session"
+        else:
+            assert rows[0]["problem"] == "file missing" and "gone" in rows[1]["problem"]
+            assert (await agent(app, "destroy", name="a"))["dropped"] == [record["id"]]
+
+    headless(monkeypatch, child, resume, resume=path.stem)
+
+
+@pytest.mark.parametrize("case", ["kept", "missing", "link", "parent"])
+def test_resume_context_scratch(tmp_path, monkeypatch, case):
+    from tests.agents.test_integration import tool_results
+
+    env = exit_project(tmp_path, monkeypatch)
+    role(env.work / ".ayder/agents", KEPT)
+    context = []
+
+    async def start(app, pilot):
+        key = await dispatch(app)
+        await wait_for_child(app, pilot, 1)
+        history = app._agent_registry._contexts[key].history
+        context.append(history)
+        (history.scratch_dir / "marker.txt").write_text("kept")
+
+    app = headless(monkeypatch, ScriptedProvider([chunk("done")]), start)
+    path = saved(env, app)
+    data = json.loads(path.read_text())
+    assert data.get("agent_contexts")
+    outside = tmp_path / "outside"
+    outside.mkdir()
+    sentinel = outside / "marker.txt"
+    sentinel.write_text("external")
+    data["agent_contexts"][0]["scratch_dir"] = str(outside)
+    old = context[0].scratch_dir
+    if case in ("missing", "link"):
+        old.rename(tmp_path / "original")
+    if case == "link":
+        old.symlink_to(outside)
+    if case == "parent":
+        data["scratch_dir"] = str(outside)
+    path.write_text(json.dumps(data))
+    child = ScriptedProvider([chunk("done")])
+
+    async def resume(app, pilot):
+        reg = app._agent_registry
+        key = context[0].id
+        scratch = reg._contexts[key].history.scratch_dir
+        assert scratch.parent == app.registry.project_ctx.scratch_dir
+        assert scratch.is_dir() and not scratch.is_symlink()
+        marker = scratch / "marker.txt"
+        if case == "kept":
+            assert scratch == old
+            child.iterations.insert(0, [calls(("read_file", {"file_path": str(marker)}))])
+        else:
+            assert not marker.exists()
+        await dispatch(app, task="again", context_id=key)
+        await wait_for_child(app, pilot, 1)
+        if case == "kept":
+            assert "kept" in tool_results(child)[-1]
+        await agent(app, "destroy", name="a")
+        assert not scratch.exists() and sentinel.read_text() == "external"
+        if case == "link":
+            assert old.is_symlink()
+        if case == "parent":
+            assert (old / "marker.txt").read_text() == "kept"
+
+    headless(monkeypatch, child, resume, resume=path.stem)
+
+
+def test_quit_leaves_started_tool_running(tmp_path, monkeypatch, restore_tool_tables):
+    """Neither event loop shutdown nor interpreter exit should join a held tool."""
+    import sys
+    import threading
+    from types import ModuleType
+
+    from tests.agents.test_integration import check_pairs
+    from tests.tools.plugin_fixtures import write_plugin
+
+    env = exit_project(tmp_path, monkeypatch)
+    role(env.work / ".ayder/agents", KEPT)
+    plugin = write_plugin(env.work / ".ayder/plugins", "blocking", tags=("core",))
+    control = ModuleType("blocking_control")
+    control.release = threading.Event()
+    control.entered = asyncio.Event()
+    monkeypatch.setitem(sys.modules, control.__name__, control)
+    (plugin / "blocking_impl.py").write_text(
+        "import blocking_control as ctl\n"
+        "import threading\n"
+        "from ayder_cli.core.result import ToolSuccess\n\n"
+        "def run():\n"
+        "    ctl.worker = threading.current_thread()\n"
+        "    ctl.loop.call_soon_threadsafe(ctl.entered.set)\n"
+        "    if not ctl.release.wait(15):\n"
+        "        raise TimeoutError('held past test teardown')\n"
+        "    return ToolSuccess('late answer')\n"
+    )
+    child = ScriptedProvider([calls(("blocking_tool", {}))])
+
+    async def start(app, pilot):
+        control.loop = asyncio.get_running_loop()
+        await dispatch(app)
+        await entered(control)
+        # Python joins non-daemon threads before the process can exit.
+        if not control.worker.daemon:
+            control.release.set()
+        assert control.worker.daemon
+
+    try:
+        app = headless(monkeypatch, child, start)
+        assert control.worker.is_alive()
+        assert app._agent_registry.read_result(1)["status"] == "cancelled"
+        history = json.loads(saved(env, app).read_text())["agent_contexts"][0]["messages"]
+        check_pairs(history)
+        assert "late answer" not in str(history)
+    finally:
+        control.release.set()
+        if control.entered.is_set():
+            control.worker.join(5)
