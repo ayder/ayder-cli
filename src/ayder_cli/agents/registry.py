@@ -603,7 +603,6 @@ class AgentRegistry:
                         worktree_path = wt_dir
                         self._session_worktrees.add(wt_dir)
                         self._branch_revision += 1
-                        run.worktree_path = run.planned_worktree_path
                         project_ctx = ProjectContext(
                             wt_dir, scratch_dir=self._project_ctx.scratch_dir
                         )
@@ -634,6 +633,7 @@ class AgentRegistry:
                         on_progress=self._on_progress,
                         session_id=self._session_id,
                     )
+                    run.worktree_path = run.planned_worktree_path
                     self._active[run.run_id] = runner
                     outcome = await runner.run(task)
                     # A branch-carrying run whose branch tip did not move made
@@ -719,6 +719,8 @@ class AgentRegistry:
                     + (f"\n\n{run.result}" if run.result else "")
                 )
                 self._provider_failures[run.agent_name] = run.result
+        if run.branch_name and not run.worktree_path:
+            run.worktree_state = "not_started"
         run.finished_at = time.monotonic()
         emit_event(
             "agent", "agent_run",
@@ -779,8 +781,7 @@ class AgentRegistry:
             payload["task_preview"] = run.task_preview
         if run.branch_name:
             payload["branch_name"] = run.branch_name
-        if run.worktree_path:
-            payload["worktree_path"] = run.worktree_path
+        payload.update(run.worktree_fields())
         return payload
 
     def read_result(self, run_id: int) -> dict | None:

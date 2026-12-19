@@ -22,6 +22,7 @@ class AgentRun:
     task_id: str | None = None              # canonical "TASK-NNN" this run implements, if any
     branch_name: str | None = None          # git branch the agent was told to work/commit on
     planned_worktree_path: str | None = None
+    worktree_state: str | None = None
     worktree_path: str | None = None        # project-relative worktree dir, when isolated
     timeout: int | None = None              # effective run timeout (s); None -> registry default
     task_preview: str | None = None         # short preview of the orchestrator's free-text task
@@ -90,6 +91,15 @@ class AgentRun:
     def has_unread_result(self) -> bool:
         return self.status in ("done", "error", "refused") and not self.drained
 
+    def worktree_fields(self) -> dict:
+        """Keep a planned destination private until the run enters it."""
+        fields: dict = {}
+        if self.worktree_path:
+            fields["worktree_path"] = self.worktree_path
+        if self.worktree_state:
+            fields["worktree_state"] = self.worktree_state
+        return fields
+
     def to_status_dict(self, *, now: float) -> dict:
         d = {
             "run_id": self.run_id, "name": self.agent_name, "status": self.status,
@@ -108,8 +118,7 @@ class AgentRun:
             d["task_preview"] = self.task_preview
         if self.branch_name:
             d["branch_name"] = self.branch_name
-        if self.worktree_path:
-            d["worktree_path"] = self.worktree_path
+        d.update(self.worktree_fields())
         if denied := self.permission_denied():
             d["permission_denied"] = denied
         if self.error_kind:

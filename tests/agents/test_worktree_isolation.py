@@ -437,7 +437,7 @@ async def test_stop_during_worktree_setup(tmp_path, monkeypatch):
             stall.release.set()
             if 2 in registry._runs:
                 await asyncio.wait_for(registry._runs[2].done_event.wait(), 10)
-    assert (await result_of(request, 2))["status"] == "cancelled"
+    _assert_not_started(await result_of(request, 2), "cancelled")
     assert provider.calls == 1 and not checkout.exists()
     assert "agent/setup" not in _git(repo, "worktree", "list")
 
@@ -849,4 +849,48 @@ async def test_admission_rechecks_changed_checkout(tmp_path, monkeypatch, join, 
         resume.set()
         occupied.release.set()
         active.release.set()
+        await registry.stop_and_settle()
+
+
+def _assert_not_started(result, status):
+    assert result["status"] == status
+    assert result.get("worktree_state") == "not_started"
+    assert not {"worktree_path", "commits", "uncommitted"}.intersection(result)
+    assert result["result"] and result["error"]
+
+
+@needs_git
+@pytest.mark.asyncio
+@pytest.mark.parametrize("obstructed", [False, True])
+async def test_no_checkout_result(tmp_path, monkeypatch, obstructed):
+    from tests.agents.test_integration import context_id
+
+    busy = Stall()
+    repo, registry, provider, request = _branch_session(
+        tmp_path, monkeypatch, [busy, chunk("ok")]
+    )
+    try:
+        first = await dispatch(request, **(
+            {} if obstructed else dict(branch_name="agent/x", context="preserved")
+        ))
+        await busy.entered.wait()
+        if obstructed:
+            reply = await dispatch(request, 2, branch_name="agent/x")
+            path = repo / reply.split(", worktree ")[1].split(". Poll")[0]
+            path.parent.mkdir(parents=True, exist_ok=True)
+            path.write_text("occupied")
+            busy.release.set()
+            result = await result_of(request, 2)
+            assert path.read_text() == "occupied"
+            _assert_not_started(result, "error")
+            assert result.get("error_kind") == "run"
+            assert "worktree_state" not in await result_of(request)
+        else:
+            await dispatch(request, 2, context_id=context_id(first))
+            assert (await request("stop", run_id=2))["cancelled"] == [2]
+            _assert_not_started(await result_of(request, 2), "cancelled")
+            assert (await request("read_result", run_id=1))["status"] == "working"
+        assert provider.calls == 1
+    finally:
+        busy.release.set()
         await registry.stop_and_settle()
