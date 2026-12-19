@@ -183,12 +183,18 @@ class AgentCatalog:
         project = None
         for source in ("project", "user"):
             try:
+                # A shared root owns even an invalid or escaping agents path.
+                if source == "user" and self.ctx.root == Path.home().resolve():
+                    continue
                 directory = self.directory(user=source == "user")
                 if source == "project":
                     project = directory
                 elif directory == project:
                     continue
                 layers[source] = self._read_files(directory)
+            except (OSError, RuntimeError):
+                # Resolving HOME itself failed before directory() could check it.
+                errors[source] = "~/.ayder: outside home or inaccessible"
             except ValueError as exc:
                 errors[source] = f"~/{exc}" if source == "user" else str(exc)
         return layers, errors

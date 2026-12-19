@@ -341,3 +341,12 @@ def test_home_import_boundaries(tmp_path):
     checked_import(env, "b", "--force")
     assert not link.is_symlink() and read(roles, "b").name == "b"
     assert target.read_bytes() == b"sentinel"
+
+
+def test_import_write_failure_names_destination(tmp_path):
+    env, _ = setup(tmp_path, "[agents.a]")
+    folder = env.home / ".ayder/agents"
+    folder.write_bytes(b"not a directory")
+    out = checked_import(env, "a", code=1)
+    assert str(folder / "a.md") in out
+    assert folder.read_bytes() == b"not a directory"

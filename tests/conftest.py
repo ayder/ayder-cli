@@ -17,6 +17,11 @@ import threading
 import pytest
 from loguru import logger
 
+# Bind home-based defaults at collection, before _isolated_agent_home changes HOME.
+from ayder_cli.core import config  # noqa: F401
+from ayder_cli.core import skills
+from ayder_cli.tools import plugin_manager
+
 # The `-S` severity tests import the §C14 resolver from scripts/. Insert it here
 # rather than in each test file: conftest is loaded before collection and this
 # path is derived from the file, so it does not depend on pytest's cwd.
@@ -236,7 +241,7 @@ def _no_real_plugins_or_update_fetch(tmp_path_factory, monkeypatch):
 
     Tests that install plugins point GLOBAL_PLUGINS_DIR elsewhere themselves.
     """
-    from ayder_cli.tools import plugin_manager, plugin_updates
+    from ayder_cli.tools import plugin_updates
 
     monkeypatch.setattr(plugin_manager, "GLOBAL_PLUGINS_DIR", tmp_path_factory.mktemp("no-plugins"))
 
@@ -252,8 +257,6 @@ def _no_recorded_global_plugins(monkeypatch):
 
     Import-time discovery records them; each test starts with an empty record.
     """
-    from ayder_cli.tools import plugin_manager
-
     monkeypatch.setattr(plugin_manager, "_global_record", [])
 
 
@@ -280,7 +283,7 @@ def install_global_plugins(tmp_path, monkeypatch, restore_tool_tables):
     real discover_global_plugins(); what import time fixed is patched to the
     result. Returns the global plugin record.
     """
-    from ayder_cli.tools import definition, plugin_manager, registry
+    from ayder_cli.tools import definition, registry
     from tests.tools.plugin_fixtures import write_plugin
 
     root = tmp_path / "global-plugins"
@@ -356,8 +359,6 @@ def _isolated_skill_layers(tmp_path_factory, monkeypatch):
     The layer roots are module globals read at call time, so pointing them
     at empty temporary directories isolates discovery for the whole test.
     """
-    from ayder_cli.core import skills
-
     base = tmp_path_factory.mktemp("skill-layers")
     monkeypatch.setattr(skills, "PACKAGED_SKILLS_DIR", base / "packaged")
     monkeypatch.setattr(skills, "USER_SKILLS_DIR", base / "user")

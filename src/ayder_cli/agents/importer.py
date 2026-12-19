@@ -101,7 +101,7 @@ def import_agents(
             result = 1
             continue
         except OSError:
-            print(f"{name}: cannot write agent file")
+            print(f"{name}: cannot write agent file {path}")
             result = 1
             continue
         print(f"Imported {path}")

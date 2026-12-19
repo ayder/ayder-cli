@@ -197,3 +197,16 @@ def test_home_matrix_and_boundaries(tmp_path, monkeypatch, parent):
     link.symlink_to(tmp_path / "old")
     snap = catalog.scan()
     assert not snap.present and snap.problem and snap.problem.count("~/.ayder") == 1
+
+
+def test_shared_escaping_folder_reports_one_problem(tmp_path, monkeypatch):
+    home = tmp_path / "home"
+    (home / ".ayder").mkdir(parents=True)
+    outside = tmp_path / "outside"
+    outside.mkdir()
+    (home / ".ayder/agents").symlink_to(outside)
+    monkeypatch.setenv("HOME", str(home))
+    monkeypatch.chdir(home)
+    snapshot = AgentCatalog(ProjectContext()).scan()
+    assert set(snapshot.folder_errors) == {"project"}
+    assert snapshot.problem and snapshot.problem.count(".ayder/agents") == 1

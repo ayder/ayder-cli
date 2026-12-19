@@ -383,7 +383,7 @@ def main():
         if snapshot.problem:
             print(snapshot.problem)
         elif not snapshot.present:
-            print("No project agents.")
+            print("No agents.")
         for row in snapshot.rows():
             line = row.get("problem") or (
                 "{name} | {description} | {provider} | {model}".format(**row)
