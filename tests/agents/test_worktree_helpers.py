@@ -63,12 +63,12 @@ def test_detect_base_branch_returns_main(tmp_path):
 def test_add_and_remove_worktree(tmp_path):
     root = _init_repo(tmp_path)
     wt = os.path.join(root, ".ayder", "worktrees", "feat-x")
-    add_worktree(root, wt, "agent/feat-x", "main")
+    checkout = add_worktree(root, wt, "agent/feat-x", "main")
     assert os.path.isdir(wt)
     listing = subprocess.run(["git", "worktree", "list"], cwd=root,
                              capture_output=True, text=True).stdout
     assert wt in listing
-    remove_worktree(root, wt)
+    assert checkout.remove() is None
     assert not os.path.isdir(wt)
     listing2 = subprocess.run(["git", "worktree", "list"], cwd=root,
                               capture_output=True, text=True).stdout
@@ -80,9 +80,9 @@ def test_add_worktree_reuses_existing_branch(tmp_path):
     root = _init_repo(tmp_path)
     subprocess.run(["git", "branch", "agent/exists"], cwd=root, check=True)
     wt = os.path.join(root, ".ayder", "worktrees", "exists")
-    add_worktree(root, wt, "agent/exists", None)
+    checkout = add_worktree(root, wt, "agent/exists", None)
     assert os.path.isdir(wt)
-    remove_worktree(root, wt)
+    assert checkout.remove() is None
 
 
 @needs_git
@@ -105,33 +105,16 @@ def test_branch_head_none_for_non_git(tmp_path):
     assert branch_head(str(tmp_path), "main") is None
 
 
-def test_remove_worktree_failure_logs_path_only_with_stack(monkeypatch, loguru_caplog):
-    """The failure MESSAGE carries the worktree path and nothing else.
-
-    Subprocess error text is arbitrary git/OS output, so it is removed from
-    `record["message"]`; the exception is attached instead (deliberate, per
-    CR-2) so the stack still reaches a debugging sink.
-    """
-    sentinel = "git-said: /secret/token=hunter2"
-
-    def _boom(*a, **k):
-        raise OSError(sentinel)
-
-    monkeypatch.setattr("ayder_cli.agents.worktree.subprocess.run", _boom)
-
-    # Best-effort helper: still must not raise.
-    remove_worktree("/repo", "/repo/.ayder/worktrees/feat-x")
-
+def test_remove_worktree_failure_logs_path_only_with_stack(tmp_path, loguru_caplog):
+    missing = tmp_path / "missing"
+    target = "/repo/.ayder/worktrees/feat-x"
+    remove_worktree(str(missing), target)
     hits = [r for r in loguru_caplog.records
             if r["message"].startswith("worktree remove/prune failed for")]
-    assert hits, "remove-failure record never emitted"
-    assert hits[0]["level"].name == "WARNING"
-    assert "/repo/.ayder/worktrees/feat-x" in hits[0]["message"]
-    assert sentinel not in loguru_caplog.text
-    assert "hunter2" not in loguru_caplog.text
-    # The exception is attached rather than interpolated.
+    assert hits and hits[0]["level"].name == "WARNING"
+    assert hits[0]["message"] == f"worktree remove/prune failed for {target}"
     assert hits[0]["exception"] is not None
-    assert hits[0]["exception"].type is OSError
+    assert issubclass(hits[0]["exception"].type, OSError)
 
 
 @needs_git

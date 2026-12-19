@@ -23,6 +23,7 @@ class AgentRun:
     branch_name: str | None = None          # git branch the agent was told to work/commit on
     planned_worktree_path: str | None = None
     worktree_state: str | None = None
+    worktree_error: str | None = None
     worktree_path: str | None = None        # project-relative worktree dir, when isolated
     timeout: int | None = None              # effective run timeout (s); None -> registry default
     task_preview: str | None = None         # short preview of the orchestrator's free-text task
@@ -98,6 +99,8 @@ class AgentRun:
             fields["worktree_path"] = self.worktree_path
         if self.worktree_state:
             fields["worktree_state"] = self.worktree_state
+        if self.worktree_error:
+            fields["worktree_error"] = self.worktree_error
         return fields
 
     def to_status_dict(self, *, now: float) -> dict:

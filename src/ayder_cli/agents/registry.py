@@ -26,7 +26,7 @@ from ayder_cli.agents.worktree import (
     BranchCheck,
     add_worktree,
     branch_head,
-    remove_worktree,
+    Checkout,
     slugify_branch,
     worktree_root,
 )
@@ -114,6 +114,27 @@ class RegistryLoopTimeout(RuntimeError):
         self.seconds = seconds
 
 
+async def _off_loop[T](fn: Callable[..., T], *args: Any) -> T:
+    """Finish an in-flight filesystem operation before propagating cancellation.
+
+    Reschedule cancellation after returning the result so the caller can record
+    the completed change on the loop, before its next suspension point.
+    """
+    loop = asyncio.get_running_loop()
+    job = loop.run_in_executor(None, fn, *args)
+    cancelled = False
+    try:
+        while not job.done():
+            try:
+                await asyncio.shield(job)
+            except asyncio.CancelledError:
+                cancelled = True
+        return job.result()
+    finally:
+        if cancelled and (task := asyncio.current_task()):
+            task.cancel()
+
+
 class AgentRegistry:
     """Manages agent lifecycle: create_run, cancel, status, discovery.
 
@@ -173,7 +194,7 @@ class AgentRegistry:
         self._current_generation: int = 0
         self._settled: dict[str, str] = {}
         self._provider_failures: dict[str, str] = {}
-        self._session_worktrees: set[str] = set()  # worktrees THIS session created
+        self._session_worktrees: dict[str, Checkout] = {}
         atexit.register(self._prune_session_worktrees)
 
     def set_loop(self, loop: asyncio.AbstractEventLoop) -> None:
@@ -587,7 +608,7 @@ class AgentRegistry:
                         live.setting_up = wt_dir
                         self._branch_revision += 1
                     try:
-                        await asyncio.to_thread(
+                        checkout = await _off_loop(
                             add_worktree, repo_root, wt_dir, run.branch_name, base_branch
                         )
                     except Exception as e:
@@ -601,7 +622,7 @@ class AgentRegistry:
                             live.creation_commit = None
                             live.restored_branch = False
                         worktree_path = wt_dir
-                        self._session_worktrees.add(wt_dir)
+                        self._session_worktrees[wt_dir] = checkout
                         self._branch_revision += 1
                         project_ctx = ProjectContext(
                             wt_dir, scratch_dir=self._project_ctx.scratch_dir
@@ -679,15 +700,7 @@ class AgentRegistry:
         finally:
             self._active.pop(run.run_id, None)
             if worktree_path is not None:
-                try:
-                    await asyncio.to_thread(
-                        remove_worktree, str(self._project_ctx.root), worktree_path
-                    )
-                except Exception:
-                    logger.exception("worktree cleanup failed: {}", worktree_path)
-                finally:
-                    self._session_worktrees.discard(worktree_path)
-                    self._branch_revision += 1
+                run.worktree_error = await self._discard(self._session_worktrees[worktree_path])
             if run.stop_requested and (outcome is None or outcome.status != "cancelled"):
                 outcome = AgentRunOutcome("cancelled", "Run stopped.", "cancelled", None)
             self._settle(run, outcome)
@@ -1005,18 +1018,31 @@ class AgentRegistry:
             logger.debug("cancel: agent='{}' — no running/queued instances", name)
         return len(cancelled) > 0
 
-    def _prune_session_worktrees(self) -> None:
-        """atexit backstop: force-remove ONLY worktrees this session created.
+    def _remove_owned(self, checkout: Checkout) -> str | None:
+        """Common guard for run cleanup, context release and exit."""
+        worktree_path = checkout.path
+        try:
+            return checkout.remove()
+        except Exception:
+            logger.exception("worktree cleanup failed: {}", worktree_path)
+            return f"Worktree cleanup failed: {worktree_path}"
 
-        Never touches the repo's pre-existing worktrees — only paths recorded in
-        self._session_worktrees (populated in _run_and_queue)."""
-        if not self._session_worktrees or self._project_ctx is None:
-            return
-        repo_root = str(self._project_ctx.root)
-        for wt in list(self._session_worktrees):
-            remove_worktree(repo_root, wt)
-            self._session_worktrees.discard(wt)
+    def _forget(self, checkout: Checkout) -> None:
+        if self._session_worktrees.get(checkout.path) is checkout:
+            del self._session_worktrees[checkout.path]
             self._branch_revision += 1
+
+    async def _discard(self, checkout: Checkout) -> str | None:
+        failure = await _off_loop(self._remove_owned, checkout)
+        if failure is None:
+            self._forget(checkout)
+        return failure
+
+    def _prune_session_worktrees(self) -> None:
+        """Synchronous backstop after the loop and tool workers have exited."""
+        for checkout in list(self._session_worktrees.values()):
+            if self._remove_owned(checkout) is None:
+                self._forget(checkout)
 
     def clear_provider_blocks(self) -> None:
         """Only a new user input can lift a provider failure."""

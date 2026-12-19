@@ -8,11 +8,6 @@ from pathlib import Path
 
 import pytest
 
-from ayder_cli.core.config import Config
-from tests.agents.test_catalog import agent_files
-
-from ayder_cli.agents.registry import AgentRegistry
-from ayder_cli.core.context import ProjectContext
 from ayder_cli.core.result import ToolError
 from tests.agents.test_integration import (
     calls, dispatch, result_of, role, session, tool_results, write,
@@ -33,14 +28,6 @@ def _init_repo(path):
     subprocess.run(["git", "add", "-A"], cwd=root, check=True)
     subprocess.run(["git", "commit", "-m", "seed"], cwd=root, capture_output=True, check=True)
     return root
-
-
-def _registry(pctx, cap=2):
-    return AgentRegistry(
-        catalog=agent_files(pctx.root, coder="x"), parent_config=Config(model='test-model'), project_ctx=pctx,
-        process_manager=None, permissions={"r", "w", "x"},
-        agent_timeout=30, max_concurrent_agents=cap,
-    )
 
 
 def _git(repo, *args):
@@ -278,24 +265,72 @@ async def test_queued_branch_run_cancelled_creates_no_worktree(tmp_path, monkeyp
     await result_of(request)
 
 
+async def _locked_checkout(tmp_path, monkeypatch):
+    busy = Stall()
+    repo, registry, _, request = _branch_session(
+        tmp_path, monkeypatch, [busy, chunk("ok")]
+    )
+    try:
+        await dispatch(request, branch_name="agent/x")
+        await busy.entered.wait()
+        path = repo / registry.read_result(1)["worktree_path"]
+        _git(repo, "worktree", "lock", str(path))
+    finally:
+        busy.release.set()
+    result = await result_of(request)
+    return repo, registry, path, result
+
+
 @needs_git
-def test_atexit_prunes_only_session_worktrees(tmp_path):
-    repo = _init_repo(tmp_path)
-    # one worktree this "session" made, one pre-existing (NOT tracked)
-    session_wt = os.path.join(repo, ".ayder", "worktrees", "mine")
-    other_wt = os.path.join(repo, ".worktrees", "theirs")
-    subprocess.run(["git", "worktree", "add", session_wt, "-b", "agent/mine", "main"],
-                   cwd=repo, capture_output=True, check=True)
-    subprocess.run(["git", "worktree", "add", other_wt, "-b", "other/theirs", "main"],
-                   cwd=repo, capture_output=True, check=True)
+@pytest.mark.asyncio
+async def test_atexit_prunes_only_session_worktrees(tmp_path, monkeypatch):
+    repo, registry, path, _ = await _locked_checkout(tmp_path, monkeypatch)
+    other = tmp_path / "external"
+    _git(repo, "worktree", "add", "-b", "other", str(other))
+    _git(repo, "worktree", "unlock", str(path))
+    await asyncio.to_thread(registry._prune_session_worktrees)
+    assert not path.exists()
+    assert other.is_dir() and str(other) in _git(repo, "worktree", "list")
 
-    reg = _registry(ProjectContext(repo), cap=1)
-    reg._session_worktrees.add(session_wt)  # only this one is "ours"
-    reg._prune_session_worktrees()
 
-    assert not os.path.isdir(session_wt)      # ours: removed
-    assert os.path.isdir(other_wt)            # theirs: untouched
-    assert reg._session_worktrees == set()    # tracking cleared
+@needs_git
+@pytest.mark.asyncio
+async def test_locked_cleanup_stays_registered(tmp_path, monkeypatch):
+    repo, registry, path, result = await _locked_checkout(tmp_path, monkeypatch)
+    assert path.exists()
+    _git(repo, "worktree", "unlock", str(path))
+    await asyncio.to_thread(registry._prune_session_worktrees)
+    assert not path.exists()
+    assert "lock" in str(result).lower() and path.name in str(result)
+
+
+@needs_git
+@pytest.mark.asyncio
+@pytest.mark.parametrize("replace", [False, True])
+async def test_checkout_changed_during_run_survives_cleanup(tmp_path, monkeypatch, replace):
+    busy = Stall()
+    repo, registry, _, request = _branch_session(
+        tmp_path, monkeypatch, [busy, chunk("ok")]
+    )
+    try:
+        await dispatch(request, branch_name="agent/x")
+        await busy.entered.wait()
+        path = repo / registry.read_result(1)["worktree_path"]
+        if replace:
+            _git(repo, "worktree", "remove", str(path))
+            _git(repo, "worktree", "add", str(path), "agent/x")
+        else:
+            _git(path, "checkout", "-b", "other")
+        (path / "preserve").write_text("external")
+    finally:
+        busy.release.set()
+    result = await result_of(request)
+    assert path.is_dir()
+    assert path.name in str(result) and "agent/x" in str(result)
+    assert ("replaced" if replace else "other") in str(result)
+    await asyncio.to_thread(registry._prune_session_worktrees)
+    assert (path / "preserve").read_text() == "external"
+    assert str(path) in _git(repo, "worktree", "list")
 
 
 @needs_git

@@ -142,9 +142,70 @@ def check_branch(binding: BranchBinding, base: str | None) -> BranchCheck:
     return BranchCheck(binding, existing, base, start, tuple(paths))
 
 
+def _identity(path: Path) -> tuple[int, int, int | None]:
+    stat = path.lstat()
+    return stat.st_dev, stat.st_ino, getattr(stat, "st_birthtime_ns", None)
+
+
+def _common(root: str) -> Path:
+    return Path(_read(root, "rev-parse", "--path-format=absolute", "--git-common-dir"))
+
+
+@dataclass(frozen=True)
+class Checkout:
+    """A session-owned linked checkout. Never serialized or inferred from a branch."""
+
+    root: str
+    relative: str
+    branch: str
+    admin: Path
+    common: Path
+    identities: tuple[tuple[int, int, int | None], ...]
+
+    @property
+    def path(self) -> str:
+        return os.path.join(self.root, self.relative)
+
+    def verify(self) -> None:
+        """Require the original directory and registration on the expected branch."""
+        path = Path(self.path)
+        expected = f"{self.relative} (expected branch {self.branch})"
+        if path.is_symlink() or path.resolve() != path:
+            raise ValueError(f"{expected}: linked or redirected path")
+        if not path.exists():
+            raise ValueError(f"{expected}: missing directory")
+        link = path / ".git"
+        if (not path.is_dir() or not link.is_file() or link.is_symlink()
+                or not self.admin.is_dir() or self.admin.is_symlink()
+                or self.identities != tuple(map(_identity, (path, link, self.admin)))):
+            raise ValueError(f"{expected}: replaced directory or Git registration")
+        if (_common(self.root) != self.common or _common(self.path) != self.common
+                or Path(_read(self.path, "rev-parse", "--absolute-git-dir")) != self.admin
+                or _read(self.path, "rev-parse", "--show-toplevel") != self.path):
+            raise ValueError(f"{expected}: changed repository or admin directory")
+        head = _read(self.path, "symbolic-ref", "-q", "HEAD", optional=True)
+        if head != f"refs/heads/{self.branch}":
+            raise ValueError(f"{expected}: found {head or 'detached HEAD'}")
+        listing = _read(self.root, "worktree", "list", "--porcelain", "-z")
+        if not any(
+            record.startswith(f"worktree {self.path}\0")
+            and f"branch {head}" in record.split("\0")
+            for record in listing.split("\0\0")
+        ):
+            raise ValueError(f"{expected}: no matching Git worktree registration")
+
+    def remove(self) -> str | None:
+        """Return a diagnostic on failure, leaving the checkout registered."""
+        try:
+            self.verify()
+        except (ValueError, OSError, RuntimeError, subprocess.SubprocessError) as exc:
+            return f"Cannot remove {self.relative}: {exc}"
+        return remove_worktree(self.root, self.path)
+
+
 def add_worktree(
     repo_root: str, worktree_path: str, branch: str, base: str | None,
-) -> None:
+) -> Checkout:
     """Create from the admitted commit, or check out an existing local branch."""
     if base is None and not branch_head(repo_root, branch):
         raise RuntimeError(f"branch not found: {branch}")
@@ -152,6 +213,7 @@ def add_worktree(
     directory = worktree_root(ProjectContext(repo_root))
     if Path(worktree_path).parent != directory or os.path.lexists(worktree_path):
         raise RuntimeError(f"Worktree destination unavailable: {worktree_path}")
+    common = _common(repo_root)
     directory.mkdir(parents=True, exist_ok=True)
     args = ["-b", branch, worktree_path, base] if base else [worktree_path, branch]
     result = subprocess.run(
@@ -160,23 +222,31 @@ def add_worktree(
     )
     if result.returncode:
         raise RuntimeError(f"git worktree add failed for '{branch}': {result.stderr.strip()}")
+    path = Path(worktree_path)
+    admin = Path(_read(worktree_path, "rev-parse", "--absolute-git-dir"))
+    checkout = Checkout(
+        repo_root, str(path.relative_to(repo_root)), branch, admin, common,
+        tuple(map(_identity, (path, path / ".git", admin))),
+    )
+    checkout.verify()
+    return checkout
 
 
-def remove_worktree(repo_root: str, worktree_path: str) -> None:
-    """Force-remove a worktree and prune admin files. Best-effort: logs, never raises."""
+def remove_worktree(repo_root: str, worktree_path: str) -> str | None:
+    """Remove one verified checkout. A single force respects worktree locks."""
     try:
-        subprocess.run(
+        result = subprocess.run(
             ["git", "worktree", "remove", "--force", worktree_path],
-            cwd=repo_root, capture_output=True, text=True, timeout=60,
+            cwd=repo_root, capture_output=True, timeout=60,
         )
-        subprocess.run(
-            ["git", "worktree", "prune"],
-            cwd=repo_root, capture_output=True, text=True, timeout=60,
-        )
-    except (OSError, subprocess.SubprocessError):
+    except (OSError, subprocess.SubprocessError) as exc:
         logger.opt(exception=True).warning(
             "worktree remove/prune failed for {}", worktree_path
         )
+        return f"Cannot remove {worktree_path}: {exc}"
+    if result.returncode:
+        return f"Cannot remove {worktree_path}: {os.fsdecode(result.stderr).strip()}"
+    return None
 
 
 def branch_head(repo_root: str, branch: str) -> str | None:
