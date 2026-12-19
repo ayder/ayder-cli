@@ -90,6 +90,8 @@ class LiveContext:
     lock: asyncio.Lock = field(default_factory=asyncio.Lock)
     prompt_inputs: tuple | None = None
     identity: object = field(default_factory=object)
+    creation_commit: str | None = None
+    setting_up: str | None = None
 
 
 def new_context(

@@ -540,3 +540,167 @@ async def test_global_plugin_in_untracked_project(
     assert "demo_tool" in offered(provider)
     prompt = provider.requests[0][0]["content"]
     assert "plugin:guide" in prompt and "PROJECT_SKILL" not in prompt
+
+
+@needs_git
+@pytest.mark.asyncio
+async def test_two_calls_one_free_branch(tmp_path, monkeypatch):
+    import threading
+
+    from ayder_cli.agents.tool import create_agent_handler
+
+    occupied, winner = Stall(), Stall()
+    repo, registry, provider, request = _branch_session(
+        tmp_path, monkeypatch, [occupied, chunk("ok")], [winner, chunk("ok")]
+    )
+    barrier = threading.Barrier(2)
+    handler = create_agent_handler(registry)
+
+    def compete():
+        barrier.wait()
+        return handler(action="call", name="a", task="race", branch_name="agent/x")
+
+    try:
+        await dispatch(request)
+        await occupied.entered.wait()
+        replies = await asyncio.gather(asyncio.to_thread(compete), asyncio.to_thread(compete))
+        failures = [r for r in replies if isinstance(r, ToolError)]
+        assert len(failures) == 1 and "run #2" in failures[0], replies
+        assert len(registry.snapshot()) == 2 and provider.calls == 1
+        assert not _git(repo, "branch", "--list", "agent/x")
+        occupied.release.set()
+        await winner.entered.wait()
+        assert _git(repo, "worktree", "list", "--porcelain").count("worktree ") == 2
+    finally:
+        occupied.release.set()
+        winner.release.set()
+        await registry.stop_and_settle()
+
+
+@needs_git
+@pytest.mark.asyncio
+async def test_queued_temp_owns_until_stop(tmp_path, monkeypatch):
+    stall = Stall()
+    repo, registry, provider, request = _branch_session(
+        tmp_path, monkeypatch, [stall, chunk("ok")], [chunk("ok")]
+    )
+    try:
+        await dispatch(request)
+        await stall.entered.wait()
+        await dispatch(request, 2, branch_name="agent/x")
+        refusal = await _refusal(registry, provider, request, branch_name="agent/x")
+        assert "run #2" in refusal and "agent/x" in refusal
+        assert not _git(repo, "branch", "--list", "agent/x")
+        assert not (repo / ".ayder/worktrees").exists()
+        assert (await request("stop", run_id=2))["cancelled"] == [2]
+        await dispatch(request, 3, branch_name="agent/x")
+    except BaseException:
+        await registry.stop_and_settle()
+        raise
+    finally:
+        stall.release.set()
+    await result_of(request, 3)
+    assert _git(repo, "branch", "--list", "agent/x")
+
+
+@needs_git
+@pytest.mark.asyncio
+@pytest.mark.parametrize("cancel_first", [False, True])
+async def test_first_base_survives_wait_and_join(tmp_path, monkeypatch, cancel_first):
+    from tests.agents.test_integration import context_id
+
+    stall = Stall()
+    repo, registry, _, request = _branch_session(
+        tmp_path, monkeypatch, [stall, chunk("ok")], [chunk("ok")]
+    )
+    role(repo / ".ayder/agents", name="b")
+    original = _marker(repo)
+    try:
+        await dispatch(request)
+        await stall.entered.wait()
+        first = await dispatch(
+            request, 2, branch_name="agent/x", context="preserved", base_branch="dev"
+        )
+        _git(repo, "switch", "dev")
+        _git(repo, "commit", "--allow-empty", "-m", "advance")
+        _git(repo, "switch", "main")
+        join = await dispatch(
+            request, 3, "b", context_id=context_id(first), base_branch="main"
+        )
+        assert "main" in join and "not applied" in join
+        later = await dispatch(
+            request, 4, "b", context_id=context_id(first), base_branch="missing"
+        )
+        assert "missing" in later and "not applied" in later
+        assert not _git(repo, "branch", "--list", "agent/x")
+        assert not (repo / ".ayder/worktrees").exists()
+        if cancel_first:
+            assert (await request("stop", run_id=2))["cancelled"] == [2]
+    except BaseException:
+        await registry.stop_and_settle()
+        raise
+    finally:
+        stall.release.set()
+
+    await result_of(request, 4)
+    assert _git(repo, "rev-parse", "refs/heads/agent/x") == original
+
+
+@needs_git
+@pytest.mark.asyncio
+async def test_context_exclusive_across_generations(tmp_path, monkeypatch):
+    from tests.agents.test_integration import context_id, destroy
+
+    stall = Stall()
+    repo, registry, provider, request = _branch_session(
+        tmp_path, monkeypatch, [stall, chunk("ok")], [chunk("ok")]
+    )
+    role(repo / ".ayder/agents", name="reviewer")
+    try:
+        key = context_id(await dispatch(
+            request, branch_name="agent/x", context="preserved"
+        ))
+        await stall.entered.wait()
+        await dispatch(request, 2, "reviewer", context_id=key)
+        refusal = await _refusal(
+            registry, provider, request, branch_name="agent/x", context="preserved"
+        )
+        assert all(part in refusal for part in (key, "a, reviewer", "run #1"))
+    except BaseException:
+        await registry.stop_and_settle()
+        raise
+    finally:
+        stall.release.set()
+    await result_of(request, 2)
+    registry.new_generation()
+    refusal = await _refusal(registry, provider, request, branch_name="agent/x")
+    assert key in refusal and "reviewer" in refusal
+    await destroy(request)
+    await destroy(request, "reviewer")
+    await dispatch(request, 3, branch_name="agent/x")
+    await result_of(request, 3)
+
+
+@needs_git
+@pytest.mark.asyncio
+async def test_three_project_reviews_overlap(tmp_path, monkeypatch):
+    stalls = [Stall() for _ in range(3)]
+    repo, registry, provider, request = _branch_session(
+        tmp_path, monkeypatch, *([stall, calls(_READ_MARKER)] for stall in stalls),
+        [chunk("ok")], slots=3
+    )
+    (repo / "DEVMARK").write_text("project marker")
+    try:
+        for n, (name, stall) in enumerate(zip(("a", "b", "c"), stalls), 1):
+            role(repo / ".ayder/agents", 'tools=["read_file"]', name)
+            await dispatch(request, n, name)
+            await stall.entered.wait()
+        assert registry.active_count == 3
+        assert not (repo / ".ayder/worktrees").exists()
+    finally:
+        for stall in stalls:
+            stall.release.set()
+    for n in (1, 2, 3):
+        assert (await result_of(request, n))["status"] == "done"
+    for i in (3, 4, 5):
+        assert "project marker" in tool_results(provider, i)[0]

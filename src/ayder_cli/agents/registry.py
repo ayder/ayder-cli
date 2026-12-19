@@ -158,6 +158,7 @@ class AgentRegistry:
         self._tasks: dict[int, asyncio.Task[None]] = {}
         self._active: dict[int, AgentRunner] = {}  # run_id -> runner
         self._contexts: dict[str, LiveContext] = {}
+        self._branches: dict[str, LiveContext | AgentRun] = {}
         self._closing = False
         self._destroy_waiters: set[asyncio.Task] = set()
         self._destroying: set[tuple[str, str | None]] = set()
@@ -348,6 +349,21 @@ class AgentRegistry:
             identity = live.identity
         return BranchBinding(str(self._project_ctx.root), self.clear_epoch, identity, branch)
 
+    def _branch_conflict(self, branch: str, owner: LiveContext | AgentRun) -> ToolError:
+        if isinstance(owner, AgentRun):
+            detail = f"temp agent {owner.agent_name}, run #{owner.run_id}"
+        else:
+            history = owner.history
+            detail = f"context {history.id} ({', '.join(sorted(history.names))})"
+            active = next((
+                run for state in ("working", "queued") for run in self._runs.values()
+                if run.context_id == history.id and run.status == state
+            ), None)
+            if active:
+                detail += f", {active.status} run #{active.run_id}"
+            detail += f". Join with context_id={history.id}"
+        return ToolError(f"Branch {branch} is held by {detail}", "execution")
+
     def branch_notice(self, run_id: int) -> str:
         return self._runs[run_id].branch_notice
 
@@ -466,13 +482,27 @@ class AgentRegistry:
         if branch:
             if not checked:
                 return ToolError("Branch requires a Git check", "validation")
-            if not checked.existing and not checked.start:
-                return ToolError(f"branch not found: {checked.base}", "validation")
+            # No await from this ownership check through registration and enqueue.
+            owner = self._branches.get(branch)
+            if owner is not None and (
+                isinstance(owner, AgentRun) or owner.history.id != context_id
+            ):
+                return self._branch_conflict(branch, owner)
+            joining = owner if isinstance(owner, LiveContext) else None
+            if joining:
+                start = joining.creation_commit
+                if not start and not checked.existing:
+                    return ToolError(f"branch not found: {branch}", "validation")
+            else:
+                start = checked.start
+                if not checked.existing and not start:
+                    return ToolError(f"branch not found: {checked.base}", "validation")
             for path in checked.checkouts:
+                if joining and path == joining.setting_up:
+                    continue
                 if path not in self._session_worktrees:
                     return ToolError(f"Branch {branch} is checked out at {path}", "validation")
-            start = checked.start
-            if checked.existing and base_branch:
+            if (joining or checked.existing) and base_branch:
                 notice = f" base_branch '{base_branch}' was not applied."
 
         kept = None
@@ -481,7 +511,7 @@ class AgentRegistry:
             kept.names.add(name)
         elif mode == "preserved":
             kept = new_context(self._contexts, name, branch, self._project_ctx.scratch_dir)
-            self._contexts[kept.id] = LiveContext(kept)
+            self._contexts[kept.id] = LiveContext(kept, creation_commit=start)
         prompt = _compose_agent_prompt(task, task_meta, branch)
 
         self._run_counter += 1
@@ -493,6 +523,8 @@ class AgentRegistry:
                        permission_flags=permission_flags(self._read_permissions()),
                        warnings=definition.tool_warnings(self._inventory()))
         run.branch_notice = notice
+        if branch:
+            self._branches[branch] = self._contexts[kept.id] if kept else run
         self._runs[run_id] = run
         logger.debug("agent dispatch: run #{} agent='{}' gen={} task_id={} branch={}",
                      run_id, name, self._current_generation, resolved_task_id or "-", branch or "-")
@@ -527,6 +559,10 @@ class AgentRegistry:
                     repo_root = str(self._project_ctx.root)
                     slug = slugify_branch(run.branch_name)
                     wt_dir = os.path.join(repo_root, ".ayder", "worktrees", slug)
+                    if live:
+                        # Read after the lock. An earlier turn may have created it.
+                        base_branch = live.creation_commit
+                        live.setting_up = wt_dir
                     try:
                         await asyncio.to_thread(
                             add_worktree, repo_root, wt_dir, run.branch_name, base_branch
@@ -538,6 +574,8 @@ class AgentRegistry:
                             "worktree add failed", None,
                         )
                     else:
+                        if live:
+                            live.creation_commit = None
                         worktree_path = wt_dir
                         self._session_worktrees.add(wt_dir)
                         run.worktree_path = wt_dir
@@ -548,6 +586,9 @@ class AgentRegistry:
                             branch_head, repo_root, run.branch_name
                         )
                         # notes_ctx stays the parent so the note survives removal
+                    finally:
+                        if live:
+                            live.setting_up = None
                 if run.stop_requested:
                     outcome = AgentRunOutcome("cancelled", "Stopped during setup.", "cancelled", None)
                 if outcome is None:
@@ -636,6 +677,8 @@ class AgentRegistry:
         if run.done_event.is_set():
             return
         self._tasks.pop(run.run_id, None)
+        if run.branch_name and self._branches.get(run.branch_name) is run:
+            del self._branches[run.branch_name]
         if outcome is not None:
             run.status = outcome.status
             run.result = outcome.content
@@ -844,6 +887,8 @@ class AgentRegistry:
                         return ToolError(
                             f"Cannot remove scratch for {history.id}: {exc}", "execution"
                         )
+                    if history.branch:
+                        self._branches.pop(history.branch, None)
                     del self._contexts[history.id]
                     dropped.append(history.id)
                 history.names.remove(name)
@@ -906,6 +951,7 @@ class AgentRegistry:
                     live.history.remove_scratch, self._project_ctx.scratch_dir
                 )
             self._contexts.clear()
+            self._branches.clear()
             self.catalog.clear_session()
             self.clear_provider_blocks()
         finally:
