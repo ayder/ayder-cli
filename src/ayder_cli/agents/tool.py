@@ -12,6 +12,7 @@ import json
 from dataclasses import dataclass
 from typing import TYPE_CHECKING, Callable
 
+from ayder_cli.agents.definition import AgentDefinition
 from ayder_cli.agents.registry import _LOOP_ANSWER_MARGIN_S, RegistryLoopTimeout
 from ayder_cli.core.result import ToolError, ToolSuccess
 from ayder_cli.tools.definition import ToolDefinition, parallel_safe_when
@@ -145,8 +146,11 @@ def register_agent_tool(
     tags: frozenset[str] | None,
     enabled: bool,
 ) -> frozenset[str] | None:
-    """Always register the handler. Only filtered sessions need a visibility tag."""
+    """Always register both main-session handlers. Only filtered sessions need a visibility tag."""
     tools.register_dynamic_tool(AGENT_TOOL_DEFINITION, create_agent_handler(registry))
+    tools.register_dynamic_tool(
+        CREATE_AGENT_TOOL_DEFINITION, make_create_agent_handler(registry)
+    )
     if tags is not None and enabled:
         return tags | {"agents"}
     return tags
@@ -328,3 +332,103 @@ def create_agent_handler(registry: AgentRegistry) -> Callable[..., str]:
         )
 
     return handle_agent
+
+
+def make_create_agent_handler(registry: AgentRegistry) -> Callable[..., str]:
+    """Bind session creation to the same loop-owned catalog as dispatch."""
+
+    dispatch = create_agent_handler(registry)
+
+    def create_agent(
+        *,
+        name: str,
+        description: str,
+        system_prompt: str,
+        provider: str | None = None,
+        model: str | None = None,
+        tools: list[str] | None = None,
+        deny_tools: list[str] | None = None,
+        context: str = "temp",
+        replace: bool = False,
+        save: bool = False,
+        task: str | None = None,
+    ) -> str:
+        if not description.strip():
+            return ToolError("Missing description", "validation")
+        if not system_prompt.strip():
+            return ToolError("Missing system_prompt", "validation")
+        try:
+            item = AgentDefinition.from_fields(
+                name,
+                name=name,
+                description=description,
+                system_prompt=system_prompt,
+                provider=provider,
+                model=model,
+                tools=tools,
+                deny_tools=deny_tools,
+                context=context,
+            )
+            registry._on_loop(
+                lambda: registry.catalog.create(item, replace=replace, save=save)
+            )
+        except ValueError as exc:
+            return ToolError(str(exc), "validation")
+        except RegistryLoopTimeout as exc:
+            return ToolError(f"{exc}. Check the agent list before retrying.", "execution")
+        except OSError as exc:
+            return ToolError(f"Cannot save {name}.md: {exc.strerror}", "execution")
+        source = "project" if save else "session"
+        created = f"Created {source} agent '{name}'."
+        if task is None:
+            return ToolSuccess(created)
+        result = dispatch(action="call", name=name, task=task)
+        reply = f"{created}\n{result}"
+        if isinstance(result, ToolError):
+            return ToolError(reply, result.category)
+        return ToolSuccess(reply)
+
+    return create_agent
+
+
+CREATE_AGENT_TOOL_DEFINITION = ToolDefinition(
+    name="create_agent",
+    description="Define a session agent, optionally save it and give it a task.",
+    parameters={
+        "type": "object",
+        "properties": {
+            "name": {"type": "string", "description": "Letters, digits, _ or -."},
+            "description": {"type": "string", "description": "When to use the agent."},
+            "system_prompt": {"type": "string", "description": "The agent's role."},
+            "provider": {"type": "string", "description": "Configured profile name."},
+            "model": {"type": "string", "description": "Override the profile model."},
+            "tools": {
+                "type": "array",
+                "items": {"type": "string"},
+                "description": "Allow these tool names or * patterns.",
+            },
+            "deny_tools": {
+                "type": "array",
+                "items": {"type": "string"},
+                "description": "Deny these names or * patterns after allowing tools.",
+            },
+            "context": {"type": "string", "enum": ["temp", "preserved"]},
+            "save": {"type": "boolean", "description": "Write a new project file."},
+            "replace": {"type": "boolean", "description": "Replace a session agent."},
+            "task": {"type": "string", "description": "Dispatch this task immediately."},
+        },
+        "required": ["name", "description", "system_prompt"],
+    },
+    tags=("agents",),
+    permission=lambda args: "w" if args.get("save") is True else "r",
+    system_prompt=(
+        "\n## Creating agents\n"
+        "Use create_agent to define a specialist for this session. Check names and "
+        "provider profiles with agent(action=\"list\"). Supply the full role in "
+        "system_prompt. Omit provider and model to inherit session defaults. "
+        "Use replace=true to redefine a session agent. Save a new project file "
+        "with save=true only when requested. Existing files cannot be replaced. "
+        "Pass a concrete task to dispatch immediately, or call the agent later. "
+        "If dispatch is refused after creation, the agent still exists.\n"
+    ),
+)

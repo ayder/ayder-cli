@@ -2,6 +2,7 @@
 
 import asyncio
 import json
+import re
 import sys
 from unittest.mock import MagicMock
 
@@ -25,18 +26,28 @@ def _isolate_global_plugins(install_global_plugins):
 
 
 def session(
-    tmp_path, monkeypatch, *scripts, slots=1, cloud=False, grants=None, tags=None
+    tmp_path,
+    monkeypatch,
+    *scripts,
+    slots=1,
+    cloud=False,
+    grants=None,
+    tags=None,
+    retry="enabled=false",
+    profiles=None,
 ):
     ctx = setup_project(tmp_path, monkeypatch)
     provider = ScriptedProvider(*scripts)
     with config.CONFIG_PATH.open("a") as file:
-        file.write("\n[retry]\nenabled=false\n")
+        file.write(f"\n[retry]\n{retry}\n")
         if cloud:
             file.write('[llm.cloud]\ndriver="anthropic"\nmodel="C"\napi_key="dummy"\n')
             monkeypatch.setitem(sys.modules, "anthropic", None)
     create = provider_orchestrator.create
 
     def scripted(cfg):
+        if profiles is not None:
+            profiles.append(cfg.provider)
         if cloud and cfg.provider == "cloud":
             return create(cfg)
         return provider
@@ -949,3 +960,453 @@ async def test_permission_flags_at_list_call_and_start(
         assert not block and agent_permission_block(flags) not in prompt
     assert [flag for flag in flags if flag in prompt] == expected
     assert (READ_ONLY_GUIDANCE in prompt) == ("w" not in grants)
+
+
+async def ollama_run(tmp_path, monkeypatch, status, configured=False):
+    from ollama import ResponseError
+
+    message = {404: "model 'ghost' not found", 500: "server error", -1: "EOF"}[status]
+    retry = "enabled=true\nmax_attempts=2\ninitial_delay_seconds=0\njitter=false"
+    if configured:
+        retry += '\nretry_on_names=["ResponseError"]'
+    folder, _, provider, request = session(
+        tmp_path, monkeypatch,
+        [ResponseError(message, status_code=status)], [chunk("review complete")],
+        grants={"r"}, retry=retry,
+    )
+    role(folder, 'model="ghost"')
+    await dispatch(request)
+    return provider, await result_of(request)
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("configured", [False, True])
+async def test_ollama_missing_model_stops_run(tmp_path, monkeypatch, configured):
+    provider, result = await ollama_run(tmp_path, monkeypatch, 404, configured)
+    assert provider.calls == 1
+    assert result["status"] == "error" and result["error_kind"] == "provider"
+    assert "model 'ghost' not found" in result["error"]
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("status", [500, -1])
+async def test_ollama_transient_run_recovers(tmp_path, monkeypatch, status):
+    provider, result = await ollama_run(tmp_path, monkeypatch, status)
+    assert provider.calls == 2
+    assert result["status"] == "done" and "review complete" in result["result"]
+
+
+CREATION = dict(name="a", description="Reviewer", system_prompt="ROLE_A")
+CUSTOM = dict(
+    provider="remote",
+    model="M-unknown",
+    tools=["read_*"],
+    deny_tools=["read_secret"],
+    context="preserved",
+)
+
+
+async def create(registry, **overrides):
+    from ayder_cli.agents.tool import make_create_agent_handler
+
+    return await asyncio.to_thread(
+        make_create_agent_handler(registry), **(CREATION | overrides)
+    )
+
+
+def remove_remote():
+    path = config.CONFIG_PATH
+    original = path.read_text()
+    before, _, after = original.partition("[llm.remote]")
+    path.write_text(before + "[retry]" + after.partition("[retry]")[2])
+    return original
+
+
+@pytest.mark.asyncio
+async def test_create_session_and_dispatch(tmp_path, monkeypatch):
+    profiles = []
+    folder, registry, provider, request = session(
+        tmp_path,
+        monkeypatch,
+        [chunk("review complete")],
+        grants={"r"},
+        profiles=profiles,
+    )
+    await create(registry, **CUSTOM)
+    rows = (await request())["agents"]
+    assert [row["source"] for row in rows] == ["session"]
+    expected = CUSTOM | {"name": "a", "description": "Reviewer"}
+    assert {key: rows[0][key] for key in expected} == expected
+    assert not (folder / "a.md").exists() and not registry.snapshot()
+    assert not AgentCatalog(registry.catalog.ctx).scan().present
+    await dispatch(request)
+    await collect(request, 1, "review complete")
+    assert profiles == ["remote"] and provider.models == ["M-unknown"]
+    assert "ROLE_A" in provider.requests[0][0]["content"]
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize(
+    "fields,cause",
+    [
+        ({"name": "../a"}, "name"),
+        ({"provider": "ghost"}, "ghost"),
+        ({"tools": ["agent"]}, "reserved agent tool agent"),
+        ({"deny_tools": ["create_agent"]}, "reserved agent tool create_agent"),
+        ({"context": "forever"}, "context"),
+        ({"description": " "}, "description"),
+        ({"system_prompt": ""}, "system_prompt"),
+    ],
+)
+async def test_create_invalid_fields(tmp_path, monkeypatch, fields, cause):
+    _, registry, _, request = session(tmp_path, monkeypatch, [], grants={"r"})
+    error = await create(registry, **fields)
+    assert isinstance(error, ToolError) and cause in error
+    assert not (await request())["agents"]
+
+
+@pytest.mark.asyncio
+async def test_session_name_ownership(tmp_path, monkeypatch):
+    folder, registry, provider, request = session(
+        tmp_path, monkeypatch, [chunk("review complete")], grants={"r"}
+    )
+    await create(registry)
+    duplicate = await create(registry, system_prompt="OTHER")
+    assert isinstance(duplicate, ToolError) and "session" in duplicate
+    folder.mkdir(parents=True, exist_ok=True)
+    path = folder / "a.md"
+    for text in ("FILE_A", "---\n"):
+        path.write_text(text)
+        duplicate = await create(registry)
+        assert isinstance(duplicate, ToolError) and "a.md" in duplicate
+        assert "project" in duplicate
+        (row,) = (await request())["agents"]
+        assert row["source"] == "project"
+        if text == "FILE_A":
+            await dispatch(request)
+            await collect(request, 1, "review complete")
+            assert "FILE_A" in provider.requests[0][0]["content"]
+        else:
+            assert row["problem"] == await request("call", name="a", task="inspect")
+    path.unlink()
+    assert (await request())["agents"][0]["source"] == "session"
+    await dispatch(request, 2)
+    await collect(request, 2, "review complete")
+    assert "ROLE_A" in provider.requests[1][0]["content"]
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("link", [True, False])
+async def test_session_folder_recovery(tmp_path, monkeypatch, link):
+    folder, registry, provider, request = session(
+        tmp_path, monkeypatch, [chunk("review complete")], grants={"r"}
+    )
+    await create(registry)
+    folder.parent.mkdir(exist_ok=True)
+    if link:
+        folder.symlink_to(tmp_path)
+    else:
+        folder.touch()
+    listing = await request()
+    assert not listing["agents"] and listing["problem"]
+    assert await create(registry, name="b") == listing["problem"]
+    assert await request("call", name="a", task="inspect") == listing["problem"]
+    folder.unlink()
+    assert [r["name"] for r in (await request())["agents"]] == ["a"]
+    await dispatch(request)
+    await collect(request, 1, "review complete")
+    assert "ROLE_A" in provider.requests[0][0]["content"]
+
+
+@pytest.mark.asyncio
+async def test_session_profile_recovery(tmp_path, monkeypatch):
+    _, registry, provider, request = session(
+        tmp_path, monkeypatch, [chunk("review complete")], grants={"r"}
+    )
+    await create(registry, provider="remote")
+    original = remove_remote()
+    rows = (await request())["agents"]
+    assert [row["source"] for row in rows] == ["session"]
+    problem = rows[0]["problem"]
+    assert "remote" in problem and "session" in await create(registry)
+    assert await request("call", name="a", task="inspect") == problem
+    config.CONFIG_PATH.write_text(original)
+    await dispatch(request)
+    await collect(request, 1, "review complete")
+    assert provider.models == ["R"]
+
+
+@pytest.mark.asyncio
+async def test_replace_during_run(tmp_path, monkeypatch):
+    stall = Stall()
+    _, registry, provider, request = session(
+        tmp_path,
+        monkeypatch,
+        [stall, chunk("first")],
+        [chunk("second")],
+        [chunk("third")],
+        grants={"r"},
+    )
+    await create(registry)
+    await dispatch(request)
+    try:
+        await asyncio.wait_for(stall.entered.wait(), 5)
+        await dispatch(request, 2)
+        assert registry.read_result(2)["status"] == "queued"
+        reply = await create(
+            registry, replace=True, system_prompt="ROLE_B", provider="remote"
+        )
+        assert not isinstance(reply, ToolError)
+    finally:
+        stall.release.set()
+        await collect(request, 1, "first")
+        await collect(request, 2, "second")
+    await dispatch(request, 3)
+    await collect(request, 3, "third")
+    assert provider.models == ["L", "L", "R"]
+    for messages, marker in zip(provider.requests, ("ROLE_A", "ROLE_A", "ROLE_B")):
+        assert marker in messages[0]["content"]
+
+
+@pytest.mark.asyncio
+async def test_replace_new_or_missing_profile(tmp_path, monkeypatch):
+    _, registry, provider, request = session(
+        tmp_path, monkeypatch, [chunk("review complete")], grants={"r"}
+    )
+    made = await create(registry, replace=True, provider="remote")
+    assert not isinstance(made, ToolError)
+    remove_remote()
+    assert "remote" in (await request())["agents"][0]["problem"]
+    repaired = await create(registry, replace=True, provider="local")
+    assert not isinstance(repaired, ToolError)
+    await dispatch(request)
+    await collect(request, 1, "review complete")
+    assert provider.models == ["L"]
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("text", ["FILE_A", "---\n", None])
+async def test_replace_honors_project_and_folder(tmp_path, monkeypatch, text):
+    folder, registry, provider, request = session(
+        tmp_path, monkeypatch, [chunk("review complete")], grants={"r"}
+    )
+    await create(registry)
+    if text is None:
+        folder.parent.mkdir(exist_ok=True)
+        folder.symlink_to(tmp_path)
+        obstruction = folder
+        cause = (await request())["problem"]
+    else:
+        folder.mkdir(parents=True, exist_ok=True)
+        obstruction = folder / "a.md"
+        obstruction.write_text(text)
+        cause = "a.md"
+    reply = await create(registry, replace=True, system_prompt="ROLE_B")
+    assert isinstance(reply, ToolError) and cause in reply
+    obstruction.unlink()
+    await dispatch(request)
+    await collect(request, 1, "review complete")
+    assert "ROLE_A" in provider.requests[0][0]["content"]
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("replace", [False, True])
+@pytest.mark.parametrize("link", [False, True])
+async def test_save_round_trip_and_delete(tmp_path, monkeypatch, replace, link):
+    from ayder_cli.agents.definition import AgentDefinition
+
+    folder, registry, _, request = session(tmp_path, monkeypatch, [], grants={"r", "w"})
+    if link:
+        roles = tmp_path / "project/roles"
+        roles.mkdir()
+        folder.parent.mkdir(exist_ok=True)
+        folder.symlink_to(roles)
+    if replace:
+        await create(registry)
+    fields = CUSTOM | {"system_prompt": "Réviser\n---\nROLE_B"}
+    await create(registry, save=True, replace=replace, **fields)
+    path = folder / "a.md"
+    assert path.is_file()
+    expected = AgentDefinition(**(CREATION | fields))
+    assert AgentDefinition.parse(path.name, path.read_bytes().decode()) == expected
+    assert (await request())["agents"][0]["source"] == "project"
+    path.unlink()
+    assert not (await request())["agents"]
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize(
+    "kind,replace",
+    [("session", False)]
+    + [(kind, flag) for kind in ("FILE_A", "---\n", "link") for flag in (False, True)],
+)
+async def test_save_name_conflicts(tmp_path, monkeypatch, kind, replace):
+    folder, registry, _, request = session(tmp_path, monkeypatch, [], grants={"r", "w"})
+    folder.mkdir(parents=True, exist_ok=True)
+    path = folder / "a.md"
+    target = tmp_path / "missing"
+    if kind == "session":
+        await create(registry)
+    elif kind == "link":
+        path.symlink_to(target)
+    else:
+        path.write_text(kind)
+    reply = await create(registry, save=True, replace=replace, system_prompt="OTHER")
+    cause = "session" if kind == "session" else "a.md"
+    assert isinstance(reply, ToolError) and cause in reply
+    if kind == "session":
+        assert (
+            not path.exists() and (await request())["agents"][0]["source"] == "session"
+        )
+        assert registry.catalog.scan().definitions["a"].system_prompt == "ROLE_A"
+    elif kind == "link":
+        assert path.readlink() == target and not target.exists()
+    else:
+        assert path.read_bytes() == kind.encode()
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("parent", [False, True])
+async def test_save_outside_refused(tmp_path, monkeypatch, parent):
+    folder, registry, _, request = session(tmp_path, monkeypatch, [], grants={"r", "w"})
+    await create(registry)
+    outside = tmp_path / "outside"
+    outside.mkdir()
+    link = folder.parent if parent else folder
+    link.parent.mkdir(exist_ok=True)
+    original = tmp_path / "original"
+    if link.exists():
+        link.rename(original)
+    link.symlink_to(outside)
+    problem = (await request())["problem"]
+    for name in ("b", "a"):
+        reply = await create(
+            registry, name=name, save=True, replace=name == "a", system_prompt="OTHER"
+        )
+        assert isinstance(reply, ToolError) and reply == problem
+    assert not list(outside.iterdir())
+    link.unlink()
+    if original.exists():
+        original.rename(link)
+    assert [r["name"] for r in (await request())["agents"]] == ["a"]
+    assert registry.catalog.scan().definitions["a"].system_prompt == "ROLE_A"
+
+
+@pytest.mark.asyncio
+async def test_create_with_task(tmp_path, monkeypatch):
+    _, registry, provider, request = session(
+        tmp_path, monkeypatch, [chunk("review complete")], grants={"r"}
+    )
+    reply = await create(registry, task="inspect")
+    assert len(registry.snapshot()) == 1
+    await collect(request, 1, "review complete")
+    first, _, dispatch_reply = reply.partition("\n")
+    assert re.search(r"\ba\b", first) and "run #1" in dispatch_reply
+    assert "ROLE_A" in provider.requests[0][0]["content"]
+    assert [m["content"] for m in provider.requests[0] if m["role"] == "user"] == [
+        "inspect"
+    ]
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("task", ["", "  ", "inspect"])
+async def test_create_dispatch_refusal(tmp_path, monkeypatch, task):
+    _, registry, provider, request = session(
+        tmp_path, monkeypatch, [RuntimeError("auth 401")], grants={"r"}
+    )
+    blocked = task == "inspect"
+    if blocked:
+        await create(registry)
+        await dispatch(request)
+        assert (await result_of(request))["error_kind"] == "provider"
+    reply = await create(registry, task=task, replace=blocked, system_prompt="ROLE_B")
+    assert isinstance(reply, ToolError)
+    refusal = await request("call", name="a", task=task)
+    assert isinstance(refusal, ToolError) and reply.category == refusal.category
+    first, _, rest = reply.partition("\n")
+    assert re.search(r"\ba\b", first) and rest == refusal
+    assert [r["name"] for r in (await request())["agents"]] == ["a"]
+    assert registry.catalog.scan().definitions["a"].system_prompt == "ROLE_B"
+    assert len(registry.snapshot()) == provider.calls == int(blocked)
+
+
+def creation_tools(registry):
+    from ayder_cli.agents.tool import (
+        AGENT_TOOL_DEFINITION,
+        CREATE_AGENT_TOOL_DEFINITION,
+        make_create_agent_handler,
+    )
+    from ayder_cli.tools.registry import create_default_registry
+
+    tools = create_default_registry(registry.catalog.ctx)
+    tools.register_dynamic_tool(AGENT_TOOL_DEFINITION, create_agent_handler(registry))
+    tools.register_dynamic_tool(
+        CREATE_AGENT_TOOL_DEFINITION, make_create_agent_handler(registry)
+    )
+    return tools
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("save", [True, "true"])
+async def test_create_permission_from_request(tmp_path, monkeypatch, save):
+    from ayder_cli.application.execution_policy import (
+        ExecutionPolicy,
+        PermissionDeniedError,
+        ToolRequest,
+    )
+
+    folder, registry, _, request = session(tmp_path, monkeypatch, [], grants={"r"})
+    tools = creation_tools(registry)
+    policy = ExecutionPolicy({"r"})
+    write_request = ToolRequest("create_agent", CREATION | {"save": save})
+    denied = await asyncio.to_thread(policy.execute_with_registry, write_request, tools)
+    assert not denied.success and isinstance(denied.error, PermissionDeniedError)
+    assert denied.error.required_permission == "w"
+    assert not policy.execute(write_request).success
+    assert policy.get_confirmation_requirement(
+        "create_agent", arguments=write_request.arguments
+    ).requires_confirmation
+    assert not (await request())["agents"] and not (folder / "a.md").exists()
+    for name, options in (("b", {}), ("c", {"save": False}), ("d", {"save": "false"})):
+        args = CREATION | {"name": name} | options
+        assert not policy.get_confirmation_requirement(
+            "create_agent", arguments=args
+        ).requires_confirmation
+        result = await asyncio.to_thread(
+            policy.execute_with_registry, ToolRequest("create_agent", args), tools
+        )
+        assert result.success and not (folder / f"{name}.md").exists()
+    policy = ExecutionPolicy({"r", "w"})
+    result = await asyncio.to_thread(policy.execute_with_registry, write_request, tools)
+    assert result.success and (folder / "a.md").is_file()
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("options", [{}, {"save": False}, {"save": True}])
+async def test_cut_off_creation_requires_resend(tmp_path, monkeypatch, options):
+    from tests.loops.turn_fakes import make_loop, tool_messages
+
+    grants = {"r", "w"}
+    folder, registry, _, _ = session(tmp_path, monkeypatch, [], grants=grants)
+    args = CREATION | options
+    listing = ("agent", {"action": "list"})
+    main = ScriptedProvider(
+        [chunk(calls=[delta("cut", "create_agent", json.dumps(args)[:-1])])],
+        [calls(listing)],
+        [calls(("create_agent", args))],
+        [calls(listing)],
+        [chunk("ack")],
+    )
+    loop = make_loop(
+        main,
+        registry=creation_tools(registry),
+        permissions=grants,
+        tool_tags=frozenset({"agents"}),
+    )
+    await loop.run()
+    messages = tool_messages(loop)
+    assert json.loads(messages[1]["content"])["agents"] == []
+    rows = json.loads(messages[3]["content"])["agents"]
+    saved = options.get("save", False)
+    assert [row["source"] for row in rows] == ["project" if saved else "session"]
+    assert (folder / "a.md").exists() is saved

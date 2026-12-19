@@ -35,10 +35,20 @@ def split_header(text: str) -> tuple[dict[str, Any], str]:
     end = re.search(r"(?m)^---\r?(?:\n|$)", tail)
     if end is None:
         raise ValueError("unclosed TOML header")
+    header = tail[: end.start()]
     try:
-        return tomllib.loads(tail[: end.start()]), tail[end.end() :]
+        return tomllib.loads(header), tail[end.end() :]
     except tomllib.TOMLDecodeError as exc:
-        raise ValueError("invalid TOML header") from exc
+        # Python 3.12/3.13 expose the position only in the formatted message.
+        reason, _, position = str(exc).rpartition(" (at ")
+        match = re.match(r"line (\d+),", position)
+        line = getattr(exc, "lineno", None) or (int(match[1]) if match else None)
+        # An EOF position after the trailing newline points at the closing fence.
+        last = header.count("\n")
+        file_line = 1 + min(line or last, last)
+        raise ValueError(
+            f"invalid TOML header at line {file_line}: {reason or exc}"
+        ) from exc
 
 
 class AgentDefinition(BaseModel):
@@ -82,12 +92,17 @@ class AgentDefinition(BaseModel):
                 key not in cls.model_fields and key != "thinking"
             ):
                 raise ValueError(f"{filename}: unknown header key {key}")
+        return cls.from_fields(filename, name=name, system_prompt=body, **header)
+
+    @classmethod
+    def from_fields(cls, label: str, **fields: Any) -> Self:
+        """Validate a file or session definition without echoing input values."""
         try:
-            return cls(name=name, system_prompt=body, **header)
+            return cls.model_validate(fields)
         except ValidationError as exc:
             issue = exc.errors(include_input=False)[0]
             field = ".".join(map(str, issue["loc"]))
-            raise ValueError(f"{filename}: {field}: {issue['msg']}") from exc
+            raise ValueError(f"{label}: {field}: {issue['msg']}") from exc
 
     def tool_warnings(self, names: set[str]) -> list[str]:
         """Preview allow patterns before this agent's denies and permission filter."""

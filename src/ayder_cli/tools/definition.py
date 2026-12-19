@@ -27,7 +27,8 @@ class ToolDefinition:
     parameters: Dict[str, Any]  # OpenAI "parameters" object
 
     # ---- permission & flags ----
-    permission: str = "r"  # "r", "w", "x", or "http"
+    # Main-session tools may choose a token from canonical arguments.
+    permission: str | Callable[[dict[str, Any]], str] = "r"
     is_terminal: bool = False
     safe_mode_blocked: bool = False
     # Whether consecutive auto-approved calls may run concurrently: a bool, or a

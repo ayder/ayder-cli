@@ -88,15 +88,15 @@ ayder-cli/
 │   │   └── cache_monitor.py    # KV-cache hit detection
 │   │
 │   ├── agents/                 # Multi-agent system
-│   │   ├── definition.py       # AgentDefinition (Markdown files)
-│   │   ├── catalog.py          # AgentCatalog (project files)
+│   │   ├── definition.py       # AgentDefinition (files and session agents)
+│   │   ├── catalog.py          # AgentCatalog (project files and session agents)
 │   │   ├── importer.py         # Explicit import from legacy config
 │   │   ├── registry.py         # AgentRegistry (dispatch, queue, lifecycle)
 │   │   ├── run.py              # AgentRun (per-dispatch state the main LLM polls)
 │   │   ├── runner.py           # AgentRunner (one isolated ChatLoop per dispatch)
 │   │   ├── callbacks.py        # AgentCallbacks (ChatCallbacks for agents)
 │   │   ├── worktree.py         # Git worktree isolation for agents
-│   │   └── tool.py             # Main `agent` and agent-only `report_outcome` handlers
+│   │   └── tool.py             # Main `agent`, `create_agent` and agent-only `report_outcome`
 │   │
 │   ├── application/            # Shared application layer (CLI + TUI)
 │   │   ├── execution_policy.py # ExecutionPolicy, PermissionDeniedError
@@ -495,12 +495,14 @@ TOOL_DEFINITIONS: tuple[ToolDefinition, ...] = (
 | **Shell** | `core` | `bash` |
 | **Session context** | `core` | `context` |
 | **Skills** | `core` | `skill` |
-| **Agents** | `agents` | `agent` |
+| **Agents** | `agents` | `agent`, `create_agent` |
 | **Notes** | `metadata` | `note` |
 | **Tasks** | `metadata` | `task` |
 | **Background Processes** | `background` | `background_process` |
 | **Web** | `http` | `fetch_web` |
 | **Environment** | `env` | `manage_environment_vars` |
+
+The main session can use `create_agent` to define an agent for this session (`r`) or save a new project file (`save=true`, `w`). Only session definitions can be replaced. Supplying `task` dispatches the agent immediately. Child agents receive neither main-session agent tool.
 
 Each agent also has a private `report_outcome` tool to report `refused` or `error` before its final message. It is outside the main session's tool table.
 
