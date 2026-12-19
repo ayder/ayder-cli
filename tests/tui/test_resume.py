@@ -96,6 +96,8 @@ class _FakeApp:
 
     def __init__(self, **kwargs):
         self.kwargs = kwargs
+        self.settled_contexts = []
+        self.settled_agents = []
         self.messages = kwargs.get("initial_messages") or [
             {"role": "system", "content": "s"},
             {"role": "user", "content": "hi"},

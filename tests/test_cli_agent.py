@@ -349,3 +349,56 @@ def test_one_shot_create_save(tmp_path, monkeypatch):
     )
     rows = json.loads(tool_results(main, 2)[-1])["agents"]
     assert any(r["name"] == "a" and r["source"] == "project" for r in rows)
+
+
+def resume_cli(sid):
+    with (
+        process_hook_isolation(),
+        patch.object(sys, "argv", ["ayder", "--resume", sid]),
+        patch.object(sys.stdin, "isatty", return_value=True),
+        patch.object(cli, "setup_logging"),
+        patch.object(cli, "set_log_dir"),
+    ):
+        cli.main()
+
+
+def test_resume_passes_agent_state(tmp_path, monkeypatch):
+    from tests.core.test_session import AGENT_RECORD, DEFINITION, session_file
+
+    env, _ = setup_case(tmp_path, monkeypatch, "tag")
+    path = session_file(env.work, agent_contexts=[AGENT_RECORD], session_agents=[DEFINITION])
+    with patch("ayder_cli.tui.run_tui") as launch:
+        resume_cli(path.stem)
+    opts = launch.call_args.kwargs
+    assert opts.get("agent_contexts") and opts.get("session_agents")
+    assert opts["agent_contexts"][0].messages == AGENT_RECORD["messages"]
+    assert opts["session_agents"][0].name == "a"
+
+
+def test_resume_rejects_bad_agent_section(tmp_path, monkeypatch, capsys):
+    from tests.core.test_session import AGENT_RECORD, session_file
+
+    env, _ = setup_case(tmp_path, monkeypatch, "tag")
+    path = session_file(env.work, agent_contexts=[AGENT_RECORD, AGENT_RECORD])
+    original = path.read_bytes()
+    with patch("ayder_cli.tui.run_tui") as launch, pytest.raises(SystemExit) as exc:
+        resume_cli(path.stem)
+    assert exc.value.code == 1 and "agent_contexts" in capsys.readouterr().err
+    assert path.read_bytes() == original
+    launch.assert_not_called()
+
+
+def test_one_shot_kept_call_writes_no_session(tmp_path, monkeypatch, install_global_plugins):
+    from tests.agents.test_integration import (
+        CALL_A, KEPT, WAIT_A, calls, context_id, role, tool_results,
+    )
+
+    install_global_plugins()
+    env, _ = setup_case(tmp_path, monkeypatch, "tag")
+    role(env.work / ".ayder/agents", KEPT)
+    main = ScriptedProvider([calls(CALL_A)], [calls(WAIT_A)], [chunk("ack")])
+    child = ScriptedProvider([chunk("done")])
+    assert turn(env, monkeypatch, main, "-r", "inspect", child=child) == 0
+    key = context_id(tool_results(main)[0])
+    assert key in tool_results(main, 2)[-1]
+    assert not list((env.work / ".ayder/sessions").glob("*.json"))

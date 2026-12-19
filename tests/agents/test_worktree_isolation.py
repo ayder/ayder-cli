@@ -278,12 +278,12 @@ def test_call_threads_base_branch_to_create_run(monkeypatch):
         _loop = None
         def _on_loop(self, fn): return fn()
         def create_run(self, name, task, task_id=None, branch_name=None,
-                       base_branch=None, timeout=None):
+                       context=None, context_id=None, base_branch=None, timeout=None):
             captured.update(name=name, branch_name=branch_name,
                             base_branch=base_branch, timeout=timeout)
             return 1
         def run_label(self, rid): return None
-        def dispatch_details(self, rid): return [], []
+        def dispatch_details(self, rid): return [], [], None
     handler = create_agent_handler(_Reg())
     handler(action="call", name="coder", task="x",
             branch_name="agent/x", base_branch="dev")
@@ -334,3 +334,98 @@ async def test_no_commit_is_a_run_failure(tmp_path, monkeypatch):
     payload = await result_of(request)
     assert payload["error"] == "no commit on branch"
     assert payload.get("error_kind") == "run"
+
+
+@needs_git
+@pytest.mark.asyncio
+async def test_bound_branch_followup(tmp_path, monkeypatch):
+    from ayder_cli.core.result import ToolError
+    from tests.agents.test_integration import KEPT, kept_call, result_of, role, session
+    from tests.loops.turn_fakes import chunk
+
+    folder, registry, provider, request = session(
+        tmp_path, monkeypatch, [chunk("first answer")], [chunk("second answer")]
+    )
+    _init_repo(tmp_path / "project")
+    role(folder, KEPT)
+    key = await kept_call(request, branch_name="agent/x", base_branch="main")
+    for n in (1, 2):
+        if n == 2:
+            await kept_call(request, "again", key=key)
+        result = await result_of(request, n)
+        assert result["error"] == "no commit on branch"
+        assert result["branch_name"] == "agent/x"
+        assert not (folder.parent / "worktrees/x").exists()
+    assert "first answer" in str(provider.requests[1])
+    reply = await request("call", name="a", task="move", context_id=key, branch_name="agent/y")
+    assert isinstance(reply, ToolError) and "agent/x" in reply and key in reply
+    assert len(registry.snapshot()) == 2
+
+
+@needs_git
+@pytest.mark.asyncio
+async def test_branch_in_context_list(tmp_path, monkeypatch):
+    from tests.agents.test_integration import KEPT, kept_call, result_of, role, session
+    from tests.loops.turn_fakes import chunk
+
+    folder, _, _, request = session(tmp_path, monkeypatch, [chunk("first answer")])
+    _init_repo(tmp_path / "project")
+    role(folder, KEPT)
+    key = await kept_call(request, branch_name="agent/x", base_branch="main")
+    await result_of(request)
+    row, = (await request())["agents"]
+    assert row.get("contexts")
+    entry, = row["contexts"]
+    assert entry["branch"] == "agent/x" and entry["id"] == key
+
+
+@needs_git
+@pytest.mark.skipif(os.name != "posix", reason="uses a local post-checkout FIFO")
+@pytest.mark.asyncio
+async def test_stop_during_worktree_setup(tmp_path, monkeypatch):
+    import shlex
+
+    from tests.agents.test_integration import dispatch, result_of, role, session
+    from tests.loops.turn_fakes import Stall, chunk
+
+    stall = Stall()
+    folder, registry, provider, request = session(
+        tmp_path, monkeypatch, [stall, chunk("done")], [chunk("unexpected")], slots=2
+    )
+    repo = tmp_path / "project"
+    _init_repo(repo)
+    role(folder)
+    role(folder, name="b")
+    entered, release = tmp_path / "entered.fifo", tmp_path / "release.fifo"
+    for pipe in (entered, release):
+        os.mkfifo(pipe)
+    hook = repo / ".git/hooks/post-checkout"
+    hook.write_text(
+        "#!/bin/sh\n"
+        f"echo ready > {shlex.quote(str(entered))}\n"
+        f"read reply < {shlex.quote(str(release))}\n"
+    )
+    hook.chmod(0o755)
+    loop = asyncio.get_running_loop()
+    ready = asyncio.Event()
+    # Opening both ends up front makes release safe even if checkout never starts.
+    with entered.open("r+b", buffering=0) as reader, release.open("r+b", buffering=0) as writer:
+        os.set_blocking(writer.fileno(), False)
+        loop.add_reader(reader, ready.set)
+        try:
+            await dispatch(request)
+            await asyncio.wait_for(stall.entered.wait(), 5)
+            await dispatch(request, 2, "b", branch_name="agent/setup", base_branch="main")
+            await asyncio.wait_for(ready.wait(), 10)
+            assert (await request("read_result", run_id=2))["status"] == "working"
+            assert registry.get_running_count("b") == 1
+            assert registry.cancel("b")
+            assert not registry._runs[2].done_event.is_set()
+        finally:
+            loop.remove_reader(reader)
+            writer.write(b"continue\n")
+            stall.release.set()
+            if 2 in registry._runs:
+                await asyncio.wait_for(registry._runs[2].done_event.wait(), 10)
+    assert (await result_of(request, 2))["status"] == "cancelled"
+    assert provider.calls == 1 and not (folder.parent / "worktrees/setup").exists()

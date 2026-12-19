@@ -66,6 +66,7 @@ class ChatLoopConfig:
     run_id: int | None = None  # set only for agent loops; None for parent loops
     agent_permissions: Callable[[], set[str]] | None = field(default=None, kw_only=True)
     record_denial: Callable[[str, str], None] | None = field(default=None, kw_only=True)
+    track_tool: Callable[[], Callable[[], None]] | None = field(default=None, kw_only=True)
 
 
 @dataclass(frozen=True)
@@ -1121,7 +1122,7 @@ class ChatLoop:
                 args, arg_status = parsed_call.args, parsed_call.status
                 from ayder_cli.tools.registry import ungiven_tool_error
 
-                refusal = _argument_refusal(tc.function.name, arg_status)
+                refusal = _argument_refusal(tc.function.name, arg_status, args)
                 if refusal is None:
                     refusal = ungiven_tool_error(self.registry, tc.function.name)
                 if refusal is not None:
@@ -1393,6 +1394,7 @@ class ChatLoop:
         state = batch if batch is not None else _ToolBatch()
 
         def run() -> dict:
+            finish_tool = None
             settled = False  # True once no exception can leave the worker any more
             reached = False  # True once the call is handed to the policy
             started = 0.0
@@ -1407,6 +1409,8 @@ class ChatLoop:
                             "status": "not_run",
                         }
                     state.started.add(tc.id)
+                    if self.config.track_tool is not None:
+                        finish_tool = self.config.track_tool()
                 reached = True
                 started = time.perf_counter()
                 read_grants = self.config.agent_permissions
@@ -1425,6 +1429,8 @@ class ChatLoop:
                         self.config.record_denial(name, error.required_permission)
                 settled = True
             finally:
+                if finish_tool is not None:
+                    finish_tool()
                 if not settled:
                     # The start check or the policy call raised (e.g. a
                     # middleware's PermissionError). Record the terminal
@@ -1560,7 +1566,7 @@ def _plan_tool_segments(
     return segments
 
 
-def _argument_refusal(tool_name: str, status: str) -> str | None:
+def _argument_refusal(tool_name: str, status: str, args: dict) -> str | None:
     """The tool result for a call that must not run, or None if it may run.
 
     Non-object arguments never run (F11). Arguments repaired after being cut
@@ -1572,7 +1578,13 @@ def _argument_refusal(tool_name: str, status: str) -> str | None:
             f"Error: arguments for '{tool_name}' must be a JSON object. "
             "Nothing was executed."
         )
-    if status == "repaired" and TOOL_PERMISSIONS.get(tool_name) != "r":
+    if status == "repaired":
+        from ayder_cli.tools.definition import TOOL_DEFINITIONS_BY_NAME
+
+        definition = TOOL_DEFINITIONS_BY_NAME.get(tool_name)
+        refuse = definition.refuse_repaired if definition else None
+        if TOOL_PERMISSIONS.get(tool_name) == "r" and not (refuse and refuse(args)):
+            return None
         return (
             f"Error: the arguments for '{tool_name}' were cut off (likely the "
             "output token limit), so nothing was executed. Resend the call, "

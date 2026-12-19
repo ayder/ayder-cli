@@ -100,6 +100,8 @@ def _run_tui_with(tmp_path, monkeypatch, return_code):
     monkeypatch.setattr(tui, "get_log_dir", lambda: tmp_path)
     with patch("ayder_cli.tui.AyderApp") as mock_app:
         instance = MagicMock()
+        instance.settled_contexts = []
+        instance.settled_agents = []
         instance.return_code = return_code
         mock_app.return_value = instance
         tui.run_tui()
@@ -130,6 +132,8 @@ def test_run_tui_restores_the_streams_before_it_runs_the_exit_path(tmp_path, mon
 
     with patch("ayder_cli.tui.AyderApp") as mock_app:
         instance = MagicMock()
+        instance.settled_contexts = []
+        instance.settled_agents = []
         instance.return_code = 0
         instance.run.side_effect = fake_run
         mock_app.return_value = instance

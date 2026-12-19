@@ -145,7 +145,6 @@ def _apply_provider_switch(
         _agent_reg = getattr(app, "_agent_registry", None)
         if _agent_reg is not None:
             _agent_reg.set_parent_config(new_config)
-            _agent_reg.new_generation()
 
         status_bar = app.query_one("#status-bar", StatusBar)
         status_bar.set_model(new_config.model)
@@ -196,9 +195,6 @@ async def _list_and_show_models(
                     app.model = new_model
                     app.chat_loop.config.model = new_model
                     app.update_system_prompt_model()
-                    _agent_reg = getattr(app, "_agent_registry", None)
-                    if _agent_reg is not None:
-                        _agent_reg.new_generation()
                     status_bar = app.query_one("#status-bar", StatusBar)
                     status_bar.set_model(new_model)
                     chat_view.add_system_message(f"Switched to model: {new_model}")
@@ -283,9 +279,6 @@ def handle_model(app: AyderApp, args: str, chat_view: ChatView) -> None:
             app.model = new_model
             app.chat_loop.config.model = new_model
             app.update_system_prompt_model()
-            _agent_reg = getattr(app, "_agent_registry", None)
-            if _agent_reg is not None:
-                _agent_reg.new_generation()
             status_bar = app.query_one("#status-bar", StatusBar)
             status_bar.set_model(new_model)
             chat_view.add_system_message(f"Switched to model: {new_model}")
@@ -583,13 +576,29 @@ def handle_compact(app: AyderApp, args: str, chat_view: ChatView) -> None:
     """Handle /compact command."""
     from ayder_cli.prompts import COMPACT_COMMAND_PROMPT_TEMPLATE
 
+    registry = getattr(app, "_agent_registry", None)
+
+    def blocked() -> bool:
+        if registry is None:
+            return False
+        _, names = registry.compaction_check()
+        if names:
+            chat_view.add_system_message(f"Cannot compact. Busy agents: {', '.join(names)}.")
+        return bool(names)
+
+    if blocked():
+        return
     if len(app.messages) <= 1:
         chat_view.add_system_message("No conversation to compact.")
         return
 
     chat_view.add_system_message("Compacting: summarize → save → clear → load")
+    prepared = False
 
     def _prepare() -> None:
+        nonlocal prepared
+        if blocked():
+            return
         # Read post-turn state (not a stale snapshot taken at dispatch).
         from ayder_cli.application.message_contract import (
             get_message_role,
@@ -614,11 +623,11 @@ def handle_compact(app: AyderApp, args: str, chat_view: ChatView) -> None:
             conversation_text=conversation_text
         )
         app.messages.append({"role": "user", "content": compact_prompt})
-        _agent_reg = getattr(app, "_agent_registry", None)
-        if _agent_reg is not None:
-            _agent_reg.new_generation()
+        if registry is not None:
+            registry.new_generation()
+        prepared = True
 
-    app.request_turn(prepare=_prepare)
+    app.request_turn(prepare=_prepare, run_loop=lambda: prepared)
 
 
 def handle_plan(app: AyderApp, args: str, chat_view: ChatView) -> None:
@@ -1046,7 +1055,7 @@ def do_clear(app: AyderApp, chat_view: ChatView) -> None:
     inspect what was cleared by loading it.
     """
 
-    def _prepare() -> None:
+    async def _prepare() -> None:
         from ayder_cli.application.message_contract import get_message_role
         from ayder_cli.tools.builtins.context import snapshot_conversation_for_clear
 
@@ -1055,6 +1064,14 @@ def do_clear(app: AyderApp, chat_view: ChatView) -> None:
         recovery_slot = None
         if project_ctx is not None:
             recovery_slot = snapshot_conversation_for_clear(project_ctx, app)
+
+        agents = getattr(app, "_agent_registry", None)
+        if agents is not None:
+            await agents.clear_session()
+            agents.new_generation()
+            app.query_one("#activity-bar", ActivityBar).set_agents_running(0)
+            app._maybe_stop_activity_timer()
+        app._pending_compact = None
 
         if app.messages:
             if get_message_role(app.messages[0]) == "system":
@@ -1067,10 +1084,6 @@ def do_clear(app: AyderApp, chat_view: ChatView) -> None:
         context_manager = getattr(app, "context_manager", None)
         if context_manager is not None and hasattr(context_manager, "clear"):
             context_manager.clear()
-
-        _agent_reg = getattr(app, "_agent_registry", None)
-        if _agent_reg is not None:
-            _agent_reg.new_generation()
 
         chat_view.clear_messages()
         if recovery_slot is not None:
@@ -1370,7 +1383,9 @@ def handle_plugin(app: "AyderApp", args: str, chat_view: ChatView) -> None:
 
 
 def handle_agent(app: "AyderApp", args: str, chat_view: "ChatView") -> None:
-    """Handle /agent command: dispatch, list, or cancel agents."""
+    """Dispatch, list, stop or destroy agents."""
+    from ayder_cli.agents.definition import AGENT_NAME
+    from ayder_cli.tui.screens import context_lines
     from ayder_cli.agents.catalog import IMPORT_HINT
 
     parts = args.strip().split(None, 1)
@@ -1383,7 +1398,7 @@ def handle_agent(app: "AyderApp", args: str, chat_view: "ChatView") -> None:
 
     if not parts:
         def on_agent_selected(name: str | None) -> None:
-            if not name:
+            if not name or not AGENT_NAME.fullmatch(name):
                 return
             from textual.widgets import TextArea
 
@@ -1420,18 +1435,36 @@ def handle_agent(app: "AyderApp", args: str, chat_view: "ChatView") -> None:
             instances = f" ({count} instances)" if count > 1 else ""
             problem = f" — {_code(row['problem'])}" if row.get("problem") else ""
             lines.append(f"- {_code(name)} — {status}{instances}{problem}")
+            lines.extend(f"  - {_code(line)}" for line in context_lines(row))
         chat_view.add_command_output("\n".join(lines))
         return
 
-    if subcommand == "cancel":
-        cancel_name = parts[1].strip() if len(parts) > 1 else ""
-        if not cancel_name:
-            chat_view.add_system_message("Usage: /agent cancel <name>")
+    if subcommand in ("stop", "cancel", "destroy"):
+        target = parts[1].strip() if len(parts) > 1 else ""
+        if not target:
+            chat_view.add_system_message(f"Usage: /agent {subcommand} <name>")
             return
-        if registry.cancel(cancel_name):
-            chat_view.add_system_message(f"Cancelling agent '{cancel_name}'...")
+
+        async def destroy() -> None:
+            result = await registry.destroy(target)
+            if isinstance(result, ToolError):
+                chat_view.add_system_message(str(result))
+                return
+            dropped = ", ".join(result["dropped"]) or "none"
+            detail = result.get("message") or f"Dropped contexts: {dropped}."
+            chat_view.add_system_message(f"Destroyed '{target}'. {detail}")
+
+        if subcommand == "destroy":
+            app.run_worker(destroy(), exclusive=False)
         else:
-            chat_view.add_system_message(f"Agent '{cancel_name}' is not running.")
+            reply = registry.stop(target, None)
+            if isinstance(reply, ToolError):
+                chat_view.add_system_message(str(reply))
+            else:
+                chat_view.add_system_message(
+                    reply.get("message") or
+                    f"Cancelled {reply['cancelled']}. Stopping {reply['stopping']}."
+                )
         return
 
     # /agent <name> <task>
@@ -1458,7 +1491,7 @@ def handle_agent(app: "AyderApp", args: str, chat_view: "ChatView") -> None:
             )
 
         chat_view.add_system_message(
-            f"Agent '{agent_name}' dispatched as run #{run_id} (working).\n"
+            f"Agent '{agent_name}' dispatched as run #{run_id}.\n"
             'Use agent(action="status") / agent(action="read_result") to collect it.'
         )
     else:
@@ -1540,8 +1573,8 @@ COMMAND_HELP: dict[str, tuple[str, str]] = {
     "/skill": ("/skill <name> [request]", "Load a skill as a user message, "
                "or pick one"),
     "/plugin": ("/plugin [tag]", "Toggle installed plugins by tag (e.g. mcp)"),
-    "/agent": ("/agent list | <name> <task> | cancel <name>", "List agents, "
-               "dispatch one to a task, or cancel one"),
+    "/agent": ("/agent list | <name> <task> | stop/cancel/destroy <name>",
+               "List conversations, dispatch a task, stop runs or release contexts"),
     "/rename": ("/rename <name>", "Rename this session's messaging handle"),
 }
 

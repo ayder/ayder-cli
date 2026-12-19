@@ -11,11 +11,13 @@ from __future__ import annotations
 
 import asyncio
 import atexit
+import copy
 import os
 import time
 from typing import Any, Callable
 
 from ayder_cli.agents.catalog import AgentCatalog
+from ayder_cli.agents.contexts import AgentContext, LiveContext, new_context
 from ayder_cli.agents.definition import AgentDefinition
 from ayder_cli.agents.run import AgentRun
 from ayder_cli.agents.runner import AgentRunner, AgentRunOutcome
@@ -63,7 +65,7 @@ def _compose_agent_prompt(
 ) -> str:
     """Build the agent's user turn from the orchestrator's inputs.
 
-    The agent sees ONLY this string. When the orchestrator passed a task_id we
+    Each run appends this turn to its conversation. When the orchestrator passed a task_id we
     embed the resolved task file verbatim (the agent "receives the task file
     itself" instead of relying on the orchestrator to paste it); a branch_name
     becomes a commit directive; the free-text `task` is folded in as the
@@ -153,7 +155,16 @@ class AgentRegistry:
         self._on_progress = on_progress
         self._on_complete = on_complete
         self._loop: asyncio.AbstractEventLoop | None = None
+        self._tasks: dict[int, asyncio.Task[None]] = {}
         self._active: dict[int, AgentRunner] = {}  # run_id -> runner
+        self._contexts: dict[str, LiveContext] = {}
+        self._closing = False
+        self._destroy_waiters: set[asyncio.Task] = set()
+        self._destroying: set[tuple[str, str | None]] = set()
+        self._destroy_idle = asyncio.Event()
+        self._destroy_idle.set()
+        self.draining = False
+        self.clear_epoch = 0
         self._run_counter: int = 0
         self._runs: dict[int, AgentRun] = {}
         self._current_generation: int = 0
@@ -185,6 +196,15 @@ class AgentRegistry:
     def set_parent_config(self, config: Any) -> None:
         """Update defaults for future runs without mutating active agents."""
         self._parent_config = config
+
+    def compaction_check(self, since: int | None = None) -> tuple[int, list[str]]:
+        """Atomically read the dispatch number and blockers across generations."""
+        names = {
+            run.agent_name for run in self._runs.values()
+            if run.status in ("queued", "working")
+            or (since is not None and run.run_id > since)
+        }
+        return self._run_counter, sorted(names)
 
     def new_generation(self) -> int:
         """Bump the conversation generation and reset display status.
@@ -219,18 +239,20 @@ class AgentRegistry:
             future.cancel()
             raise RegistryLoopTimeout(_LOOP_ANSWER_MARGIN_S) from None
 
+    def _owner_names(self) -> set[str]:
+        return {name for live in self._contexts.values() for name in live.history.names}
+
     def get_status(self, name: str) -> str | None:
         """Get agent status: aggregate across all instances."""
-        snapshot = self.catalog.scan()
+        snapshot = self.catalog.scan(self._owner_names())
         if name not in snapshot.definitions and name not in snapshot.problems:
             return None
         return self._status(name)
 
     def _status(self, name: str) -> str:
         # Check for any running instance
-        for runner in self._active.values():
-            if runner.agent_name == name:
-                return "running"
+        if self.get_running_count(name):
+            return "running"
         # Check settled status
         if name in self._settled:
             return self._settled[name]
@@ -238,7 +260,9 @@ class AgentRegistry:
 
     def get_running_count(self, name: str) -> int:
         """Count of currently active instances of the named agent."""
-        return sum(1 for r in self._active.values() if r.agent_name == name)
+        return sum(
+            r.agent_name == name and r.status == "working" for r in self._runs.values()
+        )
 
     def _inventory(self) -> set[str]:
         if self._read_inventory is not None:
@@ -251,14 +275,28 @@ class AgentRegistry:
 
     def list_payload(self) -> dict[str, Any]:
         """Combine a single snapshot with loop-owned run state."""
-        snapshot = self.catalog.scan()
+        snapshot = self.catalog.scan(self._owner_names())
         rows = snapshot.rows(self._read_config())
         inventory = self._inventory()
+        working = {
+            run.context_id: run.run_id
+            for run in self._runs.values()
+            if run.context_id and run.status == "working"
+        }
+        by_name: dict[str, list[dict]] = {}
+        for live in self._contexts.values():
+            history = live.history
+            summary = history.summary(working.get(history.id))
+            for owner in history.names:
+                by_name.setdefault(owner, []).append(
+                    {**summary, "other_agents": sorted(history.names - {owner})}
+                )
         for row in rows:
             name = row["name"]
             if definition := snapshot.definitions.get(name):
                 if warnings := definition.tool_warnings(inventory):
                     row["warnings"] = warnings
+            row["contexts"] = by_name.get(name, [])
             row["status"] = self._status(name)
             row["running_count"] = self.get_running_count(name)
         payload: dict[str, Any] = {"agents": rows, "profiles": sorted(snapshot.profiles)}
@@ -271,6 +309,20 @@ class AgentRegistry:
     def list_agents(self) -> list[dict[str, Any]]:
         return self.list_payload()["agents"]
 
+    def create_definition(
+        self, item: AgentDefinition, *, replace: bool, save: bool
+    ) -> None:
+        if self.draining:
+            raise ValueError("Agent session is closing or clearing")
+        if replace and any(name == item.name for name, _ in self._destroying):
+            raise ValueError(f"Agent {item.name!r} has a destroy in progress")
+        self.catalog.create(
+            item, replace=replace, save=save, owners=self._owner_names()
+        )
+
+    def _releasing(self, name: str, key: str | None) -> bool:
+        return (name, None) in self._destroying or (name, key) in self._destroying
+
     def create_run(
         self,
         name: str,
@@ -279,6 +331,8 @@ class AgentRegistry:
         branch_name: str | None = None,
         base_branch: str | None = None,
         timeout: int | None = None,
+        context_id: str | None = None,
+        context: str | None = None,
     ) -> int | str:
         """Create an AgentRun and schedule it. MUST run on the event loop.
 
@@ -291,7 +345,13 @@ class AgentRegistry:
         (clamped to [_MIN_AGENT_TIMEOUT, _MAX_AGENT_TIMEOUT]); None uses the
         default. Returns run_id (int) or a ToolError: `validation` for a bad
         request, `execution` when the registry cannot dispatch now."""
-        snapshot = self.catalog.scan()
+        if self.draining:
+            return ToolError("Agent session is closing or clearing", "execution")
+        if context_id is not None and not isinstance(context_id, str):
+            return ToolError("Invalid context_id", "validation")
+        if self._releasing(name, context_id):
+            return ToolError(f"Agent {name!r} has a destroy in progress", "execution")
+        snapshot = self.catalog.scan(self._owner_names())
         if snapshot.problem:
             return ToolError(snapshot.problem, "validation")
         if name in snapshot.problems:
@@ -329,7 +389,7 @@ class AgentRegistry:
                 )
             resolved_task_id = task_meta[0]
 
-        # The agent's ENTIRE user turn is the composed prompt — it has no other
+        # Each new turn needs an instruction, even if the run has prior
         # context. Require SOME concrete instruction: a non-empty task or a
         # resolved task_id. A blank dispatch makes the agent reply "I don't have a
         # task assigned yet" after burning a full run, so reject it here.
@@ -337,7 +397,7 @@ class AgentRegistry:
             return ToolError(
                 f"Error: empty task — '{name}' was NOT dispatched. Pass a concrete `task` "
                 "(what to do, which files/branch, the acceptance criteria) and/or a `task_id` "
-                "that resolves to a file in .ayder/tasks/. The agent sees nothing else.",
+                "that resolves to a file in .ayder/tasks/.",
                 "validation",
             )
 
@@ -357,25 +417,55 @@ class AgentRegistry:
                              "execution")
 
         branch = branch_name.strip() if branch_name and branch_name.strip() else None
-        prompt = _compose_agent_prompt(task, task_meta, branch)
         task_preview = _preview(task)
 
         effective_timeout = self._agent_timeout
         if timeout is not None:
             effective_timeout = max(_MIN_AGENT_TIMEOUT, min(int(timeout), _MAX_AGENT_TIMEOUT))
 
+        mode = definition.context if context is None else context
+        if mode not in ("preserved", "temp"):
+            return ToolError("context must be preserved or temp", "validation")
+        kept = None
+        if context_id is not None:
+            if context == "temp":
+                return ToolError("temp cannot use context_id", "validation")
+            live = self._contexts.get(context_id)
+            if live is None:
+                return ToolError(f"Unknown context {context_id}", "validation")
+            kept = live.history
+            if all(self._releasing(owner, context_id) for owner in kept.names):
+                return ToolError(
+                    f"Context {context_id} has a destroy in progress", "execution"
+                )
+            if branch is not None and kept.branch != branch:
+                location = f"branch {kept.branch}" if kept.branch else "the project directory"
+                return ToolError(
+                    f"Context {context_id} belongs to {location}", "validation"
+                )
+            branch = kept.branch
+            kept.names.add(name)
+        elif mode == "preserved":
+            kept = new_context(self._contexts, name, branch, self._project_ctx.scratch_dir)
+            self._contexts[kept.id] = LiveContext(kept)
+        prompt = _compose_agent_prompt(task, task_meta, branch)
+
         self._run_counter += 1
         run_id = self._run_counter
         run = AgentRun(run_id=run_id, generation=self._current_generation,
                        agent_name=name, started_at=time.monotonic(), status="queued",
                        task_id=resolved_task_id, branch_name=branch, task_preview=task_preview,
-                       timeout=effective_timeout,
+                       timeout=effective_timeout, context_id=kept.id if kept else None,
                        permission_flags=permission_flags(self._read_permissions()),
                        warnings=definition.tool_warnings(self._inventory()))
         self._runs[run_id] = run
         logger.debug("agent dispatch: run #{} agent='{}' gen={} task_id={} branch={}",
                      run_id, name, self._current_generation, resolved_task_id or "-", branch or "-")
-        asyncio.create_task(self._run_and_queue(run, definition, prompt, base_branch))
+        if self._on_progress:
+            self._on_progress(run_id, name, "dispatch", None)
+        self._tasks[run_id] = asyncio.create_task(
+            self._run_and_queue(run, definition, prompt, base_branch)
+        )
         return run_id
 
     async def _run_and_queue(
@@ -385,90 +475,97 @@ class AgentRegistry:
         outcome: AgentRunOutcome | None = None
         worktree_path: str | None = None
         head_before: str | None = None  # branch tip before the run (commit check)
+        live = self._contexts[run.context_id] if run.context_id else None
+        acquired = False
         try:
+            # asyncio.Lock serves waiters in arrival order. A waiter consumes no slot.
+            if live:
+                await live.lock.acquire()
+                acquired = True
             async with self._semaphore:
-                if run.status == "cancelled":
-                    outcome = AgentRunOutcome(
-                        "cancelled", "Run cancelled before it started.", None, None
-                    )
-                else:
-                    project_ctx = self._project_ctx
-                    notes_ctx = self._project_ctx
-                    if run.branch_name:
-                        repo_root = str(self._project_ctx.root)
-                        if not is_git_repo(repo_root):
+                run.status = "working"
+                if self._on_progress:
+                    self._on_progress(run.run_id, run.agent_name, "working", None)
+                project_ctx = self._project_ctx
+                notes_ctx = self._project_ctx
+                if run.branch_name:
+                    repo_root = str(self._project_ctx.root)
+                    if not is_git_repo(repo_root):
+                        outcome = AgentRunOutcome(
+                            "error",
+                            "Agent not run: worktree isolation needs a git repository, "
+                            f"but '{repo_root}' is not one (or git is unavailable).",
+                            "not a git repository", None,
+                        )
+                    else:
+                        slug = slugify_branch(run.branch_name)
+                        wt_dir = os.path.join(repo_root, ".ayder", "worktrees", slug)
+                        base = base_branch or detect_base_branch(repo_root)
+                        try:
+                            await asyncio.to_thread(
+                                add_worktree, repo_root, wt_dir, run.branch_name, base
+                            )
+                        except Exception as e:
+                            logger.exception("worktree add failed: run_id={}", run.run_id)
                             outcome = AgentRunOutcome(
-                                "error",
-                                "Agent not run: worktree isolation needs a git repository, "
-                                f"but '{repo_root}' is not one (or git is unavailable).",
-                                "not a git repository", None,
+                                "error", f"Worktree creation failed: {e}",
+                                "worktree add failed", None,
                             )
                         else:
-                            slug = slugify_branch(run.branch_name)
-                            wt_dir = os.path.join(repo_root, ".ayder", "worktrees", slug)
-                            base = base_branch or detect_base_branch(repo_root)
-                            try:
-                                await asyncio.to_thread(
-                                    add_worktree, repo_root, wt_dir, run.branch_name, base
-                                )
-                            except Exception as e:
-                                logger.exception("worktree add failed: run_id={}", run.run_id)
-                                outcome = AgentRunOutcome(
-                                    "error", f"Worktree creation failed: {e}",
-                                    "worktree add failed", None,
-                                )
-                            else:
-                                worktree_path = wt_dir
-                                self._session_worktrees.add(wt_dir)
-                                run.worktree_path = wt_dir
-                                project_ctx = ProjectContext(
-                                    wt_dir, scratch_dir=self._project_ctx.scratch_dir
-                                )
-                                head_before = await asyncio.to_thread(
-                                    branch_head, repo_root, run.branch_name
-                                )
-                                # notes_ctx stays the parent so the note survives removal
-                    if outcome is None:
-                        runner = AgentRunner(
-                            agent_config=definition, parent_config=self._read_config(),
-                            project_ctx=project_ctx, notes_ctx=notes_ctx,
-                            process_manager=self._process_manager,
-                            permissions=set(self._read_permissions()),
-                            session_tags=self._read_tags(),
-                            read_permissions=self._read_permissions,
-                            record_denial=run.record_denial,
-                            timeout=run.timeout if run.timeout is not None else self._agent_timeout,
-                            run_id=run.run_id, generation=run.generation,
-                            on_progress=self._on_progress,
-                            session_id=self._session_id,
-                        )
-                        self._active[run.run_id] = runner
-                        run.status = "working"
-                        outcome = await runner.run(task)
-                        # A branch-carrying run whose branch tip did not move made
-                        # no commit; its worktree is reaped, so the work is lost.
-                        # Settle 'error' so the orchestrator re-dispatches instead
-                        # of accepting an empty branch as success (F1b). Only a run that
-                        # settled 'done' is accepted as success, so only it is checked: a
-                        # cancelled run was not asked to commit.
-                        if (
-                            worktree_path is not None
-                            and run.branch_name
-                            and outcome is not None
-                            and outcome.status == "done"
-                        ):
-                            head_after = await asyncio.to_thread(
-                                branch_head, str(self._project_ctx.root), run.branch_name
+                            worktree_path = wt_dir
+                            self._session_worktrees.add(wt_dir)
+                            run.worktree_path = wt_dir
+                            project_ctx = ProjectContext(
+                                wt_dir, scratch_dir=self._project_ctx.scratch_dir
                             )
-                            if head_after is None or head_after == head_before:
-                                outcome = AgentRunOutcome(
-                                    "error",
-                                    f"Agent made no commit on '{run.branch_name}'. Its "
-                                    "isolated worktree is discarded at run end, so any "
-                                    "uncommitted work is lost. Re-dispatch.",
-                                    "no commit on branch",
-                                    outcome.note_path,
-                                )
+                            head_before = await asyncio.to_thread(
+                                branch_head, repo_root, run.branch_name
+                            )
+                            # notes_ctx stays the parent so the note survives removal
+                if run.stop_requested:
+                    outcome = AgentRunOutcome("cancelled", "Stopped during setup.", "cancelled", None)
+                if outcome is None:
+                    runner = AgentRunner(
+                        context=live,
+                        track_tool=run.track_tool if live else None,
+                        agent_config=definition, parent_config=self._read_config(),
+                        project_ctx=project_ctx, notes_ctx=notes_ctx,
+                        process_manager=self._process_manager,
+                        permissions=set(self._read_permissions()),
+                        session_tags=self._read_tags(),
+                        read_permissions=self._read_permissions,
+                        record_denial=run.record_denial,
+                        timeout=run.timeout if run.timeout is not None else self._agent_timeout,
+                        run_id=run.run_id, generation=run.generation,
+                        on_progress=self._on_progress,
+                        session_id=self._session_id,
+                    )
+                    self._active[run.run_id] = runner
+                    outcome = await runner.run(task)
+                    # A branch-carrying run whose branch tip did not move made
+                    # no commit; its worktree is reaped, so the work is lost.
+                    # Settle 'error' so the orchestrator re-dispatches instead
+                    # of accepting an empty branch as success (F1b). Only a run that
+                    # settled 'done' is accepted as success, so only it is checked: a
+                    # cancelled run was not asked to commit.
+                    if (
+                        worktree_path is not None
+                        and run.branch_name
+                        and outcome is not None
+                        and outcome.status == "done"
+                    ):
+                        head_after = await asyncio.to_thread(
+                            branch_head, str(self._project_ctx.root), run.branch_name
+                        )
+                        if head_after is None or head_after == head_before:
+                            outcome = AgentRunOutcome(
+                                "error",
+                                f"Agent made no commit on '{run.branch_name}'. Its "
+                                "isolated worktree is discarded at run end, so any "
+                                "uncommitted work is lost. Re-dispatch.",
+                                "no commit on branch",
+                                outcome.note_path,
+                            )
         except asyncio.CancelledError:
             # The parent cancelled this task: `except Exception` below does not
             # catch that, so settle the run here or it stays `working` forever.
@@ -496,48 +593,66 @@ class AgentRegistry:
                     logger.exception("worktree cleanup failed: {}", worktree_path)
                 finally:
                     self._session_worktrees.discard(worktree_path)
-            if outcome is not None:
-                run.status = outcome.status
-                run.result = outcome.content
-                run.error = outcome.error
-                run.note_path = outcome.note_path
-                run.error_kind = outcome.error_kind
-                if run.error_kind == "provider":
-                    run.result = (
-                        f"Provider failed: {run.error}\nBring this problem to the user."
-                        + (f"\n\n{run.result}" if run.result else "")
-                    )
-                    self._provider_failures[run.agent_name] = run.result
-            run.finished_at = time.monotonic()
-            emit_event(
-                "agent", "agent_run",
-                agent=run.agent_name,
-                run_id=run.run_id,
-                status=run.status,
-                secs=run.working_time(now=run.finished_at),
-                session_id=self._session_id,
-            )
-            run.done_event.set()
-            logger.debug("agent done: run #{} agent='{}' status='{}' {}s",
-                         run.run_id, run.agent_name, run.status,
-                         run.working_time(now=run.finished_at))
-            if run.generation == self._current_generation and outcome is not None:
-                self._settled[run.agent_name] = outcome.status
-            if self._on_complete is not None:
+            if run.stop_requested and (outcome is None or outcome.status != "cancelled"):
+                outcome = AgentRunOutcome("cancelled", "Run stopped.", "cancelled", None)
+            self._settle(run, outcome)
+            if acquired and live:
+                # The result is readable and the slot free while a late tool
+                # finishes. Only the next user of this context has to wait.
                 try:
-                    self._on_complete(run.run_id, run)
-                except Exception:
-                    logger.exception("on_complete callback failed")
+                    await run.wait_for_tools()
+                finally:
+                    live.lock.release()
+
+    def _settle(self, run: AgentRun, outcome: AgentRunOutcome | None) -> None:
+        """Publish exactly once, including for tasks stopped before first entry."""
+        if run.done_event.is_set():
+            return
+        self._tasks.pop(run.run_id, None)
+        if outcome is not None:
+            run.status = outcome.status
+            run.result = outcome.content
+            run.error = outcome.error
+            run.note_path = outcome.note_path
+            run.error_kind = outcome.error_kind
+            if run.error_kind == "provider":
+                run.result = (
+                    f"Provider failed: {run.error}\nBring this problem to the user."
+                    + (f"\n\n{run.result}" if run.result else "")
+                )
+                self._provider_failures[run.agent_name] = run.result
+        run.finished_at = time.monotonic()
+        emit_event(
+            "agent", "agent_run",
+            agent=run.agent_name,
+            run_id=run.run_id,
+            status=run.status,
+            secs=run.working_time(now=run.finished_at),
+            session_id=self._session_id,
+        )
+        run.done_event.set()
+        logger.debug("agent done: run #{} agent='{}' status='{}' {}s",
+                     run.run_id, run.agent_name, run.status,
+                     run.working_time(now=run.finished_at))
+        if run.generation == self._current_generation and outcome is not None:
+            self._settled[run.agent_name] = outcome.status
+        if self._on_complete is not None:
+            try:
+                self._on_complete(run.run_id, run)
+            except Exception:
+                logger.exception("on_complete callback failed")
 
     def run_label(self, run_id: int) -> str | None:
         """The '<prompt> · <task_id>' panel label for a run, or None. Loop-owned read."""
         run = self._runs.get(run_id)
         return run.panel_label() if run is not None else None
 
-    def dispatch_details(self, run_id: int) -> tuple[list[str], list[str]]:
+    def dispatch_details(
+        self, run_id: int
+    ) -> tuple[list[str], list[str], str | None]:
         """Use the preview from dispatch even if the queued run starts later."""
         run = self._runs[run_id]
-        return run.warnings.copy(), run.permission_flags.copy()
+        return run.warnings.copy(), run.permission_flags.copy(), run.context_id
 
     def snapshot(self) -> list[dict]:
         now = time.monotonic()
@@ -558,6 +673,8 @@ class AgentRegistry:
             payload["permission_denied"] = denied
         if run.error_kind:
             payload["error_kind"] = run.error_kind
+        if run.context_id:
+            payload["context_id"] = run.context_id
         if run.task_id:
             payload["task_id"] = run.task_id
         if run.task_preview:
@@ -599,22 +716,175 @@ class AgentRegistry:
         for r in runs:
             r.nudged = True
 
-    def cancel(self, name: str) -> bool:
-        """Cancel running and queued instances of the named agent.
+    def _stop_runs(self, runs: list[AgentRun]) -> tuple[list[int], list[int]]:
+        cancelled, stopping = [], []
+        for run in runs:
+            rid = run.run_id
+            if run.status == "queued":
+                self._tasks[rid].cancel()
+                self._settle(run, AgentRunOutcome(
+                    "cancelled", "Run cancelled before it started.", "cancelled", None
+                ))
+                cancelled.append(rid)
+            elif run.status == "working":
+                run.stop_requested = True
+                if runner := self._active.get(rid):
+                    runner.cancel()
+                stopping.append(rid)
+        return cancelled, stopping
 
-        Working runs are cancelled via their live AgentRunner (in _active);
-        queued runs have no runner yet (it is built in _run_and_queue once a
-        slot frees), so mark the run record cancelled — _run_and_queue skips it
-        when its turn comes."""
-        cancelled: list[int] = []
-        for rid, runner in list(self._active.items()):
-            if runner.agent_name == name:
-                runner.cancel()
-                cancelled.append(rid)
-        for rid, run in self._runs.items():
-            if run.agent_name == name and run.status == "queued" and rid not in cancelled:
-                run.status = "cancelled"
-                cancelled.append(rid)
+    def stop(self, name: str | None, run_id: int | None) -> dict | ToolError:
+        """Stop by name across generations, or by one visible run number."""
+        if (name is None) == (run_id is None):
+            return ToolError("stop requires either name or run_id", "validation")
+        if run_id is not None:
+            run = self._runs.get(run_id)
+            if run is None or (
+                run.generation != self._current_generation
+                and not (run.status == "working" and run.context_id in self._contexts)
+            ):
+                return ToolError(f"Unknown run #{run_id}", "validation")
+            runs = [run]
+        else:
+            assert name is not None
+            runs = [r for r in self._runs.values() if r.agent_name == name]
+            if self.get_status(name) is None and not any(
+                r.status in ("queued", "working") for r in runs
+            ):
+                return ToolError(f"Unknown agent {name!r}", "validation")
+        cancelled, stopping = self._stop_runs(runs)
+        payload: dict = {"cancelled": cancelled, "stopping": stopping}
+        if not cancelled and not stopping:
+            payload["message"] = "Nothing to stop."
+        return payload
+
+    async def destroy(self, name: str, context_id: str | None = None) -> dict | ToolError:
+        """Drain the selected runs before releasing this agent's references."""
+        if self.draining:
+            return ToolError("Agent session is closing or clearing", "execution")
+        if any(
+            owner == name and (context_id is None or key in (None, context_id))
+            for owner, key in self._destroying
+        ):
+            return ToolError(f"Agent {name!r} has a destroy in progress", "execution")
+        histories = [
+            live.history for key, live in self._contexts.items()
+            if (context_id is None or key == context_id) and name in live.history.names
+        ]
+        if context_id is not None and not histories:
+            return ToolError(
+                f"Agent {name!r} does not own context {context_id}", "validation"
+            )
+        runs = [
+            run for run in self._runs.values()
+            if run.agent_name == name and (context_id is None or run.context_id == context_id)
+        ]
+        if not histories and self.get_status(name) is None and not any(
+            run.status in ("queued", "working") for run in runs
+        ):
+            return ToolError(f"Unknown agent {name!r}", "validation")
+
+        scope = (name, context_id)
+        self._destroying.add(scope)
+        self._destroy_idle.clear()
+        try:
+            self._stop_runs(runs)
+            waiter = asyncio.current_task()
+            assert waiter is not None
+            self._destroy_waiters.add(waiter)
+            try:
+                for run in runs:
+                    await run.done_event.wait()
+                    await run.wait_for_tools()
+            finally:
+                self._destroy_waiters.discard(waiter)
+
+            # No await between the shutdown check and committing to removal.
+            # Once filesystem cleanup starts it cannot safely be cancelled.
+            if self._closing:
+                return ToolError("Agent session is closing", "execution")
+            dropped = []
+            for history in histories:
+                # Another owner may have left while we drained. The last
+                # release guards the id through the entire filesystem operation.
+                if history.names == {name}:
+                    try:
+                        await asyncio.to_thread(
+                            history.remove_scratch, self._project_ctx.scratch_dir
+                        )
+                    except OSError as exc:
+                        return ToolError(
+                            f"Cannot remove scratch for {history.id}: {exc}", "execution"
+                        )
+                    del self._contexts[history.id]
+                    dropped.append(history.id)
+                history.names.remove(name)
+            if context_id is None:
+                self.catalog.remove_session(name)
+            reply: dict = {"dropped": dropped}
+            if not histories:
+                reply["message"] = f"Agent {name!r} had no context references."
+            return reply
+        finally:
+            self._destroying.remove(scope)
+            if not self._destroying:
+                self._destroy_idle.set()
+
+    def restore_session(
+        self, contexts: list[AgentContext], agents: list[AgentDefinition]
+    ) -> None:
+        """Initialize a fresh registry before tools and prompts are selected."""
+        self.catalog.restore_session(agents)
+        for history in contexts:
+            history.restore_scratch(self._project_ctx.scratch_dir)
+            self._contexts[history.id] = LiveContext(history)
+
+    async def finish_session(self) -> tuple[list[AgentContext], list[AgentDefinition]]:
+        """Settle turns while the loop is alive. Quit leaves scratch in place."""
+        self._closing = True
+        for waiter in self._destroy_waiters:
+            waiter.cancel()
+        await self.stop_and_settle()
+        # Cancelled waiters release their scopes in finally. A destroy already
+        # removing scratch must finish its bookkeeping before the snapshot.
+        await self._destroy_idle.wait()
+        return (
+            [copy.deepcopy(live.history) for live in self._contexts.values()],
+            copy.deepcopy(self.catalog.session_definitions()),
+        )
+
+    async def stop_and_settle(self) -> None:
+        """Close admission and settle every generation without waiting on tools."""
+        self.draining = True
+        runs = list(self._runs.values())
+        self._stop_runs(runs)
+        for run in runs:
+            await run.done_event.wait()
+
+    async def clear_session(self) -> None:
+        """Reset session-owned state after all users of its scratch have left."""
+        self.clear_epoch += 1
+        try:
+            await self.stop_and_settle()
+            await self._destroy_idle.wait()
+            for run in self._runs.values():
+                await run.wait_for_tools()
+            for live in self._contexts.values():
+                await asyncio.to_thread(
+                    live.history.remove_scratch, self._project_ctx.scratch_dir
+                )
+            self._contexts.clear()
+            self.catalog.clear_session()
+            self.clear_provider_blocks()
+        finally:
+            self.draining = self._closing
+
+    def cancel(self, name: str) -> bool:
+        """Compatibility adapter for /agent cancel."""
+        queued, working = self._stop_runs(
+            [r for r in self._runs.values() if r.agent_name == name]
+        )
+        cancelled = queued + working
         if cancelled:
             logger.debug("cancel: agent='{}' cancelled {} instance(s): {}",
                          name, len(cancelled), cancelled)

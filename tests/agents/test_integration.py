@@ -101,6 +101,7 @@ async def test_files_to_create_run_flow(tmp_path, monkeypatch):
         tools=None,
         deny_tools=None,
         context="temp",
+        contexts=[],
         source="project",
         status="idle",
         running_count=0,
@@ -222,7 +223,7 @@ async def test_definition_while_queued(tmp_path, monkeypatch, delete):
 
 
 @pytest.mark.asyncio
-async def test_tools_apply_but_context_is_still_inert(tmp_path, monkeypatch):
+async def test_preserved_defaults_start_independent_histories(tmp_path, monkeypatch):
     stall = Stall()
     folder, registry, provider, request = session(
         tmp_path,
@@ -249,6 +250,7 @@ async def test_tools_apply_but_context_is_still_inert(tmp_path, monkeypatch):
     registry.set_parent_config(load_config_for_provider("remote"))
     assert "run #2" in await request("call", name="r", task="second")
     await collect(request, 2, "second result")
+    assert len({row["context_id"] for row in registry.snapshot()}) == 2
     assert provider.models == ["L", "R"]
     for task, messages, schemas in zip(
         ["first", "second"], provider.requests, provider.schemas, strict=True
@@ -1410,3 +1412,748 @@ async def test_cut_off_creation_requires_resend(tmp_path, monkeypatch, options):
     saved = options.get("save", False)
     assert [row["source"] for row in rows] == ["project" if saved else "session"]
     assert (folder / "a.md").exists() is saved
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("name", ["list", "cancel", "stop", "destroy"])
+async def test_reserved_agent_names(tmp_path, monkeypatch, name):
+    folder, registry, provider, request = session(tmp_path, monkeypatch, [chunk("ok")])
+    role(folder, name=name)
+    row, = (await request())["agents"]
+    assert f"{name}.md" in row.get("problem", "")
+    problems = [row["problem"]]
+    assert isinstance(await request("call", name=name, task="inspect"), ToolError)
+    path = folder / f"{name}.md"
+    path.unlink()
+    for save in (False, True):
+        result = await create(registry, name=name, save=save)
+        assert isinstance(result, ToolError) and result.category == "validation"
+        assert not path.exists()
+        problems.append(str(result))
+    assert not registry.snapshot() and not provider.calls
+    for problem in problems:
+        assert "reserved" in problem.lower() and "/agent" in problem
+
+
+KEPT = 'context="preserved"'
+
+
+def context_id(reply):
+    found = re.search(r"\b[0-9a-f]{4}-[0-9a-f]{4}\b", reply)
+    assert found, reply
+    return found.group()
+
+
+@pytest.mark.asyncio
+async def test_default_kept_dispatch_ids(tmp_path, monkeypatch):
+    stops = [Stall() for _ in range(3)]
+    folder, _, provider, request = session(
+        tmp_path, monkeypatch, *([s, chunk("ok")] for s in stops), slots=3
+    )
+    role(folder, KEPT)
+    ids = {}
+    try:
+        for n, task in enumerate(("one", "two", "three"), 1):
+            ids[n] = context_id(await request("call", name="a", task=task))
+            await asyncio.wait_for(stops[n - 1].entered.wait(), 5)
+            pending = await request("read_result", run_id=n)
+            assert pending.get("context_id") == ids[n]
+            assert [m["content"] for m in provider.requests[-1] if m["role"] == "user"] == [task]
+        assert len(set(ids.values())) == 3
+        rows = (await request("status"))["agents"]
+        assert {r["run_id"]: r.get("context_id") for r in rows} == ids
+        for key in ids.values():
+            assert (tmp_path / "scratch" / key).is_dir()
+    finally:
+        for stop in stops:
+            stop.release.set()
+    for n, key in ids.items():
+        assert (await result_of(request, n))["context_id"] == key
+
+
+@pytest.mark.asyncio
+async def test_context_override_and_create_task(tmp_path, monkeypatch):
+    folder, registry, _, request = session(tmp_path, monkeypatch, [chunk("ok")])
+    role(folder, KEPT)
+    role(folder, name="b")
+    key = context_id(await dispatch(request, name="b", context="preserved"))
+    assert (await result_of(request))["context_id"] == key
+    await dispatch(request, 2, context="temp")
+    assert "context_id" not in await result_of(request, 2)
+    reply = await create(registry, name="c", context="preserved", task="inspect")
+    assert context_id(reply) == (await result_of(request, 3))["context_id"]
+    assert isinstance(await request("call", name="a", task=" "), ToolError)
+    assert len(registry.snapshot()) == 3
+
+
+async def kept_call(request, task="first", *, name="a", key=None, **extra):
+    if key is not None:
+        extra["context_id"] = key
+    reply = await request("call", name=name, task=task, **extra)
+    assert not isinstance(reply, ToolError), reply
+    actual = context_id(reply)
+    if key is not None:
+        assert actual == key
+    return actual
+
+
+def users(messages):
+    return [m["content"] for m in messages if m["role"] == "user"]
+
+
+@pytest.mark.asyncio
+async def test_continue_then_share(tmp_path, monkeypatch):
+    from datetime import datetime, timedelta
+
+    from ayder_cli.application import runtime_factory
+
+    class Clock:
+        instant = datetime(2026, 12, 19, 8)
+
+        @classmethod
+        def now(cls):
+            return cls.instant
+
+    monkeypatch.setattr(runtime_factory, "datetime", Clock)
+    folder, _, provider, request = session(
+        tmp_path, monkeypatch, [chunk("first answer")], [chunk("second answer")]
+    )
+    role(folder, KEPT)
+    (folder / "b.md").write_text('---\nprovider="remote"\ntools=["read_file"]\n---\nROLE_B')
+    key = await kept_call(request)
+    await collect(request, 1, "first answer")
+    Clock.instant += timedelta(minutes=5)
+    await kept_call(request, "again", key=key)
+    await collect(request, 2, "second answer")
+    one, two = provider.requests
+    assert two == one + [
+        {"role": "assistant", "content": "first answer"},
+        {"role": "user", "content": "again"},
+    ]
+    marker = tmp_path / "scratch" / key / "marker.txt"
+    marker.write_text("shared-marker")
+    provider.iterations.extend([
+        [calls(("read_file", {"file_path": str(marker)}))], [chunk("done")]
+    ])
+    await kept_call(request, "review", name="b", key=key)
+    await collect(request, 3, "done")
+    three = provider.requests[2]
+    assert three[1:] == two[1:] + [
+        {"role": "assistant", "content": "second answer"},
+        {"role": "user", "content": "review"},
+    ]
+    assert "Review." not in three[0]["content"]
+    assert "ROLE_B" in three[0]["content"] and "ROLE_B" not in two[0]["content"]
+    assert provider.models[2] == "R" and offered(provider, 2) == {"read_file", "report_outcome"}
+    assert "shared-marker" in tool_results(provider, 3)[0]
+
+
+@pytest.mark.asyncio
+async def test_followup_rebuilds_changed_inputs(tmp_path, monkeypatch):
+    from tests.tools.test_skill_tool import _write_skill
+
+    folder, registry, provider, request = session(tmp_path, monkeypatch, [chunk("ok")])
+    await create(registry, context="preserved")
+    key = await kept_call(request)
+    await collect(request, 1, "ok")
+    await create(registry, replace=True, system_prompt="EDITED")
+    await kept_call(request, "replace", key=key)
+    await collect(request, 2, "ok")
+    assert "EDITED" in provider.requests[-1][0]["content"]
+    _write_skill(tmp_path / "project", "alpha")
+    folder.mkdir(exist_ok=True)
+    for n, header in enumerate(('', 'tools=["read_file"]', 'skills=["alpha"]'), 3):
+        (folder / "a.md").write_text(f"---\n{header}\n---\nCHANGED")
+        await kept_call(request, f"step {n}", key=key)
+        await collect(request, n, "ok")
+        messages = provider.requests[-1]
+        assert "CHANGED" in messages[0]["content"]
+        assert len(users(messages)) == n
+        assert messages[0] != provider.requests[-2][0]
+    assert offered(provider, 3) == {"read_file", "report_outcome"}
+    assert "alpha" in messages[0]["content"]
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("failure", ["blank", "stream", "timeout"])
+async def test_no_old_deliverable(tmp_path, monkeypatch, failure):
+    stall = Stall()
+    script = {"blank": chunk("  "), "stream": RuntimeError("auth 401"), "timeout": stall}
+    folder, _, _, request = session(
+        tmp_path, monkeypatch, [chunk("first answer")], [script[failure]]
+    )
+    role(folder, KEPT)
+    key = await kept_call(request)
+    await collect(request, 1, "first answer")
+    await kept_call(request, "again", key=key, timeout_s=1)
+    if failure == "timeout":
+        await asyncio.wait_for(stall.entered.wait(), 5)
+    result = await result_of(request, 2)
+    assert result["status"] == "error"
+    assert result["error_kind"] == ("provider" if failure == "stream" else "run")
+    assert "first answer" not in result["result"]
+    if result["note_path"]:
+        assert "first answer" not in (tmp_path / "project" / result["note_path"]).read_text()
+
+
+def check_pairs(messages):
+    pending = set()
+    for message in messages:
+        if message["role"] == "tool":
+            assert message["tool_call_id"] in pending
+            pending.remove(message["tool_call_id"])
+        else:
+            assert not pending
+            pending.update(c["id"] for c in message.get("tool_calls") or [])
+    assert not pending
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("end", ["refused", "stream", "timeout"])
+async def test_continue_after_non_success(tmp_path, monkeypatch, end):
+    stall = Stall()
+    last = {"refused": chunk("declined"), "timeout": stall, "stream": RuntimeError("auth 401")}
+    folder, _, provider, request = session(
+        tmp_path, monkeypatch, [calls(report() if end == "refused" else READ)],
+        [last[end]], [chunk("done")]
+    )
+    role(folder, KEPT)
+    role(folder, name="b")
+    key = await kept_call(request, timeout_s=1)
+    if end == "timeout":
+        await asyncio.wait_for(stall.entered.wait(), 5)
+    result = await result_of(request)
+    assert result["status"] == ("refused" if end == "refused" else "error")
+    await kept_call(request, "review", name="b", key=key)
+    await collect(request, 2, "done")
+    assert users(provider.requests[-1]) == ["first", "review"]
+    assert tool_results(provider, 2)
+    check_pairs(provider.requests[-1])
+    if end == "stream":
+        assert "auth 401" in await request("call", name="a", task="retry", context_id=key)
+
+
+@pytest.mark.asyncio
+async def test_context_waiter_uses_no_slot(tmp_path, monkeypatch):
+    first, free, second = Stall(), Stall(), Stall()
+    folder, _, provider, request = session(
+        tmp_path, monkeypatch, [first, chunk("one")], [free, chunk("other")],
+        [second, chunk("two")], [chunk("three")], slots=2,
+    )
+    role(folder, KEPT)
+    role(folder, name="b")
+    try:
+        key = await kept_call(request)
+        await asyncio.wait_for(first.entered.wait(), 5)
+        await kept_call(request, "second", name="b", key=key)
+        await kept_call(request, "third", key=key)
+        await kept_call(request, "free")
+        await asyncio.wait_for(free.entered.wait(), 5)
+        assert users(provider.requests[-1]) == ["free"]
+        for n in (2, 3):
+            assert (await request("read_result", run_id=n))["status"] == "queued"
+        first.release.set()
+        await asyncio.wait_for(second.entered.wait(), 5)
+        assert users(provider.requests[-1]) == ["first", "second"]
+        second.release.set()
+        await collect(request, 3, "three")
+        assert users(provider.requests[-1]) == ["first", "second", "third"]
+    finally:
+        for gate in (first, free, second):
+            gate.release.set()
+    await collect(request, 4, "other")
+
+
+@pytest.mark.asyncio
+async def test_reject_context_mismatch(tmp_path, monkeypatch):
+    folder, registry, _, request = session(tmp_path, monkeypatch, [chunk("ok")])
+    role(folder, KEPT)
+    role(folder, name="b")
+    key = await kept_call(request)
+    await collect(request, 1, "ok")
+    for args in (dict(context="temp", context_id=key),
+                 dict(context_id="dead-beef" if key != "dead-beef" else "aaaa-bbbb"),
+                 dict(context_id=key, branch_name="agent/x")):
+        reply = await request("call", name="b", task="inspect", **args)
+        assert isinstance(reply, ToolError) and reply.category == "validation"
+        if "branch_name" in args:
+            assert key in reply and "project" in reply
+    assert len(registry.snapshot()) == 1
+
+
+@pytest.mark.asyncio
+async def test_context_listing_matches_history(tmp_path, monkeypatch):
+    stall = Stall()
+    folder, _, provider, request = session(
+        tmp_path, monkeypatch, [calls(READ)], [chunk("réponse")],
+        [stall, chunk("reviewed")], [chunk("done")],
+    )
+    (tmp_path / "project/README.md").write_text("İzmir 🌿")
+    role(folder, KEPT)
+    role(folder, name="b")
+    key = await kept_call(request)
+    await collect(request, 1, "réponse")
+    try:
+        await kept_call(request, "review", name="b", key=key)
+        await asyncio.wait_for(stall.entered.wait(), 5)
+        await kept_call(request, "later", key=key)
+        messages = provider.requests[-1]
+        assert "İzmir" in str(messages)
+        size = len(json.dumps(messages, ensure_ascii=False, separators=(",", ":")))
+        rows = (await request())["agents"]
+        assert len(rows) == 2
+        for row, peer in zip(rows, ["b", "a"], strict=True):
+            assert row.get("contexts") == [{
+                "id": key, "branch": None, "message_count": len(messages),
+                "characters": size, "other_agents": [peer], "run_id": 2,
+            }]
+    finally:
+        stall.release.set()
+    await collect(request, 3, "done")
+    assert (await request())["agents"][0]["contexts"][0]["run_id"] is None
+
+
+class HoldCancellation(asyncio.Event):
+    """Let a scripted stream acknowledge cancellation before it exits."""
+
+    def __init__(self):
+        super().__init__()
+        self.stopping = asyncio.Event()
+        self.finish = asyncio.Event()
+
+    async def wait(self):
+        try:
+            return await super().wait()
+        except asyncio.CancelledError:
+            self.stopping.set()
+            await self.finish.wait()
+            raise
+
+
+@pytest.mark.asyncio
+async def test_cancel_settles_queue_immediately(tmp_path, monkeypatch):
+    stall = Stall()
+    folder, registry, provider, request = session(tmp_path, monkeypatch, [stall, chunk("ok")])
+    role(folder)
+    role(folder, name="b")
+    completed = []
+    registry._on_complete = lambda rid, run: completed.append(rid)
+    try:
+        await dispatch(request)
+        await asyncio.wait_for(stall.entered.wait(), 5)
+        await dispatch(request, 2, "b")
+        started = asyncio.Event()
+
+        async def read():
+            started.set()
+            return await registry.await_run(2, 5)
+
+        waiter = asyncio.create_task(read())
+        await started.wait()
+        assert registry.cancel("b")
+        assert registry._runs[2].done_event.is_set()
+        assert (await waiter)["status"] == "cancelled"
+        assert registry.create_run("b", "also queued") == 3
+        assert registry.cancel("b") and registry._runs[3].done_event.is_set()
+    finally:
+        stall.release.set()
+    await collect(request, 1, "ok")
+    assert completed == [2, 3, 1] and provider.calls == 1
+
+
+@pytest.mark.asyncio
+async def test_stop_name_and_continue(tmp_path, monkeypatch):
+    stall = Stall()
+    hold = stall.release = HoldCancellation()
+    folder, _, provider, request = session(
+        tmp_path, monkeypatch, [calls(READ)], [stall], [chunk("done")]
+    )
+    role(folder, KEPT)
+    try:
+        key = await kept_call(request)
+        await asyncio.wait_for(stall.entered.wait(), 5)
+        await kept_call(request, "second", key=key)
+        waiting = asyncio.create_task(result_of(request, 2))
+        reply = await request("stop", name="a")
+        assert reply.get("cancelled") == [2] and reply.get("stopping") == [1]
+        await asyncio.wait_for(hold.stopping.wait(), 5)
+        assert (await waiting)["status"] == "cancelled"
+        assert (await request("read_result", run_id=1))["status"] == "working"
+    finally:
+        hold.finish.set()
+        hold.set()
+    assert (await result_of(request))["status"] == "cancelled"
+    await kept_call(request, "third", key=key)
+    await collect(request, 3, "done")
+    assert users(provider.requests[-1]) == ["first", "third"]
+    assert tool_results(provider, 2)
+    check_pairs(provider.requests[-1])
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("reset", [False, True])
+async def test_stop_one_visible_run(tmp_path, monkeypatch, reset):
+    first, second = Stall(), Stall()
+    folder, registry, _, request = session(
+        tmp_path, monkeypatch, [first], [second, chunk("ok")], slots=2
+    )
+    role(folder, KEPT)
+    try:
+        await kept_call(request)
+        await asyncio.wait_for(first.entered.wait(), 5)
+        if reset:
+            registry.new_generation()
+        await kept_call(request, "other")
+        await asyncio.wait_for(second.entered.wait(), 5)
+        assert (await request("stop", run_id=1)).get("stopping") == [1]
+        await asyncio.wait_for(registry._runs[1].done_event.wait(), 5)
+        assert registry._runs[1].status == "cancelled"
+        assert (await request("read_result", run_id=2))["status"] == "working"
+    finally:
+        first.release.set()
+        second.release.set()
+    await collect(request, 2, "ok")
+
+
+@pytest.mark.asyncio
+async def test_stop_target_validation(tmp_path, monkeypatch):
+    folder, _, _, request = session(tmp_path, monkeypatch, [chunk("ok")])
+    role(folder)
+    idle = await request("stop", name="a", raw=True)
+    assert not isinstance(idle, ToolError)
+    await dispatch(request)
+    await collect(request, 1, "ok")
+    for reply in (json.loads(idle), await request("stop", run_id=1)):
+        assert reply["cancelled"] == reply["stopping"] == []
+        assert reply["message"]
+    for args in (dict(name="ghost"), dict(run_id=999), {}, dict(name="a", run_id=1)):
+        result = await request("stop", raw=True, **args)
+        assert isinstance(result, ToolError) and result.category == "validation"
+
+
+async def repaired_agent_call(registry, args):
+    from tests.loops.turn_fakes import make_loop, tool_messages
+
+    main = ScriptedProvider(
+        [chunk(calls=[delta("cut", "agent", json.dumps(args)[:-1])])],
+        [chunk("ack")],
+    )
+    loop = make_loop(main, registry=creation_tools(registry), tool_tags=frozenset({"agents"}))
+    await loop.run()
+    return tool_messages(loop)[0]["content"]
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("action", ["stop", "destroy"])
+async def test_repaired_agent_control(tmp_path, monkeypatch, action):
+    stall = Stall()
+    _, registry, _, request = session(tmp_path, monkeypatch, [stall])
+    await create(registry, context="preserved")
+    try:
+        key = await kept_call(request)
+        await asyncio.wait_for(stall.entered.wait(), 5)
+        message = await repaired_agent_call(registry, dict(action=action, name="a"))
+        assert "cut off" in message and "resend" in message.lower()
+        assert (await request("read_result", run_id=1))["status"] == "working"
+        assert (await request())["agents"][0]["contexts"][0]["id"] == key
+        assert not isinstance(await request(action, name="a", raw=True), ToolError)
+        assert (await result_of(request))["status"] == "cancelled"
+    finally:
+        stall.release.set()
+
+
+@pytest.mark.asyncio
+async def test_repaired_agent_list(tmp_path, monkeypatch):
+    folder, registry, _, _ = session(tmp_path, monkeypatch, [chunk("ok")])
+    role(folder)
+    message = await repaired_agent_call(registry, dict(action="list"))
+    assert '"name": "a"' in message
+
+
+async def held_tool(tmp_path, monkeypatch, parallel):
+    import threading
+    from types import ModuleType
+
+    from tests.tools.plugin_fixtures import write_plugin
+
+    stall, next_call = Stall(), Stall()
+    folder, registry, provider, request = session(
+        tmp_path, monkeypatch, [stall, calls(("hold_tool", {}))],
+        [next_call, chunk("free result")], [chunk("follow-up")],
+    )
+    role(folder, KEPT)
+    role(folder, name="b")
+    plugin = write_plugin(folder.parent / "plugins", "hold", tags=("core",))
+    definition = plugin / "hold_defs.py"
+    definition.write_text(definition.read_text().replace(
+        "parameters=", f"parallel_safe={parallel}, parameters="
+    ))
+    control = ModuleType("held_tool_control")
+    control.entered = asyncio.Event()
+    control.loop = asyncio.get_running_loop()
+    control.release = threading.Event()
+    control.written = threading.Event()
+    monkeypatch.setitem(sys.modules, control.__name__, control)
+    (plugin / "hold_impl.py").write_text(
+        "import held_tool_control as control\n"
+        "from ayder_cli.core.result import ToolSuccess\n\n"
+        "def run():\n"
+        "    control.loop.call_soon_threadsafe(control.entered.set)\n"
+        "    if not control.release.wait(15):\n"
+        "        raise TimeoutError('test never released worker')\n"
+        "    control.marker.write_text('finished')\n"
+        "    control.written.set()\n"
+        "    return ToolSuccess('late answer')\n"
+    )
+    handed_off = False
+    try:
+        key = await kept_call(request)
+        await asyncio.wait_for(stall.entered.wait(), 5)
+        control.marker = tmp_path / "scratch" / key / "marker"
+        stall.release.set()
+        await asyncio.wait_for(control.entered.wait(), 5)
+        assert (await request("stop", name="a"))["stopping"] == [1]
+        assert (await result_of(request))["status"] == "cancelled"
+        handed_off = True
+        return key, control, next_call, provider, request, registry
+    finally:
+        stall.release.set()
+        if not handed_off:
+            control.release.set()
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("parallel", [False, True])
+async def test_stopped_tool_delays_reuse_only(
+    tmp_path, monkeypatch, restore_tool_tables, parallel
+):
+    key, control, next_call, provider, request, _ = await held_tool(
+        tmp_path, monkeypatch, parallel
+    )
+    try:
+        await kept_call(request, "review", name="b", key=key)
+        await request("call", name="b", task="free")
+        await asyncio.wait_for(next_call.entered.wait(), 5)
+        assert users(provider.requests[-1]) == ["free"]
+        assert (await request("read_result", run_id=2))["status"] == "queued"
+    finally:
+        control.release.set()
+        next_call.release.set()
+    await collect(request, 3, "free result")
+    await collect(request, 2, "follow-up")
+    assert control.marker.read_text() == "finished"
+    assert users(provider.requests[-1]) == ["first", "review"]
+    assert len(tool_results(provider, 2)) == 1
+    assert "late answer" not in tool_results(provider, 2)[0]
+    check_pairs(provider.requests[-1])
+
+
+async def destroy(request, name="a", **options):
+    reply = await request("destroy", name=name, raw=True, **options)
+    assert not isinstance(reply, ToolError), reply
+    return json.loads(reply)
+
+
+@pytest.mark.asyncio
+async def test_destroy_shared_then_last(tmp_path, monkeypatch):
+    folder, registry, _, request = session(tmp_path, monkeypatch, [chunk("ok")])
+    await create(registry, context="preserved")
+    role(folder, name="b")
+    key = await kept_call(request)
+    await collect(request, 1, "ok")
+    scratch = tmp_path / "scratch" / key
+    marker = scratch / "keep"
+    marker.write_text("ok")
+    await kept_call(request, "review", name="b", key=key)
+    await collect(request, 2, "ok")
+    for invalid in ({"name": "a", "context_id": ""}, {"name": "a", "run_id": 1}, {}):
+        error = await request("destroy", raw=True, **invalid)
+        assert isinstance(error, ToolError) and error.category == "validation"
+    assert (await destroy(request, context_id=key))["dropped"] == []
+    a_row, b_row = (await request())["agents"]
+    assert a_row["contexts"] == [] and b_row["contexts"][0]["other_agents"] == []
+    assert marker.read_text() == "ok"
+    await kept_call(request, "again", name="b", key=key)
+    await collect(request, 3, "ok")
+    assert (await destroy(request, "b"))["dropped"] == [key]
+    assert not scratch.exists() and (folder / "b.md").read_text() == "Review."
+    assert isinstance(await request("call", name="b", task="new", context_id=key), ToolError)
+    assert (await destroy(request))["message"]
+    assert [row["name"] for row in (await request())["agents"]] == ["b"]
+    assert (await result_of(request))["status"] == "done"
+
+
+@pytest.mark.asyncio
+async def test_destroy_stops_only_its_scope(tmp_path, monkeypatch):
+    stalls = [Stall() for _ in range(3)]
+    _, registry, _, request = session(
+        tmp_path, monkeypatch, *([s] for s in stalls), slots=3
+    )
+    await create(registry, context="preserved")
+    try:
+        first = await kept_call(request)
+        await asyncio.wait_for(stalls[0].entered.wait(), 5)
+        second = await kept_call(request, "other")
+        await asyncio.wait_for(stalls[1].entered.wait(), 5)
+        await dispatch(request, 3, context="temp")
+        await asyncio.wait_for(stalls[2].entered.wait(), 5)
+        assert (await destroy(request, context_id=first))["dropped"] == [first]
+        assert (await result_of(request))["status"] == "cancelled"
+        assert [r["status"] for r in registry.snapshot()[:2]] == ["working", "working"]
+        assert (await destroy(request))["dropped"] == [second]
+        assert all(r["status"] == "cancelled" for r in registry.snapshot())
+        assert not (await request())["agents"]
+    finally:
+        for stall in stalls:
+            stall.release.set()
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("scoped", [False, True])
+async def test_destroy_hidden_session(tmp_path, monkeypatch, scoped):
+    folder, registry, _, request = session(tmp_path, monkeypatch, [chunk("ok")])
+    await create(registry, context="preserved")
+    key = await kept_call(request)
+    await collect(request, 1, "ok")
+    role(folder)
+    await destroy(request, **({"context_id": key} if scoped else {}))
+    assert (folder / "a.md").read_text() == "Review."
+    (folder / "a.md").unlink()
+    rows = (await request())["agents"]
+    assert [row["source"] for row in rows] == (["session"] if scoped else [])
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("scoped", [False, True])
+@pytest.mark.parametrize("shared", [False, True])
+async def test_destroy_excludes_new_work(tmp_path, monkeypatch, shared, scoped):
+    stall = Stall()
+    hold = stall.release = HoldCancellation()
+    folder, registry, _, request = session(
+        tmp_path, monkeypatch, [stall], [chunk("ok")], slots=2
+    )
+    await create(registry, context="preserved")
+    role(folder, name="b")
+    key = await kept_call(request)
+    await asyncio.wait_for(stall.entered.wait(), 5)
+    if shared:
+        await kept_call(request, "join", name="b", key=key)
+    draining = asyncio.create_task(destroy(request, context_id=key if scoped else None))
+    stopping = asyncio.create_task(hold.stopping.wait())
+
+    def refused(reply):
+        assert isinstance(reply, ToolError) and "destroy" in reply.lower()
+
+    try:
+        await asyncio.wait([draining, stopping], return_when=asyncio.FIRST_COMPLETED)
+        if draining.done():
+            await draining
+            pytest.fail("destroy returned before cancellation cleanup")
+        assert (tmp_path / "scratch" / key).is_dir()
+        assert (await request())["agents"][0]["contexts"][0]["id"] == key
+        refused(await request("call", name="a", task="again", context_id=key))
+        refused(await request("destroy", name="a", raw=True))
+        refused(await create(registry, replace=True))
+        independent = await request("call", name="a", task="separate")
+        if scoped:
+            assert not isinstance(independent, ToolError)
+        else:
+            refused(independent)
+        other = await request("call", name="b", task="again", context_id=key)
+        if shared:
+            assert not isinstance(other, ToolError)
+        else:
+            refused(other)
+    finally:
+        stopping.cancel()
+        hold.finish.set()
+        hold.set()
+    reply = await draining
+    assert reply["dropped"] == ([] if shared else [key])
+    for row in registry.snapshot():
+        if row["run_id"] != 1:
+            await collect(request, row["run_id"], "ok")
+    assert (tmp_path / "scratch" / key).exists() is shared
+
+
+@pytest.mark.asyncio
+async def test_destroy_waits_for_started_tool(tmp_path, monkeypatch, restore_tool_tables):
+    key, control, _, _, request, registry = await held_tool(tmp_path, monkeypatch, False)
+    entered = asyncio.Event()
+
+    async def remove():
+        entered.set()
+        return await registry.destroy("a")
+
+    try:
+        draining = asyncio.create_task(remove())
+        await entered.wait()
+        assert not draining.done()
+        reply = await request("call", name="b", task="join", context_id=key)
+        assert isinstance(reply, ToolError) and "destroy" in reply.lower()
+        assert control.marker.parent.is_dir()
+    finally:
+        control.release.set()
+    assert (await draining)["dropped"] == [key]
+    assert control.written.is_set() and not control.marker.parent.exists()
+
+
+@pytest.mark.asyncio
+async def test_destroy_ignores_swapped_link(tmp_path, monkeypatch):
+    folder, _, _, request = session(tmp_path, monkeypatch, [chunk("ok")])
+    role(folder, KEPT)
+    key = await kept_call(request)
+    await collect(request, 1, "ok")
+    scratch = tmp_path / "scratch" / key
+    scratch.rename(tmp_path / "original")
+    outside = tmp_path / "outside"
+    outside.mkdir()
+    (outside / "keep").write_text("safe")
+    scratch.symlink_to(outside)
+    assert (await destroy(request))["dropped"] == [key]
+    assert (outside / "keep").read_text() == "safe"
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("share", [False, True])
+async def test_missing_owner_reserves_name(tmp_path, monkeypatch, share):
+    folder, registry, _, request = session(tmp_path, monkeypatch, [chunk("ok")])
+    role(folder, KEPT)
+    key = await kept_call(request)
+    await collect(request, 1, "ok")
+    path = folder / "a.md"
+    path.unlink()
+    rows = (await request())["agents"]
+    assert rows and rows[0].get("problem") == "file missing"
+    assert rows[0]["source"] == "project" and rows[0]["contexts"][0]["id"] == key
+    result = await request("call", name="a", task="again", context_id=key)
+    assert isinstance(result, ToolError) and "file missing" in result
+    for save in (True, False):
+        for replace in (True, False):
+            error = await create(registry, save=save, replace=replace)
+            assert isinstance(error, ToolError) and "file missing" in error
+            assert not path.exists()
+    if share:
+        role(folder, name="b")
+        await kept_call(request, "review", name="b", key=key)
+        await collect(request, 2, "ok")
+    assert (await destroy(request))["dropped"] == ([] if share else [key])
+    assert not isinstance(await create(registry), ToolError)
+    assert (await request())["agents"][0]["contexts"] == []
+
+
+@pytest.mark.asyncio
+async def test_reappearing_owner(tmp_path, monkeypatch):
+    folder, _, provider, request = session(tmp_path, monkeypatch, [chunk("ok")])
+    role(folder, KEPT)
+    key = await kept_call(request)
+    await collect(request, 1, "ok")
+    path = folder / "a.md"
+    path.unlink()
+    rows = (await request())["agents"]
+    assert rows and rows[0].get("problem") == "file missing"
+    path.write_text("RESTORED")
+    await kept_call(request, "again", key=key)
+    await collect(request, 2, "ok")
+    assert "RESTORED" in provider.requests[-1][0]["content"]
+    assert users(provider.requests[-1]) == ["first", "again"]

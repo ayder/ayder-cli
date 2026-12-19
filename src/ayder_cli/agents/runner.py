@@ -13,6 +13,7 @@ from datetime import datetime
 from typing import Any, Callable
 
 from ayder_cli.agents.callbacks import AgentCallbacks
+from ayder_cli.agents.contexts import LiveContext
 from ayder_cli.agents.definition import AgentDefinition
 from ayder_cli.application.runtime_factory import SessionTags, create_agent_runtime
 from ayder_cli.log import get_logger
@@ -58,7 +59,11 @@ class AgentRunner:
         session_tags: SessionTags = "profile",
         read_permissions: Callable[[], set[str]] | None = None,
         record_denial: Callable[[str, str], None] | None = None,
+        context: LiveContext | None = None,
+        track_tool: Callable[[], Callable[[], None]] | None = None,
     ) -> None:
+        self._context = context
+        self._track_tool = track_tool
         self._agent_config = agent_config
         self._parent_config = parent_config
         self._project_ctx = project_ctx
@@ -157,6 +162,7 @@ class AgentRunner:
             report = OutcomeRecorder()
             rt = create_agent_runtime(
                 outcome_recorder=report,
+                context=self._context,
                 agent_config=self._agent_config,
                 parent_config=self._parent_config,
                 project_ctx=self._project_ctx,
@@ -172,10 +178,14 @@ class AgentRunner:
                 on_progress=self._on_progress,
             )
 
-            messages = [
-                {"role": "system", "content": rt.system_prompt},
-                {"role": "user", "content": task},
-            ]
+            messages = self._context.history.messages if self._context else []
+            system = {"role": "system", "content": rt.system_prompt}
+            if messages:
+                messages[0] = system
+            else:
+                messages.append(system)
+            turn_start = len(messages)
+            messages.append({"role": "user", "content": task})
 
             loop_config = ChatLoopConfig(
                 model=rt.config.model,
@@ -187,6 +197,7 @@ class AgentRunner:
                 tool_tags=rt.tool_tags,
                 agent_permissions=self._read_permissions,
                 record_denial=self._record_denial,
+                track_tool=self._track_tool,
                 max_history=rt.config.max_history_messages,
                 max_iterations=self._agent_config.max_iterations or 0,
                 session_id=self._session_id,
@@ -216,7 +227,7 @@ class AgentRunner:
                 if not self._cancelled:
                     self._cancel_event.set()
                     self.status = "timeout"
-                    content = self._final_message(messages) or "Agent timed out before producing output."
+                    content = self._final_message(messages[turn_start:]) or "Agent timed out before producing output."
                     err = (
                         f"Agent FAILED because it exceeded its {self._timeout}s timeout before "
                         f"finishing (not an error in the work, and any partial output above is "
@@ -248,7 +259,7 @@ class AgentRunner:
                 logger.info(
                     "run cancelled: agent='{}' run_id={}", self.agent_name, self.run_id,
                 )
-                content = self._final_message(messages) or "Agent cancelled before finishing."
+                content = self._final_message(messages[turn_start:]) or "Agent cancelled before finishing."
                 err = "Agent cancelled by request."
                 return AgentRunOutcome(
                     "cancelled", content, err, self._persist_note(task, "cancelled", content, err)
@@ -275,7 +286,7 @@ class AgentRunner:
                     "run failed (turn outcome): agent='{}' run_id={} error_chars={}",
                     self.agent_name, self.run_id, len(err),
                 )
-                content = self._final_message(messages)
+                content = self._final_message(messages[turn_start:])
                 return AgentRunOutcome(
                     "error", content, err, self._persist_note(task, "error", content, err),
                     "provider" if outcome.stage == "llm" else "run",

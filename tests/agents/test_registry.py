@@ -71,7 +71,7 @@ class TestAgentRegistry:
         assert registry.list_agents() == [
             dict(name=name, description="(no description)", source="project",
                  model="parent-model", provider="openai", status="idle", running_count=0,
-                 tools=None, deny_tools=None, context="temp")
+                 tools=None, deny_tools=None, context="temp", contexts=[])
             for name in ("reviewer", "writer")
         ]
 
@@ -263,21 +263,25 @@ class TestAgentRegistry:
         assert registry._runs[run1].status == "done"
         assert registry._runs[run2].status == "done"
 
-    def test_cancel_all_by_name(self, registry):
-        """cancel() cancels all instances with the given name."""
-        mock1 = MagicMock()
-        mock1.agent_name = "reviewer"
-        mock1.cancel.return_value = True
-        mock2 = MagicMock()
-        mock2.agent_name = "reviewer"
-        mock2.cancel.return_value = True
+    @pytest.mark.asyncio
+    async def test_cancel_all_by_name(self, tmp_path, monkeypatch):
+        from tests.agents.test_integration import Stall, dispatch, role, session
 
-        registry._active[1] = mock1
-        registry._active[2] = mock2
-
-        assert registry.cancel("reviewer") is True
-        mock1.cancel.assert_called_once()
-        mock2.cancel.assert_called_once()
+        one, two = Stall(), Stall()
+        folder, registry, _, request = session(
+            tmp_path, monkeypatch, [one], [two], slots=2
+        )
+        role(folder)
+        try:
+            for n, gate in enumerate((one, two), 1):
+                await dispatch(request, n)
+                await asyncio.wait_for(gate.entered.wait(), 5)
+            assert registry.cancel("a") is True
+            for n in (1, 2):
+                assert (await registry.await_run(n, 5))["status"] == "cancelled"
+        finally:
+            one.release.set()
+            two.release.set()
 
     def test_cancel_not_running(self, registry):
         assert registry.cancel("reviewer") is False
@@ -308,23 +312,41 @@ class TestAgentRegistry:
         }
         assert registry.active_count == 2
 
-    def test_get_running_count(self, registry):
-        """get_running_count returns count of active instances by name."""
-        mock1 = MagicMock()
-        mock1.agent_name = "reviewer"
-        mock2 = MagicMock()
-        mock2.agent_name = "reviewer"
-        registry._active[1] = mock1
-        registry._active[2] = mock2
-        assert registry.get_running_count("reviewer") == 2
-        assert registry.get_running_count("writer") == 0
+    @pytest.mark.asyncio
+    async def test_get_running_count(self, tmp_path, monkeypatch):
+        from tests.agents.test_integration import Stall, chunk, dispatch, role, session
 
-    def test_get_status_running_aggregate(self, registry):
-        """get_status returns 'running' if any instance is active."""
-        mock1 = MagicMock()
-        mock1.agent_name = "reviewer"
-        registry._active[1] = mock1
-        assert registry.get_status("reviewer") == "running"
+        one, two = Stall(), Stall()
+        folder, registry, _, request = session(
+            tmp_path, monkeypatch, [one, chunk("ok")], [two, chunk("ok")], slots=2
+        )
+        role(folder)
+        try:
+            for n, gate in enumerate((one, two), 1):
+                await dispatch(request, n)
+                await asyncio.wait_for(gate.entered.wait(), 5)
+            assert registry.get_running_count("a") == 2
+            assert registry.get_running_count("b") == 0
+        finally:
+            one.release.set()
+            two.release.set()
+        for n in (1, 2):
+            await registry.await_run(n, 5)
+
+    @pytest.mark.asyncio
+    async def test_get_status_running_aggregate(self, tmp_path, monkeypatch):
+        from tests.agents.test_integration import Stall, chunk, dispatch, role, session
+
+        stall = Stall()
+        folder, registry, _, request = session(tmp_path, monkeypatch, [stall, chunk("ok")])
+        role(folder)
+        try:
+            await dispatch(request)
+            await asyncio.wait_for(stall.entered.wait(), 5)
+            assert registry.get_status("a") == "running"
+        finally:
+            stall.release.set()
+        await registry.await_run(1, 5)
 
     def test_get_status_settled(self, registry):
         """get_status returns settled status when not running."""

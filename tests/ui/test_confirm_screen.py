@@ -387,6 +387,8 @@ class TestRunTuiPermissions:
         monkeypatch.setattr(tui, "get_log_dir", lambda: tmp_path)  # stderr.log goes here
         with patch('ayder_cli.tui.AyderApp') as MockApp:
             mock_instance = MagicMock()
+            mock_instance.settled_contexts = []
+            mock_instance.settled_agents = []
             mock_instance.return_code = 0  # a bare MagicMock is truthy
             MockApp.return_value = mock_instance
             run_tui(permissions={"r", "w"})
@@ -400,6 +402,8 @@ class TestRunTuiPermissions:
                 initial_messages=None,
                 resume_session_id=None,
                 resume_scratch_dir=None,
+                agent_contexts=None,
+                session_agents=None,
                 session_name=None,
                 log_settings=None,
                 first_run=False,
@@ -413,6 +417,8 @@ class TestRunTuiPermissions:
         monkeypatch.setattr(tui, "get_log_dir", lambda: tmp_path)  # stderr.log goes here
         with patch('ayder_cli.tui.AyderApp') as MockApp:
             mock_instance = MagicMock()
+            mock_instance.settled_contexts = []
+            mock_instance.settled_agents = []
             mock_instance.return_code = 0  # a bare MagicMock is truthy
             MockApp.return_value = mock_instance
             run_tui()
@@ -426,6 +432,8 @@ class TestRunTuiPermissions:
                 initial_messages=None,
                 resume_session_id=None,
                 resume_scratch_dir=None,
+                agent_contexts=None,
+                session_agents=None,
                 session_name=None,
                 log_settings=None,
                 first_run=False,

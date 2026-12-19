@@ -19,6 +19,7 @@ from ayder_cli.core.reasoning import validate_effort
 from ayder_cli.core.context_manager_factory import context_manager_factory
 
 if TYPE_CHECKING:
+    from ayder_cli.agents.contexts import LiveContext
     from ayder_cli.agents.definition import AgentDefinition
     from ayder_cli.agents.tool import OutcomeRecorder
 from ayder_cli.core.context import ProjectContext, new_scratch_dir, reusable_scratch_dir
@@ -266,6 +267,7 @@ def create_agent_runtime(
     permissions: set[str],
     session_tags: SessionTags = "profile",
     outcome_recorder: OutcomeRecorder | None = None,
+    context: LiveContext | None = None,
 ) -> RuntimeComponents:
     """Assemble runtime components for a single agent run.
 
@@ -345,15 +347,12 @@ def create_agent_runtime(
         "tool output are not. Do not truncate it and do not add a separate summary block."
     )
     tool_prompts = tool_registry.get_system_prompts(tags=tool_tags)
-    # Each run gets its own directory inside the session's scratch directory,
-    # which the shared ProjectContext already admits.
-    agent_scratch = None
-    if project_ctx.scratch_dir is not None:
+    agent_scratch = context.history.scratch_dir if context else None
+    if context is None and project_ctx.scratch_dir is not None:
         label = "agent-" + re.sub(r"[^A-Za-z0-9_-]", "-", agent_config.name)
         agent_scratch = new_scratch_dir(project_ctx.root, parent=project_ctx.scratch_dir, label=label)
-        if agent_scratch is not None:
-            # fetch_web's relative save_to and spill files go to the agent's own directory.
-            tool_registry.web_state.scratch_dir = agent_scratch.resolve()
+    if agent_scratch is not None:
+        tool_registry.web_state.scratch_dir = agent_scratch.resolve()
     environment_prompt = build_environment_prompt(
         project_ctx.root, datetime.now().astimezone(), agent_scratch,
         flags=permission_flags(permissions),
@@ -365,6 +364,15 @@ def create_agent_runtime(
 
     # Freeze agent system prompt after tool schemas are known.
     tool_schemas = tool_registry.get_schemas(tags=tool_tags)
+    if context is not None:
+        # Environment time changes independently of the actual prompt inputs.
+        inputs = (
+            identity_prefix, agent_config.system_prompt, tool_schemas, tool_prompts,
+            skills_setting, permission_flags(permissions), project_ctx.root, agent_scratch,
+        )
+        if context.prompt_inputs == inputs and context.history.messages:
+            system_prompt = context.history.messages[0]["content"]
+        context.prompt_inputs = inputs
     context_mgr.freeze_system_prompt(system_prompt, tool_schemas)
 
     llm_provider = _maybe_wrap_with_retry(llm_provider, cfg, context_mgr)

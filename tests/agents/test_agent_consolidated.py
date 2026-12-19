@@ -23,8 +23,10 @@ class TestDefinition:
 
     def test_action_enum_and_required(self):
         props = AGENT_TOOL_DEFINITION.parameters["properties"]
-        assert set(props["action"]["enum"]) == {"call", "list", "status", "read_result"}
+        assert set(props["action"]["enum"]) == {"call", "list", "status", "read_result", "stop", "destroy"}
         assert AGENT_TOOL_DEFINITION.parameters["required"] == ["action"]
+        assert props["context_id"]["type"] == "string"
+        assert props["context"]["enum"] == ["temp", "preserved"]
         for p in ("name", "task", "task_id", "branch_name", "run_id", "wait", "timeout_s"):
             assert p in props
 
@@ -56,7 +58,7 @@ class TestDispatch:
         reg = _reg()
         reg.create_run.return_value = 7
         reg.run_label.return_value = "TASK-003"
-        reg.dispatch_details.return_value = ([], [])
+        reg.dispatch_details.return_value = ([], [], None)
         out = create_agent_handler(reg)(action="call", name="coder", task="do it")
         assert "run #7" in out and "read_result" in out and "TASK-003" in out
         assert "(working)" not in out
