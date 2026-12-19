@@ -1479,3 +1479,197 @@ async def test_context_override_and_create_task(tmp_path, monkeypatch):
     assert context_id(reply) == (await result_of(request, 3))["context_id"]
     assert isinstance(await request("call", name="a", task=" "), ToolError)
     assert len(registry.snapshot()) == 3
+
+
+async def kept_call(request, task="first", *, name="a", key=None, **extra):
+    if key is not None:
+        extra["context_id"] = key
+    reply = await request("call", name=name, task=task, **extra)
+    assert not isinstance(reply, ToolError), reply
+    actual = context_id(reply)
+    if key is not None:
+        assert actual == key
+    return actual
+
+
+def users(messages):
+    return [m["content"] for m in messages if m["role"] == "user"]
+
+
+@pytest.mark.asyncio
+async def test_continue_then_share(tmp_path, monkeypatch):
+    from datetime import datetime, timedelta
+
+    from ayder_cli.application import runtime_factory
+
+    class Clock:
+        instant = datetime(2026, 12, 19, 8)
+
+        @classmethod
+        def now(cls):
+            return cls.instant
+
+    monkeypatch.setattr(runtime_factory, "datetime", Clock)
+    folder, _, provider, request = session(
+        tmp_path, monkeypatch, [chunk("first answer")], [chunk("second answer")]
+    )
+    role(folder, KEPT)
+    (folder / "b.md").write_text('---\nprovider="remote"\ntools=["read_file"]\n---\nROLE_B')
+    key = await kept_call(request)
+    await collect(request, 1, "first answer")
+    Clock.instant += timedelta(minutes=5)
+    await kept_call(request, "again", key=key)
+    await collect(request, 2, "second answer")
+    one, two = provider.requests
+    assert two == one + [
+        {"role": "assistant", "content": "first answer"},
+        {"role": "user", "content": "again"},
+    ]
+    marker = tmp_path / "scratch" / key / "marker.txt"
+    marker.write_text("shared-marker")
+    provider.iterations.extend([
+        [calls(("read_file", {"file_path": str(marker)}))], [chunk("done")]
+    ])
+    await kept_call(request, "review", name="b", key=key)
+    await collect(request, 3, "done")
+    three = provider.requests[2]
+    assert three[1:] == two[1:] + [
+        {"role": "assistant", "content": "second answer"},
+        {"role": "user", "content": "review"},
+    ]
+    assert "ROLE_B" in three[0]["content"] and "ROLE_B" not in two[0]["content"]
+    assert provider.models[2] == "R" and offered(provider, 2) == {"read_file", "report_outcome"}
+    assert "shared-marker" in tool_results(provider, 3)[0]
+
+
+@pytest.mark.asyncio
+async def test_followup_rebuilds_changed_inputs(tmp_path, monkeypatch):
+    from tests.tools.test_skill_tool import _write_skill
+
+    folder, registry, provider, request = session(tmp_path, monkeypatch, [chunk("ok")])
+    await create(registry, context="preserved")
+    key = await kept_call(request)
+    await collect(request, 1, "ok")
+    await create(registry, replace=True, system_prompt="EDITED")
+    await kept_call(request, "replace", key=key)
+    await collect(request, 2, "ok")
+    assert "EDITED" in provider.requests[-1][0]["content"]
+    _write_skill(tmp_path / "project", "alpha")
+    folder.mkdir(exist_ok=True)
+    for n, header in enumerate(('', 'tools=["read_file"]', 'skills=["alpha"]'), 3):
+        (folder / "a.md").write_text(f"---\n{header}\n---\nCHANGED")
+        await kept_call(request, f"step {n}", key=key)
+        await collect(request, n, "ok")
+        messages = provider.requests[-1]
+        assert "CHANGED" in messages[0]["content"]
+        assert len(users(messages)) == n
+        assert messages[0] != provider.requests[-2][0]
+    assert offered(provider, 3) == {"read_file", "report_outcome"}
+    assert "alpha" in messages[0]["content"]
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("failure", ["blank", "stream", "timeout"])
+async def test_no_old_deliverable(tmp_path, monkeypatch, failure):
+    stall = Stall()
+    script = {"blank": chunk("  "), "stream": RuntimeError("auth 401"), "timeout": stall}
+    folder, _, _, request = session(
+        tmp_path, monkeypatch, [chunk("first answer")], [script[failure]]
+    )
+    role(folder, KEPT)
+    key = await kept_call(request)
+    await collect(request, 1, "first answer")
+    await kept_call(request, "again", key=key, timeout_s=1)
+    if failure == "timeout":
+        await asyncio.wait_for(stall.entered.wait(), 5)
+    result = await result_of(request, 2)
+    assert result["status"] == "error"
+    assert result["error_kind"] == ("provider" if failure == "stream" else "run")
+    assert "first answer" not in result["result"]
+    if result["note_path"]:
+        assert "first answer" not in (tmp_path / "project" / result["note_path"]).read_text()
+
+
+def check_pairs(messages):
+    pending = set()
+    for message in messages:
+        if message["role"] == "tool":
+            assert message["tool_call_id"] in pending
+            pending.remove(message["tool_call_id"])
+        else:
+            assert not pending
+            pending.update(c["id"] for c in message.get("tool_calls") or [])
+    assert not pending
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("end", ["refused", "stream", "timeout"])
+async def test_continue_after_non_success(tmp_path, monkeypatch, end):
+    stall = Stall()
+    last = {"refused": chunk("declined"), "timeout": stall, "stream": RuntimeError("auth 401")}
+    folder, _, provider, request = session(
+        tmp_path, monkeypatch, [calls(report() if end == "refused" else READ)],
+        [last[end]], [chunk("done")]
+    )
+    role(folder, KEPT)
+    role(folder, name="b")
+    key = await kept_call(request, timeout_s=1)
+    if end == "timeout":
+        await asyncio.wait_for(stall.entered.wait(), 5)
+    result = await result_of(request)
+    assert result["status"] == ("refused" if end == "refused" else "error")
+    await kept_call(request, "review", name="b", key=key)
+    await collect(request, 2, "done")
+    assert users(provider.requests[-1]) == ["first", "review"]
+    assert tool_results(provider, 2)
+    check_pairs(provider.requests[-1])
+    if end == "stream":
+        assert "auth 401" in await request("call", name="a", task="retry", context_id=key)
+
+
+@pytest.mark.asyncio
+async def test_context_waiter_uses_no_slot(tmp_path, monkeypatch):
+    first, free, second = Stall(), Stall(), Stall()
+    folder, _, provider, request = session(
+        tmp_path, monkeypatch, [first, chunk("one")], [free, chunk("other")],
+        [second, chunk("two")], [chunk("three")], slots=2,
+    )
+    role(folder, KEPT)
+    role(folder, name="b")
+    try:
+        key = await kept_call(request)
+        await asyncio.wait_for(first.entered.wait(), 5)
+        await kept_call(request, "second", name="b", key=key)
+        await kept_call(request, "third", key=key)
+        await kept_call(request, "free")
+        await asyncio.wait_for(free.entered.wait(), 5)
+        assert users(provider.requests[-1]) == ["free"]
+        for n in (2, 3):
+            assert (await request("read_result", run_id=n))["status"] == "queued"
+        first.release.set()
+        await asyncio.wait_for(second.entered.wait(), 5)
+        assert users(provider.requests[-1]) == ["first", "second"]
+        second.release.set()
+        await collect(request, 3, "three")
+        assert users(provider.requests[-1]) == ["first", "second", "third"]
+    finally:
+        for gate in (first, free, second):
+            gate.release.set()
+    await collect(request, 4, "other")
+
+
+@pytest.mark.asyncio
+async def test_reject_context_mismatch(tmp_path, monkeypatch):
+    folder, registry, _, request = session(tmp_path, monkeypatch, [chunk("ok")])
+    role(folder, KEPT)
+    role(folder, name="b")
+    key = await kept_call(request)
+    await collect(request, 1, "ok")
+    for args in (dict(context="temp", context_id=key),
+                 dict(context_id="dead-beef" if key != "dead-beef" else "aaaa-bbbb"),
+                 dict(context_id=key, branch_name="agent/x")):
+        reply = await request("call", name="b", task="inspect", **args)
+        assert isinstance(reply, ToolError) and reply.category == "validation"
+        if "branch_name" in args:
+            assert key in reply and "project" in reply
+    assert len(registry.snapshot()) == 1

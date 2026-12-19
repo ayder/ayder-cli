@@ -16,7 +16,7 @@ import time
 from typing import Any, Callable
 
 from ayder_cli.agents.catalog import AgentCatalog
-from ayder_cli.agents.contexts import AgentContext, new_context
+from ayder_cli.agents.contexts import LiveContext, new_context
 from ayder_cli.agents.definition import AgentDefinition
 from ayder_cli.agents.run import AgentRun
 from ayder_cli.agents.runner import AgentRunner, AgentRunOutcome
@@ -64,7 +64,7 @@ def _compose_agent_prompt(
 ) -> str:
     """Build the agent's user turn from the orchestrator's inputs.
 
-    The agent sees ONLY this string. When the orchestrator passed a task_id we
+    Each run appends this turn to its conversation. When the orchestrator passed a task_id we
     embed the resolved task file verbatim (the agent "receives the task file
     itself" instead of relying on the orchestrator to paste it); a branch_name
     becomes a commit directive; the free-text `task` is folded in as the
@@ -155,7 +155,7 @@ class AgentRegistry:
         self._on_complete = on_complete
         self._loop: asyncio.AbstractEventLoop | None = None
         self._active: dict[int, AgentRunner] = {}  # run_id -> runner
-        self._contexts: dict[str, AgentContext] = {}
+        self._contexts: dict[str, LiveContext] = {}
         self._run_counter: int = 0
         self._runs: dict[int, AgentRun] = {}
         self._current_generation: int = 0
@@ -281,6 +281,7 @@ class AgentRegistry:
         branch_name: str | None = None,
         base_branch: str | None = None,
         timeout: int | None = None,
+        context_id: str | None = None,
         context: str | None = None,
     ) -> int | str:
         """Create an AgentRun and schedule it. MUST run on the event loop.
@@ -332,7 +333,7 @@ class AgentRegistry:
                 )
             resolved_task_id = task_meta[0]
 
-        # The agent's ENTIRE user turn is the composed prompt — it has no other
+        # Each new turn needs an instruction, even if the run has prior
         # context. Require SOME concrete instruction: a non-empty task or a
         # resolved task_id. A blank dispatch makes the agent reply "I don't have a
         # task assigned yet" after burning a full run, so reject it here.
@@ -340,7 +341,7 @@ class AgentRegistry:
             return ToolError(
                 f"Error: empty task — '{name}' was NOT dispatched. Pass a concrete `task` "
                 "(what to do, which files/branch, the acceptance criteria) and/or a `task_id` "
-                "that resolves to a file in .ayder/tasks/. The agent sees nothing else.",
+                "that resolves to a file in .ayder/tasks/.",
                 "validation",
             )
 
@@ -360,7 +361,6 @@ class AgentRegistry:
                              "execution")
 
         branch = branch_name.strip() if branch_name and branch_name.strip() else None
-        prompt = _compose_agent_prompt(task, task_meta, branch)
         task_preview = _preview(task)
 
         effective_timeout = self._agent_timeout
@@ -371,9 +371,24 @@ class AgentRegistry:
         if mode not in ("preserved", "temp"):
             return ToolError("context must be preserved or temp", "validation")
         kept = None
-        if mode == "preserved":
+        if context_id is not None:
+            if context == "temp":
+                return ToolError("temp cannot use context_id", "validation")
+            live = self._contexts.get(context_id)
+            if live is None:
+                return ToolError(f"Unknown context {context_id}", "validation")
+            kept = live.history
+            if branch is not None and kept.branch != branch:
+                location = f"branch {kept.branch}" if kept.branch else "the project directory"
+                return ToolError(
+                    f"Context {context_id} belongs to {location}", "validation"
+                )
+            branch = kept.branch
+            kept.names.add(name)
+        elif mode == "preserved":
             kept = new_context(self._contexts, name, branch, self._project_ctx.scratch_dir)
-            self._contexts[kept.id] = kept
+            self._contexts[kept.id] = LiveContext(kept)
+        prompt = _compose_agent_prompt(task, task_meta, branch)
 
         self._run_counter += 1
         run_id = self._run_counter
@@ -396,7 +411,13 @@ class AgentRegistry:
         outcome: AgentRunOutcome | None = None
         worktree_path: str | None = None
         head_before: str | None = None  # branch tip before the run (commit check)
+        live = self._contexts[run.context_id] if run.context_id else None
+        acquired = False
         try:
+            # asyncio.Lock serves waiters in arrival order. A waiter consumes no slot.
+            if live:
+                await live.lock.acquire()
+                acquired = True
             async with self._semaphore:
                 if run.status == "cancelled":
                     outcome = AgentRunOutcome(
@@ -441,7 +462,7 @@ class AgentRegistry:
                                 # notes_ctx stays the parent so the note survives removal
                     if outcome is None:
                         runner = AgentRunner(
-                            context=self._contexts.get(run.context_id) if run.context_id else None,
+                            context=live,
                             agent_config=definition, parent_config=self._read_config(),
                             project_ctx=project_ctx, notes_ctx=notes_ctx,
                             process_manager=self._process_manager,
@@ -508,6 +529,8 @@ class AgentRegistry:
                     logger.exception("worktree cleanup failed: {}", worktree_path)
                 finally:
                     self._session_worktrees.discard(worktree_path)
+            if acquired and live:
+                live.lock.release()
             if outcome is not None:
                 run.status = outcome.status
                 run.result = outcome.content

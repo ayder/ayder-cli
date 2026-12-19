@@ -33,7 +33,9 @@ _AGENT_USAGE = "\n".join([
     "resolves the id, fails fast if it doesn't exist, and hands the agent the task "
     "file itself, so you need not paste the task body into `task`.",
     "",
-    "Each preserved call starts a new conversation. Its context_id is returned "
+    "Pass context_id to continue a conversation, even with another agent. "
+    "Omit branch_name to use its original location. Calls on the same context queue. "
+    "A preserved call without an id starts a new conversation. Its context_id is returned "
     "with the run. A temp call discards its conversation at the end. "
     "Omit context to use the agent's default.",
     "",
@@ -88,7 +90,7 @@ AGENT_TOOL_DEFINITION = ToolDefinition(
             "task": {
                 "type": "string",
                 "description": (
-                    "[call] The agent's entire user turn — it has no other context. Optional "
+                    "[call] The agent's new user turn. Optional "
                     "ONLY when task_id is given; otherwise concrete and non-empty: what to do, "
                     "the files/branch, the acceptance criteria."
                 ),
@@ -97,6 +99,10 @@ AGENT_TOOL_DEFINITION = ToolDefinition(
                 "type": "string",
                 "enum": ["temp", "preserved"],
                 "description": "[call] Override the agent's context default.",
+            },
+            "context_id": {
+                "type": "string",
+                "description": "[call] Continue a kept context. Incompatible with temp.",
             },
             "task_id": {
                 "type": "string",
@@ -220,6 +226,7 @@ def create_agent_handler(registry: AgentRegistry) -> Callable[..., str]:
         task: str = "",
         task_id: str | None = None,
         context: str | None = None,
+        context_id: str | None = None,
         branch_name: str | None = None,
         base_branch: str | None = None,
         run_id: int | None = None,
@@ -230,7 +237,8 @@ def create_agent_handler(registry: AgentRegistry) -> Callable[..., str]:
         try:
             return _handle_agent(
                 action=action, name=name, task=task, task_id=task_id,
-                context=context, branch_name=branch_name, base_branch=base_branch,
+                context=context, context_id=context_id,
+                branch_name=branch_name, base_branch=base_branch,
                 run_id=run_id, wait=wait, timeout_s=timeout_s,
             )
         except RegistryLoopTimeout as exc:
@@ -252,6 +260,7 @@ def create_agent_handler(registry: AgentRegistry) -> Callable[..., str]:
         task: str = "",
         task_id: str | None = None,
         context: str | None = None,
+        context_id: str | None = None,
         branch_name: str | None = None,
         base_branch: str | None = None,
         run_id: int | None = None,
@@ -280,7 +289,8 @@ def create_agent_handler(registry: AgentRegistry) -> Callable[..., str]:
             result = registry._on_loop(
                 lambda: registry.create_run(
                     name, task, task_id=task_id,
-                    context=context, branch_name=branch_name, base_branch=base_branch,
+                    context=context, context_id=context_id,
+                    branch_name=branch_name, base_branch=base_branch,
                     timeout=timeout_s,
                 )
             )

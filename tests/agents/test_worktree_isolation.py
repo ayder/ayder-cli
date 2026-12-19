@@ -278,7 +278,7 @@ def test_call_threads_base_branch_to_create_run(monkeypatch):
         _loop = None
         def _on_loop(self, fn): return fn()
         def create_run(self, name, task, task_id=None, branch_name=None,
-                       context=None, base_branch=None, timeout=None):
+                       context=None, context_id=None, base_branch=None, timeout=None):
             captured.update(name=name, branch_name=branch_name,
                             base_branch=base_branch, timeout=timeout)
             return 1
@@ -334,3 +334,29 @@ async def test_no_commit_is_a_run_failure(tmp_path, monkeypatch):
     payload = await result_of(request)
     assert payload["error"] == "no commit on branch"
     assert payload.get("error_kind") == "run"
+
+
+@needs_git
+@pytest.mark.asyncio
+async def test_bound_branch_followup(tmp_path, monkeypatch):
+    from ayder_cli.core.result import ToolError
+    from tests.agents.test_integration import KEPT, kept_call, result_of, role, session
+    from tests.loops.turn_fakes import chunk
+
+    folder, registry, provider, request = session(
+        tmp_path, monkeypatch, [chunk("first answer")], [chunk("second answer")]
+    )
+    _init_repo(tmp_path / "project")
+    role(folder, KEPT)
+    key = await kept_call(request, branch_name="agent/x", base_branch="main")
+    for n in (1, 2):
+        if n == 2:
+            await kept_call(request, "again", key=key)
+        result = await result_of(request, n)
+        assert result["error"] == "no commit on branch"
+        assert result["branch_name"] == "agent/x"
+        assert not (folder.parent / "worktrees/x").exists()
+    assert "first answer" in str(provider.requests[1])
+    reply = await request("call", name="a", task="move", context_id=key, branch_name="agent/y")
+    assert isinstance(reply, ToolError) and "agent/x" in reply and key in reply
+    assert len(registry.snapshot()) == 2

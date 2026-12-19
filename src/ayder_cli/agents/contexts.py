@@ -1,5 +1,6 @@
 """Preserved agent conversations owned by one session registry."""
 
+import asyncio
 import uuid
 from dataclasses import dataclass, field
 from pathlib import Path
@@ -16,8 +17,17 @@ class AgentContext:
     messages: list[dict] = field(default_factory=list)
 
 
+@dataclass
+class LiveContext:
+    """Loop-local coordination and prompt comparison, never session data."""
+
+    history: AgentContext
+    lock: asyncio.Lock = field(default_factory=asyncio.Lock)
+    prompt_inputs: tuple | None = None
+
+
 def new_context(
-    existing: dict[str, AgentContext], name: str, branch: str | None, parent: Path | None
+    existing: dict[str, LiveContext], name: str, branch: str | None, parent: Path | None
 ) -> AgentContext:
     """Reserve a fresh short id and a private child of the session scratch."""
     while True:

@@ -25,6 +25,7 @@ class TestDefinition:
         props = AGENT_TOOL_DEFINITION.parameters["properties"]
         assert set(props["action"]["enum"]) == {"call", "list", "status", "read_result"}
         assert AGENT_TOOL_DEFINITION.parameters["required"] == ["action"]
+        assert props["context_id"]["type"] == "string"
         assert props["context"]["enum"] == ["temp", "preserved"]
         for p in ("name", "task", "task_id", "branch_name", "run_id", "wait", "timeout_s"):
             assert p in props

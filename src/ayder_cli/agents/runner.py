@@ -13,7 +13,7 @@ from datetime import datetime
 from typing import Any, Callable
 
 from ayder_cli.agents.callbacks import AgentCallbacks
-from ayder_cli.agents.contexts import AgentContext
+from ayder_cli.agents.contexts import LiveContext
 from ayder_cli.agents.definition import AgentDefinition
 from ayder_cli.application.runtime_factory import SessionTags, create_agent_runtime
 from ayder_cli.log import get_logger
@@ -59,7 +59,7 @@ class AgentRunner:
         session_tags: SessionTags = "profile",
         read_permissions: Callable[[], set[str]] | None = None,
         record_denial: Callable[[str, str], None] | None = None,
-        context: AgentContext | None = None,
+        context: LiveContext | None = None,
     ) -> None:
         self._context = context
         self._agent_config = agent_config
@@ -176,8 +176,13 @@ class AgentRunner:
                 on_progress=self._on_progress,
             )
 
-            messages = self._context.messages if self._context else []
-            messages.append({"role": "system", "content": rt.system_prompt})
+            messages = self._context.history.messages if self._context else []
+            system = {"role": "system", "content": rt.system_prompt}
+            if messages:
+                messages[0] = system
+            else:
+                messages.append(system)
+            turn_start = len(messages)
             messages.append({"role": "user", "content": task})
 
             loop_config = ChatLoopConfig(
@@ -219,7 +224,7 @@ class AgentRunner:
                 if not self._cancelled:
                     self._cancel_event.set()
                     self.status = "timeout"
-                    content = self._final_message(messages) or "Agent timed out before producing output."
+                    content = self._final_message(messages[turn_start:]) or "Agent timed out before producing output."
                     err = (
                         f"Agent FAILED because it exceeded its {self._timeout}s timeout before "
                         f"finishing (not an error in the work, and any partial output above is "
@@ -251,7 +256,7 @@ class AgentRunner:
                 logger.info(
                     "run cancelled: agent='{}' run_id={}", self.agent_name, self.run_id,
                 )
-                content = self._final_message(messages) or "Agent cancelled before finishing."
+                content = self._final_message(messages[turn_start:]) or "Agent cancelled before finishing."
                 err = "Agent cancelled by request."
                 return AgentRunOutcome(
                     "cancelled", content, err, self._persist_note(task, "cancelled", content, err)
@@ -278,7 +283,7 @@ class AgentRunner:
                     "run failed (turn outcome): agent='{}' run_id={} error_chars={}",
                     self.agent_name, self.run_id, len(err),
                 )
-                content = self._final_message(messages)
+                content = self._final_message(messages[turn_start:])
                 return AgentRunOutcome(
                     "error", content, err, self._persist_note(task, "error", content, err),
                     "provider" if outcome.stage == "llm" else "run",
