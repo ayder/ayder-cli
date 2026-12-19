@@ -16,6 +16,7 @@ import time
 from typing import Any, Callable
 
 from ayder_cli.agents.catalog import AgentCatalog
+from ayder_cli.agents.contexts import AgentContext, new_context
 from ayder_cli.agents.definition import AgentDefinition
 from ayder_cli.agents.run import AgentRun
 from ayder_cli.agents.runner import AgentRunner, AgentRunOutcome
@@ -154,6 +155,7 @@ class AgentRegistry:
         self._on_complete = on_complete
         self._loop: asyncio.AbstractEventLoop | None = None
         self._active: dict[int, AgentRunner] = {}  # run_id -> runner
+        self._contexts: dict[str, AgentContext] = {}
         self._run_counter: int = 0
         self._runs: dict[int, AgentRun] = {}
         self._current_generation: int = 0
@@ -279,6 +281,7 @@ class AgentRegistry:
         branch_name: str | None = None,
         base_branch: str | None = None,
         timeout: int | None = None,
+        context: str | None = None,
     ) -> int | str:
         """Create an AgentRun and schedule it. MUST run on the event loop.
 
@@ -364,12 +367,20 @@ class AgentRegistry:
         if timeout is not None:
             effective_timeout = max(_MIN_AGENT_TIMEOUT, min(int(timeout), _MAX_AGENT_TIMEOUT))
 
+        mode = definition.context if context is None else context
+        if mode not in ("preserved", "temp"):
+            return ToolError("context must be preserved or temp", "validation")
+        kept = None
+        if mode == "preserved":
+            kept = new_context(self._contexts, name, branch, self._project_ctx.scratch_dir)
+            self._contexts[kept.id] = kept
+
         self._run_counter += 1
         run_id = self._run_counter
         run = AgentRun(run_id=run_id, generation=self._current_generation,
                        agent_name=name, started_at=time.monotonic(), status="queued",
                        task_id=resolved_task_id, branch_name=branch, task_preview=task_preview,
-                       timeout=effective_timeout,
+                       timeout=effective_timeout, context_id=kept.id if kept else None,
                        permission_flags=permission_flags(self._read_permissions()),
                        warnings=definition.tool_warnings(self._inventory()))
         self._runs[run_id] = run
@@ -430,6 +441,7 @@ class AgentRegistry:
                                 # notes_ctx stays the parent so the note survives removal
                     if outcome is None:
                         runner = AgentRunner(
+                            context=self._contexts.get(run.context_id) if run.context_id else None,
                             agent_config=definition, parent_config=self._read_config(),
                             project_ctx=project_ctx, notes_ctx=notes_ctx,
                             process_manager=self._process_manager,
@@ -534,10 +546,12 @@ class AgentRegistry:
         run = self._runs.get(run_id)
         return run.panel_label() if run is not None else None
 
-    def dispatch_details(self, run_id: int) -> tuple[list[str], list[str]]:
+    def dispatch_details(
+        self, run_id: int
+    ) -> tuple[list[str], list[str], str | None]:
         """Use the preview from dispatch even if the queued run starts later."""
         run = self._runs[run_id]
-        return run.warnings.copy(), run.permission_flags.copy()
+        return run.warnings.copy(), run.permission_flags.copy(), run.context_id
 
     def snapshot(self) -> list[dict]:
         now = time.monotonic()
@@ -558,6 +572,8 @@ class AgentRegistry:
             payload["permission_denied"] = denied
         if run.error_kind:
             payload["error_kind"] = run.error_kind
+        if run.context_id:
+            payload["context_id"] = run.context_id
         if run.task_id:
             payload["task_id"] = run.task_id
         if run.task_preview:

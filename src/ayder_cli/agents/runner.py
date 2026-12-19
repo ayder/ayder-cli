@@ -13,6 +13,7 @@ from datetime import datetime
 from typing import Any, Callable
 
 from ayder_cli.agents.callbacks import AgentCallbacks
+from ayder_cli.agents.contexts import AgentContext
 from ayder_cli.agents.definition import AgentDefinition
 from ayder_cli.application.runtime_factory import SessionTags, create_agent_runtime
 from ayder_cli.log import get_logger
@@ -58,7 +59,9 @@ class AgentRunner:
         session_tags: SessionTags = "profile",
         read_permissions: Callable[[], set[str]] | None = None,
         record_denial: Callable[[str, str], None] | None = None,
+        context: AgentContext | None = None,
     ) -> None:
+        self._context = context
         self._agent_config = agent_config
         self._parent_config = parent_config
         self._project_ctx = project_ctx
@@ -157,6 +160,7 @@ class AgentRunner:
             report = OutcomeRecorder()
             rt = create_agent_runtime(
                 outcome_recorder=report,
+                context=self._context,
                 agent_config=self._agent_config,
                 parent_config=self._parent_config,
                 project_ctx=self._project_ctx,
@@ -172,10 +176,9 @@ class AgentRunner:
                 on_progress=self._on_progress,
             )
 
-            messages = [
-                {"role": "system", "content": rt.system_prompt},
-                {"role": "user", "content": task},
-            ]
+            messages = self._context.messages if self._context else []
+            messages.append({"role": "system", "content": rt.system_prompt})
+            messages.append({"role": "user", "content": task})
 
             loop_config = ChatLoopConfig(
                 model=rt.config.model,

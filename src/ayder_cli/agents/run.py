@@ -30,6 +30,8 @@ class AgentRun:
     warnings: list[str] = field(default_factory=list)
     permission_flags: list[str] = field(default_factory=list)
 
+    context_id: str | None = None
+
     _denied: list[str] = field(default_factory=list, init=False, repr=False)
     _denied_lock: Lock = field(default_factory=Lock, init=False, repr=False, compare=False)
 
@@ -67,6 +69,8 @@ class AgentRun:
         # (no task_id / no branch) status output unchanged. task_preview lets the
         # orchestrator correlate a run with what it dispatched even for free-text
         # tasks (no task_id), so a wandering agent's result is obvious at a glance.
+        if self.context_id:
+            d["context_id"] = self.context_id
         if self.task_id:
             d["task_id"] = self.task_id
         if self.task_preview:

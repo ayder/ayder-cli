@@ -222,7 +222,7 @@ async def test_definition_while_queued(tmp_path, monkeypatch, delete):
 
 
 @pytest.mark.asyncio
-async def test_tools_apply_but_context_is_still_inert(tmp_path, monkeypatch):
+async def test_preserved_defaults_start_independent_histories(tmp_path, monkeypatch):
     stall = Stall()
     folder, registry, provider, request = session(
         tmp_path,
@@ -249,6 +249,7 @@ async def test_tools_apply_but_context_is_still_inert(tmp_path, monkeypatch):
     registry.set_parent_config(load_config_for_provider("remote"))
     assert "run #2" in await request("call", name="r", task="second")
     await collect(request, 2, "second result")
+    assert len({row["context_id"] for row in registry.snapshot()}) == 2
     assert provider.models == ["L", "R"]
     for task, messages, schemas in zip(
         ["first", "second"], provider.requests, provider.schemas, strict=True
@@ -1427,3 +1428,54 @@ async def test_reserved_agent_names(tmp_path, monkeypatch, name):
         assert isinstance(result, ToolError) and result.category == "validation"
         assert not path.exists()
     assert not registry.snapshot() and not provider.calls
+
+
+KEPT = 'context="preserved"'
+
+
+def context_id(reply):
+    found = re.search(r"\b[0-9a-f]{4}-[0-9a-f]{4}\b", reply)
+    assert found, reply
+    return found.group()
+
+
+@pytest.mark.asyncio
+async def test_default_kept_dispatch_ids(tmp_path, monkeypatch):
+    stops = [Stall() for _ in range(3)]
+    folder, _, provider, request = session(
+        tmp_path, monkeypatch, *([s, chunk("ok")] for s in stops), slots=3
+    )
+    role(folder, KEPT)
+    ids = {}
+    try:
+        for n, task in enumerate(("one", "two", "three"), 1):
+            ids[n] = context_id(await request("call", name="a", task=task))
+            await asyncio.wait_for(stops[n - 1].entered.wait(), 5)
+            pending = await request("read_result", run_id=n)
+            assert pending.get("context_id") == ids[n]
+            assert [m["content"] for m in provider.requests[-1] if m["role"] == "user"] == [task]
+        assert len(set(ids.values())) == 3
+        rows = (await request("status"))["agents"]
+        assert {r["run_id"]: r.get("context_id") for r in rows} == ids
+        for key in ids.values():
+            assert (tmp_path / "scratch" / key).is_dir()
+    finally:
+        for stop in stops:
+            stop.release.set()
+    for n, key in ids.items():
+        assert (await result_of(request, n))["context_id"] == key
+
+
+@pytest.mark.asyncio
+async def test_context_override_and_create_task(tmp_path, monkeypatch):
+    folder, registry, _, request = session(tmp_path, monkeypatch, [chunk("ok")])
+    role(folder, KEPT)
+    role(folder, name="b")
+    key = context_id(await dispatch(request, name="b", context="preserved"))
+    assert (await result_of(request))["context_id"] == key
+    await dispatch(request, 2, context="temp")
+    assert "context_id" not in await result_of(request, 2)
+    reply = await create(registry, name="c", context="preserved", task="inspect")
+    assert context_id(reply) == (await result_of(request, 3))["context_id"]
+    assert isinstance(await request("call", name="a", task=" "), ToolError)
+    assert len(registry.snapshot()) == 3

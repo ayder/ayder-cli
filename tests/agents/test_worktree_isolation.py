@@ -278,12 +278,12 @@ def test_call_threads_base_branch_to_create_run(monkeypatch):
         _loop = None
         def _on_loop(self, fn): return fn()
         def create_run(self, name, task, task_id=None, branch_name=None,
-                       base_branch=None, timeout=None):
+                       context=None, base_branch=None, timeout=None):
             captured.update(name=name, branch_name=branch_name,
                             base_branch=base_branch, timeout=timeout)
             return 1
         def run_label(self, rid): return None
-        def dispatch_details(self, rid): return [], []
+        def dispatch_details(self, rid): return [], [], None
     handler = create_agent_handler(_Reg())
     handler(action="call", name="coder", task="x",
             branch_name="agent/x", base_branch="dev")
