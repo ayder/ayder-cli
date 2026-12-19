@@ -158,6 +158,10 @@ class AgentRegistry:
         self._active: dict[int, AgentRunner] = {}  # run_id -> runner
         self._contexts: dict[str, LiveContext] = {}
         self._destroying: set[tuple[str, str | None]] = set()
+        self._destroy_idle = asyncio.Event()
+        self._destroy_idle.set()
+        self.draining = False
+        self.clear_epoch = 0
         self._run_counter: int = 0
         self._runs: dict[int, AgentRun] = {}
         self._current_generation: int = 0
@@ -305,6 +309,8 @@ class AgentRegistry:
     def create_definition(
         self, item: AgentDefinition, *, replace: bool, save: bool
     ) -> None:
+        if self.draining:
+            raise ValueError("Agent session is closing or clearing")
         if replace and any(name == item.name for name, _ in self._destroying):
             raise ValueError(f"Agent {item.name!r} has a destroy in progress")
         self.catalog.create(
@@ -336,6 +342,8 @@ class AgentRegistry:
         (clamped to [_MIN_AGENT_TIMEOUT, _MAX_AGENT_TIMEOUT]); None uses the
         default. Returns run_id (int) or a ToolError: `validation` for a bad
         request, `execution` when the registry cannot dispatch now."""
+        if self.draining:
+            return ToolError("Agent session is closing or clearing", "execution")
         if context_id is not None and not isinstance(context_id, str):
             return ToolError("Invalid context_id", "validation")
         if self._releasing(name, context_id):
@@ -749,6 +757,8 @@ class AgentRegistry:
 
     async def destroy(self, name: str, context_id: str | None = None) -> dict | ToolError:
         """Drain the selected runs before releasing this agent's references."""
+        if self.draining:
+            return ToolError("Agent session is closing or clearing", "execution")
         if any(
             owner == name and (context_id is None or key in (None, context_id))
             for owner, key in self._destroying
@@ -773,6 +783,7 @@ class AgentRegistry:
 
         scope = (name, context_id)
         self._destroying.add(scope)
+        self._destroy_idle.clear()
         try:
             self._stop_runs(runs)
             for run in runs:
@@ -803,6 +814,34 @@ class AgentRegistry:
             return reply
         finally:
             self._destroying.remove(scope)
+            if not self._destroying:
+                self._destroy_idle.set()
+
+    async def stop_and_settle(self) -> None:
+        """Close admission and settle every generation without waiting on tools."""
+        self.draining = True
+        runs = list(self._runs.values())
+        self._stop_runs(runs)
+        for run in runs:
+            await run.done_event.wait()
+
+    async def clear_session(self) -> None:
+        """Reset session-owned state after all users of its scratch have left."""
+        self.clear_epoch += 1
+        try:
+            await self.stop_and_settle()
+            await self._destroy_idle.wait()
+            for run in self._runs.values():
+                await run.wait_for_tools()
+            for live in self._contexts.values():
+                await asyncio.to_thread(
+                    live.history.remove_scratch, self._project_ctx.scratch_dir
+                )
+            self._contexts.clear()
+            self.catalog.clear_session()
+            self.clear_provider_blocks()
+        finally:
+            self.draining = False
 
     def cancel(self, name: str) -> bool:
         """Compatibility adapter for /agent cancel."""

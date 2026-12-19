@@ -1,5 +1,6 @@
 """Regression tests for /clear and context-manager coordination."""
 
+import asyncio
 import json
 from unittest.mock import MagicMock
 
@@ -12,7 +13,8 @@ def _run_prepare_now(app: MagicMock) -> None:
     do_clear now enqueues its state mutation via request_turn(prepare=...);
     these regression tests assert the immediate effect, so run the prepare.
     """
-    app.request_turn.side_effect = lambda prepare=None, **kw: prepare() if prepare else None
+    app._agent_registry = None
+    app.request_turn.side_effect = lambda prepare, **kw: asyncio.run(prepare())
 
 
 def test_do_clear_calls_context_manager_clear():

@@ -380,3 +380,101 @@ async def test_idle_clear_tool_keeps_agents(tmp_path, monkeypatch):
         assert "summary" in main.requests[-1][1]["content"]
         assert reg.current_generation == generation + 1
         assert reg.list_agents()[0]["contexts"][0]["id"] == key
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("shortcut", [False, True])
+async def test_clear_drains_all_generations(tmp_path, monkeypatch, shortcut):
+    from tests.agents.test_integration import HoldCancellation
+
+    working, temp = Stall(), Stall()
+    hold = working.release = HoldCancellation()
+    main = ScriptedProvider([chunk("ack")])
+    child = ScriptedProvider([working], [temp], [chunk("fresh")])
+    env, app = project(tmp_path, monkeypatch, child, main, slots=2, skill=True)
+    reg = app._agent_registry
+    folder = env.work / ".ayder/agents"
+    role(folder, name="b")
+    async with app.run_test() as pilot:
+        await create(reg, context="preserved")
+        key = await dispatch(app)
+        await entered(working)
+        scratch = reg._contexts[key].history.scratch_dir
+        await _command(app, pilot, "/skill alpha")
+        generation = reg.current_generation
+        assert generation > reg._runs[1].generation
+        await dispatch(app, "b", "temp")
+        await entered(temp)
+        await dispatch(app, task="queued", context_id=key)
+        assert reg.read_result(3)["status"] == "queued"
+        finished = asyncio.Event()
+        stopping = asyncio.create_task(hold.stopping.wait())
+        cleared = asyncio.create_task(finished.wait())
+        try:
+            if shortcut:
+                await pilot.press("ctrl+l")
+            else:
+                app._handle_command("/clear")
+            app.request_turn(prepare=finished.set, run_loop=False)
+            await asyncio.wait([stopping, cleared], return_when=asyncio.FIRST_COMPLETED)
+            assert hold.stopping.is_set() and not finished.is_set()
+            assert key in reg._contexts and scratch.is_dir()
+            assert reg._runs[3].done_event.is_set()
+            assert isinstance(reg.create_run("b", "too soon"), ToolError)
+            assert isinstance(await create(reg, name="c"), ToolError)
+        finally:
+            hold.finish.set()
+            hold.set()
+            temp.release.set()
+            stopping.cancel()
+            cleared.cancel()
+        await asyncio.wait_for(finished.wait(), 5)
+        await _settle(app, pilot)
+        assert all(run.status == "cancelled" for run in reg._runs.values())
+        assert not reg._contexts and not scratch.exists()
+        assert [row["name"] for row in reg.list_agents()] == ["b"]
+        assert (folder / "b.md").is_file()
+        assert [msg["role"] for msg in app.messages] == ["system"]
+        assert reg.current_generation == generation + 1
+        assert main.calls == 0 and not app.query_one(ChatView)._agent_boxes
+        assert app.query_one("#activity-bar")._agents_running == 0
+        await dispatch(app, name="b")
+        await wait_for_child(app, pilot, 4)
+        assert reg.read_result(4)["result"] == "fresh"
+
+
+@pytest.mark.asyncio
+async def test_clear_waits_for_pending_destroy(tmp_path, monkeypatch):
+    from tests.agents.test_integration import HoldCancellation
+
+    stall = Stall()
+    hold = stall.release = HoldCancellation()
+    temp = Stall()
+    env, app = project(tmp_path, monkeypatch, ScriptedProvider([stall], [temp]), slots=2)
+    role(env.work / ".ayder/agents", name="b")
+    reg = app._agent_registry
+    async with app.run_test() as pilot:
+        await create(reg, context="preserved")
+        key = await dispatch(app)
+        await entered(stall)
+        await dispatch(app, name="b")
+        await entered(temp)
+        removing = asyncio.create_task(reg.destroy("a"))
+        stopped = asyncio.create_task(reg._runs[2].done_event.wait())
+        finished = asyncio.Event()
+        cleared = asyncio.create_task(finished.wait())
+        try:
+            await asyncio.wait_for(hold.stopping.wait(), 5)
+            app._handle_command("/clear")
+            app.request_turn(prepare=finished.set, run_loop=False)
+            await asyncio.wait([cleared, stopped], return_when=asyncio.FIRST_COMPLETED)
+            assert not finished.is_set()
+        finally:
+            temp.release.set()
+            cleared.cancel()
+            stopped.cancel()
+            hold.finish.set()
+            hold.set()
+        assert (await removing)["dropped"] == [key]
+        await asyncio.wait_for(finished.wait(), 5)
+        assert not reg._contexts and reg.list_agents()[0]["name"] == "b"

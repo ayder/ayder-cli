@@ -325,12 +325,18 @@ class AyderApp(App):
 
         def _agent_progress(run_id, name, event, data):
             """Forward agent events to the chat items and sync activity bar."""
-            if self._agent_ui_sync_off:
+            if self._agent_ui_sync_off or self._agent_registry.draining:
                 return
+            epoch = self._agent_registry.clear_epoch
             try:
                 chat = self.query_one("#chat-view", ChatView)
                 label = self._agent_registry.run_label(run_id) if self._agent_registry else None
-                self.call_later(lambda: chat.agent_event(run_id, name, event, data, label))
+
+                def show_progress():
+                    if self._agent_registry.clear_epoch == epoch:
+                        chat.agent_event(run_id, name, event, data, label)
+
+                self.call_later(show_progress)
             except NoMatches:
                 pass                      # chat not mounted (yet) — nothing to mirror
             except Exception:  # noqa: BLE001 - agent-event guard: residual after NoMatches; a raise in this callback would kill the app
@@ -355,11 +361,17 @@ class AyderApp(App):
 
         def _agent_complete(run_id, run):
             """Handle agent completion: update UI and nudge the idle LLM."""
+            if self._agent_registry.draining:
+                return
+            epoch = self._agent_registry.clear_epoch
             try:
                 chat = self.query_one("#chat-view", ChatView)
-                self.call_later(
-                    lambda: chat.agent_completed(run_id, run.agent_name, run.result, run.status)
-                )
+
+                def show_completion():
+                    if self._agent_registry.clear_epoch == epoch:
+                        chat.agent_completed(run_id, run.agent_name, run.result, run.status)
+
+                self.call_later(show_completion)
             except Exception:  # noqa: BLE001 - agent-completion guard: panel mirroring is cosmetic and must not kill the app
                 logger.opt(exception=True).debug(
                     "Agent panel completion update failed for run {}", run_id
@@ -1166,6 +1178,8 @@ class AyderApp(App):
         """Wake the LLM once when it left a finished agent result unread while idle."""
         if self._is_processing or not self._agent_registry:
             return
+        if self._agent_registry.draining:
+            return
         pending = self._agent_registry.pending_nudge()
         if not pending:
             return
@@ -1178,11 +1192,18 @@ class AyderApp(App):
         # Defer the append into the request's prepare so ALL self.messages writes
         # are uniformly deferred — a user message submitted just before this nudge
         # (whose append is also deferred) keeps its submission order.
+        epoch = self._agent_registry.clear_epoch
+
+        def current() -> bool:
+            reg = self._agent_registry
+            return reg.clear_epoch == epoch and not reg.draining
+
         def _prepare(msg=text):
-            self.messages.append({"role": "user", "content": msg})
+            if current():
+                self.messages.append({"role": "user", "content": msg})
 
         logger.debug("agent nudge: {} unread result(s) -> waking LLM", n)
-        self.request_turn(prepare=_prepare)         # serial consumer enqueues the nudge turn
+        self.request_turn(prepare=_prepare, run_loop=current)
         self._agent_registry.mark_nudged(pending)   # finding A: AFTER enqueue
 
     def action_cancel(self) -> None:

@@ -1055,7 +1055,7 @@ def do_clear(app: AyderApp, chat_view: ChatView) -> None:
     inspect what was cleared by loading it.
     """
 
-    def _prepare() -> None:
+    async def _prepare() -> None:
         from ayder_cli.application.message_contract import get_message_role
         from ayder_cli.tools.builtins.context import snapshot_conversation_for_clear
 
@@ -1064,6 +1064,14 @@ def do_clear(app: AyderApp, chat_view: ChatView) -> None:
         recovery_slot = None
         if project_ctx is not None:
             recovery_slot = snapshot_conversation_for_clear(project_ctx, app)
+
+        agents = getattr(app, "_agent_registry", None)
+        if agents is not None:
+            await agents.clear_session()
+            agents.new_generation()
+            app.query_one("#activity-bar", ActivityBar).set_agents_running(0)
+            app._maybe_stop_activity_timer()
+        app._pending_compact = None
 
         if app.messages:
             if get_message_role(app.messages[0]) == "system":
@@ -1076,10 +1084,6 @@ def do_clear(app: AyderApp, chat_view: ChatView) -> None:
         context_manager = getattr(app, "context_manager", None)
         if context_manager is not None and hasattr(context_manager, "clear"):
             context_manager.clear()
-
-        _agent_reg = getattr(app, "_agent_registry", None)
-        if _agent_reg is not None:
-            _agent_reg.new_generation()
 
         chat_view.clear_messages()
         if recovery_slot is not None:

@@ -89,6 +89,10 @@ class AgentCatalog:
         self.ctx = ctx
         self._session: dict[str, AgentDefinition] = {}
 
+    def clear_session(self) -> None:
+        """Forget session agents including any hidden by project files."""
+        self._session.clear()
+
     def remove_session(self, name: str) -> None:
         """Remove even a session definition currently shadowed by a file."""
         self._session.pop(name, None)
