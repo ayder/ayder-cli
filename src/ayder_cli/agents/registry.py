@@ -508,6 +508,9 @@ class AgentRegistry:
             if (joining or checked.existing) and base_branch:
                 notice = f" base_branch '{base_branch}' was not applied."
 
+            if joining and joining.restored_branch:
+                notice += " The previous worktree's uncommitted files are gone."
+
             try:
                 directory = worktree_root(self._project_ctx)
             except ValueError as exc:
@@ -587,6 +590,7 @@ class AgentRegistry:
                     else:
                         if live:
                             live.creation_commit = None
+                            live.restored_branch = False
                         worktree_path = wt_dir
                         self._session_worktrees.add(wt_dir)
                         run.worktree_path = run.planned_worktree_path
@@ -925,7 +929,10 @@ class AgentRegistry:
         self.catalog.restore_session(agents)
         for history in contexts:
             history.restore_scratch(self._project_ctx.scratch_dir)
-            self._contexts[history.id] = LiveContext(history)
+            live = LiveContext(history, restored_branch=history.branch is not None)
+            self._contexts[history.id] = live
+            if history.branch:
+                self._branches[history.branch] = live
 
     async def finish_session(self) -> tuple[list[AgentContext], list[AgentDefinition]]:
         """Settle turns while the loop is alive. Quit leaves scratch in place."""

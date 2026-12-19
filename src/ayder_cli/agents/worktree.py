@@ -132,7 +132,8 @@ def check_branch(binding: BranchBinding, base: str | None) -> BranchCheck:
             paths.append(path)
     existing = branch_head(root, branch) is not None
     start = None
-    if not existing:
+    # A join already has a pinned commit or requires the local ref on resume.
+    if not existing and binding.identity is None:
         if not base:
             base = detect_base_branch(root)
             start = branch_head(root, base)

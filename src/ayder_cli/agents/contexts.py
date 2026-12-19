@@ -92,6 +92,7 @@ class LiveContext:
     identity: object = field(default_factory=object)
     creation_commit: str | None = None
     setting_up: str | None = None
+    restored_branch: bool = False
 
 
 def new_context(
@@ -129,6 +130,7 @@ def _valid_name(name: object) -> bool:
 def load_contexts(data: dict) -> list[AgentContext]:
     """Read known fields only. Scratch is derived later from a trusted parent."""
     contexts: dict[str, AgentContext] = {}
+    branches: dict[str, str] = {}
     for index, record in enumerate(_records(data, "agent_contexts")):
         label = f"agent_contexts[{index}]"
         key = record.get("id")
@@ -146,6 +148,13 @@ def load_contexts(data: dict) -> list[AgentContext]:
         branch = record.get("branch")
         if branch is not None and (not isinstance(branch, str) or not branch.strip()):
             raise ValueError(f"{label}.branch must be a branch name or null")
+        if branch is not None:
+            branch = branch.strip()
+            if branch in branches:
+                raise ValueError(
+                    f"{label}.branch {branch} is shared by {branches[branch]} and {key}"
+                )
+            branches[branch] = key
         messages = record.get("messages")
         if not isinstance(messages, list) or not all(
             isinstance(message, dict)

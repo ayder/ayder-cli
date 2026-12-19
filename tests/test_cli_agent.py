@@ -402,3 +402,20 @@ def test_one_shot_kept_call_writes_no_session(tmp_path, monkeypatch, install_glo
     key = context_id(tool_results(main)[0])
     assert key in tool_results(main, 2)[-1]
     assert not list((env.work / ".ayder/sessions").glob("*.json"))
+
+
+
+def test_resume_duplicate_context_branch(tmp_path, monkeypatch, capsys):
+    from tests.core.test_session import AGENT_RECORD, session_file
+
+    env, _ = setup_case(tmp_path, monkeypatch, "tag")
+    other = dict(AGENT_RECORD, id="2345-bcde")
+    path = session_file(env.work, agent_contexts=[AGENT_RECORD, other])
+    original = path.read_bytes()
+    with patch("ayder_cli.tui.run_tui") as launch, pytest.raises(SystemExit) as exc:
+        resume_cli(path.stem)
+    error = capsys.readouterr().err
+    assert exc.value.code == 1
+    assert all(part in error for part in ("agent_contexts", "1234-abcd", "2345-bcde", "agent/x"))
+    assert path.read_bytes() == original
+    launch.assert_not_called()

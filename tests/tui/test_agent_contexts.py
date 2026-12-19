@@ -945,3 +945,100 @@ async def test_slash_destroy_names_survivors(tmp_path, monkeypatch):
         await dispatch(app, "advisor", "again", context_id=key)
         await wait_for_child(app, pilot, 3)
         assert app._agent_registry.read_result(3)["status"] == "done"
+
+
+async def _branch_call(app, **options):
+    handler = create_agent_handler(app._agent_registry)
+    return await asyncio.to_thread(
+        handler, action="call", name="a", task="inspect", **options
+    )
+
+
+@needs_git
+def test_resume_claim_and_first_checkout(tmp_path, monkeypatch):
+    from tests.agents.test_integration import READ, tool_results, write
+
+    env = exit_project(tmp_path, monkeypatch)
+    _init_repo(env.work)
+    role(env.work / ".ayder/agents", KEPT)
+    written = Stall()
+    child = ScriptedProvider([calls(write("loose"))], [written, chunk("ok")])
+
+    async def start(app, pilot):
+        await dispatch(app, branch_name="agent/x")
+        try:
+            await entered(written)
+            checkout = env.work / app._agent_registry.read_result(1)["worktree_path"]
+            assert (checkout / "loose").read_text().strip() == "mark"
+        finally:
+            written.release.set()
+        await wait_for_child(app, pilot, 1)
+
+    path = saved(env, headless(monkeypatch, child, start))
+    record, = json.loads(path.read_text())["agent_contexts"]
+    key = record["id"]
+    ready = Stall()
+    resumed = ScriptedProvider([calls(READ)], [ready, chunk("ok")], [chunk("continued")])
+
+    async def resume(app, pilot):
+        entry, = (await agent(app))["agents"][0]["contexts"]
+        assert entry["branch"] == "agent/x" and not entry.get("worktree_path")
+        refused = await _branch_call(app, branch_name="agent/x", context="preserved")
+        assert isinstance(refused, ToolError) and key in refused
+        assert not app._agent_registry.snapshot() and not resumed.calls
+        reply = await agent(app, "call", name="a", context_id=key, task="again")
+        try:
+            assert "uncommitted" in reply and "gone" in reply
+            await entered(ready)
+            checkout = env.work / app._agent_registry.read_result(1)["worktree_path"]
+            assert (checkout / "README.md").is_file() and not (checkout / "loose").exists()
+            assert "seed" in tool_results(resumed)[-1]
+        finally:
+            ready.release.set()
+        await wait_for_child(app, pilot, 1)
+        reply = await agent(app, "call", name="a", context_id=key, task="once more")
+        assert "uncommitted" not in reply
+        await wait_for_child(app, pilot, 2)
+
+    headless(monkeypatch, resumed, resume, resume=path.stem)
+
+
+@needs_git
+@pytest.mark.parametrize("queued", [False, True])
+def test_resume_never_recreates_missing_branch(tmp_path, monkeypatch, queued):
+    from tests.agents.test_worktree_isolation import _git
+
+    env = exit_project(tmp_path, monkeypatch)
+    _init_repo(env.work)
+    role(env.work / ".ayder/agents", KEPT)
+    stall = Stall()
+    env.cfg.write_text(env.cfg.read_text().replace("[app]", "[app]\nmax_concurrent_agents=1"))
+    child = ScriptedProvider([stall] if queued else [chunk("ok")])
+
+    async def start(app, pilot):
+        if queued:
+            await dispatch(app, context="temp")
+            await entered(stall)
+        await dispatch(app, branch_name="agent/x")
+        if not queued:
+            await wait_for_child(app, pilot, 1)
+
+    try:
+        path = saved(env, headless(monkeypatch, child, start))
+    finally:
+        stall.release.set()
+    if not queued:
+        _git(env.work, "branch", "-D", "agent/x")
+    assert not _git(env.work, "branch", "--list", "agent/x")
+    record, = json.loads(path.read_text())["agent_contexts"]
+    resumed = ScriptedProvider([chunk("unexpected")])
+
+    async def resume(app, pilot):
+        error = await _branch_call(app, context_id=record["id"], base_branch="main")
+        assert isinstance(error, ToolError) and "branch not found: agent/x" in error
+        assert not app._agent_registry.snapshot() and not resumed.calls
+        assert not _git(env.work, "branch", "--list", "agent/x")
+        other = await _branch_call(app, context="preserved", branch_name="agent/x")
+        assert isinstance(other, ToolError) and record["id"] in other
+
+    headless(monkeypatch, resumed, resume, resume=path.stem)
