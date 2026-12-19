@@ -58,7 +58,7 @@ class Snapshot:
                 "description": (item and item.description) or "(no description)",
                 "provider": provider if item else "",
                 "model": (item.model or model) if item else "",
-                "tools": item.tools if item else None,
+                "tools": ("all" if item.tools is None else item.tools) if item else None,
                 "deny_tools": item.deny_tools if item else None,
                 "context": item.context if item else "temp",
             }

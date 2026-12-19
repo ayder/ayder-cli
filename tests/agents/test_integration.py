@@ -98,7 +98,7 @@ async def test_files_to_create_run_flow(tmp_path, monkeypatch):
         description="(no description)",
         model="L",
         provider="local",
-        tools=None,
+        tools="all",
         deny_tools=None,
         context="temp",
         contexts=[],
@@ -2251,3 +2251,28 @@ async def test_destroy_reports_mixed_releases(tmp_path, monkeypatch):
     assert reply.get("shared") == [{"id": shared, "agents": ["c"]}]
     reply = await destroy(request, "c")
     assert reply["dropped"] == [shared] and not reply.get("shared")
+
+
+@pytest.mark.asyncio
+async def test_list_tools_default(tmp_path, monkeypatch):
+    folder, registry, _, request = session(tmp_path, monkeypatch, [])
+    folder.mkdir(parents=True)
+    (folder / "b.md").write_text("plain")
+    await create(registry)
+    assert [(r["name"], r["tools"]) for r in (await request())["agents"]] == [
+        ("a", "all"), ("b", "all")
+    ]
+
+
+@pytest.mark.asyncio
+async def test_list_tools_explicit_and_broken(tmp_path, monkeypatch):
+    folder, _, _, request = session(tmp_path, monkeypatch, [])
+    folder.mkdir(parents=True)
+    (folder / "a.md").write_text("---\ntools=[]\n---")
+    (folder / "b.md").write_text('---\ntools=["read_*"]\ndeny_tools=["read_x"]\n---')
+    (folder / "c.md").write_text("---\n")
+    rows = (await request())["agents"]
+    assert [(r["tools"], r["deny_tools"]) for r in rows] == [
+        ([], None), (["read_*"], ["read_x"]), (None, None)
+    ]
+    assert rows[-1].get("problem")
