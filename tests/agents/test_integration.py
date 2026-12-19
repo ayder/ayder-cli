@@ -1538,6 +1538,7 @@ async def test_continue_then_share(tmp_path, monkeypatch):
         {"role": "assistant", "content": "second answer"},
         {"role": "user", "content": "review"},
     ]
+    assert "Review." not in three[0]["content"]
     assert "ROLE_B" in three[0]["content"] and "ROLE_B" not in two[0]["content"]
     assert provider.models[2] == "R" and offered(provider, 2) == {"read_file", "report_outcome"}
     assert "shared-marker" in tool_results(provider, 3)[0]
@@ -1900,6 +1901,7 @@ async def held_tool(tmp_path, monkeypatch, parallel):
         "    control.written.set()\n"
         "    return ToolSuccess('late answer')\n"
     )
+    handed_off = False
     try:
         key = await kept_call(request)
         await asyncio.wait_for(stall.entered.wait(), 5)
@@ -1908,10 +1910,11 @@ async def held_tool(tmp_path, monkeypatch, parallel):
         await asyncio.wait_for(control.entered.wait(), 5)
         assert (await request("stop", name="a"))["stopping"] == [1]
         assert (await result_of(request))["status"] == "cancelled"
+        handed_off = True
         return key, control, next_call, provider, request, registry
     finally:
         stall.release.set()
-        if not control.entered.is_set():
+        if not handed_off:
             control.release.set()
 
 
