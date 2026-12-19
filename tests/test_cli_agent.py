@@ -461,3 +461,29 @@ def test_bad_added_directories_refuse_resume(tmp_path, monkeypatch, capsys, bad)
     assert status == 1 and "added_directories" in capsys.readouterr().err
     assert path.read_bytes() == before
     launch.assert_not_called()
+
+
+def test_list_sources(tmp_path):
+    from tests.agents.test_catalog import agent_files
+
+    env = make_cli_env(tmp_path)
+    env.cfg.write_text(CONFIG)
+    agent_files(env.home, shared="HIDDEN", reviewer="PRIVATE", broken="---\n")
+    agent_files(env.work, shared="PROJECT")
+
+    def listing():
+        proc = env.run("-c", str(env.cfg), "agent", "list")
+        assert proc.returncode == 0
+        assert "HIDDEN" not in proc.stdout and "PRIVATE" not in proc.stdout
+        return proc.stdout.splitlines()
+
+    lines = listing()
+    for name, source in [("shared", "project"), ("reviewer", "user"), ("broken.md", "user")]:
+        matches = [line for line in lines if line.startswith(name)]
+        assert len(matches) == 1 and matches[0].endswith(source)
+    home = env.home / ".ayder/agents"
+    home.rename(home.with_name("old"))
+    home.touch()
+    lines = listing()
+    assert sum("~/.ayder/agents" in line for line in lines) == 1
+    assert any(line.startswith("shared") and line.endswith("project") for line in lines)

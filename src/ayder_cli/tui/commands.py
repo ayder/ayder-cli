@@ -1463,13 +1463,17 @@ def handle_agent(app: "AyderApp", args: str, chat_view: "ChatView") -> None:
     if subcommand == "list":
         agents = payload["agents"]
         lines = ["**Agents**", ""]
+        if warning := payload.get("problem"):
+            lines.extend(_code(line) for line in warning.splitlines())
+            lines.append("")
         for row in agents:
             name = row["name"]
             status = row["status"]
             count = row["running_count"]
             instances = f" ({count} instances)" if count > 1 else ""
             problem = f" — {_code(row['problem'])}" if row.get("problem") else ""
-            lines.append(f"- {_code(name)} — {status}{instances}{problem}")
+            source = f" ({row['source']})" if row.get("source") else ""
+            lines.append(f"- {_code(name)} — {status}{instances}{source}{problem}")
             lines.extend(f"  - {_code(line)}" for line in context_lines(row))
         chat_view.add_command_output("\n".join(lines))
         return

@@ -549,3 +549,27 @@ async def test_user_appears_during_save_confirmation(tmp_path, monkeypatch):
             await _settle(app, pilot)
             assert not (env.work / ".ayder/agents/a.md").exists()
             assert "user" in tool_results(main)[0]
+
+
+@pytest.mark.asyncio
+async def test_picker_name_uses_current_layer(tmp_path, monkeypatch):
+    from ayder_cli.tui.widgets import _SubmitTextArea
+
+    env, _ = setup_case(tmp_path, monkeypatch, "default")
+    agent_files(env.home, r="USER_ROLE")
+    main = ScriptedProvider([chunk("ok")])
+    child = ScriptedProvider([chunk("reviewed")])
+    with patch.object(provider_orchestrator, "create", side_effect=[main, child]):
+        app = agent_app(main)
+        async with app.run_test(size=(120, 50)) as pilot:
+            app._handle_command("/agent")
+            await pilot.pause()
+            await pilot.press("enter")
+            await pilot.pause()
+            box = app.query_one("#chat-input", _SubmitTextArea)
+            assert box.text == "/agent r "
+            (env.work / ".ayder/agents/r.md").unlink()
+            box.text += "inspect"
+            await pilot.press("enter")
+            await wait_for_child(app, pilot, 1)
+            assert "USER_ROLE" in child.requests[0][0]["content"]

@@ -386,10 +386,10 @@ def main():
         elif not snapshot.present:
             print("No project agents.")
         for row in snapshot.rows():
-            if "problem" in row:
-                print(row["problem"])
-            else:
-                print("{name} | {description} | {provider} | {model}".format(**row))
+            line = row.get("problem") or (
+                "{name} | {description} | {provider} | {model}".format(**row)
+            )
+            print(f"{line} | {row['source']}" if row.get("source") else line)
         sys.exit(0)
 
     # First run: no config file before load_config writes the template. The TUI
