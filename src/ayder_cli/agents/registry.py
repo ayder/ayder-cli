@@ -12,8 +12,8 @@ from __future__ import annotations
 import asyncio
 import atexit
 import copy
-import os
 import time
+import uuid
 from typing import Any, Callable
 
 from ayder_cli.agents.catalog import AgentCatalog
@@ -28,6 +28,7 @@ from ayder_cli.agents.worktree import (
     branch_head,
     remove_worktree,
     slugify_branch,
+    worktree_root,
 )
 from ayder_cli.application.execution_policy import permission_flags
 from ayder_cli.core.context import ProjectContext
@@ -364,8 +365,9 @@ class AgentRegistry:
             detail += f". Join with context_id={history.id}"
         return ToolError(f"Branch {branch} is held by {detail}", "execution")
 
-    def branch_notice(self, run_id: int) -> str:
-        return self._runs[run_id].branch_notice
+    def branch_details(self, run_id: int) -> tuple[str | None, str]:
+        run = self._runs[run_id]
+        return run.planned_worktree_path, run.branch_notice
 
     def create_run(
         self,
@@ -479,6 +481,7 @@ class AgentRegistry:
         branch = binding.branch
         start = None
         notice = ""
+        directory = None
         if branch:
             if not checked:
                 return ToolError("Branch requires a Git check", "validation")
@@ -505,6 +508,11 @@ class AgentRegistry:
             if (joining or checked.existing) and base_branch:
                 notice = f" base_branch '{base_branch}' was not applied."
 
+            try:
+                directory = worktree_root(self._project_ctx)
+            except ValueError as exc:
+                return ToolError(str(exc), "validation")
+
         kept = None
         if context_id is not None:
             kept = self._contexts[context_id].history
@@ -523,7 +531,10 @@ class AgentRegistry:
                        permission_flags=permission_flags(self._read_permissions()),
                        warnings=definition.tool_warnings(self._inventory()))
         run.branch_notice = notice
-        if branch:
+        if branch and directory is not None:
+            token = kept.id if kept else uuid.uuid4().hex
+            destination = directory / f"{slugify_branch(branch)}-{token}"
+            run.planned_worktree_path = self._project_ctx.to_relative(destination)
             self._branches[branch] = self._contexts[kept.id] if kept else run
         self._runs[run_id] = run
         logger.debug("agent dispatch: run #{} agent='{}' gen={} task_id={} branch={}",
@@ -557,8 +568,8 @@ class AgentRegistry:
                 notes_ctx = self._project_ctx
                 if run.branch_name:
                     repo_root = str(self._project_ctx.root)
-                    slug = slugify_branch(run.branch_name)
-                    wt_dir = os.path.join(repo_root, ".ayder", "worktrees", slug)
+                    assert run.planned_worktree_path
+                    wt_dir = str(self._project_ctx.root / run.planned_worktree_path)
                     if live:
                         # Read after the lock. An earlier turn may have created it.
                         base_branch = live.creation_commit
@@ -578,7 +589,7 @@ class AgentRegistry:
                             live.creation_commit = None
                         worktree_path = wt_dir
                         self._session_worktrees.add(wt_dir)
-                        run.worktree_path = wt_dir
+                        run.worktree_path = run.planned_worktree_path
                         project_ctx = ProjectContext(
                             wt_dir, scratch_dir=self._project_ctx.scratch_dir
                         )

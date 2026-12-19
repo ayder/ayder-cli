@@ -196,7 +196,8 @@ async def test_branch_run_without_commit_settles_error(tmp_path, monkeypatch):
     await dispatch(request, branch_name="agent/nocommit")
     result = await result_of(request)
     assert result["status"] == "error" and "commit" in result["error"]
-    assert not (repo / ".ayder/worktrees/nocommit").exists()
+    assert not (repo / result["worktree_path"]).exists()
+    assert "agent/nocommit" not in _git(repo, "worktree", "list")
 
 
 @needs_git
@@ -230,10 +231,12 @@ async def test_two_coders_isolated_committed_and_cleaned(tmp_path, monkeypatch):
 @needs_git
 @pytest.mark.asyncio
 async def test_worktree_path_in_payload(tmp_path, monkeypatch):
-    _, _, _, request = _branch_session(tmp_path, monkeypatch)
-    await dispatch(request, branch_name="agent/feat")
+    repo, _, _, request = _branch_session(tmp_path, monkeypatch)
+    reply = await dispatch(request, branch_name="agent/feat")
     payload = await result_of(request)
-    assert payload["worktree_path"].endswith(os.path.join(".ayder", "worktrees", "feat"))
+    path = payload.get("worktree_path", "")
+    assert path.startswith(".ayder/worktrees/feat-") and path in reply
+    assert not (repo / path).exists()
 
 
 @needs_git
@@ -357,7 +360,8 @@ async def test_bound_branch_followup(tmp_path, monkeypatch):
         result = await result_of(request, n)
         assert result["error"] == "no commit on branch"
         assert result["branch_name"] == "agent/x"
-        assert not (folder.parent / "worktrees/x").exists()
+        assert not Path(result["worktree_path"]).exists()
+        assert "agent/x" not in _git(tmp_path / "project", "worktree", "list")
     assert "first answer" in str(provider.requests[1])
     reply = await request("call", name="a", task="move", context_id=key, branch_name="agent/y")
     assert isinstance(reply, ToolError) and "agent/x" in reply and key in reply
@@ -420,6 +424,10 @@ async def test_stop_during_worktree_setup(tmp_path, monkeypatch):
             await dispatch(request, 2, "b", branch_name="agent/setup", base_branch="main")
             await asyncio.wait_for(ready.wait(), 10)
             assert (await request("read_result", run_id=2))["status"] == "working"
+            listing = _git(repo, "worktree", "list", "--porcelain")
+            location = listing.split("branch refs/heads/agent/setup")[0]
+            checkout = Path(location.rsplit("worktree ", 1)[1].splitlines()[0])
+            assert checkout.is_dir()
             assert registry.get_running_count("b") == 1
             assert registry.cancel("b")
             assert not registry._runs[2].done_event.is_set()
@@ -430,7 +438,8 @@ async def test_stop_during_worktree_setup(tmp_path, monkeypatch):
             if 2 in registry._runs:
                 await asyncio.wait_for(registry._runs[2].done_event.wait(), 10)
     assert (await result_of(request, 2))["status"] == "cancelled"
-    assert provider.calls == 1 and not (folder.parent / "worktrees/setup").exists()
+    assert provider.calls == 1 and not checkout.exists()
+    assert "agent/setup" not in _git(repo, "worktree", "list")
 
 
 def _skill_in_layer(layer, name, marker):
@@ -704,3 +713,49 @@ async def test_three_project_reviews_overlap(tmp_path, monkeypatch):
         assert (await result_of(request, n))["status"] == "done"
     for i in (3, 4, 5):
         assert "project marker" in tool_results(provider, i)[0]
+
+
+@needs_git
+@pytest.mark.asyncio
+async def test_same_leaf_distinct_dispatch_paths(tmp_path, monkeypatch):
+    from tests.agents.test_integration import context_id
+
+    first, second = Stall(), Stall()
+    repo, registry, _, request = _branch_session(
+        tmp_path, monkeypatch, [first, chunk("ok")], [second, chunk("ok")], slots=2
+    )
+    try:
+        kept = await dispatch(request, branch_name="agent/fix", context="preserved")
+        await first.entered.wait()
+        temp = await dispatch(request, 2, branch_name="feat/fix")
+        prefix = ".ayder/worktrees/fix-"
+        assert prefix + context_id(kept) in kept
+        assert prefix in temp
+        await second.entered.wait()
+        listing = _git(repo, "worktree", "list", "--porcelain")
+        paths = []
+        for n, reply in enumerate((kept, temp), 1):
+            path = Path((await request("read_result", run_id=n))["worktree_path"])
+            assert not path.is_absolute() and str(path) in reply
+            assert str(repo / path) in listing
+            assert path not in paths
+            paths.append(path)
+            assert not (path / "marker").exists()
+            (path / "marker").write_text(str(n))
+        assert [(p / "marker").read_text() for p in paths] == ["1", "2"]
+    finally:
+        first.release.set()
+        second.release.set()
+        await asyncio.gather(*(r.done_event.wait() for r in registry._runs.values()))
+    for n, path in enumerate(paths, 1):
+        assert (await result_of(request, n))["worktree_path"] == str(path)
+
+
+@needs_git
+@pytest.mark.asyncio
+async def test_worktree_root_rejects_link_to_scratch(tmp_path, monkeypatch):
+    repo, registry, provider, request = _branch_session(tmp_path, monkeypatch)
+    (repo / ".ayder/worktrees").symlink_to(tmp_path / "scratch")
+    reply = await _refusal(registry, provider, request, branch_name="agent/x")
+    assert "worktrees" in reply
+    assert not list((tmp_path / "scratch").iterdir())

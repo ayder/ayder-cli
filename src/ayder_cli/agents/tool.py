@@ -327,15 +327,16 @@ def create_agent_handler(registry: AgentRegistry) -> Callable[..., str]:
                 warnings, flags, key = registry._on_loop(
                     lambda: registry.dispatch_details(result)
                 )
-                notice = ""
+                location = notice = ""
                 if checked and checked.binding.branch:
-                    notice = registry._on_loop(lambda: registry.branch_notice(result))
+                    path, notice = registry._on_loop(lambda: registry.branch_details(result))
+                    location = f", worktree {path}"
                 permissions = f" Permissions: {', '.join(flags)}." if flags else ""
                 details = " ".join(warnings)
                 kept = f" on context {key} (kept)" if key else ""
                 bound = f" for {label}" if label else ""
                 return (
-                    f"Dispatched '{name}' as run #{result}{bound}{kept}. "
+                    f"Dispatched '{name}' as run #{result}{bound}{kept}{location}. "
                     f'Poll with agent(action="status"); collect with '
                     f'agent(action="read_result", run_id={result}).'
                     + notice

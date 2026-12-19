@@ -11,7 +11,9 @@ import os
 import re
 import subprocess
 from dataclasses import dataclass
+from pathlib import Path
 
+from ayder_cli.core.context import PathOutsideSandboxError, ProjectContext
 from ayder_cli.log import get_logger
 
 logger = get_logger("agent")
@@ -28,6 +30,19 @@ def slugify_branch(branch: str) -> str:
     last = branch.rstrip("/").split("/")[-1]
     slug = _SLUG_RE.sub("-", last).strip("-")
     return slug or "agent"
+
+
+def worktree_root(ctx: ProjectContext) -> Path:
+    """Keep both components inside the project even when scratch is allowed."""
+    for parts in ((), ("worktrees",)):
+        try:
+            directory = ctx.harness_dir(*parts)
+            if not directory.is_relative_to(ctx.root):
+                raise PathOutsideSandboxError()
+        except (PathOutsideSandboxError, RuntimeError, OSError) as exc:
+            label = "/".join((".ayder", *parts))
+            raise ValueError(f"{label}: outside project or inaccessible") from exc
+    return directory
 
 
 def is_git_repo(root: str) -> bool:
@@ -131,7 +146,11 @@ def add_worktree(
     """Create from the admitted commit, or check out an existing local branch."""
     if base is None and not branch_head(repo_root, branch):
         raise RuntimeError(f"branch not found: {branch}")
-    os.makedirs(os.path.dirname(worktree_path), exist_ok=True)
+    # Recheck after queueing. Git would accept an occupied empty directory.
+    directory = worktree_root(ProjectContext(repo_root))
+    if Path(worktree_path).parent != directory or os.path.lexists(worktree_path):
+        raise RuntimeError(f"Worktree destination unavailable: {worktree_path}")
+    directory.mkdir(parents=True, exist_ok=True)
     args = ["-b", branch, worktree_path, base] if base else [worktree_path, branch]
     result = subprocess.run(
         ["git", "worktree", "add", "--no-guess-remote", *args],
