@@ -1452,6 +1452,9 @@ def handle_agent(app: "AyderApp", args: str, chat_view: "ChatView") -> None:
                 return
             dropped = ", ".join(result["dropped"]) or "none"
             detail = result.get("message") or f"Dropped contexts: {dropped}."
+            for entry in result.get("shared", []):
+                owners = ", ".join(entry["agents"])
+                detail += f" Context {entry['id']} remains with {owners}."
             chat_view.add_system_message(f"Destroyed '{target}'. {detail}")
 
         if subcommand == "destroy":

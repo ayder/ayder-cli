@@ -921,3 +921,27 @@ def test_resume_without_turn_author(tmp_path, monkeypatch):
         assert child.requests[0][-1]["content"] == "again"
 
     headless(monkeypatch, child, resume, resume=path.stem)
+
+
+@pytest.mark.asyncio
+async def test_slash_destroy_names_survivors(tmp_path, monkeypatch):
+    env, app = project(tmp_path, monkeypatch, ScriptedProvider([chunk("ok")]))
+    folder = env.work / ".ayder/agents"
+    role(folder, KEPT, "advisor")
+    role(folder, name="checker")
+    async with app.run_test() as pilot:
+        key = await dispatch(app, "advisor")
+        await wait_for_child(app, pilot, 1)
+        await dispatch(app, "checker", "review", context_id=key)
+        await wait_for_child(app, pilot, 2)
+        chat = app.query_one(ChatView)
+        before = len(chat.messages)
+        await _submit(app, pilot, "/agent destroy checker")
+        await app.workers.wait_for_complete()
+        assert any(
+            key in m["content"] and "advisor" in m["content"]
+            for m in chat.messages[before:]
+        )
+        await dispatch(app, "advisor", "again", context_id=key)
+        await wait_for_child(app, pilot, 3)
+        assert app._agent_registry.read_result(3)["status"] == "done"

@@ -804,6 +804,7 @@ class AgentRegistry:
             if self._closing:
                 return ToolError("Agent session is closing", "execution")
             dropped = []
+            shared = []
             for history in histories:
                 # Another owner may have left while we drained. The last
                 # release guards the id through the entire filesystem operation.
@@ -819,9 +820,13 @@ class AgentRegistry:
                     del self._contexts[history.id]
                     dropped.append(history.id)
                 history.names.remove(name)
+                if history.names:
+                    shared.append({"id": history.id, "agents": sorted(history.names)})
             if context_id is None:
                 self.catalog.remove_session(name)
             reply: dict = {"dropped": dropped}
+            if shared:
+                reply["shared"] = shared
             if not histories:
                 reply["message"] = f"Agent {name!r} had no context references."
             return reply

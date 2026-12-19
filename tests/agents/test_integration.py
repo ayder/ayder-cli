@@ -2227,3 +2227,27 @@ async def test_stopped_author_before_and_after_append(tmp_path, monkeypatch):
     finally:
         first.release.set()
         third.release.set()
+
+
+@pytest.mark.asyncio
+async def test_destroy_reports_mixed_releases(tmp_path, monkeypatch):
+    folder, _, _, request = session(tmp_path, monkeypatch, [chunk("ok")])
+    role(folder, KEPT)
+    role(folder, name="b")
+    role(folder, name="c")
+    private = await kept_call(request)
+    await collect(request, 1, "ok")
+    shared = await kept_call(request)
+    await collect(request, 2, "ok")
+    for n, name in enumerate(("c", "b"), 3):
+        await kept_call(request, "review", name=name, key=shared)
+        await collect(request, n, "ok")
+
+    reply = await destroy(request)
+    assert reply["dropped"] == [private]
+    assert reply.get("shared") == [{"id": shared, "agents": ["b", "c"]}]
+    reply = await destroy(request, "b", context_id=shared)
+    assert reply["dropped"] == []
+    assert reply.get("shared") == [{"id": shared, "agents": ["c"]}]
+    reply = await destroy(request, "c")
+    assert reply["dropped"] == [shared] and not reply.get("shared")
