@@ -745,8 +745,9 @@ def test_resume_context_scratch(tmp_path, monkeypatch, case):
     headless(monkeypatch, child, resume, resume=path.stem)
 
 
+@pytest.mark.parametrize("destroy", [False, True])
 def test_quit_snapshots_cancelled_run_before_tool_returns(
-    tmp_path, monkeypatch, restore_tool_tables
+    tmp_path, monkeypatch, restore_tool_tables, destroy
 ):
     """The registry settles the run before the executor joins the worker."""
     import sys
@@ -776,10 +777,18 @@ def test_quit_snapshots_cancelled_run_before_tool_returns(
     )
     child = ScriptedProvider([calls(("blocking_tool", {}))])
 
+    removing = None
+
     async def start(app, pilot):
+        nonlocal removing
         control.loop = asyncio.get_running_loop()
         await dispatch(app)
         await entered(control)
+        if destroy:
+            registry = app._agent_registry
+            removing = asyncio.create_task(registry.destroy("a"))
+            await asyncio.wait_for(registry._runs[1].done_event.wait(), 5)
+            assert not removing.done()
 
     async def check_snapshot(app):
         try:
@@ -789,6 +798,9 @@ def test_quit_snapshots_cancelled_run_before_tool_returns(
             assert history[-1]["role"] == "tool"
             assert "late answer" not in str(history)
             assert not control.returned.is_set()
+            if removing is not None:
+                assert removing.done()
+                assert app.settled_contexts[0].scratch_dir.is_dir()
         finally:
             control.release.set()
 
@@ -796,3 +808,67 @@ def test_quit_snapshots_cancelled_run_before_tool_returns(
     assert control.returned.is_set()
     history = json.loads(saved(env, app).read_text())["agent_contexts"][0]["messages"]
     assert history == app.settled_contexts[0].messages
+
+
+def test_quit_abandons_waiting_destroy(tmp_path, monkeypatch):
+    from tests.agents.test_integration import HoldCancellation
+
+    env = exit_project(tmp_path, monkeypatch)
+    role(env.work / ".ayder/agents", name="b")
+    first, second = Stall(), Stall()
+    waiting = first.release = HoldCancellation()
+    closing = second.release = HoldCancellation()
+    # Only shutdown stops b. Until then a's cancellation keeps destroy waiting.
+    waiting.finish = closing.stopping
+    closing.finish.set()
+    child = ScriptedProvider([first], [second])
+    removing = None
+
+    async def start(app, pilot):
+        nonlocal removing
+        registry = app._agent_registry
+        await create(registry, context="preserved")
+        key = await dispatch(app)
+        await entered(first)
+        await dispatch(app, name="b", task="other")
+        await entered(second)
+        scratch = registry._contexts[key].history.scratch_dir
+        (scratch / "marker").write_text("kept")
+        removing = asyncio.create_task(
+            asyncio.to_thread(create_agent_handler(registry), action="destroy", name="a")
+        )
+        await asyncio.wait_for(waiting.stopping.wait(), 5)
+        assert not removing.done()
+
+    async def after_unmount(app):
+        # Observe the thread-to-loop request's final state before closing the loop.
+        from contextlib import suppress
+
+        with suppress(asyncio.CancelledError):
+            await removing
+
+    app = headless(monkeypatch, child, start, after_unmount=after_unmount)
+    snapshot, = app.settled_contexts
+    assert snapshot.scratch_dir.is_dir()
+    assert (snapshot.scratch_dir / "marker").read_text() == "kept"
+    live = app._agent_registry._contexts[snapshot.id].history
+    assert live.names == snapshot.names == {"a"}
+    assert snapshot is not live and snapshot.names is not live.names
+    assert snapshot.messages[0] is not live.messages[0]
+    definition, = app._agent_registry.catalog.session_definitions()
+    assert app.settled_agents[0] is not definition
+    path = saved(env, app)
+    data = json.loads(path.read_text())
+    assert data["agent_contexts"][0]["names"] == ["a"]
+    assert data["session_agents"][0]["name"] == "a"
+
+    async def resume(restored, pilot):
+        registry = restored._agent_registry
+        row = registry.list_agents()[0]
+        assert row["source"] == "session" and row["name"] == "a"
+        assert row["contexts"][0]["id"] == snapshot.id
+        assert registry._contexts[snapshot.id].history.scratch_dir == snapshot.scratch_dir
+        result = await agent(restored, "destroy", name="a")
+        assert result["dropped"] == [snapshot.id] and not snapshot.scratch_dir.exists()
+
+    headless(monkeypatch, child, resume, resume=path.stem)

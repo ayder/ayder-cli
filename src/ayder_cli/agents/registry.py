@@ -11,6 +11,7 @@ from __future__ import annotations
 
 import asyncio
 import atexit
+import copy
 import os
 import time
 from typing import Any, Callable
@@ -157,6 +158,8 @@ class AgentRegistry:
         self._tasks: dict[int, asyncio.Task[None]] = {}
         self._active: dict[int, AgentRunner] = {}  # run_id -> runner
         self._contexts: dict[str, LiveContext] = {}
+        self._closing = False
+        self._destroy_waiters: set[asyncio.Task] = set()
         self._destroying: set[tuple[str, str | None]] = set()
         self._destroy_idle = asyncio.Event()
         self._destroy_idle.set()
@@ -786,10 +789,20 @@ class AgentRegistry:
         self._destroy_idle.clear()
         try:
             self._stop_runs(runs)
-            for run in runs:
-                await run.done_event.wait()
-                await run.wait_for_tools()
+            waiter = asyncio.current_task()
+            assert waiter is not None
+            self._destroy_waiters.add(waiter)
+            try:
+                for run in runs:
+                    await run.done_event.wait()
+                    await run.wait_for_tools()
+            finally:
+                self._destroy_waiters.discard(waiter)
 
+            # No await between the shutdown check and committing to removal.
+            # Once filesystem cleanup starts it cannot safely be cancelled.
+            if self._closing:
+                return ToolError("Agent session is closing", "execution")
             dropped = []
             for history in histories:
                 # Another owner may have left while we drained. The last
@@ -828,10 +841,16 @@ class AgentRegistry:
 
     async def finish_session(self) -> tuple[list[AgentContext], list[AgentDefinition]]:
         """Settle turns while the loop is alive. Quit leaves scratch in place."""
+        self._closing = True
+        for waiter in self._destroy_waiters:
+            waiter.cancel()
         await self.stop_and_settle()
+        # Cancelled waiters release their scopes in finally. A destroy already
+        # removing scratch must finish its bookkeeping before the snapshot.
+        await self._destroy_idle.wait()
         return (
-            [live.history for live in self._contexts.values()],
-            self.catalog.session_definitions(),
+            [copy.deepcopy(live.history) for live in self._contexts.values()],
+            copy.deepcopy(self.catalog.session_definitions()),
         )
 
     async def stop_and_settle(self) -> None:
@@ -858,7 +877,7 @@ class AgentRegistry:
             self.catalog.clear_session()
             self.clear_provider_blocks()
         finally:
-            self.draining = False
+            self.draining = self._closing
 
     def cancel(self, name: str) -> bool:
         """Compatibility adapter for /agent cancel."""
