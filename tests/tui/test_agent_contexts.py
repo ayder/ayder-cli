@@ -253,3 +253,130 @@ async def test_followup_after_permission(tmp_path, monkeypatch):
         await continue_session(app, pilot, child, key)
         for request, flags in zip(child.requests, (original, updated), strict=True):
             assert agent_permission_block(flags) in request[0]["content"]
+
+
+CLEAR = ("context", dict(action="clear", name="memo", content="summary"))
+MEMORY = {"role": "user", "content": "remember this"}
+
+
+async def busy_pair(app, env, stall):
+    reg = app._agent_registry
+    await create(reg, context="preserved")
+    role(env.work / ".ayder/agents", name="b")
+    key = await dispatch(app)
+    await entered(stall)
+    # Exercise the guard across a generation boundary.
+    reg.new_generation()
+    await dispatch(app, name="b", task="second")
+    assert reg.snapshot()[0]["status"] == "queued"
+    return key
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("deferred", [False, True])
+async def test_busy_compact_names_queued_and_working(tmp_path, monkeypatch, deferred):
+    stall = Stall()
+    child = ScriptedProvider([stall, chunk("ok")], [chunk("ok")])
+    main = ScriptedProvider([chunk("summary ready")])
+    env, app = project(tmp_path, monkeypatch, child, main)
+    reg = app._agent_registry
+    async with app.run_test(size=(120, 48)) as pilot:
+        app.messages.append(MEMORY.copy())
+        before = app.messages.copy()
+        hold = Stall()
+
+        async def hold_queue():
+            hold.entered.set()
+            await hold.release.wait()
+
+        try:
+            if deferred:
+                app.request_turn(prepare=hold_queue, run_loop=False)
+                await entered(hold)
+                app._handle_command("/compact")
+            key = await busy_pair(app, env, stall)
+            generation = reg.current_generation
+            if not deferred:
+                app._handle_command("/compact")
+            hold.release.set()
+            await _settle(app, pilot)
+            assert app.messages == before
+            assert reg.current_generation == generation and main.calls == 0
+            assert "a, b" in visible(app)
+        finally:
+            hold.release.set()
+            stall.release.set()
+        await wait_for_child(app, pilot, 2)
+        await _command(app, pilot, "/compact")
+        assert reg.current_generation == generation + 1
+        assert app.messages[-1]["content"] == "summary ready"
+        row = reg.list_agents()[0]
+        assert row["source"] == "session" and row["contexts"][0]["id"] == key
+
+
+@pytest.mark.asyncio
+async def test_busy_clear_tool_writes_nothing(tmp_path, monkeypatch):
+    from tests.agents.test_integration import tool_results
+
+    stall = Stall()
+    main = ScriptedProvider([calls(CLEAR)], [chunk("ack")])
+    env, app = project(tmp_path, monkeypatch, ScriptedProvider([stall, chunk("ok")]), main)
+    async with app.run_test() as pilot:
+        try:
+            await busy_pair(app, env, stall)
+            generation = app._agent_registry.current_generation
+            await _submit(app, pilot, "remember this")
+            assert not list((env.work / ".ayder/context").glob("*.json"))
+            assert "a, b" in tool_results(main)[0]
+            assert app._pending_compact is None
+            assert app._agent_registry.current_generation == generation
+        finally:
+            stall.release.set()
+        await wait_for_child(app, pilot, 2)
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("completed", [False, True])
+async def test_dispatch_after_summary_cancels_pending_clear(tmp_path, monkeypatch, completed):
+    stall = Stall()
+    batch = [CLEAR, ("agent", dict(action="call", name="a", task="first"))]
+    if completed:
+        batch.append(("agent", dict(action="read_result", run_id=1, wait=True)))
+        stall.release.set()
+    main = ScriptedProvider([calls(*batch)], [chunk("ack")])
+    env, app = project(tmp_path, monkeypatch, ScriptedProvider([stall, chunk("ok")]), main)
+    role(env.work / ".ayder/agents", KEPT)
+    async with app.run_test(size=(130, 46)) as pilot:
+        generation = app._agent_registry.current_generation
+        try:
+            await _submit(app, pilot, "remember this")
+            assert 1 in app._agent_registry._runs
+            await entered(stall)
+            assert (env.work / ".ayder/context/memo.json").is_file()
+            assert MEMORY in main.requests[1]
+            assert "agents: a" in main.requests[1][-1]["content"]
+            assert "agents: a" in visible(app)
+            assert app._pending_compact is None
+            assert app._agent_registry.current_generation == generation
+            status = app._agent_registry.snapshot()[0]["status"]
+            assert status == ("done" if completed else "working")
+        finally:
+            stall.release.set()
+        await wait_for_child(app, pilot, 1)
+
+
+@pytest.mark.asyncio
+async def test_idle_clear_tool_keeps_agents(tmp_path, monkeypatch):
+    main = ScriptedProvider([chunk("ack")])
+    child = ScriptedProvider([chunk("first answer")])
+    _, app = project(tmp_path, monkeypatch, child, main)
+    async with app.run_test() as pilot:
+        key = await completed_session(app, pilot)
+        reg = app._agent_registry
+        generation = reg.current_generation
+        main.iterations[main.calls:] = [[calls(CLEAR)], [chunk("ack")]]
+        await _submit(app, pilot, "remember this")
+        assert MEMORY not in main.requests[-1]
+        assert "summary" in main.requests[-1][1]["content"]
+        assert reg.current_generation == generation + 1
+        assert reg.list_agents()[0]["contexts"][0]["id"] == key

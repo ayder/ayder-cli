@@ -190,6 +190,15 @@ class AgentRegistry:
         """Update defaults for future runs without mutating active agents."""
         self._parent_config = config
 
+    def compaction_check(self, since: int | None = None) -> tuple[int, list[str]]:
+        """Atomically read the dispatch number and blockers across generations."""
+        names = {
+            run.agent_name for run in self._runs.values()
+            if run.status in ("queued", "working")
+            or (since is not None and run.run_id > since)
+        }
+        return self._run_counter, sorted(names)
+
     def new_generation(self) -> int:
         """Bump the conversation generation and reset display status.
         Does NOT drop _runs: active agents keep running and are simply filtered

@@ -352,6 +352,20 @@ def _clear(
             "execution",
         )
 
+    registry = getattr(app, "_agent_registry", None)
+    checkpoint = None
+    if registry is not None:
+        from ayder_cli.agents.registry import RegistryLoopTimeout
+
+        try:
+            checkpoint, names = registry._on_loop(registry.compaction_check)
+        except RegistryLoopTimeout as exc:
+            return ToolError(f"Cannot compact. {exc}", "execution")
+        if names:
+            return ToolError(
+                f"Cannot compact. Busy agents: {', '.join(names)}.", "execution"
+            )
+
     slot_name = name or f"auto-compact-{_iso_dashed_timestamp()}"
     save_result = _save(project_ctx, slot_name, content, overwrite=False)
     if isinstance(save_result, ToolError):
@@ -366,6 +380,7 @@ def _clear(
     messages_before = len(getattr(app, "messages", []))
     app._pending_compact = {
         "summary_name": slot_name,
+        "dispatch_checkpoint": checkpoint,
         "summary_content": content,
         "keep_last_n": kept,
     }

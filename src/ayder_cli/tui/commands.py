@@ -576,13 +576,29 @@ def handle_compact(app: AyderApp, args: str, chat_view: ChatView) -> None:
     """Handle /compact command."""
     from ayder_cli.prompts import COMPACT_COMMAND_PROMPT_TEMPLATE
 
+    registry = getattr(app, "_agent_registry", None)
+
+    def blocked() -> bool:
+        if registry is None:
+            return False
+        _, names = registry.compaction_check()
+        if names:
+            chat_view.add_system_message(f"Cannot compact. Busy agents: {', '.join(names)}.")
+        return bool(names)
+
+    if blocked():
+        return
     if len(app.messages) <= 1:
         chat_view.add_system_message("No conversation to compact.")
         return
 
     chat_view.add_system_message("Compacting: summarize → save → clear → load")
+    prepared = False
 
     def _prepare() -> None:
+        nonlocal prepared
+        if blocked():
+            return
         # Read post-turn state (not a stale snapshot taken at dispatch).
         from ayder_cli.application.message_contract import (
             get_message_role,
@@ -607,11 +623,11 @@ def handle_compact(app: AyderApp, args: str, chat_view: ChatView) -> None:
             conversation_text=conversation_text
         )
         app.messages.append({"role": "user", "content": compact_prompt})
-        _agent_reg = getattr(app, "_agent_registry", None)
-        if _agent_reg is not None:
-            _agent_reg.new_generation()
+        if registry is not None:
+            registry.new_generation()
+        prepared = True
 
-    app.request_turn(prepare=_prepare)
+    app.request_turn(prepare=_prepare, run_loop=lambda: prepared)
 
 
 def handle_plan(app: AyderApp, args: str, chat_view: ChatView) -> None:

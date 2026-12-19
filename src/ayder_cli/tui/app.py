@@ -1284,6 +1284,19 @@ async def apply_pending_compact(app, messages: list[dict]) -> None:
     if not pending:
         return
 
+    registry = getattr(app, "_agent_registry", None)
+    if registry is not None:
+        _, names = registry.compaction_check(pending.get("dispatch_checkpoint"))
+        if names:
+            app._pending_compact = None
+            notice = (
+                "Summary saved, but compaction cancelled due to activity by "
+                f"agents: {', '.join(names)}. Conversation retained."
+            )
+            app._report_turn_message(notice)
+            messages.append({"role": "user", "content": f"[system] {notice}"})
+            return
+
     summary_content = pending.get("summary_content", "")
     keep_last_n = max(0, int(pending.get("keep_last_n", 0)))
 
@@ -1312,8 +1325,7 @@ async def apply_pending_compact(app, messages: list[dict]) -> None:
     if context_manager is not None and hasattr(context_manager, "clear"):
         context_manager.clear()
 
-    _agent_reg = getattr(app, "_agent_registry", None)
-    if _agent_reg is not None:
-        _agent_reg.new_generation()
+    if registry is not None:
+        registry.new_generation()
 
     app._pending_compact = None
