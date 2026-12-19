@@ -938,6 +938,32 @@ def handle_archive(app: AyderApp, args: str, chat_view: ChatView) -> None:
         )
 
 
+def handle_addir(app: AyderApp, args: str, chat_view: ChatView) -> None:
+    """List or extend this session's file tool roots, even during a turn."""
+    project = app.registry.project_ctx
+    added = app.added_directories
+    if not args.strip():
+        chat_view.add_system_message(
+            "\n".join(map(str, added.paths)) or "No added directories."
+        )
+        return
+
+    try:
+        path = project.resolve_path(args)
+        if not path.exists():
+            reply = f"Directory does not exist: {path}"
+        elif not path.is_dir():
+            reply = f"Not a directory: {path}"
+        elif project.contains(path):
+            reply = f"Already reachable: {path}"
+        else:
+            added.paths += (path,)
+            reply = f"Added directory: {path}"
+    except (OSError, RuntimeError, ValueError) as exc:
+        reply = f"Could not resolve {args}: {exc}"
+    chat_view.add_system_message(reply)
+
+
 def handle_permission(app: AyderApp, args: str, chat_view: ChatView) -> None:
     """Handle /permission command -- open permission toggle screen."""
 
@@ -1553,6 +1579,7 @@ COMMAND_MAP: dict[str, Callable] = {
     "/implement": handle_implement,
     "/notes": handle_notes,
     "/archive-completed-tasks": handle_archive,
+    "/addir": handle_addir,
     "/permission": handle_permission,
     "/skill": handle_skill,
     "/plugin": handle_plugin,
@@ -1586,6 +1613,7 @@ COMMAND_HELP: dict[str, tuple[str, str]] = {
     "/notes": ("/notes [file]", "Browse and edit notes in .ayder/notes/, or open one"),
     "/archive-completed-tasks": ("/archive-completed-tasks", "Move completed tasks "
                                  "to .ayder/task_archive/"),
+    "/addir": ("/addir <directory>", "Add a directory or list added directories with /addir"),
     "/permission": ("/permission", "Toggle the permission levels (r/w/x/http)"),
     "/skill": ("/skill <name> [request]", "Load a skill as a user message, "
                "or pick one"),

@@ -23,7 +23,7 @@ import uuid
 from ayder_cli.application.execution_policy import ExecutionPolicy, ToolRequest
 from ayder_cli.application.runtime_factory import create_runtime, session_prompt
 from ayder_cli.core.config import Config, load_config_for_provider
-from ayder_cli.core.context import PathOutsideSandboxError
+from ayder_cli.core.context import AddedDirectories, PathOutsideSandboxError
 from ayder_cli.core.reasoning import get_effort_label
 from ayder_cli.diagnostics import install_asyncio_handler
 from ayder_cli.log import get_logger
@@ -392,6 +392,8 @@ class AyderApp(App):
                 )
             self._maybe_nudge()                 # event-driven nudge (spec §7)
 
+        self.added_directories = AddedDirectories()
+
         def prepare_session(cfg, project, processes, tools, tags):
             from ayder_cli.tools import plugin_status
             from ayder_cli.tools.definition import _GLOBAL_PLUGIN_DEFS
@@ -399,6 +401,7 @@ class AyderApp(App):
             tags = _enable_installed_plugin_tags(
                 tags, (*_GLOBAL_PLUGIN_DEFS, *tools.project_plugins), plugin_status.get_all()
             )
+            project.added_directories = self.added_directories
             catalog = AgentCatalog(project)
             self._agent_registry = AgentRegistry(
                 catalog=catalog,

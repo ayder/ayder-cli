@@ -4,6 +4,7 @@ import os
 import secrets
 import stat
 import tempfile
+from dataclasses import dataclass
 from datetime import datetime
 from pathlib import Path
 
@@ -95,6 +96,13 @@ class PathOutsideSandboxError(ValueError):
     """A path resolves outside the project root, scratch dir, or a confined directory."""
 
 
+@dataclass
+class AddedDirectories:
+    """Shared by the TUI and its worktrees. Only the TUI replaces the tuple."""
+
+    paths: tuple[Path, ...] = ()
+
+
 class ProjectContext:
     """Handles path validation and translation between relative and absolute paths.
 
@@ -102,41 +110,44 @@ class ProjectContext:
     macOS ~ paths.
     """
 
-    def __init__(self, root_dir: str = ".", scratch_dir: Path | str | None = None):
+    def __init__(
+        self,
+        root_dir: str = ".",
+        scratch_dir: Path | str | None = None,
+        *,
+        added_directories: AddedDirectories | None = None,
+    ):
         """Initialize ProjectContext with a root directory.
 
         Args:
             root_dir: Root directory path (defaults to current directory)
             scratch_dir: The session scratch directory, a second root the file
-                tools may use (see ``new_scratch_dir``); None allows only the root.
+                tools may use (see ``new_scratch_dir``); None for no scratch.
+            added_directories: The live TUI grants, shared across agent runs.
         """
         expanded_root = os.path.expanduser(root_dir)
         self.root = Path(expanded_root).resolve()
         self.scratch_dir = Path(scratch_dir).resolve() if scratch_dir is not None else None
+        self.added_directories = added_directories
 
-    def validate_path(self, file_path: str) -> Path:
-        """Validate and resolve a file path, ensuring it stays within the project root
-        or the session scratch directory.
+    def resolve_path(self, file_path: str) -> Path:
+        """Resolve against this working directory without granting access."""
+        return (self.root / os.path.expanduser(str(file_path).strip())).resolve()
 
-        Args:
-            file_path: Path to validate (relative or absolute)
+    def contains(self, target: Path, *, allow_added: bool = True) -> bool:
+        """Check a resolved path against this context's allowed roots."""
+        if target.is_relative_to(self.root):
+            return True
+        if self.scratch_dir is not None and target.is_relative_to(self.scratch_dir):
+            return True
+        if allow_added and self.added_directories is not None:
+            return any(target.is_relative_to(path) for path in self.added_directories.paths)
+        return False
 
-        Returns:
-            Resolved absolute Path object
-
-        Raises:
-            PathOutsideSandboxError: If path is outside the project root and the
-                scratch directory; the message names every allowed root.
-        """
-        clean_path = os.path.expanduser(str(file_path).strip())
-
-        if Path(clean_path).is_absolute():
-            target_path = Path(clean_path).resolve()
-        else:
-            target_path = (self.root / clean_path).resolve()
-
-        in_scratch = self.scratch_dir is not None and target_path.is_relative_to(self.scratch_dir)
-        if not target_path.is_relative_to(self.root) and not in_scratch:
+    def validate_path(self, file_path: str, *, allow_added: bool = True) -> Path:
+        """Resolve a file tool path, restricting implicit stores to project and scratch."""
+        target_path = self.resolve_path(file_path)
+        if not self.contains(target_path, allow_added=allow_added):
             message = f"Security Alert: Path '{target_path}' is outside project root '{self.root}'"
             if self.scratch_dir is not None:
                 message += f" and scratch directory '{self.scratch_dir}'"
@@ -145,16 +156,8 @@ class ProjectContext:
         return target_path
 
     def harness_dir(self, *parts: str) -> Path:
-        """Return ``<root>/.ayder/<parts>``, refusing a location outside the root.
-
-        ``validate_path`` resolves symlinks, so a ``.ayder/<parts>`` symlink that
-        points outside the project raises instead of redirecting writes.
-        The directory is not created.
-
-        Raises:
-            PathOutsideSandboxError: If the resolved directory is outside the project root.
-        """
-        return self.validate_path(str(Path(".ayder", *parts)))
+        """Resolve project metadata within the project or scratch, excluding grants."""
+        return self.validate_path(str(Path(".ayder", *parts)), allow_added=False)
 
     @staticmethod
     def within(directory: Path, path: Path | str) -> Path:
