@@ -180,3 +180,76 @@ async def test_cancel_alias(tmp_path, monkeypatch):
             assert key in app._agent_registry._contexts
         finally:
             stall.release.set()
+
+
+async def completed_session(app, pilot):
+    assert not isinstance(await create(app._agent_registry, context="preserved"), ToolError)
+    key = await dispatch(app)
+    await wait_for_child(app, pilot, 1)
+    assert (await agent(app, "read_result", run_id=1))["result"] == "first answer"
+    return key
+
+
+async def continue_session(app, pilot, child, key):
+    row, = (await agent(app))["agents"]
+    assert row["source"] == "session" and row["contexts"][0]["id"] == key
+    assert await dispatch(app, task="again", context_id=key) == key
+    await wait_for_child(app, pilot, 2)
+    assert {"role": "assistant", "content": "first answer"} in child.requests[1]
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("command", ["/model M2", "/model", "/provider remote"])
+async def test_switch_preserves_run_visibility(tmp_path, monkeypatch, command):
+    from unittest.mock import AsyncMock
+
+    main = ScriptedProvider([chunk("ack")])
+    main.list_models = AsyncMock(return_value=["L", "M2"])
+    child = ScriptedProvider([chunk("first answer")], [chunk("done")])
+    _, app = project(tmp_path, monkeypatch, child, main)
+    async with app.run_test() as pilot:
+        key = await completed_session(app, pilot)
+        remote = command.startswith("/provider")
+        if remote:
+            monkeypatch.setattr(provider_orchestrator, "create", lambda cfg: main)
+        await _command(app, pilot, command)
+        if command == "/model":
+            await pilot.press("down", "enter")
+            await _settle(app, pilot)
+        assert app.chat_loop.config.model == ("R" if remote else "M2")
+        assert app.config.provider == ("remote" if remote else "local")
+        assert (await agent(app, "status"))["agents"]
+        assert (await agent(app, "read_result", run_id=1))["result"] == "first answer"
+        monkeypatch.setattr(provider_orchestrator, "create", lambda cfg: child)
+        await continue_session(app, pilot, child, key)
+        assert child.models == ["L", "R" if remote else "L"]
+
+
+@pytest.mark.asyncio
+async def test_skill_reset_keeps_agent_state(tmp_path, monkeypatch):
+    child = ScriptedProvider([chunk("first answer")], [chunk("done")])
+    _, app = project(tmp_path, monkeypatch, child, skill=True)
+    async with app.run_test() as pilot:
+        key = await completed_session(app, pilot)
+        before = app._agent_registry.current_generation
+        await _command(app, pilot, "/skill alpha")
+        assert app._agent_registry.current_generation == before + 1
+        await continue_session(app, pilot, child, key)
+
+
+@pytest.mark.asyncio
+async def test_followup_after_permission(tmp_path, monkeypatch):
+    from ayder_cli.prompts import agent_permission_block
+
+    child = ScriptedProvider([chunk("first answer")], [chunk("done")])
+    _, app = project(tmp_path, monkeypatch, child)
+    async with app.run_test() as pilot:
+        key = await completed_session(app, pilot)
+        original = (await agent(app))["permission_flags"]
+        await _command(app, pilot, "/permission")
+        await pilot.press("down", "space", "escape")
+        updated = (await agent(app))["permission_flags"]
+        assert updated == ["readOnly", *original]
+        await continue_session(app, pilot, child, key)
+        for request, flags in zip(child.requests, (original, updated), strict=True):
+            assert agent_permission_block(flags) in request[0]["content"]

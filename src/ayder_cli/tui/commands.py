@@ -145,7 +145,6 @@ def _apply_provider_switch(
         _agent_reg = getattr(app, "_agent_registry", None)
         if _agent_reg is not None:
             _agent_reg.set_parent_config(new_config)
-            _agent_reg.new_generation()
 
         status_bar = app.query_one("#status-bar", StatusBar)
         status_bar.set_model(new_config.model)
@@ -196,9 +195,6 @@ async def _list_and_show_models(
                     app.model = new_model
                     app.chat_loop.config.model = new_model
                     app.update_system_prompt_model()
-                    _agent_reg = getattr(app, "_agent_registry", None)
-                    if _agent_reg is not None:
-                        _agent_reg.new_generation()
                     status_bar = app.query_one("#status-bar", StatusBar)
                     status_bar.set_model(new_model)
                     chat_view.add_system_message(f"Switched to model: {new_model}")
@@ -283,9 +279,6 @@ def handle_model(app: AyderApp, args: str, chat_view: ChatView) -> None:
             app.model = new_model
             app.chat_loop.config.model = new_model
             app.update_system_prompt_model()
-            _agent_reg = getattr(app, "_agent_registry", None)
-            if _agent_reg is not None:
-                _agent_reg.new_generation()
             status_bar = app.query_one("#status-bar", StatusBar)
             status_bar.set_model(new_model)
             chat_view.add_system_message(f"Switched to model: {new_model}")
