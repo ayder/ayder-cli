@@ -23,62 +23,32 @@ if TYPE_CHECKING:
     from ayder_cli.agents.registry import AgentRegistry
     from ayder_cli.tools.registry import ToolRegistry
 
-_AGENT_USAGE = "\n".join([
-    "\n## Agent Delegation",
-    "",
-    'Configured specialized agents may be available. Use `agent(action="list")` '
-    "to discover exact names before dispatching. Each runs in the background with "
-    "its own LLM.",
-    "",
-    "When the work is a task file under `.ayder/tasks/`, pass its `task_id` (e.g. "
-    '`TASK-003`) and a `branch_name` to `agent(action="call", ...)` — the harness '
-    "resolves the id, fails fast if it doesn't exist, and hands the agent the task "
-    "file itself, so you need not paste the task body into `task`.",
-    "",
-    "Pass context_id to continue a conversation, even with another agent. "
-    "Omit branch_name to use its original location. Calls on the same context queue. "
-    "A preserved call without an id starts a new conversation. Its context_id is returned "
-    "with the run. A temp call discards its conversation at the end. "
-    "Omit context to use the agent's default.",
-    "",
-    "Use stop with name to stop all runs of an agent or run_id for one run. "
-    "Queued runs cancel immediately. Collect working runs after they settle.",
-    "Use destroy with name and context_id to release one conversation. Omit "
-    "context_id to stop all runs and remove the session agent. Project files "
-    "stay intact. The last release deletes the conversation and its scratch.",
-    "",
-    "**You pull results — they are not delivered automatically.** "
-    '`agent(action="call", name=…, task=…)` returns a run id (and echoes the task '
-    'it bound the run to). Use `agent(action="status")` to see what is working/done, '
-    'and `agent(action="read_result", run_id=…)` to collect a finished one. To wait '
-    'for an agent, call `agent(action="read_result", run_id=…, wait=true, '
-    'timeout_s=…)` instead of polling in a loop.',
-    "",
-    "Every run's status and result carry the `task_id` / `task_preview` they were "
-    "dispatched with. Check it against what you asked for: if the deliverable discusses "
-    "a different task, the agent wandered — discard it and re-dispatch.",
-    "",
-    "Each finished run has a best-effort `note_path` to its full saved deliverable; "
-    "if a result has scrolled out of context, `read_file` that path instead of "
-    "re-dispatching. If you end your turn with results unread, you will be nudged "
-    "once to collect them.",
-    "",
-    "**Rules:** dispatch the same agent multiple times if useful; only use an agent "
-    "whose specialty matches. Bring provider failures to the user. For other failures, "
-    "adjust the task or call and retry when appropriate.",
-])
+_AGENT_USAGE = """
+## Agent runs
+
+Every main session has `agent` and `create_agent`, even with filtered tags.
+Both require read access except when saving a new role. Background agents
+have their own model, inherit session limits and cannot delegate.
+
+- list returns agents, profiles and any permission flags or folder problems.
+- call takes an exact name and a nonempty task, a task_id, or both. The
+  harness embeds the matching file from .ayder/tasks/ and rejects unknown
+  task IDs. The reply identifies the run and any kept context.
+  The role sets the default context. An existing context_id conflicts with
+  explicit context="temp" or a different branch_name. The run limit defaults
+  to agent_timeout. A timeout_s override is clamped to 1–3600 seconds.
+- status lists runs with IDs, assignments, states and unread-result flags.
+- read_result takes run_id. It returns the current state or the finished result
+  with any error and saved note_path. The default is wait=false. With
+  wait=true, timeout_s limits the wait (default 60 seconds).
+- stop takes either run_id or name. It returns cancelled and stopping IDs.
+- destroy takes name and optionally context_id. It returns dropped contexts,
+  any remaining owners, discarded file counts and cleanup failures.
+"""
 
 AGENT_TOOL_DEFINITION = ToolDefinition(
     name="agent",
-    description=(
-        "Discover and delegate to specialized background agents. Single tool, "
-        "dispatched on `action`: list (configured agents), call (dispatch one; "
-        "returns a run id immediately), status (your runs this turn), read_result "
-        "(collect a finished run by run_id; set wait=true to block up to timeout_s). "
-        "Use stop to interrupt runs and destroy to release conversations. "
-        "You PULL results — they are not pushed. When the work is a task file under "
-        ".ayder/tasks/, pass its task_id and the harness hands the agent the file itself."
-    ),
+    description="Background agent discovery, dispatch, results and lifecycle.",
     description_template="agent `{action}`",
     parameters={
         "type": "object",
@@ -86,12 +56,7 @@ AGENT_TOOL_DEFINITION = ToolDefinition(
             "action": {
                 "type": "string",
                 "enum": ["call", "list", "status", "read_result", "stop", "destroy"],
-                "description": (
-                    "list: enumerate configured agents. call: dispatch `name` with "
-                    "`task` (+ optional task_id/branch_name/timeout_s). status: list your "
-                    "runs. stop: stop by name or run_id. destroy: release by name "
-                    "and optional context_id. read_result: collect `run_id` (optionally wait)."
-                ),
+                "description": "Operation on the catalog, runs or kept contexts.",
             },
             "name": {
                 "type": "string",
@@ -99,31 +64,20 @@ AGENT_TOOL_DEFINITION = ToolDefinition(
             },
             "task": {
                 "type": "string",
-                "description": (
-                    "[call] The agent's new user turn. Optional "
-                    "ONLY when task_id is given; otherwise concrete and non-empty: what to do, "
-                    "the files/branch, the acceptance criteria."
-                ),
+                "description": "[call] New instructions, optional with a task_id.",
             },
             "context": {
                 "type": "string",
                 "enum": ["temp", "preserved"],
-                "description": "[call] Override the agent's context default.",
+                "description": "[call] Context mode for a new conversation.",
             },
             "context_id": {
                 "type": "string",
-                "description": (
-                    "[call] Continue a kept context (never temp). "
-                    "[destroy] Release only this id."
-                ),
+                "description": "[call, destroy] ID of a preserved conversation.",
             },
             "task_id": {
                 "type": "string",
-                "description": (
-                    "[call] Optional task this implements, e.g. 'TASK-003' (or '3'). Resolved "
-                    "against .ayder/tasks/ and FAILS FAST if missing; on resolution the file is "
-                    "embedded in the agent's prompt."
-                ),
+                "description": "[call] Project task identifier, e.g. TASK-003 or 3.",
             },
             "branch_name": {
                 "type": "string",
@@ -135,8 +89,7 @@ AGENT_TOOL_DEFINITION = ToolDefinition(
             "base_branch": {
                 "type": "string",
                 "description": (
-                    "[call] Starting commit for a new branch only "
-                    "(default: the repo's detected default branch)."
+                    "[call] Starting point for a new branch only."
                 ),
             },
             "run_id": {
@@ -145,17 +98,11 @@ AGENT_TOOL_DEFINITION = ToolDefinition(
             },
             "wait": {
                 "type": "boolean",
-                "description": "[read_result] Block until the agent finishes (default false).",
+                "description": "[read_result] Whether to wait for completion.",
             },
             "timeout_s": {
                 "type": "integer",
-                "description": (
-                    "[call] Max seconds the agent may run before it is timed out "
-                    "(default: the configured agent_timeout). Raise it for long "
-                    "spec / plan / review tasks, and after a timeout failure re-dispatch "
-                    "with a larger value. [read_result] Max seconds to block when "
-                    "wait=true (default 60)."
-                ),
+                "description": "[call] Run limit. [read_result] Wait limit. Both in seconds.",
             },
         },
         "required": ["action"],
@@ -470,7 +417,7 @@ def make_create_agent_handler(registry: AgentRegistry) -> Callable[..., str]:
 
 CREATE_AGENT_TOOL_DEFINITION = ToolDefinition(
     name="create_agent",
-    description="Define a session agent, optionally save it and give it a task.",
+    description="Creates a session or project role with optional dispatch.",
     parameters={
         "type": "object",
         "properties": {
@@ -478,34 +425,41 @@ CREATE_AGENT_TOOL_DEFINITION = ToolDefinition(
             "description": {"type": "string", "description": "When to use the agent."},
             "system_prompt": {"type": "string", "description": "The agent's role."},
             "provider": {"type": "string", "description": "Configured profile name."},
-            "model": {"type": "string", "description": "Override the profile model."},
+            "model": {"type": "string", "description": "Model override for the profile."},
             "tools": {
                 "type": "array",
                 "items": {"type": "string"},
-                "description": "Allow these tool names or * patterns.",
+                "description": "Allowed tool names or * patterns.",
             },
             "deny_tools": {
                 "type": "array",
                 "items": {"type": "string"},
-                "description": "Deny these names or * patterns after allowing tools.",
+                "description": "Excluded tool names or * patterns.",
             },
             "context": {"type": "string", "enum": ["temp", "preserved"]},
-            "save": {"type": "boolean", "description": "Write a new project file."},
-            "replace": {"type": "boolean", "description": "Replace a session agent."},
-            "task": {"type": "string", "description": "Dispatch this task immediately."},
+            "save": {"type": "boolean", "description": "Creates a project file."},
+            "replace": {"type": "boolean", "description": "Replaces a session agent."},
+            "task": {"type": "string", "description": "Task for immediate dispatch."},
         },
         "required": ["name", "description", "system_prompt"],
     },
     tags=("agents",),
     permission=lambda args: "w" if args.get("save") is True else "r",
-    system_prompt=(
-        "\n## Creating agents\n"
-        "Use create_agent to define a specialist for this session. Check names and "
-        "provider profiles with agent(action=\"list\"). Supply the full role in "
-        "system_prompt. Omit provider and model to inherit session defaults. "
-        "Use replace=true to redefine a session agent. Save a new project file "
-        "with save=true only when requested. Existing files cannot be replaced. "
-        "Pass a concrete task to dispatch immediately, or call the agent later. "
-        "If dispatch is refused after creation, the agent still exists.\n"
-    ),
+    system_prompt="""
+## Creating agents
+
+create_agent requires a name, a short description and the full role in
+system_prompt. Names contain ASCII letters, digits, _ or - and exclude list,
+cancel, stop and destroy. The default is a session role with temp context.
+The provider field selects a profile (default current). The model field
+overrides its model. The optional tools list accepts names or * patterns.
+Omission allows all available tools. The deny_tools list removes matches.
+
+replace=true can redefine a visible session role. save=true requires write
+permission and creates a new project file. Neither option overwrites project
+or user definitions, even broken ones. A project sharing the user agents
+folder cannot save there. The reply identifies the created role and includes
+the dispatch response if task was supplied. Dispatch failure leaves the role
+in place.
+""",
 )

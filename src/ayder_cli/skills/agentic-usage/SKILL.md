@@ -3,12 +3,57 @@ name: agentic-usage
 description: Agent discovery, dispatch, shared contexts and branch worktrees.
 ---
 
-`agent(action="list")` shows available agents. `create_agent` defines a role for
-the session or saves it to the project. `agent(action="call")` returns a run ID.
-`status` lists runs. `read_result` collects a run's result by ID and `stop`
-interrupts a run.
+# Working with agents
 
-A temporary run has its own conversation. A kept context has a `context_id`
-that another call can continue, including a call to a different agent.
-A branch context keeps its worktree across calls. `destroy` with a name and
-context ID releases that agent's share of the conversation.
+`agent(action="list")` shows roles, their sources, models, tool limits and
+kept conversations alongside the available provider profiles. A role added
+with `create_agent` joins this catalog.
+
+## From assignment to result
+
+A call starts or queues one run. For example, if `reader` and `reviewer`
+are available, a handoff can look like this (IDs are illustrative).
+
+```text
+agent(action="call", name="reader", task="Trace the failing import", context="preserved")
+agent(action="read_result", run_id=1, wait=true)
+agent(action="call", name="reviewer", context_id="a1b2-c3d4", task="Check that diagnosis")
+agent(action="read_result", run_id=2, wait=true)
+```
+
+The first call returns run ID 1 and context ID `a1b2-c3d4` in this example.
+Each follow-up has a new run ID. The same
+agent or another agent can continue the conversation by its context ID.
+Calls sharing it run in order. Separate contexts can run concurrently.
+A temporary conversation expires at the end of its run.
+
+`status` covers the current generation of runs. The result includes
+`task_id` and `task_preview` when supplied. A wait can return
+`queued` or `working` while execution continues. Results are collected by ID.
+
+- `done` records completion, even if the answer misses the assignment.
+- `refused` records a declined task. `permission_denied` identifies operations
+  blocked by session grants.
+- An error with `error_kind="provider"` blocks that name until new user input.
+  A run error leaves the name available.
+
+## Branches and release
+
+`branch_name` selects an isolated Git worktree. For a new branch, `base_branch`
+defaults to the repository's detected default branch. One context can hold
+a branch at a time. A kept conversation stays in its original project or
+worktree, including when another agent joins.
+
+A branch result reports a commit count (`commits`), paths with outstanding
+edits (`uncommitted`) and the checkout location (`worktree_path`).
+`worktree_state` can be `pending` while tools finish, `unknown` if Git
+measurement failed or `not_started` if the run never entered the checkout.
+A temporary branch run without a commit can return an error with edits still
+in the retained folder. A clean temporary checkout is removed.
+
+`stop` interrupts one run or all runs for a name without releasing a kept
+conversation. `destroy` releases that name's share of one context or, without
+a context ID, all its shares and its session definition. Other owners keep
+their shared history. The last release removes the conversation, scratch
+and checkout. Uncommitted edits in removed checkouts are lost, including at
+session exit. Commits stay on the branch.
