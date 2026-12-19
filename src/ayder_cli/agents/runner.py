@@ -185,7 +185,17 @@ class AgentRunner:
             else:
                 messages.append(system)
             turn_start = len(messages)
-            messages.append({"role": "user", "content": task})
+            user_turn = task
+            if self._context:
+                previous = self._context.history.last_agent
+                if previous and previous != self.agent_name:
+                    user_turn = (
+                        f"You are {self.agent_name}. The preceding assistant turns "
+                        f"were written by {previous}.\n{task}"
+                    )
+            messages.append({"role": "user", "content": user_turn})
+            if self._context:
+                self._context.history.last_agent = self.agent_name
 
             loop_config = ChatLoopConfig(
                 model=rt.config.model,

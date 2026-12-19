@@ -19,6 +19,7 @@ class AgentContext:
     branch: str | None
     scratch_dir: Path | None
     messages: list[dict] = field(default_factory=list)
+    last_agent: str | None = None
 
     def to_record(self) -> dict:
         """Keep the session schema independent of filesystem and runner state."""
@@ -27,6 +28,7 @@ class AgentContext:
             "names": sorted(self.names),
             "branch": self.branch,
             "messages": self.messages,
+            **({"last_agent": self.last_agent} if self.last_agent else {}),
         }
 
     def restore_scratch(self, parent: Path | None) -> None:
@@ -148,7 +150,10 @@ def load_contexts(data: dict) -> list[AgentContext]:
             for message in messages
         ):
             raise ValueError(f"{label}.messages must be an array of messages")
-        contexts[key] = AgentContext(key, set(names), branch, None, messages)
+        last_agent = record.get("last_agent")
+        if "last_agent" in record and not _valid_name(last_agent):
+            raise ValueError(f"{label}.last_agent is invalid")
+        contexts[key] = AgentContext(key, set(names), branch, None, messages, last_agent)
     return list(contexts.values())
 
 

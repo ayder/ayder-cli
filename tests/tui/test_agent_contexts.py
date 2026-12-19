@@ -872,3 +872,52 @@ def test_quit_abandons_waiting_destroy(tmp_path, monkeypatch):
         assert result["dropped"] == [snapshot.id] and not snapshot.scratch_dir.exists()
 
     headless(monkeypatch, child, resume, resume=path.stem)
+
+
+def test_resume_attributes_departed_author(tmp_path, monkeypatch):
+    from tests.agents.test_integration import assert_switch, users
+
+    env = exit_project(tmp_path, monkeypatch)
+    folder = env.work / ".ayder/agents"
+    role(folder, KEPT, "advisor")
+    role(folder, name="checker")
+    child = ScriptedProvider([chunk("ok")])
+
+    async def start(app, pilot):
+        key = await dispatch(app, "advisor")
+        await wait_for_child(app, pilot, 1)
+        await dispatch(app, "checker", "inspect", context_id=key)
+        await wait_for_child(app, pilot, 2)
+        await agent(app, "destroy", name="checker")
+
+    path = saved(env, headless(monkeypatch, child, start))
+    record, = json.loads(path.read_text())["agent_contexts"]
+    assert record.get("last_agent") == "checker"
+    assert_switch(users(record["messages"])[-1], "inspect", "advisor", "checker")
+
+    async def resume(app, pilot):
+        await dispatch(app, "advisor", "again", context_id=record["id"])
+        await wait_for_child(app, pilot, 1)
+        turns = users(child.requests[-1])
+        assert turns[:-1] == users(record["messages"])
+        assert_switch(turns[-1], "again", "checker", "advisor")
+
+    headless(monkeypatch, child, resume, resume=path.stem)
+
+
+def test_resume_without_turn_author(tmp_path, monkeypatch):
+    from tests.core.test_session import AGENT_RECORD, session_file
+
+    env = exit_project(tmp_path, monkeypatch)
+    role(env.work / ".ayder/agents", name="b")
+    record = dict(AGENT_RECORD, branch=None)
+    path = session_file(env.work, agent_contexts=[record])
+    child = ScriptedProvider([chunk("ok")])
+
+    async def resume(app, pilot):
+        await dispatch(app, "b", "again", context_id=record["id"])
+        await wait_for_child(app, pilot, 1)
+        assert child.requests[0][1:-1] == record["messages"][1:]
+        assert child.requests[0][-1]["content"] == "again"
+
+    headless(monkeypatch, child, resume, resume=path.stem)
