@@ -227,7 +227,6 @@ class AyderApp(App):
         model: str = "default",
         safe_mode: bool = False,
         permissions: set | None = None,
-        agent_mode: bool = False,
         system_prompt_override: str | None = None,
         provider: str | None = None,
         initial_messages: list[dict] | None = None,
@@ -247,8 +246,6 @@ class AyderApp(App):
             model: The LLM model name to use
             safe_mode: Whether to enable safe mode
             permissions: Set of granted permission levels ("r", "w", "x")
-            agent_mode: When True, drive the multi-agent harness — inject the
-                AGENTIC orchestrator system prompt (ayder-cli --agent).
             system_prompt_override: When set, use this text as the system-prompt base
                 instead of the built-in prompts.py prompt (ayder --system-prompt FILE).
             log_settings: Fully-resolved LoggingSettings from the CLI entry point.
@@ -424,15 +421,14 @@ class AyderApp(App):
                 session_id=self._session_id,
             )
             self._agent_registry.restore_session(agent_contexts or [], session_agents or [])
-            enabled = agent_mode or bool(agent_contexts or session_agents) or catalog.scan().present
-            return register_agent_tool(tools, self._agent_registry, tags, enabled)
+            register_agent_tool(tools, self._agent_registry)
+            return tags
 
         # Build all shared runtime components via the factory. An explicit
         # model argument is used for resumed sessions so they continue with the
         # model saved in the session file instead of the current config default.
         rt = create_runtime(
             config=load_config_for_provider(provider) if provider else None,
-            prompt_tier="AGENTIC" if agent_mode else None,
             model_name=None if model == "default" else model,
             system_prompt_override=system_prompt_override,
             resume_scratch_dir=resume_scratch_dir,

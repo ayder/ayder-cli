@@ -125,43 +125,34 @@ def test_agent_list_folder_problem(tmp_path, folder):
     )
 
 
-def test_agent_flag_empty_hint(tmp_path, monkeypatch, capsys):
+def test_removed_agent_flag(tmp_path, monkeypatch, capsys):
     env = make_cli_env(tmp_path)
-    with env.cfg.open("a") as f:
-        f.write("\n[agents.reviewer]\n")
-    provider = ScriptedProvider([chunk("pong")])
-    assert turn(env, monkeypatch, provider, "--agent", "ping") == 0
-    assert "ayder agent import" in capsys.readouterr().err
-    folder = env.work / ".ayder/agents"
-    folder.mkdir(parents=True)
-    (folder / "bad.md").write_text("---\n")
-    assert turn(env, monkeypatch, provider, "--agent", "ping") == 0
-    assert "ayder agent import" not in capsys.readouterr().err
-    assert "bad.md" in env.run("-c", str(env.cfg), "agent", "list").stdout
+    provider = ScriptedProvider([chunk("ok")])
+    assert turn(env, monkeypatch, provider, "--agent", "ping") == 2
+    assert "--agent" in capsys.readouterr().err and not provider.calls
+    proc = env.run("--agent", "agent", "list")
+    assert proc.returncode == 2 and "--agent" in proc.stderr
+    assert "--agent" not in env.run("--help").stdout
+    assert env.run("agent", "-h").returncode == 0
 
 
 @pytest.mark.parametrize("case", CASES)
 def test_one_shot_agent_visibility(tmp_path, monkeypatch, case):
-    from ayder_cli.prompts import AGENTIC_PROMPT
-
     env, frozen = setup_case(tmp_path, monkeypatch, case)
     provider = ScriptedProvider([chunk("ok")])
-    flags = ["--agent"] if case == "flag" else []
+    flags = []
     if case == "custom":
         (env.work / "custom.txt").write_text("CUSTOM_872")
         flags = ["--system-prompt", "custom.txt"]
     assert turn(env, monkeypatch, provider, *flags, "hello") == 0
-    enabled = case not in ("empty", "outside")
     prompt = provider.requests[0][0]["content"]
-    check_pair(*frozen[0], enabled)
-    check_pair(prompt, provider.schemas[0], enabled)
-    if case == "flag":
-        assert prompt.startswith(AGENTIC_PROMPT)
+    check_pair(*frozen[0], True)
+    check_pair(prompt, provider.schemas[0], True)
     if case == "custom":
         assert prompt.startswith("CUSTOM_872")
 
 
-def test_one_shot_hidden_registry(tmp_path, monkeypatch):
+def test_one_shot_empty_registry_offers_pair(tmp_path, monkeypatch):
     from ayder_cli import cli_runner
 
     env, _ = setup_case(tmp_path, monkeypatch, "empty")
@@ -177,13 +168,12 @@ def test_one_shot_hidden_registry(tmp_path, monkeypatch):
     monkeypatch.setattr(cli_runner, "create_runtime", capture)
     assert turn(env, monkeypatch, provider, "hello") == 0
     assert {"agent", "create_agent"} <= set(registries[0].get_registered_tools())
-    check_pair(provider.requests[0][0]["content"], provider.schemas[0], False)
+    check_pair(provider.requests[0][0]["content"], provider.schemas[0], True)
 
 
 @pytest.mark.parametrize("flags", [("--implement", "1"), ("--implement-all",)])
-def test_task_agent_flag_offers_agent(tmp_path, monkeypatch, flags):
+def test_task_offers_agent_without_files(tmp_path, monkeypatch, flags):
     from ayder_cli.prompts import (
-        AGENTIC_PROMPT,
         STANDARD_SYSTEM_PROMPT,
         TASK_EXECUTION_ALL_PROMPT_TEMPLATE,
         TASK_EXECUTION_PROMPT_TEMPLATE,
@@ -194,13 +184,10 @@ def test_task_agent_flag_offers_agent(tmp_path, monkeypatch, flags):
     (env.work / task).parent.mkdir(parents=True)
     (env.work / task).write_text("# Test\n")
     provider = ScriptedProvider([chunk("ok")])
-    assert turn(env, monkeypatch, provider, "--agent", *flags) == 0
+    assert turn(env, monkeypatch, provider, *flags) == 0
     system, user = provider.requests[0][:2]
     check_pair(system["content"], provider.schemas[0], True)
-    assert (
-        system["content"].startswith(STANDARD_SYSTEM_PROMPT)
-        and AGENTIC_PROMPT not in system["content"]
-    )
+    assert system["content"].startswith(STANDARD_SYSTEM_PROMPT)
     expected = (
         TASK_EXECUTION_ALL_PROMPT_TEMPLATE
         if len(flags) == 1
@@ -246,7 +233,7 @@ def test_one_shot_agent_permissions(tmp_path, monkeypatch, args, full):
     task.write_text("# Test\n")
     main = ScriptedProvider([calls(CALL_A)], [calls(WAIT_A)], [chunk("ack")])
     child = ScriptedProvider([calls(write("child"))], [chunk("review complete")])
-    options = ["-r", "--agent"] if full else ["-r"]
+    options = ["-r", "-w", "-x", "--http"] if full else ["-r"]
     assert turn(env, monkeypatch, main, *options, *args, child=child) == 0
     restricted = agent_permission_block(["readOnly", "noExecute", "noHttp"])
     assert restricted and (restricted in child.requests[0][0]["content"]) is not full
@@ -461,3 +448,55 @@ def test_bad_added_directories_refuse_resume(tmp_path, monkeypatch, capsys, bad)
     assert status == 1 and "added_directories" in capsys.readouterr().err
     assert path.read_bytes() == before
     launch.assert_not_called()
+
+
+def test_list_sources(tmp_path):
+    from tests.agents.test_catalog import agent_files
+
+    env = make_cli_env(tmp_path)
+    env.cfg.write_text(CONFIG)
+    agent_files(env.home, shared="HIDDEN", reviewer="PRIVATE", broken="---\n")
+    agent_files(env.work, shared="PROJECT")
+
+    def listing():
+        proc = env.run("-c", str(env.cfg), "agent", "list")
+        assert proc.returncode == 0
+        assert "HIDDEN" not in proc.stdout and "PRIVATE" not in proc.stdout
+        return proc.stdout.splitlines()
+
+    lines = listing()
+    for name, source in [("shared", "project"), ("reviewer", "user"), ("broken.md", "user")]:
+        matches = [line for line in lines if line.startswith(name)]
+        assert len(matches) == 1 and matches[0].endswith(source)
+    home = env.home / ".ayder/agents"
+    home.rename(home.with_name("old"))
+    home.touch()
+    lines = listing()
+    assert sum("~/.ayder/agents" in line for line in lines) == 1
+    assert any(line.startswith("shared") and line.endswith("project") for line in lines)
+
+
+def test_empty_project_create_and_call(tmp_path, monkeypatch, install_global_plugins):
+    from tests.agents.test_integration import (
+        CALL_A, CREATION, WAIT_A, calls, offered, tool_results,
+    )
+    from tests.tools.test_skill_catalog_and_filter import _packaged
+
+    install_global_plugins()
+    _packaged()
+    env, frozen = setup_case(tmp_path, monkeypatch, "empty")
+    env.cfg.write_text(env.cfg.read_text().replace('["core","metadata"]', '["metadata"]'))
+    main = ScriptedProvider(
+        [calls(("create_agent", CREATION), CALL_A)], [calls(WAIT_A)], [chunk("ack")]
+    )
+    child = ScriptedProvider([chunk("review complete")])
+    status = turn(env, monkeypatch, main, "inspect", child=child)
+    check_pair(*frozen[0], True)
+    check_pair(main.requests[0][0]["content"], main.schemas[0], True)
+    assert not {"bash", "read_file", "skill"} & offered(main)
+    assert "### Skills" not in main.requests[0][0]["content"]
+    assert status == 0
+    created, dispatched = tool_results(main)
+    assert created and "run #1" in dispatched
+    assert "review complete" in tool_results(main, 2)[-1]
+    check_pair(child.requests[0][0]["content"], child.schemas[0], False)

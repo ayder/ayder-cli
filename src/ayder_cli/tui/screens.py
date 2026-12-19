@@ -702,6 +702,8 @@ class AgentListScreen(AnswerOnceScreen[str | None]):
             result.append(f"  {self._problem or IMPORT_HINT}\n", style="dim")
             return result
 
+        if self._problem:
+            result.append(f"  {self._problem}\n", style="red")
         total = len(self._snapshot)
         half = self.MAX_VISIBLE // 2
         start = max(0, self.selected_index - half)
@@ -749,6 +751,8 @@ class AgentListScreen(AnswerOnceScreen[str | None]):
             result.append(f"  {label}", style=label_style)
             if count > 1:
                 result.append(f" x{count}", style="bold yellow")
+            if source := row.get("source"):
+                result.append(f" ({source})", style="dim")
             if row.get("problem"):
                 result.append(f"  — {row['problem']}", style="red")
             elif description:

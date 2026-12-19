@@ -1243,3 +1243,56 @@ def test_exit_leaves_changed_and_locked_paths(tmp_path, monkeypatch, capsys):
     assert "other" in error and "lock" in error.lower()
     app._agent_registry._prune_session_worktrees()
     assert paths[0].is_dir() and not paths[1].exists()
+
+
+def test_user_owner_on_resume(tmp_path, monkeypatch):
+    env = exit_project(tmp_path, monkeypatch)
+    home = env.home / ".ayder/agents"
+    role(home, KEPT)
+
+    async def start(app, pilot):
+        assert [r["source"] for r in (await agent(app))["agents"]] == ["user"]
+        await dispatch(app)
+        await wait_for_child(app, pilot, 1)
+
+    path = saved(env, headless(monkeypatch, ScriptedProvider([chunk("first")]), start))
+    key = json.loads(path.read_text())["agent_contexts"][0]["id"]
+    (home / "a.md").unlink()
+    child = ScriptedProvider([chunk("continued")])
+
+    async def resume(app, pilot):
+        row, = (await agent(app))["agents"]
+        assert row["source"] is None and row["problem"] == "file missing"
+        assert row["contexts"][0]["id"] == key
+        role(home, KEPT)
+        assert (await agent(app))["agents"][0]["source"] == "user"
+        folder = env.work / ".ayder/agents"
+        folder.mkdir(parents=True, exist_ok=True)
+        (folder / "a.md").write_text("PROJECT_ROLE")
+        await dispatch(app, context_id=key, task="continue")
+        await wait_for_child(app, pilot, 1)
+        assert "PROJECT_ROLE" in child.requests[0][0]["content"]
+
+    headless(monkeypatch, child, resume, resume=path.stem)
+
+
+def test_legacy_mode_resumes_normally(tmp_path, monkeypatch):
+    from ayder_cli.prompts import STANDARD_SYSTEM_PROMPT
+    from tests.core.test_session import session_file
+
+    env = exit_project(tmp_path, monkeypatch)
+    metadata_only(env)
+    user = {"role": "user", "content": "saved question"}
+    path = session_file(
+        env.work, agent_mode=True, permissions=["r"],
+        messages=[{"role": "system", "content": "STALE_786"}, user],
+    )
+
+    async def resume(app, pilot):
+        assert app.messages[0]["content"].startswith(STANDARD_SYSTEM_PROMPT)
+        assert app.messages[1:] == [user]
+        assert app.chat_loop.config.permissions == {"r"}
+        restored_tools(app)
+
+    headless(monkeypatch, ScriptedProvider([chunk("done")]), resume, resume=path.stem)
+    assert "agent_mode" not in json.loads(path.read_text())

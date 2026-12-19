@@ -74,7 +74,7 @@ class TestAgentRegistry:
         assert registry.list_agents() == [
             dict(name=name, description="(no description)", source="project",
                  model="parent-model", provider="openai", status="idle", running_count=0,
-                 tools=None, deny_tools=None, context="temp", contexts=[])
+                 tools="all", deny_tools=None, context="temp", contexts=[])
             for name in ("reviewer", "writer")
         ]
 

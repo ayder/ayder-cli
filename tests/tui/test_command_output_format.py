@@ -262,3 +262,31 @@ async def test_empty_catalog_suggests_import(tmp_path, monkeypatch, remove):
             assert not isinstance(app.screen, AgentListScreen)
             text = "\n".join(s.text for s in app.screen._compositor.render_strips())
             assert "ayder agent import" in text
+            assert "~/.ayder/agents/" in text and "--project" in text
+
+
+@pytest.mark.anyio
+async def test_sources_and_partial_problem(tmp_path, monkeypatch):
+    from pathlib import Path
+
+    from tests.agents.test_catalog import agent_files
+
+    agent_files(tmp_path, coder="x")
+    agent_files(Path.home(), reader="x", broken="---\n")
+    home = Path.home() / ".ayder/agents"
+    app = _make_app(monkeypatch, tmp_path)
+    async with app.run_test(size=(140, 50)) as pilot:
+        listing = "\n".join(await _type(app, pilot, "/agent list"))
+        app._handle_command("/agent")
+        await pilot.pause()
+        for text in (listing, app.screen._render_list().plain):
+            for name, source in [("coder", "project"), ("reader", "user"), ("broken", "user")]:
+                assert any(name in row and source in row for row in text.splitlines())
+        home.rename(home.with_name("backup"))
+        home.touch()
+        app.screen._on_tick()
+        refreshed = app.screen._render_list().plain
+        await pilot.press("escape")
+        for text in (refreshed, "\n".join(await _type(app, pilot, "/agent list"))):
+            assert "coder" in text and "reader" not in text
+            assert text.count("~/.ayder/agents") == 1

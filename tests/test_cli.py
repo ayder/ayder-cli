@@ -39,7 +39,7 @@ class TestRunCommand:
 
         assert result == 0
         mock_run_loop.assert_called_once_with(
-            "test prompt", permissions={"r"}, agent_mode=False,
+            "test prompt", permissions={"r"},
             system_prompt_override=None,
         )
 
@@ -62,20 +62,7 @@ class TestRunCommand:
 
         assert result == 0
         mock_run_loop.assert_called_once_with(
-            "test prompt", permissions={"r", "w"}, agent_mode=False,
-            system_prompt_override=None,
-        )
-
-    @patch('ayder_cli.cli_runner._run_loop', return_value=0)
-    def test_run_command_agent_mode_propagates(self, mock_run_loop):
-        """--agent flows through run_command -> _run_loop as agent_mode=True."""
-        from ayder_cli.cli_runner import run_command
-
-        result = run_command("build X", permissions={"r"}, agent_mode=True)
-
-        assert result == 0
-        mock_run_loop.assert_called_once_with(
-            "build X", permissions={"r"}, agent_mode=True,
+            "test prompt", permissions={"r", "w"},
             system_prompt_override=None,
         )
 
@@ -402,31 +389,6 @@ class TestMainPermissionHandling:
             assert 'http' in call_kwargs['permissions']
             assert 'r' in call_kwargs['permissions']
 
-    def test_main_agent_flag_implies_write_execute_http(self):
-        """--agent implies w+x+http and forwards agent_mode=True to run_command."""
-        from ayder_cli.cli import main
-        from ayder_cli.core.config import Config
-
-        mock_config = Config(
-            base_url="http://localhost:11434/v1",
-            api_key="test-key",
-            model="test-model",
-            num_ctx=4096,
-            verbose=False,
-        )
-
-        with patch.object(sys, 'argv', ['ayder', '--agent', 'build a feature']), \
-             patch.object(sys.stdin, 'isatty', return_value=True), \
-             patch('ayder_cli.core.config.load_config', return_value=mock_config), \
-             patch('ayder_cli.cli_runner.run_command', return_value=0) as mock_run:
-
-            with pytest.raises(SystemExit):
-                main()
-
-            call_kwargs = mock_run.call_args[1]
-            assert {'r', 'w', 'x', 'http'} <= call_kwargs['permissions']
-            assert call_kwargs['agent_mode'] is True
-
     def test_main_default_permissions_only_read(self):
         """Test that default permissions only include 'r'."""
         from ayder_cli.cli import main
@@ -703,7 +665,7 @@ class TestMainTaskOptions:
             with pytest.raises(SystemExit):
                 main()
 
-            mock_run_implement.assert_called_once_with('1', permissions={'r'}, enable_agents=False)
+            mock_run_implement.assert_called_once_with('1', permissions={'r'})
 
     def test_main_implement_all_flag(self):
         """Test --implement-all flag calls _run_implement_all_cli."""
@@ -726,7 +688,7 @@ class TestMainTaskOptions:
             with pytest.raises(SystemExit):
                 main()
 
-            mock_run_all.assert_called_once_with(permissions={'r'}, enable_agents=False)
+            mock_run_all.assert_called_once_with(permissions={'r'})
 
 
 class TestMainTUIAndInteractive:
@@ -971,7 +933,7 @@ class TestMainResume:
         sid = save_session(
             [{"role": "system", "content": "SYS"},
              {"role": "user", "content": "hi"}],
-            model="qwen", agent_mode=True, permissions={"r", "w", "x", "http"},
+            model="qwen", permissions={"r", "w", "x", "http"},
         )
 
         with patch.object(sys, 'argv', ['ayder', '--resume', sid]), \
@@ -984,7 +946,7 @@ class TestMainResume:
         kwargs = mock_run_tui.call_args[1]
         assert kwargs['resume_session_id'] == sid
         assert kwargs['initial_messages'][1]['content'] == "hi"
-        assert kwargs['agent_mode'] is True
+        assert 'agent_mode' not in kwargs
         assert kwargs['permissions'] == {"r", "w", "x", "http"}
 
     def test_resume_passes_saved_provider(self, tmp_path, monkeypatch):
@@ -1124,7 +1086,7 @@ class TestLoggingIsConfiguredEarly:
 
         monkeypatch.chdir(tmp_path)
         sid = save_session([{"role": "system", "content": "S"}], model="m",
-                           agent_mode=False, permissions={"r"})
+                           permissions={"r"})
         order = []
         with patch.object(sys, "argv", ["ayder", "--resume", sid]), \
              patch.object(sys.stdin, "isatty", return_value=True), \
@@ -1143,7 +1105,7 @@ class TestLoggingIsConfiguredEarly:
 
         monkeypatch.chdir(tmp_path)
         sid = save_session([{"role": "system", "content": "S"}], model="m",
-                           agent_mode=False, permissions={"r"})
+                           permissions={"r"})
         seen = []
 
         def _capture(settings):

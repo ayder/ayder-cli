@@ -46,9 +46,7 @@ def _warn_missing_plugin_dependencies(tool_registry) -> None:
 def _run_loop(
     prompt: str,
     permissions: set | None = None,
-    agent_mode: bool = False,
     system_prompt_override: str | None = None,
-    enable_agents: bool = False,
 ) -> int:
     """Create a ChatLoop with CliCallbacks and run it.
 
@@ -58,9 +56,6 @@ def _run_loop(
     Args:
         prompt: The user prompt to send to the loop.
         permissions: Granted permission categories.
-        enable_agents: Offer agents without changing the task prompt tier.
-        agent_mode: When True, inject the AGENTIC orchestrator system prompt
-            (ayder-cli --agent) so the main LLM drives the multi-agent harness.
         system_prompt_override: When set, use this text as the system prompt base
             instead of the built-in prompts.py prompt (ayder --system-prompt FILE).
 
@@ -70,13 +65,10 @@ def _run_loop(
     """
     session_id = new_session_id()
     agent_registry: AgentRegistry
-    names: list[str] = []
 
     def prepare_session(cfg, project, processes, tools, tags):
         nonlocal agent_registry
         catalog = AgentCatalog(project)
-        snapshot = catalog.scan()
-        names.extend(sorted(snapshot.definitions))
         agent_registry = AgentRegistry(
             catalog=catalog,
             parent_config=cfg,
@@ -91,18 +83,14 @@ def _run_loop(
             max_concurrent_agents=cfg.max_concurrent_agents,
             session_id=session_id,
         )
-        return register_agent_tool(
-            tools, agent_registry, tags, agent_mode or enable_agents or snapshot.present
-        )
+        register_agent_tool(tools, agent_registry)
+        return tags
 
     rt = create_runtime(
-        prompt_tier="AGENTIC" if agent_mode else None,
         system_prompt_override=system_prompt_override,
         prepare_session=prepare_session,
     )
     _warn_missing_plugin_dependencies(rt.tool_registry)
-    if names:
-        logger.info("Registered {} agent(s): {}", len(names), ", ".join(names))
 
     messages: list[dict] = [
         {"role": "system", "content": rt.system_prompt},
@@ -161,11 +149,10 @@ def _run_loop(
 class CommandRunner:
     """Runner for single command execution mode."""
 
-    def __init__(self, prompt: str, permissions=None, agent_mode: bool = False,
+    def __init__(self, prompt: str, permissions=None,
                  system_prompt_override: str | None = None):
         self.prompt = prompt
         self.permissions = permissions
-        self.agent_mode = agent_mode
         self.system_prompt_override = system_prompt_override
 
     def run(self) -> int:
@@ -178,7 +165,6 @@ class CommandRunner:
             return _run_loop(
                 self.prompt,
                 permissions=self.permissions,
-                agent_mode=self.agent_mode,
                 system_prompt_override=self.system_prompt_override,
             )
         except ProviderUnavailableError as e:
@@ -190,14 +176,13 @@ class CommandRunner:
             return 1
 
 
-def run_command(prompt: str, permissions=None, agent_mode: bool = False,
+def run_command(prompt: str, permissions=None,
                 system_prompt_override: str | None = None) -> int:
     """Execute a single command and return exit code.
 
     Args:
         prompt: The command/prompt to execute
         permissions: Set of granted permission categories (e.g. {"r", "w", "x", "http"})
-        agent_mode: When True, inject the AGENTIC orchestrator system prompt (ayder-cli --agent).
         system_prompt_override: When set, use this text as the system prompt base
             instead of the built-in prompts.py prompt (ayder --system-prompt FILE).
 
@@ -205,7 +190,7 @@ def run_command(prompt: str, permissions=None, agent_mode: bool = False,
         Exit code (0 for success, 1 for error)
     """
     runner = CommandRunner(
-        prompt, permissions=permissions, agent_mode=agent_mode,
+        prompt, permissions=permissions,
         system_prompt_override=system_prompt_override,
     )
     return runner.run()
@@ -234,7 +219,7 @@ class TaskRunner:
             return 1
 
     @staticmethod
-    def implement_task(task_query: str, permissions=None, enable_agents: bool = False) -> int:
+    def implement_task(task_query: str, permissions=None) -> int:
         """Implement a specific task by ID or name.
 
         Args:
@@ -261,9 +246,7 @@ class TaskRunner:
                 task_id = int(task_query)
                 task_path = _get_task_path_by_id(project_ctx, task_id)
                 if task_path:
-                    return TaskRunner._execute_task(
-                        task_path, project_ctx, permissions, enable_agents=enable_agents
-                    )
+                    return TaskRunner._execute_task(task_path, project_ctx, permissions)
             except ValueError:
                 pass
 
@@ -275,9 +258,7 @@ class TaskRunner:
                     continue
                 title = _parse_title(task_file)
                 if query_lower in title.lower():
-                    return TaskRunner._execute_task(
-                        task_file, project_ctx, permissions, enable_agents=enable_agents
-                    )
+                    return TaskRunner._execute_task(task_file, project_ctx, permissions)
 
             print(f"No tasks found matching: {task_query}", file=sys.stderr)
             return 1
@@ -291,7 +272,6 @@ class TaskRunner:
         task_path: Path,
         project_ctx,
         permissions,
-        enable_agents: bool = False,
     ) -> int:
         """Execute a single task file.
 
@@ -307,10 +287,10 @@ class TaskRunner:
 
         rel_path = project_ctx.to_relative(task_path)
         prompt = TASK_EXECUTION_PROMPT_TEMPLATE.format(task_path=rel_path)
-        return _run_loop(prompt, permissions=permissions, enable_agents=enable_agents)
+        return _run_loop(prompt, permissions=permissions)
 
     @staticmethod
-    def implement_all(permissions=None, enable_agents: bool = False) -> int:
+    def implement_all(permissions=None) -> int:
         """Implement all pending tasks sequentially.
 
         Args:
@@ -324,7 +304,7 @@ class TaskRunner:
 
             return _run_loop(
                 TASK_EXECUTION_ALL_PROMPT_TEMPLATE,
-                permissions=permissions, enable_agents=enable_agents,
+                permissions=permissions,
             )
         except Exception as e:  # noqa: BLE001 - CLI exit-code boundary: implement-all failure becomes exit 1, not a traceback
             logger.opt(exception=True).error("Implement-all run failed")
@@ -337,13 +317,11 @@ def _run_tasks_cli() -> int:
     return TaskRunner.list_tasks()
 
 
-def _run_implement_cli(task_query: str, permissions=None, enable_agents: bool = False) -> int:
+def _run_implement_cli(task_query: str, permissions=None) -> int:
     """Implement a specific task by ID or name."""
-    return TaskRunner.implement_task(
-        task_query, permissions=permissions, enable_agents=enable_agents
-    )
+    return TaskRunner.implement_task(task_query, permissions=permissions)
 
 
-def _run_implement_all_cli(permissions=None, enable_agents: bool = False) -> int:
+def _run_implement_all_cli(permissions=None) -> int:
     """Implement all pending tasks sequentially."""
-    return TaskRunner.implement_all(permissions=permissions, enable_agents=enable_agents)
+    return TaskRunner.implement_all(permissions=permissions)

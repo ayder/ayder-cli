@@ -94,7 +94,6 @@ EXPECTED = {
     "tools/execution.py :: execute_tool :: Tool call:": "debug",
     "tools/plugin_manager.py :: discover_global_plugins :: Loaded global plugin": "info",
     "tools/builtins/context.py :: snapshot_conversation_for_clear :: Recovery snapshot save returned error:": "warning",
-    "cli_runner.py :: _run_loop :: Registered {} agent(s):": "info",
 }
 
 

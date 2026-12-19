@@ -225,7 +225,7 @@ def test_legacy_agents_ignored(tmp_path, monkeypatch, setting):
         assert (cfg.agent_timeout, cfg.max_concurrent_agents) == (33, 2)
         assert "agents" not in cfg.model_dump()
     proc = env.run("-c", str(env.cfg), "agent", "list")
-    assert proc.returncode == 0 and "No project agents" in proc.stdout
+    assert proc.returncode == 0 and "No agents." in proc.stdout
     assert not (env.work / ".ayder/agents").exists()
     assert env.cfg.read_bytes() == before
 

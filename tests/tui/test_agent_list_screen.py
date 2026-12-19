@@ -61,6 +61,7 @@ def test_agent_list_screen_empty_registry_renders_placeholder():
     screen = AgentListScreen(registry=reg)
     rendered = screen._render_list().plain
     assert "ayder agent import" in rendered
+    assert "~/.ayder/agents/" in rendered and "--project" in rendered
 
 
 def test_agent_list_screen_navigation_clamps():

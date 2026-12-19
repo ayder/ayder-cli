@@ -29,7 +29,7 @@ Most AI coding assistants require cloud APIs, subscriptions, or heavy IDE plugin
 - **7 native drivers** -- Ollama, OpenAI, Anthropic, Gemini, DeepSeek, Qwen (DashScope), and GLM (ZhipuAI). Each driver guarantees native tool calling and streaming support.
 - **Fully local or cloud** -- run locally with Ollama, or connect to any cloud provider.
 - **Agentic workflow** -- the LLM reads files, edits code, runs shell commands, and iterates autonomously with configurable iteration limits per message.
-- **Multi-agent** -- define specialized sub-agents in `config.toml`. Each agent runs independently with its own LLM, model, and context. Results are injected back into the main conversation when complete.
+- **Multi-agent** — [Dynamic Agents](docs/README_AGENTS.md) run background tasks with their own models and conversations. The main session collects results by run ID.
 - **Textual TUI** -- a full-screen terminal interface whose chat view shows the model's reasoning, tool calls and agent runs as items, in order, next to the conversation (one line each until you expand them), with slash command auto-completion, permission toggles, and tool confirmation modals with diff previews.
 - **Batteries included** -- the OpenAI and Ollama SDKs ship with ayder-cli core. Anthropic, Google, Qwen, and GLM are optional extras (install only what you need). The terminal UI is built on Rich and Textual.
 
@@ -39,7 +39,7 @@ LLMs on their own can only generate text. To be a useful coding assistant, the m
 
 Each tool has an OpenAI-compatible JSON schema so models that support function calling can use them natively. For models that don't, ayder-cli also parses a custom XML-like syntax (`<function=name><parameter=key>value</parameter></function>`) as a fallback.
 
-- **Path sandboxing**: All file operations are confined to the project root via `ProjectContext`. Path traversal attacks (`../`) and absolute paths outside the project are blocked. The one exception is the session scratch directory, `/tmp/ayder-<uid>/<project>-<hash>/<session>/` (mode 0700, one subdirectory per agent run), which the system prompt names as the place for temporary files and which the file tools accept. It is not cleaned up; the OS clears `/tmp`.
+- **Path sandboxing** — `ProjectContext` limits file tools to the project, session scratch space and [directories you add](#additional-directories). The system prompt identifies the session's private scratch directory under `/tmp/ayder-<uid>/`. Agent runs have their own scratch subdirectories.
 - **Safe mode** (TUI): Blocks `file_editor`, `bash`, `background_process`, and `fetch_web`.
 - Every tool call requires your confirmation before it runs -- you always stay in control. Use `-r`, `-w`, `-x` flags to auto-approve tool categories.
 - You may also prefer to run ayder-cli in a container for additional security.
@@ -121,7 +121,7 @@ The generated file includes an `[llm.evren]` profile for the evren gateway (`htt
 - **`a` add:** pick Claude, Gemini, Evren, Ollama, or any OpenAI-compatible endpoint; each comes with its default settings. A provider whose SDK extra is not installed is greyed out with the command to install it (e.g. `pip install ayder-cli[anthropic]`). Picking a preset whose seeded profile still has an empty API key (`anthropic`, `gemini`, `evren`) edits that profile instead of adding a copy.
 - **`e` / Enter edit:** the form shows only the keys the profile's driver reads: base URL as Host, Port and Path (with a preview), a masked API key, the model, and an Advanced section (`num_ctx`, `max_output_tokens`, `reasoning_effort`, `think`, `stop_sequences`, depending on the driver, and for every driver `max_concurrent_requests` and `request_timeout_seconds`). Empty advanced fields are not written. For OpenAI-compatible and Ollama profiles, **Fetch models** lists the endpoint's models in a picker: type to filter, ↑↓ to move, Enter to fill the Model field, Esc to keep it (the evren terms are shown first when the gateway asks for them).
 - **`s` set default:** writes `provider` under `[app]` and switches the session to it. A profile becomes the default only if its provider can be built, so a missing SDK or a bad URL can never stop the next start.
-- **`d` delete:** asks first; the default profile, the session's profile, a profile an agent uses, and the last profile cannot be deleted.
+- **`d` delete:** asks first; the default profile, the session's profile, a profile referenced by a project or user agent file, and the last profile cannot be deleted.
 
 Saving the session's profile applies the change to the running session. The wizard rewrites only the edited `[llm.<name>]` table and the `provider` line: comments, ordering and every other section of `config.toml` stay as they are.
 
@@ -175,7 +175,7 @@ max_iterations = 0            # LLM calls per message before the loop stops (def
 max_output_tokens = 32768     # Max tokens in LLM response
 max_history_messages = 0      # Messages kept in history (default 0 = unlimited)
 prompt = "STANDARD"           # System prompt tier: MINIMAL, STANDARD, EXTENDED
-tool_tags = ["core", "metadata"]  # Enabled tool tags (see /plugin)
+tool_tags = ["core", "metadata"]  # Built-in tool tags
 # skills = ["development-workflow"]    # or "none"; default: the built-in skills
 agent_timeout = 300           # Seconds before a background agent is cancelled
 
@@ -253,7 +253,7 @@ its SDK does not yet accept the server API's newer `max` value. GPT-OSS expects
 `low`, `medium`, or `high`, and cannot disable thinking. See
 [Ollama thinking](https://docs.ollama.com/capabilities/thinking).
 
-Set persistent defaults per LLM profile and agent:
+Set persistent defaults in LLM profiles. Individual [agent files](docs/README_AGENTS.md) can override them.
 
 ```toml
 [llm.openai]
@@ -263,11 +263,6 @@ reasoning_effort = "medium"
 [llm.ollama]
 driver = "ollama"
 reasoning_effort = "high"
-
-[agents.reviewer]
-provider = "openai"
-reasoning_effort = "high"
-system_prompt = "Review code and report findings."
 ```
 
 Omit an agent's `reasoning_effort` to inherit its profile, or set it to
@@ -351,12 +346,12 @@ ayder --implement-all
 
 ### Tool Permissions (-r/-w/-x/--http)
 
-By default, every tool call requires user confirmation. Use permission flags to auto-approve tool categories:
+Read tools are approved by default. Permission flags grant additional access for the session.
 
 | Flag | Category | Built-in tools |
 | ---- | -------- | -------------- |
-| `-r` | Read | `file_explorer`, `read_file`, `search_codebase`, `get_project_structure`, `skill`, `agent` (when agents are configured) |
-| `-w` | Write | `file_editor`, `context`, `note`, `task`, `manage_environment_vars` |
+| `-r` | Read | `file_explorer`, `read_file`, `search_codebase`, `get_project_structure`, `skill`, `agent`, `create_agent` (session) |
+| `-w` | Write | `file_editor`, `create_agent` (save), `context`, `note`, `task`, `manage_environment_vars` |
 | `-x` | Execute | `bash`, `background_process` |
 | `--http` | Web/Network | `fetch_web` |
 
@@ -369,7 +364,7 @@ ayder -r
 # Auto-approve read and write tools
 ayder -r -w
 
-# Auto-approve everything (fully autonomous)
+# Auto-approve reads, writes and command execution
 ayder -r -w -x
 
 # Allow web tools without prompts
@@ -421,7 +416,8 @@ You can also manually manage context with the `context` tool and its slash comma
 | `/config` | Config wizard: add, edit or delete provider profiles and set the default |
 | `/model` | List available models or switch model (e.g., `/model qwen3-coder`) |
 | `/effort` | Pick reasoning effort or set it directly (e.g., `/effort high`) |
-| `/plugin` | Toggle tool plugins by tag (e.g., venv, http, background, python, dbs) |
+| `/plugin` | List installed plugins or toggle a plugin for this session |
+| `/addir [path]` | List [additional directories](#additional-directories) or add one |
 | `/tools` | Table of the enabled tools and their descriptions |
 | `/permission` | Toggle permission levels (r/w/x/http) interactively |
 | `/ask` | Ask a general question without using tools |
@@ -433,17 +429,28 @@ You can also manually manage context with the `context` tool and its slash comma
 | `/verbose` | Toggle verbose mode |
 | `/logging` | Set log level for current session (NONE, ERROR, WARNING, INFO, DEBUG, TRACE) |
 | `/clear` | Clear the conversation (same as Ctrl+L); it is saved first as the `latest-context-before-clear` context slot |
-| `/compact` | Summarize conversation, save a context snapshot, clear, and reload |
+| `/compact` | Summarize and reload the conversation. Busy agents block compaction and are listed immediately. |
 | `/context [stats]` | Show current token and cache usage |
 | `/context list` | List saved context slots |
 | `/context save <name>` | Summarize conversation and save it to a named context slot (no clear) |
 | `/context load <name>` | Load a saved context slot and restore it |
 | `/quota` | evren profiles only (listed only there): show concurrent requests and the token quota |
 | `/archive-completed-tasks` | Move completed tasks to `.ayder/task_archive/` |
-| `/agent list` | List configured agents and their current status |
-| `/agent <name> <task>` | Dispatch an agent to run a task in the background |
-| `/agent cancel <name>` | Cancel a running agent |
+| `/agent` or `/agent list` | Open the picker or list agents, sources and kept conversations |
+| `/agent <name> <task>` | Start a background run |
+| `/agent stop <name>` | Stop that agent's runs (`cancel` is an alias) |
+| `/agent destroy <name>` | Stop runs, release the agent's contexts and remove its session definition |
 | `/rename <name>` | Rename this session's messaging handle |
+
+### Additional directories
+
+Only you can use `/addir` in the TUI. For example, `/addir ../shared` adds an
+existing directory and its descendants to the session's file tools. The project
+root stays the same. The same read and write permissions apply throughout.
+A link cannot grant access to a target outside the allowed trees.
+
+`/addir` alone lists the added paths. `ayder --resume <id>` restores the
+saved directories that are still available and reports any it cannot restore.
 
 ### Skills
 
@@ -463,24 +470,21 @@ project skill folder named `plugin:…` is listed with a problem and never read.
 A plugin's skills are offered while one of its tags is enabled (`/plugin`); a
 plugin that has skills but no tools offers them always.
 
-ayder ships a `development-workflow` skill for multi-step software work: a plan
-note and tasks, approval before any project file changes, then execution with
-per-task status. Small edits and questions skip it. The system prompt is a general assistant;
-when a skill fits the request, the model loads it itself.
-
-The skills enabled for a session are listed in the system prompt under
-"### Skills" (name and description), and only those can be loaded by the
-model. The `skills` setting chooses them:
+`development-workflow` covers plans, approval and task tracking.
+`agentic-usage` covers delegation, shared conversations and branch worktrees
+in the main session. A tag filter that hides `skill` also hides its catalog.
+When available, the tool lists enabled skills in the system prompt under
+`### Skills`. The `skills` setting controls that selection.
 
 | `skills` | Enabled skills |
 |---|---|
-| not set | the built-in skills (`development-workflow`), including your or the project's copy of the same name, and the skills of enabled plugins |
+| not set | the built-in skills, including your or the project's copy of the same name, and the skills of enabled plugins |
 | `"none"` or `[]` | none: no skill tool, no catalog |
 | `["a", "b"]` | exactly these names, from any layer; a plugin skill is named `plugin:<name>` |
 
 The main session reads `[llm.<provider>].skills`, then `[app].skills`. An
-agent reads `[agents.<name>].skills`, then its provider profile's; never
-`[app]`. The `/skill` command loads any discovered skill, including project
+agent reads `skills` from its file, then its provider profile. It ignores
+`[app].skills`. The `/skill` command loads any discovered skill, including project
 skills that are not in the catalog.
 
 The model loads one with `skill(action="load", name=...)`; the instructions
@@ -558,7 +562,7 @@ palette = "auto"    # colour scheme of the ayder layout
 
 ayder-cli is optimized for both large and small (local) LLMs:
 
-- **Dynamic Tool Loading**: Only `core` and `metadata` tools are loaded by default. Use `/plugin` to enable specialized toolsets (venv, python, http, background, dbs, env) only when needed.
+- **Dynamic Tool Loading** — `tool_tags` defaults to `core` and `metadata`. Set additional built-in tags in config. `/plugin` controls installed plugins. The main session always has `agent` and `create_agent`.
 - **Tiered Prompts**: Use `prompt = "MINIMAL"` in config for smaller models (7B-14B) to strip complex reasoning frameworks and improve follow-through.
 - **Automatic Context Bounding**: Conversation history is bounded based on `max_history_messages` to prevent context rot.
 - **Tool System Prompts**: Tool-specific prompt blocks (e.g., DBS instructions) are only injected when their tag is enabled, keeping the system prompt lean.
@@ -648,149 +652,25 @@ Cookies: `cookies=private` (the default) keeps a cookie jar per agent, `cookies=
 A body over `max_content_chars` (or over the 65,535-character result limit) is saved to the session's scratch directory instead of being cut: the result gives the file and its size. `save_to` writes any body to a file there (relative to the agent's own scratch directory, or an absolute path inside the session's), with `overwrite` and `preview_chars`. Extracted text is saved as UTF-8 and other bodies as their bytes. `timeout_seconds` defaults to 60, and results show the elapsed time.
 Pages rendered by JavaScript require a browser MCP server.
 
-When agents are configured, the `agent` tool is also registered so the main LLM can dispatch them (see [Multi-Agent System](#multi-agent-system)).
+The main session also registers the two [agent tools](#multi-agent-system).
 
 **Plugin tools** — `python_editor`, `dbs_tool`, virtualenv tools, and MCP integrations ship as optional plugins in the [ayder/ayder-plugins](https://github.com/ayder/ayder-plugins) repo (see [Plugins](#plugins)). Once installed they are auto-discovered exactly like built-ins.
 
 ## Multi-Agent System
 
-ayder-cli supports user-defined **specialized agents**: each agent is an independent AI loop with its own LLM provider, model, system prompt, and context window. Agents run as background tasks — they never block the main conversation and their results are automatically injected back when they complete.
+Every main session can define a role with `create_agent` and delegate work
+with `agent`, even in an empty project. In the TUI, `/agent` opens the picker
+and `/agent reviewer Check the latest diff` starts a run if `reviewer` exists.
 
-### How Agents Work
-
-```
-Main LLM (your conversation)
-    │
-    ├─ calls `agent` tool  ──────────────────────────────────────┐
-    │   OR you type `/agent <name> <task>`                       │
-    │                                                            ▼
-    │                                            AgentRunner (background asyncio task)
-    │                                            ┌─────────────────────────────────┐
-    │                                            │  Isolated ChatLoop              │
-    │                                            │  • own LLM provider + model     │
-    │                                            │  • own context window           │
-    │                                            │  • own ToolRegistry             │
-    │                                            │  • auto-approves all tools      │
-    │                                            │  • produces <agent-summary>     │
-    │                                            └────────────────┬────────────────┘
-    │                                                             │ completes
-    │                                                             ▼
-    │                                            AgentSummary → _summary_queue
-    │
-    ▼ (next main LLM turn)
-pre_iteration_hook drains queue
-    └─ injects AgentSummary as system message into main context
-         └─ main LLM sees: "[Agent 'reviewer' completed] FINDINGS: ..."
+```sh
+ayder agent list
+ayder agent import             # legacy definitions into ~/.ayder/agents/
+ayder agent import --project   # into this project's .ayder/agents/
 ```
 
-Key properties:
-- **Separate context** — agents have no access to the main conversation history. They receive only their system prompt and the task description.
-- **Non-blocking** — dispatching an agent returns immediately. Both `/agent` and the `agent` tool are fire-and-forget.
-- **Concurrent** — multiple agents can run simultaneously, each in its own async task.
-- **Summary injection** — when an agent finishes, its structured `<agent-summary>` block is injected as a system message into the main LLM's context at the start of the next turn.
-- **Timeout** — agents are automatically cancelled after `agent_timeout` seconds (default: 600).
-
-### Configuring Agents
-
-Add `[agents.<name>]` sections to your `~/.ayder/config.toml`:
-
-```toml
-[app]
-provider = "ollama"
-agent_timeout = 300           # Global timeout for all agents (seconds)
-
-[llm.ollama]
-driver = "ollama"
-model = "qwen3-coder:latest"
-num_ctx = 65536
-
-[llm.anthropic]
-driver = "anthropic"
-api_key = "sk-ant-..."
-model = "claude-sonnet-5-5"
-num_ctx = 200000
-
-# --- Agents ---
-
-[agents.code-reviewer]
-description = "Reviews diffs for bugs, security and style"
-system_prompt = """You are a senior code reviewer. Review the code for bugs,
-security issues, and style violations. Be concise and actionable."""
-provider = "anthropic"         # Optional: use a different provider than main
-model = "claude-sonnet-5-5"  # Optional: use a different model
-
-[agents.test-writer]
-system_prompt = """You are a test engineer. Write comprehensive pytest tests
-for the code provided. Follow existing test patterns in the codebase."""
-# No provider/model → inherits from [app] provider
-
-[agents.doc-writer]
-system_prompt = """You are a technical writer. Write clear, concise docstrings
-and inline comments for the code provided."""
-```
-
-Each agent field:
-
-| Field | Required | Description |
-|-------|----------|-------------|
-| `system_prompt` | Yes | The agent's role and instructions |
-| `description` | No | One line shown by `agent(action="list")` (default: the start of `system_prompt`) |
-| `provider` | No | LLM provider profile name (inherits from `[app]` if omitted) |
-| `model` | No | Model name override (inherits from provider profile if omitted) |
-| `skills` | No | `"none"` or a list of skill names (inherits from the provider profile; default: the built-in skills) |
-
-### Using Agents
-
-**From the TUI (slash commands):**
-
-```
-# List configured agents and their status
-/agent list
-
-# Dispatch an agent to review your authentication module
-/agent code-reviewer Review src/auth.py for security issues
-
-# Dispatch the test writer for a specific module
-/agent test-writer Write tests for src/api/users.py
-
-# Cancel a running agent
-/agent cancel code-reviewer
-```
-
-**Via the main LLM (automatic):**
-
-When agents are configured, the main LLM is told about them via its system prompt and can call the `agent` tool autonomously:
-
-```
-You: Review the authentication module and write tests for it.
-
-LLM: I'll dispatch two agents to handle this in parallel.
-     [calls agent: action="call", name="code-reviewer", task="Review src/auth.py..."]
-     [calls agent: action="call", name="test-writer", task="Write tests for src/auth.py..."]
-
-     Both agents are running in the background. I'll incorporate
-     their findings when they complete.
-
-... (agents run independently) ...
-
-LLM: [next turn, after agents complete]
-     The code-reviewer found 2 issues: ...
-     The test-writer produced 8 new tests: ...
-```
-
-**Agent summary format:**
-
-Agents end their final response with a structured block that ayder-cli parses:
-
-```
-<agent-summary>
-FINDINGS: Found a SQL injection vulnerability in login() and missing input validation in register()
-FILES_CHANGED: none
-RECOMMENDATIONS: Parameterize all DB queries; add Pydantic validators to all endpoints
-</agent-summary>
-```
-
-This summary is injected into the main LLM's context as a system message so the main agent can act on it, summarize it for you, or chain it to further work.
+[Dynamic Agents](docs/README_AGENTS.md) covers role files, permissions,
+result collection and worktrees. The [optional workflow example](docs/README_AGENTS.md#optional-workflow-example)
+shows how to combine nine roles with your own provider profiles.
 
 ## MCP servers
 

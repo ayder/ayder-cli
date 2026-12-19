@@ -46,14 +46,14 @@ def test_new_session_id_unique_vs_existing(tmp_path):
 
 def test_save_load_roundtrip(tmp_path):
     sid = save_session(
-        _msgs(), root=tmp_path, model="qwen", agent_mode=True,
+        _msgs(), root=tmp_path, model="qwen",
         safe_mode=False, permissions={"r", "w", "x", "http"},
     )
     data = load_session(sid, root=tmp_path)
     assert data.session_id == sid
     assert data.messages == _msgs()              # verbatim, incl. system + tool_calls
     assert data.model == "qwen"
-    assert data.agent_mode is True
+    assert "agent_mode" not in json.loads(data.path.read_text())
     assert data.permissions == {"r", "w", "x", "http"}
 
 

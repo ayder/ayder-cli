@@ -599,3 +599,41 @@ def test_profile_without_driver_line_uses_the_inferred_driver(config_path):
     ]
     assert editor.profile_driver("ollama", editor.get_profile(doc, "ollama")) == "ollama"
     assert editor.placeholder_profile(doc, editor.PRESETS["anthropic"]) == "anthropic"
+
+
+def test_hidden_user_profile_reference(config_path, tmp_path, monkeypatch):
+    from pathlib import Path
+
+    folder = _project_config(config_path, tmp_path, monkeypatch)
+    (folder / "r.md").write_text('---\nprovider="local"\n---')
+    user = Path.home() / ".ayder/agents/r.md"
+    user.parent.mkdir(parents=True)
+    user.write_text('---\nprovider="cloud"\ninvalid=42\n---')
+    doc = editor.load_document()
+    with pytest.raises(ProfileEditError, match="used by agents: r"):
+        editor.delete_profile(doc, "cloud", session_provider="local")
+    user.unlink()
+    editor.delete_profile(doc, "cloud", session_provider="local")
+    assert "cloud" not in doc["llm"]
+
+
+def _check_other_folder(config_path, tmp_path, monkeypatch, *, broken_project):
+    from pathlib import Path
+
+    project = _project_config(config_path, tmp_path, monkeypatch)
+    user = Path.home() / ".ayder/agents"
+    user.mkdir(parents=True)
+    broken, valid = (project, user) if broken_project else (user, project)
+    broken.rmdir()
+    broken.touch()
+    (valid / "reviewer.md").write_text('---\nprovider="cloud"\n---')
+    with pytest.raises(ProfileEditError, match="reviewer"):
+        editor.delete_profile(editor.load_document(), "cloud", session_provider="local")
+
+
+def test_user_reference_with_bad_project_folder(config_path, tmp_path, monkeypatch):
+    _check_other_folder(config_path, tmp_path, monkeypatch, broken_project=True)
+
+
+def test_project_reference_with_bad_user_folder(config_path, tmp_path, monkeypatch):
+    _check_other_folder(config_path, tmp_path, monkeypatch, broken_project=False)

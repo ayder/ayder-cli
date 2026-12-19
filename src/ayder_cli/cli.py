@@ -92,14 +92,6 @@ def _add_common_args(parser: argparse.ArgumentParser) -> None:
         "/rename",
     )
     parser.add_argument(
-        "--agent",
-        action="store_true",
-        help="Agent harness mode: inject the AGENTIC orchestrator system prompt so the "
-        "main LLM drives the configured agents (spec -> plan -> build -> QA -> review -> gate). "
-        "Implies write+execute+http permissions (the agents run unattended)",
-    )
-
-    parser.add_argument(
         "--verbose",
         action="store_true",
         help="Show logs on the console. The level comes from --logging-level (or "
@@ -202,11 +194,18 @@ def create_parser() -> argparse.ArgumentParser:
     # The metavar keeps the old commands out of usage lines and help.
     subparsers = parser.add_subparsers(dest="subcommand", metavar="{agent,plugin}")
 
-    agents = subparsers.add_parser("agent", help="Manage project agent files")
+    agents = subparsers.add_parser("agent", help="Manage agent files")
     agent_verbs = agents.add_subparsers(dest="agent_verb", required=True)
-    agent_verbs.add_parser("list", help="List project agents")
+    agent_verbs.add_parser("list", help="List project and user agents")
 
-    importer = agent_verbs.add_parser("import", help="Import agents from config.toml")
+    importer = agent_verbs.add_parser(
+        "import",
+        help="Import from config.toml into ~/.ayder/agents/ or use --project",
+        description="Import agents from config.toml into ~/.ayder/agents/ by default.",
+    )
+    importer.add_argument(
+        "--project", action="store_true", help="Write to this project's .ayder/agents/"
+    )
     importer.add_argument("names", nargs="*", metavar="NAME")
     importer.add_argument("--force", action="store_true", help="Replace existing files")
 
@@ -379,17 +378,17 @@ def main():
         if args.agent_verb == "import":
             from ayder_cli.agents.importer import import_agents
 
-            sys.exit(import_agents(catalog, args.names, args.force))
+            sys.exit(import_agents(catalog, args.names, args.force, project=args.project))
         snapshot = catalog.scan()
         if snapshot.problem:
             print(snapshot.problem)
         elif not snapshot.present:
-            print("No project agents.")
+            print("No agents.")
         for row in snapshot.rows():
-            if "problem" in row:
-                print(row["problem"])
-            else:
-                print("{name} | {description} | {provider} | {model}".format(**row))
+            line = row.get("problem") or (
+                "{name} | {description} | {provider} | {model}".format(**row)
+            )
+            print(f"{line} | {row['source']}" if row.get("source") else line)
         sys.exit(0)
 
     # First run: no config file before load_config writes the template. The TUI
@@ -519,12 +518,10 @@ def main():
 
     # --resume: restore a saved session and launch the TUI. It is mutually
     # exclusive with session-shaping options — the saved file already carries
-    # the provider, model, permissions, agent mode, and any --system-prompt text; the
+    # the provider, model, permissions, and any --system-prompt text; the
     # app rebuilds the rest of the system prompt for this session.
     if getattr(args, "resume", None):
         _conflicts: list[str] = []
-        if getattr(args, "agent", False):
-            _conflicts.append("--agent")
         if getattr(args, "system_prompt", None):
             _conflicts.append("--system-prompt")
         if getattr(args, "w", False):
@@ -578,7 +575,6 @@ def main():
             provider=provider,
             safe_mode=sess.safe_mode,
             permissions=set(sess.permissions),
-            agent_mode=sess.agent_mode,
             system_prompt_override=sess.system_prompt_override,
             initial_messages=sess.messages,
             resume_session_id=sess.session_id,
@@ -601,31 +597,14 @@ def main():
         granted.add("x")
     if args.http:
         granted.add("http")
-    # --agent runs an autonomous orchestrator whose agents must write code, run
-    # commands, and fetch docs unattended — imply write+execute+http.
-    if args.agent:
-        granted.update({"w", "x", "http"})
-
-    # --agent: warn early if the harness has nothing to orchestrate.
-    if args.agent:
-        from ayder_cli.agents.catalog import IMPORT_HINT, AgentCatalog
-        from ayder_cli.core.context import ProjectContext
-
-        snapshot = AgentCatalog(ProjectContext()).scan()
-        if not snapshot.present:
-            print(f"Warning: --agent: {snapshot.problem or IMPORT_HINT}", file=sys.stderr)
 
     # Handle task-related CLI options
     if args.tasks:
         sys.exit(_run_tasks_cli())
     if args.implement:
-        sys.exit(
-            _run_implement_cli(
-                args.implement, permissions=granted, enable_agents=args.agent
-            )
-        )
+        sys.exit(_run_implement_cli(args.implement, permissions=granted))
     if args.implement_all:
-        sys.exit(_run_implement_all_cli(permissions=granted, enable_agents=args.agent))
+        sys.exit(_run_implement_all_cli(permissions=granted))
 
     # Read the --system-prompt override file (overrides prompts.py base prompt).
     system_prompt_override = None
@@ -679,7 +658,6 @@ def main():
 
         run_tui(
             permissions=granted,
-            agent_mode=args.agent,
             system_prompt_override=system_prompt_override,
             session_name=getattr(args, "name", None),
             log_settings=log_settings,
@@ -691,7 +669,6 @@ def main():
         run_command(
             prompt,
             permissions=granted,
-            agent_mode=args.agent,
             system_prompt_override=system_prompt_override,
         )
     )

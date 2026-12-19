@@ -57,7 +57,6 @@
 {"class":"R-count","site":{"arg_index":"pos:0","expr":"len(definitions)","message":"Auto-discovered {} tool definitions from {} modules: {}","method":"info","path":"tools/definition.py","qualname":"_discover_definitions"}}
 {"class":"R-count","site":{"arg_index":"pos:0","expr":"len(identifier)","message":"Strategy 1 (relative path) failed ({} chars)","method":"debug","path":"tools/builtins/tasks.py","qualname":"resolve_task_path"}}
 {"class":"R-count","site":{"arg_index":"pos:0","expr":"len(module_defs)","message":"Discovered {} tools from {}","method":"debug","path":"tools/definition.py","qualname":"_discover_definitions"}}
-{"class":"R-count","site":{"arg_index":"pos:0","expr":"len(names)","message":"Registered {} agent(s): {}","method":"info","path":"cli_runner.py","qualname":"_run_loop"}}
 {"class":"R-count","site":{"arg_index":"pos:0","expr":"len(self._frozen_system or '')","message":"Context: system prompt updated on first call ({} \u2192 {} chars)","method":"info","path":"core/ollama_context_manager.py","qualname":"OllamaContextManager.prepare_messages"}}
 {"class":"R-count","site":{"arg_index":"pos:0","expr":"len(system_content)","message":"Context: system prompt frozen ({} chars, {} tool schemas, ctx={})","method":"info","path":"core/ollama_context_manager.py","qualname":"OllamaContextManager.freeze_system_prompt"}}
 {"class":"R-count","site":{"arg_index":"pos:0","expr":"len(text)","message":"Encoder failed unexpectedly on a string of length {}; disabling it for the rest of this session","method":"debug","path":"core/default_context_manager.py","qualname":"TokenCounter._estimate_string"}}
@@ -167,7 +166,6 @@
 {"class":"R-name","site":{"arg_index":"pos:0","expr":"what","message":"{} raised; continuing without it","method":"warning","path":"loops/chat_loop.py","qualname":"ChatLoop._guarded"}}
 {"class":"R-path","site":{"arg_index":"pos:0","expr":"worktree_path","message":"worktree cleanup failed: {}","method":"exception","path":"agents/registry.py","qualname":"AgentRegistry._remove_owned"}}
 {"class":"R-path","site":{"arg_index":"pos:0","expr":"worktree_path","message":"worktree remove/prune failed for {}","method":"warning","path":"agents/worktree.py","qualname":"remove_worktree"}}
-{"class":"R-name","site":{"arg_index":"pos:1","expr":"', '.join(names)","message":"Registered {} agent(s): {}","method":"info","path":"cli_runner.py","qualname":"_run_loop"}}
 {"class":"R-status","site":{"arg_index":"pos:1","expr":"', '.join(valid)","message":"Unsupported driver (value_chars={}); must be one of: {}. Fix the driver in your [llm.<provider>] profile.","method":"error","path":"core/config.py","qualname":"Config.validate_driver"}}
 {"class":"R-name","site":{"arg_index":"pos:1","expr":"agent_name","message":"Agent panel could not show run {} of agent {}","method":"debug","path":"tui/commands.py","qualname":"handle_agent"}}
 {"class":"R-id","site":{"arg_index":"pos:1","expr":"commit_sha[:7]","message":"Downloading '{}' at {}","method":"info","path":"tools/plugin_github.py","qualname":"download_plugin"}}

@@ -1224,3 +1224,25 @@ async def test_wizard_uses_session_project_root(config_path, tmp_path, monkeypat
         assert isinstance(app.screen, ConfigWizardScreen)
         assert "reviewer" in text_of(app.screen, "#status")
     assert config_path.read_text() == CONFIG
+
+
+@pytest.mark.anyio
+@pytest.mark.parametrize("user", [False, True])
+async def test_reference_during_delete_dialog(config_path, tmp_path, monkeypatch, user):
+    from pathlib import Path
+
+    from tests.agents.test_catalog import agent_files
+
+    monkeypatch.chdir(tmp_path)
+    app = Host(wizard([]))
+    async with app.run_test(size=(110, 50)) as pilot:
+        await settle(app, pilot)
+        await highlight(app, pilot, "anthropic")
+        await pilot.press("d")
+        await settle(app, pilot)
+        assert isinstance(app.screen, ConfirmDeleteScreen)
+        agent_files(Path.home() if user else tmp_path, reviewer='---\nprovider="anthropic"\n---')
+        await pilot.press("y")
+        await settle(app, pilot)
+        assert "anthropic" in data(config_path)["llm"]
+        assert "reviewer" in text_of(app.screen, "#status")
