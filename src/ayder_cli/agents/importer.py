@@ -7,7 +7,11 @@ from pathlib import Path
 from pydantic import ValidationError
 
 from ayder_cli.agents.catalog import AgentCatalog, profile_models, read_config
-from ayder_cli.agents.definition import AGENT_NAME, CONNECTION_KEYS, AgentDefinition
+from ayder_cli.agents.definition import (
+    CONNECTION_KEYS,
+    AgentDefinition,
+    agent_name_problem,
+)
 
 
 def _write_file(path: Path, text: str, force: bool) -> None:
@@ -52,8 +56,8 @@ def import_agents(catalog: AgentCatalog, names: list[str], force: bool) -> int:
             print(f"{name}: no such agent in the config")
             result = 1
             continue
-        if not AGENT_NAME.fullmatch(name):
-            print(f"{name}: invalid agent name")
+        if problem := agent_name_problem(name):
+            print(f"{name}: {problem}")
             result = 1
             continue
 

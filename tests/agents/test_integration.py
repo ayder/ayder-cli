@@ -1421,6 +1421,7 @@ async def test_reserved_agent_names(tmp_path, monkeypatch, name):
     role(folder, name=name)
     row, = (await request())["agents"]
     assert f"{name}.md" in row.get("problem", "")
+    problems = [row["problem"]]
     assert isinstance(await request("call", name=name, task="inspect"), ToolError)
     path = folder / f"{name}.md"
     path.unlink()
@@ -1428,7 +1429,10 @@ async def test_reserved_agent_names(tmp_path, monkeypatch, name):
         result = await create(registry, name=name, save=save)
         assert isinstance(result, ToolError) and result.category == "validation"
         assert not path.exists()
+        problems.append(str(result))
     assert not registry.snapshot() and not provider.calls
+    for problem in problems:
+        assert "reserved" in problem.lower() and "/agent" in problem
 
 
 KEPT = 'context="preserved"'

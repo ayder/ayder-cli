@@ -5,7 +5,7 @@ from dataclasses import dataclass, field
 from pathlib import Path
 from typing import Any
 
-from ayder_cli.agents.definition import AGENT_NAME, AgentDefinition
+from ayder_cli.agents.definition import AgentDefinition, agent_name_problem
 from ayder_cli.core import config
 from ayder_cli.core.context import ProjectContext, PathOutsideSandboxError
 
@@ -117,8 +117,8 @@ class AgentCatalog:
         if snap.problem:
             raise ValueError(snap.problem)
         name = item.name
-        if not AGENT_NAME.fullmatch(name):
-            raise ValueError("Invalid agent name")
+        if problem := agent_name_problem(name):
+            raise ValueError(problem.capitalize())
         if name in snap.session_names:
             if not replace:
                 raise ValueError(f"Name held by session agent '{name}'")

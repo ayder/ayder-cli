@@ -18,9 +18,19 @@ from ayder_cli.core.config import _coerce_skills_setting
 from ayder_cli.core.reasoning import ReasoningEffort, ThinkOption
 
 # These names are commands in /agent, including in picker-prefilled input.
-AGENT_NAME = re.compile(r"(?!(?:list|cancel|stop|destroy)$)[A-Za-z0-9_-]+")
+_COMMANDS = ("list", "cancel", "stop", "destroy")
+AGENT_NAME = re.compile(rf"(?!(?:{'|'.join(_COMMANDS)})$)[A-Za-z0-9_-]+")
 CONNECTION_KEYS = frozenset({"base_url", "api_key", "driver"})
 RESERVED_AGENT_TOOLS = frozenset({"agent", "create_agent", "report_outcome"})
+
+
+def agent_name_problem(name: str) -> str | None:
+    """Explain a rejected name consistently across files, creation and import."""
+    if name in _COMMANDS:
+        return f"name '{name}' is reserved for the /agent {name} command"
+    if not AGENT_NAME.fullmatch(name):
+        return "invalid agent name"
+    return None
 
 
 def matches_tool(name: str, pattern: str) -> bool:
@@ -80,8 +90,10 @@ class AgentDefinition(BaseModel):
     def parse(cls, filename: str, text: str) -> Self:
         """Validate one file without exposing values in diagnostics."""
         name = filename.removesuffix(".md")
-        if not filename.endswith(".md") or not AGENT_NAME.fullmatch(name):
+        if not filename.endswith(".md"):
             raise ValueError(f"{filename}: invalid agent name")
+        if problem := agent_name_problem(name):
+            raise ValueError(f"{filename}: {problem}")
         try:
             header, body = split_header(text)
         except ValueError as exc:
