@@ -130,6 +130,11 @@ class ProjectContext:
         self.scratch_dir = Path(scratch_dir).resolve() if scratch_dir is not None else None
         self.added_directories = added_directories
 
+    @property
+    def added_paths(self) -> tuple[Path, ...] | None:
+        """Snapshot for a prompt or path check. One-shot runs have no /addir."""
+        return self.added_directories.paths if self.added_directories is not None else None
+
     def resolve_path(self, file_path: str) -> Path:
         """Resolve against this working directory without granting access."""
         return (self.root / os.path.expanduser(str(file_path).strip())).resolve()
@@ -140,9 +145,9 @@ class ProjectContext:
             return True
         if self.scratch_dir is not None and target.is_relative_to(self.scratch_dir):
             return True
-        if allow_added and self.added_directories is not None:
-            return any(target.is_relative_to(path) for path in self.added_directories.paths)
-        return False
+        return allow_added and any(
+            target.is_relative_to(path) for path in self.added_paths or ()
+        )
 
     def validate_path(self, file_path: str, *, allow_added: bool = True) -> Path:
         """Resolve a file tool path, restricting implicit stores to project and scratch."""
@@ -151,6 +156,8 @@ class ProjectContext:
             message = f"Security Alert: Path '{target_path}' is outside project root '{self.root}'"
             if self.scratch_dir is not None:
                 message += f" and scratch directory '{self.scratch_dir}'"
+            if allow_added and self.added_directories is not None:
+                message += ". Ask the user to add the directory with /addir <directory>."
             raise PathOutsideSandboxError(message)
 
         return target_path

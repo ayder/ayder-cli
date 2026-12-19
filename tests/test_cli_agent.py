@@ -419,3 +419,25 @@ def test_resume_duplicate_context_branch(tmp_path, monkeypatch, capsys):
     assert all(part in error for part in ("agent_contexts", "1234-abcd", "2345-bcde", "agent/x"))
     assert path.read_bytes() == original
     launch.assert_not_called()
+
+
+def test_one_shot_keeps_workspace_prompt_and_refusal(tmp_path, monkeypatch):
+    from ayder_cli.prompts import ENVIRONMENT_PROMPT
+    from tests.agents.test_integration import CALL_A, WAIT_A, calls, role, tool_results
+
+    env, _ = setup_case(tmp_path, monkeypatch, "default")
+    role(env.work / ".ayder/agents")
+    outside = tmp_path / "outside.txt"
+    outside.write_text("private")
+    read = ("read_file", {"file_path": str(outside)})
+    main = ScriptedProvider(
+        [calls(read)], [calls(CALL_A)], [calls(WAIT_A)], [chunk("done")]
+    )
+    child = ScriptedProvider([calls(read)], [chunk("review complete")])
+    assert turn(env, monkeypatch, main, "inspect", child=child) == 0
+    for provider in (main, child):
+        prompt = provider.requests[0][0]["content"]
+        refusal = tool_results(provider)[0]
+        assert ENVIRONMENT_PROMPT.split("{")[0] in prompt
+        assert "Security Error" in refusal and str(outside) in refusal
+        assert "/addir" not in prompt and "/addir" not in refusal

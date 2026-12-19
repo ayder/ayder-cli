@@ -951,17 +951,21 @@ def handle_addir(app: AyderApp, args: str, chat_view: ChatView) -> None:
     try:
         path = project.resolve_path(args)
         if not path.exists():
-            reply = f"Directory does not exist: {path}"
-        elif not path.is_dir():
-            reply = f"Not a directory: {path}"
-        elif project.contains(path):
-            reply = f"Already reachable: {path}"
-        else:
-            added.paths += (path,)
-            reply = f"Added directory: {path}"
+            chat_view.add_system_message(f"Directory does not exist: {path}")
+            return
+        if not path.is_dir():
+            chat_view.add_system_message(f"Not a directory: {path}")
+            return
     except (OSError, RuntimeError, ValueError) as exc:
-        reply = f"Could not resolve {args}: {exc}"
-    chat_view.add_system_message(reply)
+        chat_view.add_system_message(f"Could not resolve {args}: {exc}")
+        return
+
+    if project.contains(path):
+        chat_view.add_system_message(f"Already reachable: {path}")
+        return
+    added.paths += (path,)
+    app.refresh_workspace()
+    chat_view.add_system_message(f"Added directory: {path}")
 
 
 def handle_permission(app: AyderApp, args: str, chat_view: ChatView) -> None:

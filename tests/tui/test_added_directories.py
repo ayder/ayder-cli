@@ -34,7 +34,7 @@ from tests.tui.test_agent_visibility import (
     setup_case,
     wait_for_child,
 )
-from tests.tui.test_plugin_toggle_skills import _settle, _submit
+from tests.tui.test_plugin_toggle_skills import _command, _settle, _submit
 
 BRANCHES = [False, pytest.param(True, marks=needs_git)]
 
@@ -390,3 +390,128 @@ async def test_clear_keeps_directories(tmp_path, monkeypatch):
         for path in (a, b):
             assert str(path) in reply(app)
             assert "EXTERNAL_TOKEN" in app.registry.execute(*read(path))
+
+
+def system(provider, index=0):
+    return provider.requests[index][0]["content"]
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("scratch", [True, False])
+async def test_tui_requests_and_refusals_offer_addir(tmp_path, monkeypatch, scratch):
+    if not scratch:
+        (tmp_path / "scratch").touch()
+    other = folder(tmp_path)
+    main = ScriptedProvider([calls(read(other))], [chunk("done")])
+    child = ScriptedProvider([calls(read(other))], [chunk("done")])
+    env, app = project(tmp_path, monkeypatch, child, main)
+    role(env.work / ".ayder/agents")
+    async with app.run_test() as pilot:
+        assert (app.registry.project_ctx.scratch_dir is not None) is scratch
+        await _submit(app, pilot, "inspect")
+        await dispatch(app)
+        await wait_for_child(app, pilot, 1)
+        for provider in (main, child):
+            assert "/addir" in system(provider)
+            assert "/addir" in tool_results(provider)[0]
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("ollama", [False, True])
+async def test_next_request_uses_new_environment(tmp_path, monkeypatch, ollama):
+    from ayder_cli.core.ollama_context_manager import OllamaContextManager
+
+    a, b = folder(tmp_path), folder(tmp_path, "second")
+    env, frozen = setup_case(tmp_path, monkeypatch, "tag")
+    (env.work / "alias").symlink_to(a)
+    held = Stall()
+    main = ScriptedProvider([held, calls(read(a))], [chunk("done")], [chunk("again")])
+    monkeypatch.setattr(provider_orchestrator, "create", lambda cfg: main)
+    app = agent_app(main, system_prompt_override="Custom base.")
+    if ollama:
+        app.context_manager = app.chat_loop.context_manager = OllamaContextManager(
+            model=""
+        )
+    async with app.run_test() as pilot:
+        await submit_turn(app, pilot)
+        try:
+            await entered(held)
+            add(app, a)
+        finally:
+            held.release.set()
+        await _settle(app, pilot)
+        assert str(a) not in system(main)
+        assert str(a) in system(main, 1)
+        count = len(frozen)
+        add(app, "alias")
+        assert len(frozen) == count
+        add(app, b)
+        await _command(app, pilot, "/model updated")
+        await _command(app, pilot, "/clear")
+        await _submit(app, pilot, "again")
+        prompt = system(main, -1)
+        assert prompt.startswith("Custom base.")
+        assert prompt.count(str(a)) == prompt.count(str(b)) == 1
+        start = next(
+            line
+            for line in system(main).splitlines()
+            if line.startswith("Session start:")
+        )
+        assert start in prompt
+        assert app.model == "updated"
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("branch", BRANCHES)
+async def test_running_agent_keeps_prompt_until_followup(tmp_path, monkeypatch, branch):
+    a, b = folder(tmp_path), folder(tmp_path, "second")
+    held = Stall()
+    child = ScriptedProvider(
+        [held, calls(read(b))], [chunk("first answer")], [chunk("again")]
+    )
+    env, app = project(tmp_path, monkeypatch, child)
+    options = prepare_agent(env, branch)
+    async with app.run_test() as pilot:
+        add(app, a)
+        key = await dispatch(app, **options)
+        try:
+            await entered(held)
+            add(app, b)
+        finally:
+            held.release.set()
+        await wait_for_child(app, pilot, 1)
+        assert "EXTERNAL_TOKEN" in tool_results(child)[0]
+        for i in (0, 1):
+            assert str(a) in system(child, i) and str(b) not in system(child, i)
+        assert await dispatch(app, task="again", context_id=key) == key
+        await wait_for_child(app, pilot, 2)
+        assert str(a) in system(child, 2) and str(b) in system(child, 2)
+        assert {"role": "assistant", "content": "first answer"} in child.requests[2]
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("same_context", [True, False])
+async def test_waiting_run_builds_current_environment(
+    tmp_path, monkeypatch, same_context
+):
+    other = folder(tmp_path)
+    held = Stall()
+    child = ScriptedProvider([held, chunk("first answer")], [chunk("second answer")])
+    env, app = project(tmp_path, monkeypatch, child, slots=2 if same_context else 1)
+    role(env.work / ".ayder/agents", KEPT)
+    role(env.work / ".ayder/agents", KEPT, name="b")
+    async with app.run_test() as pilot:
+        key = await dispatch(app)
+        try:
+            await entered(held)
+            if same_context:
+                await dispatch(app, task="again", context_id=key)
+            else:
+                await dispatch(app, name="b")
+            assert app._agent_registry.read_result(2)["status"] == "queued"
+            add(app, other)
+        finally:
+            held.release.set()
+        await wait_for_child(app, pilot, 2)
+        assert str(other) not in system(child)
+        assert str(other) in system(child, 1)

@@ -25,6 +25,7 @@ from ayder_cli.application.runtime_factory import create_runtime, session_prompt
 from ayder_cli.core.config import Config, load_config_for_provider
 from ayder_cli.core.context import AddedDirectories, PathOutsideSandboxError
 from ayder_cli.core.reasoning import get_effort_label
+from ayder_cli.prompts import build_environment_prompt
 from ayder_cli.diagnostics import install_asyncio_handler
 from ayder_cli.log import get_logger
 from ayder_cli.logging_config import (
@@ -436,6 +437,7 @@ class AyderApp(App):
         )
         self.config = rt.config
         self._environment_prompt = rt.environment_prompt
+        self._session_started_at = rt.started_at
         if self._log_settings is None:
             from ayder_cli.cli import build_logging_settings
 
@@ -549,6 +551,15 @@ class AyderApp(App):
                 chat_view.add_user_message(content)
             else:
                 chat_view.add_assistant_message(content)
+
+    def refresh_workspace(self) -> None:
+        """Apply a new grant to the main model's next request."""
+        project = self.registry.project_ctx
+        self._environment_prompt = build_environment_prompt(
+            project.root, self._session_started_at, project.scratch_dir,
+            added_directories=self.added_directories.paths,
+        )
+        self.update_system_prompt_model()
 
     def update_system_prompt_model(self) -> None:
         """Rebuild the system prompt (after /model, /provider, /plugin, and on resume).
