@@ -194,10 +194,13 @@ class Checkout:
         ):
             raise ValueError(f"{expected}: no matching Git worktree registration")
 
-    def remove(self) -> str | None:
+    def remove(self, *, inspect: bool = False) -> str | None:
         """Return a diagnostic on failure, leaving the checkout registered."""
         try:
             self.verify()
+            if inspect:
+                changed_files(self)
+                self.verify()
         except (ValueError, OSError, RuntimeError, subprocess.SubprocessError) as exc:
             return f"Cannot remove {self.relative}: {exc}"
         return remove_worktree(self.root, self.path)

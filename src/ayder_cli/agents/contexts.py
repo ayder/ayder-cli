@@ -9,6 +9,7 @@ from dataclasses import dataclass, field
 from pathlib import Path
 
 from ayder_cli.agents.definition import AGENT_NAME, AgentDefinition
+from ayder_cli.agents.worktree import Checkout
 from ayder_cli.core.context import _owned_private_dir, new_scratch_dir
 
 
@@ -93,6 +94,7 @@ class LiveContext:
     creation_commit: str | None = None
     setting_up: str | None = None
     restored_branch: bool = False
+    checkout: Checkout | None = None
 
 
 def new_context(

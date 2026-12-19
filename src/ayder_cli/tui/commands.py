@@ -1067,7 +1067,12 @@ def do_clear(app: AyderApp, chat_view: ChatView) -> None:
 
         agents = getattr(app, "_agent_registry", None)
         if agents is not None:
-            await agents.clear_session()
+            failure = await agents.clear_session()
+            if isinstance(failure, ToolError):
+                chat_view.add_system_message(
+                    f"Could not clear all agent contexts. {failure}"
+                )
+                return
             agents.new_generation()
             app.query_one("#activity-bar", ActivityBar).set_agents_running(0)
             app._maybe_stop_activity_timer()

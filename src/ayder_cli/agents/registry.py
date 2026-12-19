@@ -313,6 +313,8 @@ class AgentRegistry:
         for live in self._contexts.values():
             history = live.history
             summary = history.summary(working.get(history.id))
+            if live.checkout:
+                summary["worktree_path"] = live.checkout.relative
             for owner in history.names:
                 by_name.setdefault(owner, []).append(
                     {**summary, "other_agents": sorted(history.names - {owner})}
@@ -552,7 +554,10 @@ class AgentRegistry:
             kept.names.add(name)
         elif mode == "preserved":
             kept = new_context(self._contexts, name, branch, self._project_ctx.scratch_dir)
-            self._contexts[kept.id] = LiveContext(kept, creation_commit=start)
+            self._contexts[kept.id] = LiveContext(
+                kept, creation_commit=start,
+                checkout=self._retained.pop(branch, None) if branch else None,
+            )
         prompt = _compose_agent_prompt(task, task_meta, branch)
 
         self._run_counter += 1
@@ -567,7 +572,9 @@ class AgentRegistry:
         if branch and directory is not None:
             token = kept.id if kept else uuid.uuid4().hex
             destination = directory / f"{slugify_branch(branch)}-{token}"
-            retained = self._retained.get(branch) if not kept else None
+            retained = (
+                self._contexts[kept.id].checkout if kept else self._retained.get(branch)
+            )
             run.planned_worktree_path = (
                 retained.relative if retained else self._project_ctx.to_relative(destination)
             )
@@ -612,7 +619,7 @@ class AgentRegistry:
                         base_branch = live.creation_commit
                         live.setting_up = wt_dir
                         self._branch_revision += 1
-                    borrowed = self._retained.get(run.branch_name) if not live else None
+                    borrowed = live.checkout if live else self._retained.get(run.branch_name)
                     try:
                         if borrowed:
                             await _off_loop(borrowed.verify)
@@ -630,6 +637,7 @@ class AgentRegistry:
                         )
                     else:
                         if live:
+                            live.checkout = checkout
                             live.creation_commit = None
                             live.restored_branch = False
                         worktree_path = wt_dir
@@ -697,9 +705,9 @@ class AgentRegistry:
                             self._settle(run, outcome)
                             await run.wait_for_tools()
                         outcome = await self._finalize_worktree(run, owned, outcome)
-                    elif not borrowed:
+                    elif not borrowed and not live:
                         run.worktree_error = await self._discard(owned)
-                        if run.worktree_error and not live:
+                        if run.worktree_error:
                             self._retain(owned)
                 if run.stop_requested and (outcome is None or outcome.status != "cancelled"):
                     outcome = AgentRunOutcome("cancelled", "Run stopped.", "cancelled", None)
@@ -726,13 +734,13 @@ class AgentRegistry:
         run.measurement = result
         run.worktree_state = "unknown" if result.error else None
         run.worktree_error = result.error
-        if not result.error and (run.context_id or not result.files):
+        if not run.context_id and not result.error and not result.files:
             run.worktree_error = await self._discard(checkout)
         if not run.context_id and (result.files or run.worktree_error):
             self._retain(checkout)
-        if outcome is None or outcome.status != "done":
+        if run.context_id or outcome is None or outcome.status != "done":
             return outcome
-        if result.error and not run.context_id:
+        if result.error:
             return AgentRunOutcome(
                 "error", f"{outcome.content}\n{result.error}", result.error,
                 outcome.note_path,
@@ -911,6 +919,24 @@ class AgentRegistry:
             payload["message"] = "Nothing to stop."
         return payload
 
+    async def _drop_context(self, history: AgentContext) -> str | None:
+        """Only give up ownership once both checkout and scratch are released."""
+        live = self._contexts[history.id]
+        if live.checkout:
+            failure = await self._discard(live.checkout, inspect=True)
+            if failure:
+                return f"Context {history.id}: {failure}"
+            live.checkout = None
+        try:
+            await _off_loop(history.remove_scratch, self._project_ctx.scratch_dir)
+        except OSError as exc:
+            return f"Cannot remove scratch for {history.id}: {exc}"
+        if history.branch:
+            self._branches.pop(history.branch, None)
+            self._branch_revision += 1
+        del self._contexts[history.id]
+        return None
+
     async def destroy(self, name: str, context_id: str | None = None) -> dict | ToolError:
         """Drain the selected runs before releasing this agent's references."""
         if self.draining:
@@ -963,18 +989,9 @@ class AgentRegistry:
                 # Another owner may have left while we drained. The last
                 # release guards the id through the entire filesystem operation.
                 if history.names == {name}:
-                    try:
-                        await asyncio.to_thread(
-                            history.remove_scratch, self._project_ctx.scratch_dir
-                        )
-                    except OSError as exc:
-                        return ToolError(
-                            f"Cannot remove scratch for {history.id}: {exc}", "execution"
-                        )
-                    if history.branch:
-                        self._branches.pop(history.branch, None)
-                        self._branch_revision += 1
-                    del self._contexts[history.id]
+                    failure = await self._drop_context(history)
+                    if failure:
+                        return ToolError(failure, "execution")
                     dropped.append(history.id)
                 history.names.remove(name)
                 if history.names:
@@ -1014,6 +1031,13 @@ class AgentRegistry:
         # Cancelled waiters release their scopes in finally. A destroy already
         # removing scratch must finish its bookkeeping before the snapshot.
         await self._destroy_idle.wait()
+        busy = {
+            run.worktree_path for run in self._runs.values()
+            if not run.finalized.is_set()
+        }
+        for checkout in list(self._session_worktrees.values()):
+            if checkout.relative not in busy:
+                await self._discard(checkout)
         return (
             [copy.deepcopy(live.history) for live in self._contexts.values()],
             copy.deepcopy(self.catalog.session_definitions()),
@@ -1027,7 +1051,7 @@ class AgentRegistry:
         for run in runs:
             await run.done_event.wait()
 
-    async def clear_session(self) -> None:
+    async def clear_session(self) -> ToolError | None:
         """Reset session-owned state after all users of its scratch have left."""
         self.clear_epoch += 1
         try:
@@ -1036,15 +1060,16 @@ class AgentRegistry:
             for run in self._runs.values():
                 await run.wait_for_tools()
                 await run.finalized.wait()
-            for live in self._contexts.values():
-                await asyncio.to_thread(
-                    live.history.remove_scratch, self._project_ctx.scratch_dir
-                )
-            self._contexts.clear()
-            self._branches.clear()
-            self._branch_revision += 1
-            self.catalog.clear_session()
+            failures = []
+            for live in list(self._contexts.values()):
+                if failure := await self._drop_context(live.history):
+                    failures.append(failure)
+            if not failures:
+                self.catalog.clear_session()
             self.clear_provider_blocks()
+            if failures:
+                return ToolError("\n".join(failures), "execution")
+            return None
         finally:
             self.draining = self._closing
 
@@ -1061,11 +1086,11 @@ class AgentRegistry:
             logger.debug("cancel: agent='{}' — no running/queued instances", name)
         return len(cancelled) > 0
 
-    def _remove_owned(self, checkout: Checkout) -> str | None:
+    def _remove_owned(self, checkout: Checkout, inspect: bool = False) -> str | None:
         """Common guard for run cleanup, context release and exit."""
         worktree_path = checkout.path
         try:
-            return checkout.remove()
+            return checkout.remove(inspect=inspect)
         except Exception:
             logger.exception("worktree cleanup failed: {}", worktree_path)
             return f"Worktree cleanup failed: {worktree_path}"
@@ -1077,8 +1102,8 @@ class AgentRegistry:
                 del self._retained[checkout.branch]
             self._branch_revision += 1
 
-    async def _discard(self, checkout: Checkout) -> str | None:
-        failure = await _off_loop(self._remove_owned, checkout)
+    async def _discard(self, checkout: Checkout, *, inspect: bool = False) -> str | None:
+        failure = await _off_loop(self._remove_owned, checkout, inspect)
         if failure is None:
             self._forget(checkout)
         return failure

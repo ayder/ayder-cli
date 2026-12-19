@@ -394,10 +394,11 @@ async def test_bound_branch_followup(tmp_path, monkeypatch):
         if n == 2:
             await kept_call(request, "again", key=key)
         result = await result_of(request, n)
-        assert result["error"] == "no commit on branch"
+        assert result["status"] == "done" and result["commits"] == 0
+        assert result["result"] == ("first answer" if n == 1 else "second answer")
         assert result["branch_name"] == "agent/x"
-        assert not Path(result["worktree_path"]).exists()
-        assert "agent/x" not in _git(tmp_path / "project", "worktree", "list")
+        assert Path(result["worktree_path"]).is_dir()
+        assert "agent/x" in _git(tmp_path / "project", "worktree", "list")
     assert "first answer" in str(provider.requests[1])
     reply = await request("call", name="a", task="move", context_id=key, branch_name="agent/y")
     assert isinstance(reply, ToolError) and "agent/x" in reply and key in reply
@@ -410,15 +411,24 @@ async def test_branch_in_context_list(tmp_path, monkeypatch):
     from tests.agents.test_integration import KEPT, kept_call, result_of, role, session
     from tests.loops.turn_fakes import chunk
 
-    folder, _, _, request = session(tmp_path, monkeypatch, [chunk("first answer")])
+    busy = Stall()
+    folder, _, _, request = session(tmp_path, monkeypatch, [busy, chunk("first answer")])
     _init_repo(tmp_path / "project")
     role(folder, KEPT)
-    key = await kept_call(request, branch_name="agent/x", base_branch="main")
-    await result_of(request)
+    try:
+        await dispatch(request, context="temp")
+        await busy.entered.wait()
+        key = await kept_call(request, branch_name="agent/x", base_branch="main")
+        entry, = (await request())["agents"][0]["contexts"]
+        assert "worktree_path" not in entry
+    finally:
+        busy.release.set()
+    result = await result_of(request, 2)
     row, = (await request())["agents"]
     assert row.get("contexts")
     entry, = row["contexts"]
     assert entry["branch"] == "agent/x" and entry["id"] == key
+    assert entry.get("worktree_path") == result["worktree_path"]
 
 
 @needs_git
@@ -1125,10 +1135,11 @@ async def test_pending_branch_result_until_tool_returns(
 
 @needs_git
 @pytest.mark.asyncio
-async def test_unreadable_index_keeps_checkout(tmp_path, monkeypatch):
+@pytest.mark.parametrize("kept", [False, True])
+async def test_unreadable_index_keeps_checkout(tmp_path, monkeypatch, kept):
     busy = Stall()
     repo, registry, _, request = _branch_session(tmp_path, monkeypatch, [busy, chunk("ok")])
-    await dispatch(request, branch_name="agent/x")
+    await dispatch(request, branch_name="agent/x", context="preserved" if kept else "temp")
     try:
         await busy.entered.wait()
         path = repo / registry.read_result(1)["worktree_path"]
@@ -1142,7 +1153,12 @@ async def test_unreadable_index_keeps_checkout(tmp_path, monkeypatch):
         assert result.get("worktree_state") == "unknown"
         assert path.is_dir() and "index" in str(result).lower()
         assert result["commits"] is None and result["uncommitted"] is None
-        assert result["status"] == "error" and result["error_kind"] == "run"
+        if kept:
+            assert result["status"] == "done"
+            row, = (await request())["agents"][0]["contexts"]
+            assert row.get("worktree_path") == result["worktree_path"]
+        else:
+            assert result["status"] == "error" and result["error_kind"] == "run"
     finally:
         if index.exists():
             index.write_bytes(saved)
@@ -1225,3 +1241,124 @@ async def test_ignored_only_is_clean(tmp_path, monkeypatch):
     result = await result_of(request)
     assert result["uncommitted"] == [] and result["status"] == "error"
     assert not (repo / result["worktree_path"]).exists()
+
+
+@needs_git
+@pytest.mark.asyncio
+@pytest.mark.parametrize("end", ["done", "stop", "timeout"])
+async def test_kept_checkout_continues(tmp_path, monkeypatch, end):
+    busy = Stall()
+    follow = (
+        [calls(("read_file", {"file_path": "wip.txt"}))], [busy, chunk("saved")],
+        [chunk("clean")],
+    )
+    repo, registry, provider, request, first = await _edited_run(
+        tmp_path, monkeypatch, end, kept=True, follow=follow
+    )
+    path = repo / first["worktree_path"]
+    assert path.is_dir() and (path / "wip.txt").exists()
+    key = first["context_id"]
+    try:
+        await dispatch(request, 2, context_id=key)
+        await busy.entered.wait()
+        assert registry.read_result(2)["worktree_path"] == first["worktree_path"]
+        assert "mark" in tool_results(provider, -1)[-1]
+        tasks = [m["content"] for m in provider.requests[-1] if m["role"] == "user"]
+        assert len(tasks) == 2 and all("agent/x" in task for task in tasks)
+        _git(path, "add", "wip.txt")
+        _git(path, "commit", "-m", "saved")
+    finally:
+        busy.release.set()
+    assert (await result_of(request, 2))["commits"] == 1
+    await dispatch(request, 3, context_id=key)
+    clean = await result_of(request, 3)
+    assert clean["status"] == "done" and clean["commits"] == 0
+    assert (repo / clean["worktree_path"]) == path and path.is_dir()
+
+
+@needs_git
+@pytest.mark.asyncio
+async def test_shared_branch_serializes_and_lists(tmp_path, monkeypatch):
+    from tests.agents.test_integration import context_id
+
+    busy = Stall()
+    repo, registry, provider, request = _branch_session(
+        tmp_path, monkeypatch, [calls(write("wip.txt"))], [busy, chunk("ready")],
+        [calls(("read_file", {"file_path": "wip.txt"}))], [chunk("seen")],
+    )
+    role(repo / ".ayder/agents", name="b")
+    try:
+        key = context_id(await dispatch(request, branch_name="agent/x", context="preserved"))
+        await busy.entered.wait()
+        path = registry.read_result(1)["worktree_path"]
+        await dispatch(request, 2, "b", context_id=key)
+        assert registry.read_result(2)["status"] == "queued" and provider.calls == 2
+        for row in (await request())["agents"]:
+            assert row["contexts"][0].get("worktree_path") == path
+    finally:
+        busy.release.set()
+    assert (await result_of(request, 2))["worktree_path"] == path
+    assert "mark" in tool_results(provider, -1)[-1]
+
+
+@needs_git
+@pytest.mark.asyncio
+async def test_preserved_adopts_temp_path(tmp_path, monkeypatch):
+    from tests.agents.test_integration import context_id, destroy
+
+    busy = Stall()
+    repo, _, _, request = _branch_session(
+        tmp_path, monkeypatch, [calls(write("wip.txt"))], [chunk("ready")],
+        [busy, chunk("saved")], [chunk("done")],
+    )
+    await dispatch(request, branch_name="agent/x")
+    original = (await result_of(request))["worktree_path"]
+    path = repo / original
+    assert path.is_dir()
+    try:
+        reply = await dispatch(request, 2, branch_name="agent/x", context="preserved")
+        assert original in reply
+        await busy.entered.wait()
+        _git(path, "add", "wip.txt")
+        _git(path, "commit", "-m", "adopt")
+    finally:
+        busy.release.set()
+    assert (await result_of(request, 2))["commits"] == 1
+    assert path.is_dir()
+    await dispatch(request, 3, context_id=context_id(reply))
+    assert (await result_of(request, 3))["worktree_path"] == original
+    assert path.is_dir()
+    await destroy(request)
+    assert not path.exists()
+
+
+@needs_git
+@pytest.mark.asyncio
+@pytest.mark.parametrize("change", ["switch", "remove", "replace"])
+async def test_changed_checkout_refuses_reuse(tmp_path, monkeypatch, change):
+    repo, _, provider, request = _branch_session(tmp_path, monkeypatch)
+    await dispatch(request, branch_name="agent/x", context="preserved")
+    first = await result_of(request)
+    path = repo / first["worktree_path"]
+    assert path.is_dir()
+    if change == "switch":
+        _git(path, "checkout", "-b", "other")
+    else:
+        _git(repo, "worktree", "remove", str(path))
+        if change == "replace":
+            path.mkdir()
+            (path / "external").touch()
+    await dispatch(request, 2, context_id=first["context_id"])
+    result = await result_of(request, 2)
+    _assert_not_started(result, "error")
+    fact = {"switch": "other", "remove": "missing", "replace": "replaced"}[change]
+    assert all(word in result["result"] for word in (fact, "agent/x", path.name))
+    assert provider.calls == 1
+    failed = await request("destroy", name="a", raw=True)
+    assert isinstance(failed, ToolError) and path.name in failed
+    if change == "replace":
+        assert (path / "external").exists()
+    elif change == "switch":
+        assert _git(path, "branch", "--show-current") == "other"
+    else:
+        assert not path.exists()

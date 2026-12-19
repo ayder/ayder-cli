@@ -598,6 +598,7 @@ def context_lines(row: dict) -> list[str]:
             f"{entry['id']} · {place} · {entry['message_count']} messages · "
             f"{entry['characters']} chars · {run}"
             + (f" · shared with {peers}" if peers else "")
+            + (f" · {entry['worktree_path']}" if entry.get("worktree_path") else "")
         )
     return lines
 

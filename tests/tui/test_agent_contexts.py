@@ -115,6 +115,12 @@ async def test_context_rows_in_both_views(tmp_path, monkeypatch, branch):
             row = (await agent(app))["agents"][0]["contexts"][0]
             expected = [key, branch or "project", f"{row['message_count']} messages",
                         f"{row['characters']} chars", "shared with b", "run #2", "stop.md"]
+            if branch:
+                path = app._agent_registry.read_result(2)["worktree_path"]
+                assert row.get("worktree_path") == path
+                expected.append(path)
+            else:
+                assert "worktree_path" not in row
             await _command(app, pilot, "/agent list")
             text = visible(app)
             assert key in text
@@ -1042,3 +1048,98 @@ def test_resume_never_recreates_missing_branch(tmp_path, monkeypatch, queued):
         assert isinstance(other, ToolError) and record["id"] in other
 
     headless(monkeypatch, resumed, resume, resume=path.stem)
+
+
+@needs_git
+@pytest.mark.asyncio
+async def test_clear_releases_kept_checkouts(tmp_path, monkeypatch):
+    from tests.agents.test_integration import tool_results, write
+
+    busy = Stall()
+    child = ScriptedProvider(
+        [calls(write("wip"))], [chunk("temp")], [chunk("kept")], [busy],
+        [calls(("read_file", {"file_path": "wip"}))], [chunk("seen")], [chunk("new")],
+    )
+    env, app = project(tmp_path, monkeypatch, child)
+    _init_repo(env.work)
+    role(env.work / ".ayder/agents")
+    registry = app._agent_registry
+    async with app.run_test() as pilot:
+        await dispatch(app, branch_name="agent/temp")
+        await wait_for_child(app, pilot, 1)
+        temp = registry.read_result(1)["worktree_path"]
+        await dispatch(app, branch_name="agent/kept", context="preserved")
+        await wait_for_child(app, pilot, 2)
+        path = env.work / registry.read_result(2)["worktree_path"]
+        assert path.is_dir()
+        try:
+            await dispatch(app)
+            await entered(busy)
+            finished = asyncio.Event()
+            app._handle_command("/clear")
+            app.request_turn(prepare=finished.set, run_loop=False)
+            await finished.wait()
+            assert registry._runs[3].status == "cancelled"
+        finally:
+            busy.release.set()
+        assert not path.exists() and (env.work / temp / "wip").exists()
+        await dispatch(app, branch_name="agent/temp")
+        await wait_for_child(app, pilot, 4)
+        assert "mark" in tool_results(child, -1)[-1]
+        await dispatch(app, branch_name="agent/kept")
+        await wait_for_child(app, pilot, 5)
+
+
+@needs_git
+def test_exit_reaps_owned_worktrees(tmp_path, monkeypatch):
+    from tests.agents.test_integration import write
+    from tests.agents.test_worktree_isolation import _git
+
+    env = exit_project(tmp_path, monkeypatch)
+    _init_repo(env.work)
+    role(env.work / ".ayder/agents")
+    other = tmp_path / "external"
+    _git(env.work, "worktree", "add", "-b", "external", str(other))
+    busy = Stall()
+    child = ScriptedProvider(
+        [calls(write("loose"))], [chunk("temp")],
+        [calls(write("loose"))], [chunk("kept")], [busy],
+    )
+    paths = []
+
+    async def start(app, pilot):
+        for n, branch in enumerate(("temp", "idle", "working"), 1):
+            await dispatch(
+                app, branch_name="agent/" + branch,
+                context="temp" if n == 1 else "preserved",
+            )
+            if n < 3:
+                await wait_for_child(app, pilot, n)
+            else:
+                await entered(busy)
+            paths.append(env.work / app._agent_registry.read_result(n)["worktree_path"])
+
+    try:
+        app = headless(monkeypatch, child, start)
+    finally:
+        busy.release.set()
+    assert app._agent_registry._runs[3].status == "cancelled"
+    assert not any(path.exists() for path in paths)
+    listing = _git(env.work, "worktree", "list")
+    assert str(other) in listing and ".ayder/worktrees" not in listing
+    path = saved(env, app)
+    records = json.loads(path.read_text())["agent_contexts"]
+    assert len(records) == 2 and all("worktree_path" not in row for row in records)
+    key = next(row["id"] for row in records if row["branch"] == "agent/idle")
+    ready = Stall()
+
+    async def resume(app, pilot):
+        try:
+            await dispatch(app, context_id=key)
+            await entered(ready)
+            checkout = env.work / app._agent_registry.read_result(1)["worktree_path"]
+            assert checkout.is_dir() and not (checkout / "loose").exists()
+        finally:
+            ready.release.set()
+
+    headless(monkeypatch, ScriptedProvider([ready, chunk("new")]), resume, resume=path.stem)
