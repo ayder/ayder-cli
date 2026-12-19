@@ -929,3 +929,217 @@ async def test_no_checkout_result(tmp_path, monkeypatch, obstructed):
     finally:
         busy.release.set()
         await registry.stop_and_settle()
+
+
+@needs_git
+@pytest.mark.asyncio
+async def test_branch_result_counts_and_paths(tmp_path, monkeypatch):
+    busy = Stall()
+    repo, registry, _, request = _branch_session(
+        tmp_path, monkeypatch, [busy, chunk("ok")]
+    )
+    (repo / "delete").write_text("old")
+    _git(repo, "add", "delete")
+    _git(repo, "commit", "-m", "fixture")
+    odd = "line\nbreak" if os.name == "posix" else "line break"
+    try:
+        await dispatch(request, branch_name="agent/x")
+        await busy.entered.wait()
+        path = repo / registry.read_result(1)["worktree_path"]
+        _commit_file(path, "added")
+        _git(path, "mv", "README.md", "new name")
+        (path / "new name").write_text("edited again")
+        (path / "delete").unlink()
+        (path / "folder").mkdir()
+        for name in ("file", odd):
+            (path / "folder" / name).write_text("x")
+    finally:
+        busy.release.set()
+    result = await result_of(request)
+    assert result.get("commits") == 1
+    assert result.get("uncommitted") == ["delete", "folder/file", f"folder/{odd}", "new name"]
+    tip = _git(repo, "commit-tree", "agent/x^{tree}", "-p", "agent/x", "-m", "later")
+    _git(repo, "update-ref", "refs/heads/agent/x", tip)
+    assert await result_of(request) == result
+
+
+def _commit_file(path, name):
+    (path / name).write_text("committed")
+    _git(path, "add", name)
+    _git(path, "commit", "-m", name)
+
+
+async def _edited_run(tmp_path, monkeypatch, end, *, kept=False, follow=()):
+    from tests.agents.test_integration import report
+
+    busy = Stall()
+    ending = {
+        "refused": [[calls(report())], [chunk("declined")]],
+        "provider": [[RuntimeError("auth 401")]],
+        "stop": [[busy]], "timeout": [[busy]],
+        "done": [[busy, chunk("ready")]],
+    }
+    repo, registry, provider, request = _branch_session(
+        tmp_path, monkeypatch, [calls(write("wip.txt"))], *ending[end], *follow
+    )
+    try:
+        await dispatch(
+            request, branch_name="agent/x", context="preserved" if kept else "temp",
+            timeout_s=1 if end == "timeout" else None,
+        )
+        if end in ("stop", "timeout", "done"):
+            await busy.entered.wait()
+            if end == "stop":
+                await request("stop", run_id=1)
+            if end == "done":
+                _commit_file(repo / registry.read_result(1)["worktree_path"], "added")
+                busy.release.set()
+        result = await result_of(request)
+    finally:
+        busy.release.set()
+    return repo, registry, provider, request, result
+
+
+@needs_git
+@pytest.mark.asyncio
+@pytest.mark.parametrize("end", ["refused", "provider", "stop", "timeout"])
+async def test_status_independent_worktree_result(tmp_path, monkeypatch, end):
+    *_, result = await _edited_run(tmp_path, monkeypatch, end)
+    expected = {"refused": "refused", "stop": "cancelled"}.get(end, "error")
+    assert result["status"] == expected
+    if end != "stop":
+        assert result["error_kind"] == ("provider" if end == "provider" else "run")
+    assert result.get("commits") == 0
+    assert result.get("uncommitted") == ["wip.txt"]
+
+
+@needs_git
+@pytest.mark.asyncio
+async def test_rewind_is_not_a_new_commit(tmp_path, monkeypatch):
+    busy = Stall()
+    repo, _, _, request = _branch_session(tmp_path, monkeypatch, [busy, chunk("ok")])
+    _git(repo, "switch", "-c", "agent/x")
+    _git(repo, "commit", "--allow-empty", "-m", "ahead")
+    _git(repo, "switch", "main")
+    try:
+        await dispatch(request, branch_name="agent/x")
+        await busy.entered.wait()
+        _git(repo, "update-ref", "refs/heads/agent/x", "main")
+    finally:
+        busy.release.set()
+    result = await result_of(request)
+    assert result["status"] == "error" and result["error_kind"] == "run"
+    assert result.get("commits") == 0
+
+
+def _late_writer(monkeypatch, install_global_plugins):
+    import sys
+    import threading
+    from types import ModuleType
+
+    from ayder_cli.tools import plugin_manager
+    from tests.tools.plugin_fixtures import write_plugin
+
+    control = ModuleType("late_write_control")
+    control.entered = threading.Event()
+    control.release = threading.Event()
+    control.written = threading.Event()
+    monkeypatch.setitem(sys.modules, control.__name__, control)
+    plugin = write_plugin(plugin_manager.GLOBAL_PLUGINS_DIR, "latewrite", tags=("core",))
+    (plugin / "latewrite_impl.py").write_text(
+        "import late_write_control as control\n"
+        "from ayder_cli.core.result import ToolSuccess\n\n"
+        "def run():\n"
+        "    control.entered.set()\n"
+        "    control.release.wait()\n"
+        "    control.marker.write_text('late')\n"
+        "    control.written.set()\n"
+        "    return ToolSuccess('saved')\n"
+    )
+    install_global_plugins()
+    return control
+
+
+async def _start_late_writer(tmp_path, monkeypatch, install_global_plugins, kept):
+    busy = Stall()
+    control = _late_writer(monkeypatch, install_global_plugins)
+    repo, registry, provider, request = _branch_session(
+        tmp_path, monkeypatch,
+        [busy, calls(("latewrite_tool", {}), text="Working.")],
+        [chunk("project")], [chunk("follow-up")],
+    )
+    role(repo / ".ayder/agents", name="b")
+    try:
+        await dispatch(
+            request, branch_name="agent/x", context="preserved" if kept else "temp"
+        )
+        await busy.entered.wait()
+        control.marker = repo / registry.read_result(1)["worktree_path"] / "late"
+        busy.release.set()
+        await asyncio.to_thread(control.entered.wait)
+    except BaseException:
+        busy.release.set()
+        control.release.set()
+        raise
+    return control, registry, provider, request
+
+
+@needs_git
+@pytest.mark.asyncio
+@pytest.mark.parametrize("kept", [False, True])
+async def test_pending_branch_result_until_tool_returns(
+    tmp_path, monkeypatch, install_global_plugins, kept
+):
+    control, registry, provider, request = await _start_late_writer(
+        tmp_path, monkeypatch, install_global_plugins, kept
+    )
+    try:
+        await request("stop", run_id=1)
+        result = await result_of(request)
+        assert result["status"] == "cancelled" and result["result"]
+        assert result.get("worktree_state") == "pending"
+        assert result["worktree_path"] and "commits" not in result and "uncommitted" not in result
+        if kept:
+            await dispatch(request, 2, "b", context_id=result["context_id"])
+        else:
+            refusal = await _refusal(registry, provider, request, branch_name="agent/x")
+            assert "run #1" in refusal
+        project = 3 if kept else 2
+        await dispatch(request, project, "b")
+        assert (await result_of(request, project))["result"] == "project"
+        assert provider.calls == 2
+    finally:
+        control.release.set()
+    await registry._runs[1].finalized.wait()
+    assert control.written.is_set()
+    result = await result_of(request)
+    assert result["status"] == "cancelled" and result.get("commits") == 0
+    assert result.get("uncommitted") == ["late"]
+    if kept:
+        await result_of(request, 2)
+        assert provider.calls == 3
+
+
+@needs_git
+@pytest.mark.asyncio
+async def test_unreadable_index_keeps_checkout(tmp_path, monkeypatch):
+    busy = Stall()
+    repo, registry, _, request = _branch_session(tmp_path, monkeypatch, [busy, chunk("ok")])
+    await dispatch(request, branch_name="agent/x")
+    try:
+        await busy.entered.wait()
+        path = repo / registry.read_result(1)["worktree_path"]
+        index = Path(_git(path, "rev-parse", "--absolute-git-dir")) / "index"
+        saved = index.read_bytes()
+        index.write_bytes(b"bad index")
+    finally:
+        busy.release.set()
+    try:
+        result = await result_of(request)
+        assert result.get("worktree_state") == "unknown"
+        assert path.is_dir() and "index" in str(result).lower()
+        assert result["commits"] is None and result["uncommitted"] is None
+        assert result["status"] == "error" and result["error_kind"] == "run"
+    finally:
+        if index.exists():
+            index.write_bytes(saved)

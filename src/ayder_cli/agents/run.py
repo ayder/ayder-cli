@@ -8,6 +8,8 @@ from concurrent.futures import Future
 from dataclasses import dataclass, field
 from threading import Lock
 
+from ayder_cli.agents.worktree import Measurement
+
 
 @dataclass
 class AgentRun:
@@ -24,6 +26,9 @@ class AgentRun:
     planned_worktree_path: str | None = None
     worktree_state: str | None = None
     worktree_error: str | None = None
+    start_commit: str | None = None
+    measurement: Measurement | None = None
+    finalized: asyncio.Event = field(default_factory=asyncio.Event)
     worktree_path: str | None = None        # project-relative worktree dir, when isolated
     timeout: int | None = None              # effective run timeout (s); None -> registry default
     task_preview: str | None = None         # short preview of the orchestrator's free-text task
@@ -58,6 +63,10 @@ class AgentRun:
             done.set_result(None)
 
         return finish
+
+    def tools_pending(self) -> bool:
+        with self._worker_lock:
+            return bool(self._inflight)
 
     async def wait_for_tools(self) -> None:
         """After settlement no new call can cross the batch cancellation latch."""
@@ -101,6 +110,10 @@ class AgentRun:
             fields["worktree_state"] = self.worktree_state
         if self.worktree_error:
             fields["worktree_error"] = self.worktree_error
+        if self.measurement is not None:
+            fields["commits"] = self.measurement.commits
+            files = self.measurement.files
+            fields["uncommitted"] = list(files) if files is not None else None
         return fields
 
     def to_status_dict(self, *, now: float) -> dict:

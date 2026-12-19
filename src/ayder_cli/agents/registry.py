@@ -27,6 +27,7 @@ from ayder_cli.agents.worktree import (
     add_worktree,
     branch_head,
     Checkout,
+    measure,
     slugify_branch,
     worktree_root,
 )
@@ -584,7 +585,6 @@ class AgentRegistry:
     ) -> None:
         outcome: AgentRunOutcome | None = None
         worktree_path: str | None = None
-        head_before: str | None = None  # branch tip before the run (commit check)
         live = self._contexts[run.context_id] if run.context_id else None
         acquired = False
         try:
@@ -627,7 +627,7 @@ class AgentRegistry:
                         project_ctx = ProjectContext(
                             wt_dir, scratch_dir=self._project_ctx.scratch_dir
                         )
-                        head_before = await asyncio.to_thread(
+                        run.start_commit = await asyncio.to_thread(
                             branch_head, repo_root, run.branch_name
                         )
                         # notes_ctx stays the parent so the note survives removal
@@ -641,7 +641,7 @@ class AgentRegistry:
                     runner = AgentRunner(
                         context=live,
                         worktree=worktree_path is not None,
-                        track_tool=run.track_tool if live else None,
+                        track_tool=run.track_tool if live or worktree_path else None,
                         agent_config=definition, parent_config=self._read_config(),
                         project_ctx=project_ctx, notes_ctx=notes_ctx,
                         process_manager=self._process_manager,
@@ -657,30 +657,6 @@ class AgentRegistry:
                     run.worktree_path = run.planned_worktree_path
                     self._active[run.run_id] = runner
                     outcome = await runner.run(task)
-                    # A branch-carrying run whose branch tip did not move made
-                    # no commit; its worktree is reaped, so the work is lost.
-                    # Settle 'error' so the orchestrator re-dispatches instead
-                    # of accepting an empty branch as success (F1b). Only a run that
-                    # settled 'done' is accepted as success, so only it is checked: a
-                    # cancelled run was not asked to commit.
-                    if (
-                        worktree_path is not None
-                        and run.branch_name
-                        and outcome is not None
-                        and outcome.status == "done"
-                    ):
-                        head_after = await asyncio.to_thread(
-                            branch_head, str(self._project_ctx.root), run.branch_name
-                        )
-                        if head_after is None or head_after == head_before:
-                            outcome = AgentRunOutcome(
-                                "error",
-                                f"Agent made no commit on '{run.branch_name}'. Its "
-                                "isolated worktree is discarded at run end, so any "
-                                "uncommitted work is lost. Re-dispatch.",
-                                "no commit on branch",
-                                outcome.note_path,
-                            )
         except asyncio.CancelledError:
             # The parent cancelled this task: `except Exception` below does not
             # catch that, so settle the run here or it stays `working` forever.
@@ -699,27 +675,69 @@ class AgentRegistry:
                 )
         finally:
             self._active.pop(run.run_id, None)
-            if worktree_path is not None:
-                run.worktree_error = await self._discard(self._session_worktrees[worktree_path])
             if run.stop_requested and (outcome is None or outcome.status != "cancelled"):
                 outcome = AgentRunOutcome("cancelled", "Run stopped.", "cancelled", None)
-            self._settle(run, outcome)
-            if acquired and live:
-                # The result is readable and the slot free while a late tool
-                # finishes. Only the next user of this context has to wait.
-                try:
+            try:
+                if worktree_path is not None:
+                    owned = self._session_worktrees[worktree_path]
+                    if run.worktree_path:
+                        if run.tools_pending():
+                            run.worktree_state = "pending"
+                            self._settle(run, outcome)
+                            await run.wait_for_tools()
+                        outcome = await self._finalize_worktree(run, owned, outcome)
+                    else:
+                        run.worktree_error = await self._discard(owned)
+                if run.stop_requested and (outcome is None or outcome.status != "cancelled"):
+                    outcome = AgentRunOutcome("cancelled", "Run stopped.", "cancelled", None)
+                self._settle(run, outcome)
+                if live:
                     await run.wait_for_tools()
-                finally:
+            finally:
+                if acquired and live:
                     live.lock.release()
+                if run.worktree_state != "pending":
+                    self._finalized(run)
+
+    async def _finalize_worktree(
+        self, run: AgentRun, checkout: Checkout, outcome: AgentRunOutcome | None,
+    ) -> AgentRunOutcome | None:
+        result = await _off_loop(measure, checkout, run.start_commit)
+        self._branch_revision += 1
+        run.measurement = result
+        run.worktree_state = "unknown" if result.error else None
+        if result.error:
+            run.worktree_error = result.error
+        else:
+            run.worktree_error = await self._discard(checkout)
+        if outcome is None or outcome.status != "done":
+            return outcome
+        if result.error and not run.context_id:
+            return AgentRunOutcome(
+                "error", f"{outcome.content}\n{result.error}", result.error,
+                outcome.note_path,
+            )
+        if result.commits == 0:
+            return AgentRunOutcome(
+                "error", f"Agent made no commit on '{run.branch_name}'.",
+                "no commit on branch", outcome.note_path,
+            )
+        return outcome
+
+    def _finalized(self, run: AgentRun) -> None:
+        """Release a temp claim only after its last tool and cleanup."""
+        self._tasks.pop(run.run_id, None)
+        if run.branch_name and self._branches.get(run.branch_name) is run:
+            del self._branches[run.branch_name]
+            self._branch_revision += 1
+        run.finalized.set()
 
     def _settle(self, run: AgentRun, outcome: AgentRunOutcome | None) -> None:
         """Publish exactly once, including for tasks stopped before first entry."""
         if run.done_event.is_set():
             return
-        self._tasks.pop(run.run_id, None)
-        if run.branch_name and self._branches.get(run.branch_name) is run:
-            del self._branches[run.branch_name]
-            self._branch_revision += 1
+        if run.status == "queued":
+            self._finalized(run)
         if outcome is not None:
             run.status = outcome.status
             run.result = outcome.content
@@ -908,6 +926,7 @@ class AgentRegistry:
                 for run in runs:
                     await run.done_event.wait()
                     await run.wait_for_tools()
+                    await run.finalized.wait()
             finally:
                 self._destroy_waiters.discard(waiter)
 
@@ -993,6 +1012,7 @@ class AgentRegistry:
             await self._destroy_idle.wait()
             for run in self._runs.values():
                 await run.wait_for_tools()
+                await run.finalized.wait()
             for live in self._contexts.values():
                 await asyncio.to_thread(
                     live.history.remove_scratch, self._project_ctx.scratch_dir

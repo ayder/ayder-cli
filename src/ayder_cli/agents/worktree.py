@@ -203,6 +203,48 @@ class Checkout:
         return remove_worktree(self.root, self.path)
 
 
+@dataclass(frozen=True)
+class Measurement:
+    commits: int | None
+    files: tuple[str, ...] | None
+    error: str | None = None
+
+
+def changed_files(checkout: Checkout) -> tuple[str, ...]:
+    """Read individual paths. Porcelain -z emits a rename destination first."""
+    output = _read(
+        checkout.path, "status", "--porcelain=v1", "-z",
+        "--untracked-files=all", "--renames",
+    )
+    records = iter(output.split("\0"))
+    paths = set()
+    for entry in records:
+        if not entry:
+            break
+        if len(entry) < 4 or entry[2] != " ":
+            raise ValueError("Malformed git status record")
+        paths.add(entry[3:])
+        if any(code in "RC" for code in entry[:2]) and not next(records, None):
+            raise ValueError("Missing git status rename source")
+    return tuple(sorted(paths))
+
+
+def measure(checkout: Checkout, before: str | None) -> Measurement:
+    """Measure the assigned branch and its files together, after the last tool."""
+    try:
+        checkout.verify()
+        after = _read(
+            checkout.root, "show-ref", "--verify", "--hash",
+            f"refs/heads/{checkout.branch}",
+        )
+        if not before:
+            raise ValueError(f"Missing starting commit for {checkout.branch}")
+        count = _read(checkout.root, "rev-list", "--count", f"{before}..{after}")
+        return Measurement(int(count), changed_files(checkout))
+    except (OSError, ValueError, RuntimeError, subprocess.SubprocessError) as exc:
+        return Measurement(None, None, f"Cannot measure {checkout.relative}: {exc}")
+
+
 def add_worktree(
     repo_root: str, worktree_path: str, branch: str, base: str | None,
 ) -> Checkout:
