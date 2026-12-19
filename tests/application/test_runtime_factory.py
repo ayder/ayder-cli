@@ -96,6 +96,7 @@ class TestFactorySystemPromptOverride:
              patch('ayder_cli.application.runtime_factory.get_system_prompt') as mock_get_prompt:
             mock_registry = Mock()
             mock_registry.execute.return_value = "src/\n  main.py"
+            mock_registry.get_registered_tools.return_value = []
             mock_registry.get_system_prompts.return_value = "[TOOLS]"
             mock_registry.get_schemas.return_value = []
             mock_create.return_value = mock_registry

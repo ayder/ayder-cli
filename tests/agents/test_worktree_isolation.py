@@ -1457,3 +1457,31 @@ async def test_user_wins_at_admission(tmp_path, monkeypatch):
     assert "run #1" in await pending
     await result_of(request)
     assert "Review." in provider.requests[0][0]["content"]
+
+
+@needs_git
+@pytest.mark.asyncio
+async def test_usage_override_in_worktree(tmp_path, monkeypatch, install_global_plugins):
+    from ayder_cli.core import skills
+    from tests.agents.test_integration import offered
+
+    install_global_plugins()
+    name = "agentic-usage"
+    _skill_in_layer(skills.PACKAGED_SKILLS_DIR, name, "BUILTIN_USAGE")
+    _skill_in_layer(skills.USER_SKILLS_DIR, name, "USER_USAGE")
+    _skill_in_layer(skills.USER_SKILLS_DIR, "other", "OTHER_GUIDE")
+    folder, _, provider, request = session(
+        tmp_path, monkeypatch,
+        [calls(("skill", {"action": "list"}))],
+        [calls(("skill", {"action": "load", "name": name}))],
+        [chunk("done")],
+    )
+    _init_repo(tmp_path / "project")
+    role(folder, 'skills=["agentic-usage","other"]')
+    await dispatch(request, branch_name="agent/usage")
+    await result_of(request)
+    assert "skill" in offered(provider)
+    for text in (provider.requests[0][0]["content"], tool_results(provider)[0]):
+        assert name not in text and "OTHER_GUIDE" in text
+    refused = tool_results(provider, 2)[-1]
+    assert "Unknown or disabled" in refused and "USER_USAGE" not in refused

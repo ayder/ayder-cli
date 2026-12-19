@@ -171,7 +171,7 @@ ayder-cli/
 │   │   ├── types.py            # MessageType, ConfirmResult
 │   │   └── widgets.py          # ChatView (+ thinking/tool/agent items), CLIInputBar, StatusBar, …
 │   │
-│   ├── skills/                 # Packaged built-in skills (development-workflow/SKILL.md)
+│   ├── skills/                 # Packaged built-in skills (development-workflow, agentic-usage)
 │   │
 │   └── themes/                 # TUI themes
 │       ├── claude.py           # Claude theme CSS (RGB)

@@ -392,6 +392,7 @@ class SkillScope:
     plugins: Callable[[], list[LoadedPlugin]] = _no_plugins
     include_plugin_skills: bool = False
     tool_tags: Callable[[], frozenset[str] | None] = _every_tag
+    has_agent_tool: bool = False
 
     def plugin_skills(self, tags: frozenset[str] | None) -> list[SkillInfo]:
         """The skills of the plugins available under ``tags``."""
@@ -413,6 +414,8 @@ class SkillScope:
     def _merged(self, plugin_skills: list[SkillInfo]) -> list[SkillInfo]:
         merged = {info.name: info for info in discover_all(self.project_root)}
         merged.update((info.name, info) for info in plugin_skills)
+        if not self.has_agent_tool:
+            merged.pop("agentic-usage", None)
         return [merged[name] for name in sorted(merged)]
 
     def enabled_skills(self) -> list[SkillInfo]:
@@ -434,7 +437,12 @@ class SkillScope:
         return next((info for info in self.enabled_skills() if info.name == name), None)
 
     def active(self) -> list[SkillLoad]:
-        return active_skills(self.messages or [])
+        # The skill tool also offers previously loaded names outside the catalog.
+        return [
+            load
+            for load in active_skills(self.messages or [])
+            if self.has_agent_tool or load.name != "agentic-usage"
+        ]
 
 
 # -- Delivery blocks -------------------------------------------------------------

@@ -87,6 +87,9 @@ def apply_skill_setting(
         setting,
         functools.partial(_loaded_plugins, tool_registry),
     )
+    tool_registry.skill_scope.has_agent_tool = (
+        "agent" in tool_registry.get_registered_tools()
+    )
     if tool_tags is None and previous is not None:
         tool_tags = previous.tool_tags
     if tool_tags is not None:
