@@ -10,6 +10,7 @@ from __future__ import annotations
 import os
 import re
 import subprocess
+from dataclasses import dataclass
 
 from ayder_cli.log import get_logger
 
@@ -41,65 +42,103 @@ def is_git_repo(root: str) -> bool:
     return result.returncode == 0 and result.stdout.strip() == "true"
 
 
+def _read(root: str, *args: str, optional: bool = False) -> str:
+    """Read one Git value or a NUL-delimited listing, preserving path bytes."""
+    result = subprocess.run(
+        ["git", *args], cwd=root, capture_output=True, timeout=10,
+    )
+    if result.returncode:
+        if optional:
+            return ""
+        raise ValueError(os.fsdecode(result.stderr).strip() or "git check failed")
+    return os.fsdecode(result.stdout).removesuffix("\n")
+
+
+def _commit(root: str, ref: str) -> str | None:
+    return _read(
+        root, "rev-parse", "--verify", "--quiet", "--end-of-options",
+        f"{ref}^{{commit}}", optional=True,
+    ) or None
+
+
 def detect_base_branch(root: str) -> str:
-    """Best-effort default branch: ``origin/HEAD`` -> ``main`` -> current ref.
-
-    No AGENTS.md logic — choosing the base is the orchestrator's job; this is
-    only the fallback when no ``base_branch`` is passed.
-    """
-    try:
-        r = subprocess.run(
-            ["git", "symbolic-ref", "--short", "refs/remotes/origin/HEAD"],
-            cwd=root, capture_output=True, text=True, timeout=10,
-        )
-        if r.returncode == 0 and r.stdout.strip():
-            return r.stdout.strip().split("/", 1)[-1]  # 'origin/main' -> 'main'
-    except (OSError, subprocess.SubprocessError):
-        pass
-    try:
-        r = subprocess.run(
-            ["git", "rev-parse", "--verify", "--quiet", "main"],
-            cwd=root, capture_output=True, text=True, timeout=10,
-        )
-        if r.returncode == 0:
-            return "main"
-    except (OSError, subprocess.SubprocessError):
-        pass
-    try:
-        r = subprocess.run(
-            ["git", "rev-parse", "--abbrev-ref", "HEAD"],
-            cwd=root, capture_output=True, text=True, timeout=10,
-        )
-        if r.returncode == 0 and r.stdout.strip():
-            return r.stdout.strip()
-    except (OSError, subprocess.SubprocessError):
-        pass
-    return "HEAD"
+    """Prefer the local default, then origin's default, main and current HEAD."""
+    remote = _read(root, "symbolic-ref", "refs/remotes/origin/HEAD", optional=True)
+    if remote.startswith("refs/remotes/origin/"):
+        local = remote.removeprefix("refs/remotes/origin/")
+        if branch_head(root, local):
+            return local
+        if _commit(root, remote):
+            return remote
+    if branch_head(root, "main"):
+        return "main"
+    return _read(root, "rev-parse", "--abbrev-ref", "HEAD", optional=True) or "HEAD"
 
 
-def add_worktree(repo_root: str, worktree_path: str, branch: str, base: str) -> None:
-    """Create a worktree at ``worktree_path`` on ``branch`` forked from ``base``.
+@dataclass(frozen=True)
+class BranchBinding:
+    """A loop snapshot. Only the registry interprets the context identity."""
 
-    Reuses an existing branch (checks it out without ``-b``). Raises
-    ``RuntimeError`` if neither the create nor the reuse form succeeds.
-    """
+    root: str
+    epoch: int
+    identity: object | None
+    branch: str | None
+
+
+@dataclass(frozen=True)
+class BranchCheck:
+    binding: BranchBinding
+    existing: bool
+    base: str | None
+    start: str | None
+    checkouts: tuple[str, ...]
+
+
+def check_branch(binding: BranchBinding, base: str | None) -> BranchCheck:
+    """Probe in the handler thread. Admission still belongs to the event loop."""
+    root, branch = binding.root, binding.branch
+    if not branch:
+        return BranchCheck(binding, False, None, None, ())
+    if not is_git_repo(root):
+        raise ValueError(f"Not a git repository: {root} (or git unavailable)")
+    literal = _read(root, "check-ref-format", "--branch", branch, optional=True)
+    if literal != branch:
+        raise ValueError(f"Invalid branch name: {branch}")
+
+    top = _read(root, "rev-parse", "--show-toplevel")
+    listing = _read(root, "worktree", "list", "--porcelain", "-z")
+    paths = []
+    for record in listing.split("\0\0"):
+        path, *fields = record.split("\0")
+        if f"branch refs/heads/{branch}" in fields:
+            path = path.removeprefix("worktree ")
+            if path == top:
+                raise ValueError(f"Branch {branch} is checked out in the project at {top}")
+            paths.append(path)
+    existing = branch_head(root, branch) is not None
+    start = None
+    if not existing:
+        if not base:
+            base = detect_base_branch(root)
+            start = branch_head(root, base)
+        start = start or _commit(root, base)
+    return BranchCheck(binding, existing, base, start, tuple(paths))
+
+
+def add_worktree(
+    repo_root: str, worktree_path: str, branch: str, base: str | None,
+) -> None:
+    """Create from the admitted commit, or check out an existing local branch."""
+    if base is None and not branch_head(repo_root, branch):
+        raise RuntimeError(f"branch not found: {branch}")
     os.makedirs(os.path.dirname(worktree_path), exist_ok=True)
-    new = subprocess.run(
-        ["git", "worktree", "add", worktree_path, "-b", branch, base],
+    args = ["-b", branch, worktree_path, base] if base else [worktree_path, branch]
+    result = subprocess.run(
+        ["git", "worktree", "add", "--no-guess-remote", *args],
         cwd=repo_root, capture_output=True, text=True, timeout=_GIT_TIMEOUT,
     )
-    if new.returncode == 0:
-        return
-    reuse = subprocess.run(
-        ["git", "worktree", "add", worktree_path, branch],
-        cwd=repo_root, capture_output=True, text=True, timeout=_GIT_TIMEOUT,
-    )
-    if reuse.returncode == 0:
-        return
-    raise RuntimeError(
-        f"git worktree add failed for branch '{branch}' (base '{base}'): "
-        f"{new.stderr.strip()} | reuse: {reuse.stderr.strip()}"
-    )
+    if result.returncode:
+        raise RuntimeError(f"git worktree add failed for '{branch}': {result.stderr.strip()}")
 
 
 def remove_worktree(repo_root: str, worktree_path: str) -> None:
@@ -123,11 +162,9 @@ def branch_head(repo_root: str, branch: str) -> str | None:
     """Return the commit sha at the tip of ``branch``, or None if it cannot be
     resolved. Used to detect whether an agent actually committed (head moved)."""
     try:
-        r = subprocess.run(
-            ["git", "rev-parse", "--verify", "--quiet", branch],
-            cwd=repo_root, capture_output=True, text=True, timeout=10,
-        )
+        return _read(
+            repo_root, "show-ref", "--verify", "--hash", f"refs/heads/{branch}",
+            optional=True,
+        ) or None
     except (OSError, subprocess.SubprocessError):
         return None
-    sha = r.stdout.strip()
-    return sha if r.returncode == 0 and sha else None

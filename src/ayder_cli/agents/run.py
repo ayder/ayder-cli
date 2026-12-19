@@ -32,6 +32,7 @@ class AgentRun:
     warnings: list[str] = field(default_factory=list)
     permission_flags: list[str] = field(default_factory=list)
 
+    branch_notice: str = ""
     context_id: str | None = None
     stop_requested: bool = False
 

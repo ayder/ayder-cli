@@ -89,6 +89,7 @@ class LiveContext:
     history: AgentContext
     lock: asyncio.Lock = field(default_factory=asyncio.Lock)
     prompt_inputs: tuple | None = None
+    identity: object = field(default_factory=object)
 
 
 def new_context(

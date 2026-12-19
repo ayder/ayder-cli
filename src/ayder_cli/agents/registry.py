@@ -22,10 +22,10 @@ from ayder_cli.agents.definition import AgentDefinition
 from ayder_cli.agents.run import AgentRun
 from ayder_cli.agents.runner import AgentRunner, AgentRunOutcome
 from ayder_cli.agents.worktree import (
+    BranchBinding,
+    BranchCheck,
     add_worktree,
     branch_head,
-    detect_base_branch,
-    is_git_repo,
     remove_worktree,
     slugify_branch,
 )
@@ -323,6 +323,34 @@ class AgentRegistry:
     def _releasing(self, name: str, key: str | None) -> bool:
         return (name, None) in self._destroying or (name, key) in self._destroying
 
+    def branch_binding(
+        self, context_id: str | None, branch: str | None,
+    ) -> BranchBinding | ToolError:
+        """Resolve inherited locations before probing Git and again at admission."""
+        identity = None
+        if context_id is not None:
+            if not isinstance(context_id, str):
+                return ToolError("Invalid context_id", "validation")
+            live = self._contexts.get(context_id)
+            if live is None:
+                return ToolError(f"Unknown context {context_id}", "validation")
+            kept = live.history
+            if all(self._releasing(owner, context_id) for owner in kept.names):
+                return ToolError(
+                    f"Context {context_id} has a destroy in progress", "execution"
+                )
+            if branch is not None and kept.branch != branch:
+                location = f"branch {kept.branch}" if kept.branch else "the project directory"
+                return ToolError(
+                    f"Context {context_id} belongs to {location}", "validation"
+                )
+            branch = kept.branch
+            identity = live.identity
+        return BranchBinding(str(self._project_ctx.root), self.clear_epoch, identity, branch)
+
+    def branch_notice(self, run_id: int) -> str:
+        return self._runs[run_id].branch_notice
+
     def create_run(
         self,
         name: str,
@@ -330,6 +358,7 @@ class AgentRegistry:
         task_id: str | None = None,
         branch_name: str | None = None,
         base_branch: str | None = None,
+        checked: BranchCheck | None = None,
         timeout: int | None = None,
         context_id: str | None = None,
         context: str | None = None,
@@ -339,9 +368,8 @@ class AgentRegistry:
         Returns run_id (int) or an error string. When task_id is given it is
         resolved against .ayder/tasks/ and the dispatch FAILS FAST if no such
         task exists; when it resolves, the task file is embedded in the agent's
-        prompt so the agent receives the spec itself. branch_name (advisory) is
-        folded into the prompt as a commit directive — the harness does not run
-        git. timeout (s) overrides the configured agent_timeout for THIS run only
+        prompt. An effective branch requires a worker's Git check for the
+        same context and session. timeout (s) overrides the configured agent_timeout for THIS run only
         (clamped to [_MIN_AGENT_TIMEOUT, _MAX_AGENT_TIMEOUT]); None uses the
         default. Returns run_id (int) or a ToolError: `validation` for a bad
         request, `execution` when the registry cannot dispatch now."""
@@ -416,7 +444,6 @@ class AgentRegistry:
             return ToolError("Error: Agent registry not initialized (event loop not set)",
                              "execution")
 
-        branch = branch_name.strip() if branch_name and branch_name.strip() else None
         task_preview = _preview(task)
 
         effective_timeout = self._agent_timeout
@@ -426,24 +453,31 @@ class AgentRegistry:
         mode = definition.context if context is None else context
         if mode not in ("preserved", "temp"):
             return ToolError("context must be preserved or temp", "validation")
+        if context_id is not None and context == "temp":
+            return ToolError("temp cannot use context_id", "validation")
+        binding = self.branch_binding(context_id, branch_name)
+        if isinstance(binding, ToolError):
+            return binding
+        if checked and checked.binding != binding:
+            return ToolError("Session or context changed during branch check", "execution")
+        branch = binding.branch
+        start = None
+        notice = ""
+        if branch:
+            if not checked:
+                return ToolError("Branch requires a Git check", "validation")
+            if not checked.existing and not checked.start:
+                return ToolError(f"branch not found: {checked.base}", "validation")
+            for path in checked.checkouts:
+                if path not in self._session_worktrees:
+                    return ToolError(f"Branch {branch} is checked out at {path}", "validation")
+            start = checked.start
+            if checked.existing and base_branch:
+                notice = f" base_branch '{base_branch}' was not applied."
+
         kept = None
         if context_id is not None:
-            if context == "temp":
-                return ToolError("temp cannot use context_id", "validation")
-            live = self._contexts.get(context_id)
-            if live is None:
-                return ToolError(f"Unknown context {context_id}", "validation")
-            kept = live.history
-            if all(self._releasing(owner, context_id) for owner in kept.names):
-                return ToolError(
-                    f"Context {context_id} has a destroy in progress", "execution"
-                )
-            if branch is not None and kept.branch != branch:
-                location = f"branch {kept.branch}" if kept.branch else "the project directory"
-                return ToolError(
-                    f"Context {context_id} belongs to {location}", "validation"
-                )
-            branch = kept.branch
+            kept = self._contexts[context_id].history
             kept.names.add(name)
         elif mode == "preserved":
             kept = new_context(self._contexts, name, branch, self._project_ctx.scratch_dir)
@@ -458,13 +492,14 @@ class AgentRegistry:
                        timeout=effective_timeout, context_id=kept.id if kept else None,
                        permission_flags=permission_flags(self._read_permissions()),
                        warnings=definition.tool_warnings(self._inventory()))
+        run.branch_notice = notice
         self._runs[run_id] = run
         logger.debug("agent dispatch: run #{} agent='{}' gen={} task_id={} branch={}",
                      run_id, name, self._current_generation, resolved_task_id or "-", branch or "-")
         if self._on_progress:
             self._on_progress(run_id, name, "dispatch", None)
         self._tasks[run_id] = asyncio.create_task(
-            self._run_and_queue(run, definition, prompt, base_branch)
+            self._run_and_queue(run, definition, prompt, start)
         )
         return run_id
 
@@ -490,38 +525,29 @@ class AgentRegistry:
                 notes_ctx = self._project_ctx
                 if run.branch_name:
                     repo_root = str(self._project_ctx.root)
-                    if not is_git_repo(repo_root):
+                    slug = slugify_branch(run.branch_name)
+                    wt_dir = os.path.join(repo_root, ".ayder", "worktrees", slug)
+                    try:
+                        await asyncio.to_thread(
+                            add_worktree, repo_root, wt_dir, run.branch_name, base_branch
+                        )
+                    except Exception as e:
+                        logger.exception("worktree add failed: run_id={}", run.run_id)
                         outcome = AgentRunOutcome(
-                            "error",
-                            "Agent not run: worktree isolation needs a git repository, "
-                            f"but '{repo_root}' is not one (or git is unavailable).",
-                            "not a git repository", None,
+                            "error", f"Worktree creation failed: {e}",
+                            "worktree add failed", None,
                         )
                     else:
-                        slug = slugify_branch(run.branch_name)
-                        wt_dir = os.path.join(repo_root, ".ayder", "worktrees", slug)
-                        base = base_branch or detect_base_branch(repo_root)
-                        try:
-                            await asyncio.to_thread(
-                                add_worktree, repo_root, wt_dir, run.branch_name, base
-                            )
-                        except Exception as e:
-                            logger.exception("worktree add failed: run_id={}", run.run_id)
-                            outcome = AgentRunOutcome(
-                                "error", f"Worktree creation failed: {e}",
-                                "worktree add failed", None,
-                            )
-                        else:
-                            worktree_path = wt_dir
-                            self._session_worktrees.add(wt_dir)
-                            run.worktree_path = wt_dir
-                            project_ctx = ProjectContext(
-                                wt_dir, scratch_dir=self._project_ctx.scratch_dir
-                            )
-                            head_before = await asyncio.to_thread(
-                                branch_head, repo_root, run.branch_name
-                            )
-                            # notes_ctx stays the parent so the note survives removal
+                        worktree_path = wt_dir
+                        self._session_worktrees.add(wt_dir)
+                        run.worktree_path = wt_dir
+                        project_ctx = ProjectContext(
+                            wt_dir, scratch_dir=self._project_ctx.scratch_dir
+                        )
+                        head_before = await asyncio.to_thread(
+                            branch_head, repo_root, run.branch_name
+                        )
+                        # notes_ctx stays the parent so the note survives removal
                 if run.stop_requested:
                     outcome = AgentRunOutcome("cancelled", "Stopped during setup.", "cancelled", None)
                 if outcome is None:

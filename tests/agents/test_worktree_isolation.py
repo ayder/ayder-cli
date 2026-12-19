@@ -4,6 +4,7 @@ import asyncio
 import os
 import shutil
 import subprocess
+from pathlib import Path
 
 import pytest
 
@@ -11,9 +12,12 @@ from ayder_cli.core.config import Config
 from tests.agents.test_catalog import agent_files
 
 from ayder_cli.agents.registry import AgentRegistry
-from ayder_cli.agents.runner import AgentRunOutcome
 from ayder_cli.core.context import ProjectContext
-from ayder_cli.tools.builtins.notes import write_agent_note
+from ayder_cli.core.result import ToolError
+from tests.agents.test_integration import (
+    calls, dispatch, result_of, role, session, tool_results, write,
+)
+from tests.loops.turn_fakes import Stall, chunk
 
 needs_git = pytest.mark.skipif(shutil.which("git") is None, reason="needs git")
 
@@ -39,214 +43,236 @@ def _registry(pctx, cap=2):
     )
 
 
-def _committing_runner():
-    """Fake runner: writes+commits a file in its (worktree) project_ctx, and
-    persists a note via notes_ctx — proving both the cwd swap and note routing."""
-    class _R:
-        def __init__(self, *a, **k):
-            self.agent_name = "coder"
-            self.status = "idle"
-            self._project_ctx = k["project_ctx"]
-            self._notes_ctx = k["notes_ctx"]
-            self.run_id = k["run_id"]
-
-        def cancel(self):
-            self.status = "cancelled"
-            return True
-
-        async def run(self, task):
-            root = str(self._project_ctx.root)
-            with open(os.path.join(root, f"file_{self.run_id}.txt"), "w") as f:
-                f.write("work")
-            subprocess.run(["git", "add", "-A"], cwd=root, capture_output=True)
-            subprocess.run(["git", "commit", "-m", f"work {self.run_id}"],
-                           cwd=root, capture_output=True)
-            note = write_agent_note(
-                self._notes_ctx, agent_name="coder", run_id=self.run_id,
-                generation=0, status="done", task=task, content="did it",
-                timestamp=f"t{self.run_id}",
-            )
-            return AgentRunOutcome("done", "did it", None, note)
-    return _R
+def _git(repo, *args):
+    return subprocess.run(
+        ["git", *args], cwd=repo, text=True, capture_output=True, check=True
+    ).stdout.strip()
 
 
-def _noncommitting_runner():
-    """Fake coder that writes a file but never commits — its work would be lost
-    when the worktree is reaped. Returns a 'done' outcome to prove the registry
-    (not the runner) catches the missing commit."""
-    class _R:
-        def __init__(self, *a, **k):
-            self.agent_name = "coder"
-            self.status = "idle"
-            self._project_ctx = k["project_ctx"]
-            self.run_id = k["run_id"]
+def _branch_session(tmp_path, monkeypatch, *scripts, slots=1, init=True):
+    folder, registry, provider, request = session(
+        tmp_path, monkeypatch, *(scripts or ([chunk("ok")],)), slots=slots
+    )
+    repo = tmp_path / "project"
+    if init:
+        _init_repo(repo)
+    role(folder)
+    return repo, registry, provider, request
 
-        def cancel(self):
-            return True
 
-        async def run(self, task):
-            root = str(self._project_ctx.root)
-            with open(os.path.join(root, "wip.txt"), "w") as f:
-                f.write("started but did not commit")
-            return AgentRunOutcome("done", "I started the work", None, None)
-    return _R
+def _marker(repo, branch="dev"):
+    _git(repo, "switch", "-c", branch)
+    (repo / "DEVMARK").write_text("branch marker")
+    _git(repo, "add", "DEVMARK")
+    _git(repo, "commit", "-m", "marker")
+    _git(repo, "switch", "main")
+    return _git(repo, "rev-parse", branch)
+
+
+_READ_MARKER = ("read_file", {"file_path": "DEVMARK"})
+
+
+async def _refusal(registry, provider, request, **options):
+    before = [row["run_id"] for row in registry.snapshot()]
+    calls_before = provider.calls
+    owners = {key: set(live.history.names) for key, live in registry._contexts.items()}
+    reply = await request("call", name="a", task="inspect", **options)
+    assert isinstance(reply, ToolError), reply
+    assert before == [row["run_id"] for row in registry.snapshot()]
+    assert calls_before == provider.calls
+    assert owners == {key: live.history.names for key, live in registry._contexts.items()}
+    return reply
+
+
+@needs_git
+@pytest.mark.asyncio
+@pytest.mark.parametrize("case", ["bad..name", "-x", "missing", "unborn", "main", "other"])
+async def test_refuse_invalid_branch_at_call(tmp_path, monkeypatch, case):
+    repo, registry, provider, request = _branch_session(
+        tmp_path, monkeypatch, init=case != "unborn"
+    )
+    target = "agent/x"
+    expected = case
+    options = {}
+    if case == "other":
+        outside = tmp_path / "other checkout"
+        _git(repo, "worktree", "add", "-b", target, str(outside), "main")
+        expected = str(outside.resolve())
+    elif case == "missing":
+        options["base_branch"] = "no-base"
+        expected = "branch not found: no-base"
+    elif case == "unborn":
+        _git(repo, "init", "-b", "main")
+        expected = "branch not found:"
+    else:
+        target = case
+    reply = await _refusal(
+        registry, provider, request, branch_name=target, context="preserved", **options
+    )
+    assert expected in reply
+
+
+@needs_git
+@pytest.mark.asyncio
+@pytest.mark.parametrize("base", ["dev", "missing"])
+async def test_existing_branch_ignores_supplied_base(tmp_path, monkeypatch, base):
+    repo, _, provider, request = _branch_session(
+        tmp_path, monkeypatch, [calls(_READ_MARKER)], [chunk("ok")]
+    )
+    _git(repo, "branch", "dev")
+    _marker(repo, "agent/x")
+    reply = await dispatch(request, branch_name="agent/x", base_branch=base)
+    await result_of(request)
+    assert "branch marker" in tool_results(provider)[0]
+    assert base in reply and "not applied" in reply
+
+
+@needs_git
+@pytest.mark.asyncio
+async def test_existing_branch_without_base_notice(tmp_path, monkeypatch):
+    repo, _, provider, request = _branch_session(
+        tmp_path, monkeypatch, [calls(_READ_MARKER)], [chunk("ok")]
+    )
+    _marker(repo, "agent/x")
+    reply = await dispatch(request, branch_name="agent/x")
+    await result_of(request)
+    assert "branch marker" in tool_results(provider)[0]
+    assert "not applied" not in reply
+
+
+@needs_git
+@pytest.mark.asyncio
+@pytest.mark.parametrize("kind", ["tag", "sha", "remote"])
+async def test_explicit_commit_bases(tmp_path, monkeypatch, kind):
+    repo, _, _, request = _branch_session(tmp_path, monkeypatch)
+    commit = _marker(repo)
+    _git(repo, "tag", "release", commit)
+    _git(repo, "update-ref", "refs/remotes/origin/topic", commit)
+    _git(repo, "update-ref", "refs/remotes/origin/agent/x", "main")
+    base = {"tag": "release", "sha": commit, "remote": "refs/remotes/origin/topic"}[kind]
+    reply = await dispatch(request, branch_name="agent/x", base_branch=base)
+    await result_of(request)
+    assert _git(repo, "rev-parse", "refs/heads/agent/x") == commit
+    assert "not applied" not in reply
+
+
+@needs_git
+@pytest.mark.asyncio
+async def test_local_default_wins(tmp_path, monkeypatch):
+    repo, _, _, request = _branch_session(tmp_path, monkeypatch)
+    commit = _marker(repo)
+    _git(repo, "update-ref", "refs/remotes/origin/dev", "main")
+    _git(repo, "symbolic-ref", "refs/remotes/origin/HEAD", "refs/remotes/origin/dev")
+    await dispatch(request, branch_name="agent/x")
+    await result_of(request)
+    assert _git(repo, "rev-parse", "refs/heads/agent/x") == commit
+
+
+@needs_git
+@pytest.mark.asyncio
+@pytest.mark.parametrize("branch", ["", "  ", " agent/x "])
+async def test_trimmed_and_blank_branches(tmp_path, monkeypatch, branch):
+    repo, _, provider, request = _branch_session(
+        tmp_path, monkeypatch, [calls(_READ_MARKER)], [chunk("ok")]
+    )
+    (repo / "DEVMARK").write_text("project only")
+    await dispatch(request, branch_name=branch)
+    result = await result_of(request)
+    if branch.strip():
+        assert result["branch_name"] == "agent/x"
+        assert _git(repo, "rev-parse", "refs/heads/agent/x") == _git(repo, "rev-parse", "main")
+    else:
+        assert "project only" in tool_results(provider)[0]
+        assert "worktree_path" not in result
+        assert not (repo / ".ayder/worktrees").exists()
 
 
 @needs_git
 @pytest.mark.asyncio
 async def test_branch_run_without_commit_settles_error(tmp_path, monkeypatch):
-    repo = _init_repo(tmp_path)
-    reg = _registry(ProjectContext(repo), cap=1)
-    reg.set_loop(asyncio.get_running_loop())
-    monkeypatch.setattr("ayder_cli.agents.registry.AgentRunner", _noncommitting_runner())
-
-    rid = reg.create_run("coder", "x", branch_name="agent/nocommit")
-    await reg.await_run(rid, timeout_s=10)
-
-    assert reg._runs[rid].status == "error"
-    assert "commit" in (reg._runs[rid].error or "").lower()
-    # worktree still cleaned up despite the override
-    assert not os.path.isdir(os.path.join(repo, ".ayder", "worktrees", "nocommit"))
+    repo, _, _, request = _branch_session(
+        tmp_path, monkeypatch, [calls(write("wip.txt"))], [chunk("started")]
+    )
+    await dispatch(request, branch_name="agent/nocommit")
+    result = await result_of(request)
+    assert result["status"] == "error" and "commit" in result["error"]
+    assert not (repo / ".ayder/worktrees/nocommit").exists()
 
 
 @needs_git
 @pytest.mark.asyncio
 async def test_two_coders_isolated_committed_and_cleaned(tmp_path, monkeypatch):
-    repo = _init_repo(tmp_path)
-    reg = _registry(ProjectContext(repo), cap=2)
-    reg.set_loop(asyncio.get_running_loop())
-    monkeypatch.setattr("ayder_cli.agents.registry.AgentRunner", _committing_runner())
-
-    r1 = reg.create_run("coder", "a", branch_name="agent/a")
-    r2 = reg.create_run("coder", "b", branch_name="agent/b")
-    await reg.await_run(r1, timeout_s=10)
-    await reg.await_run(r2, timeout_s=10)
-
-    assert reg._runs[r1].status == "done" and reg._runs[r2].status == "done"
-    # each commit landed on its own branch (object store survives worktree removal)
-    log_a = subprocess.run(["git", "log", "--oneline", "agent/a"], cwd=repo,
-                           capture_output=True, text=True).stdout
-    log_b = subprocess.run(["git", "log", "--oneline", "agent/b"], cwd=repo,
-                           capture_output=True, text=True).stdout
-    assert "work 1" in log_a and "work 2" in log_b
-    # worktrees removed; git knows only the main worktree
-    assert not os.path.isdir(os.path.join(repo, ".ayder", "worktrees", "a"))
-    assert not os.path.isdir(os.path.join(repo, ".ayder", "worktrees", "b"))
-    wl = subprocess.run(["git", "worktree", "list"], cwd=repo,
-                        capture_output=True, text=True).stdout
-    assert ".ayder/worktrees" not in wl
-    # parent status clean of worktree files
-    status = subprocess.run(["git", "status", "--porcelain"], cwd=repo,
-                            capture_output=True, text=True).stdout
-    assert ".ayder/worktrees" not in status
-    # deliverable notes survive at the parent
-    notes_dir = os.path.join(repo, ".ayder", "notes")
-    assert os.path.isdir(notes_dir) and os.listdir(notes_dir)
+    first, second = Stall(), Stall()
+    repo, _, _, request = _branch_session(
+        tmp_path, monkeypatch, [first, chunk("a")], [second, chunk("b")], slots=2
+    )
+    try:
+        for rid, (branch, stall) in enumerate(zip(("a", "b"), (first, second)), 1):
+            await dispatch(request, rid, branch_name=f"agent/{branch}")
+            await stall.entered.wait()
+            path = Path((await request("read_result", run_id=rid))["worktree_path"])
+            (path / branch).write_text(branch)
+            _git(path, "add", branch)
+            _git(path, "commit", "-m", f"work {rid}")
+    finally:
+        first.release.set()
+        second.release.set()
+    for rid, branch in enumerate(("a", "b"), 1):
+        result = await result_of(request, rid)
+        assert result["status"] == "done"
+        assert _git(repo, "show", f"agent/{branch}:{branch}") == branch
+        assert not Path(result["worktree_path"]).exists()
+        assert result["note_path"] and Path(result["note_path"]).is_file()
+    assert ".ayder/worktrees" not in _git(repo, "worktree", "list")
+    assert ".ayder/worktrees" not in _git(repo, "status", "--porcelain")
 
 
 @needs_git
 @pytest.mark.asyncio
 async def test_worktree_path_in_payload(tmp_path, monkeypatch):
-    repo = _init_repo(tmp_path)
-    reg = _registry(ProjectContext(repo), cap=2)
-    reg.set_loop(asyncio.get_running_loop())
-    monkeypatch.setattr("ayder_cli.agents.registry.AgentRunner", _committing_runner())
-
-    rid = reg.create_run("coder", "a", branch_name="agent/feat")
-    await reg.await_run(rid, timeout_s=10)
-    payload = reg.read_result(rid)
+    _, _, _, request = _branch_session(tmp_path, monkeypatch)
+    await dispatch(request, branch_name="agent/feat")
+    payload = await result_of(request)
     assert payload["worktree_path"].endswith(os.path.join(".ayder", "worktrees", "feat"))
 
 
 @needs_git
 @pytest.mark.asyncio
 async def test_base_branch_param_used(tmp_path, monkeypatch):
-    repo = _init_repo(tmp_path)
-    subprocess.run(["git", "branch", "dev"], cwd=repo, check=True)
-    # put a marker commit on dev so we can prove the worktree forked from it
-    subprocess.run(["git", "switch", "dev"], cwd=repo, capture_output=True, check=True)
-    with open(os.path.join(repo, "DEVMARK"), "w") as f:
-        f.write("x")
-    subprocess.run(["git", "add", "-A"], cwd=repo, check=True)
-    subprocess.run(["git", "commit", "-m", "devmark"], cwd=repo, capture_output=True, check=True)
-    subprocess.run(["git", "switch", "main"], cwd=repo, capture_output=True, check=True)
-
-    seen = {}
-    class _R:
-        def __init__(self, *a, **k):
-            self.agent_name = "coder"; self.status = "idle"
-            seen["root"] = str(k["project_ctx"].root)
-        def cancel(self): return True
-        async def run(self, task):
-            return AgentRunOutcome("done", "ok", None, None)
-    reg = _registry(ProjectContext(repo), cap=1)
-    reg.set_loop(asyncio.get_running_loop())
-    monkeypatch.setattr("ayder_cli.agents.registry.AgentRunner", _R)
-
-    rid = reg.create_run("coder", "x", branch_name="agent/fromdev", base_branch="dev")
-    await reg.await_run(rid, timeout_s=10)
-    # the worktree forked from dev -> DEVMARK present in the worktree checkout
-    # (captured before cleanup via the marker file having existed). Assert the
-    # branch's base contains the dev commit:
-    base = subprocess.run(["git", "log", "--oneline", "agent/fromdev"], cwd=repo,
-                          capture_output=True, text=True).stdout
-    assert "devmark" in base
+    repo, _, provider, request = _branch_session(
+        tmp_path, monkeypatch, [calls(_READ_MARKER)], [chunk("ok")]
+    )
+    commit = _marker(repo)
+    await dispatch(request, branch_name="agent/fromdev", base_branch="dev")
+    await result_of(request)
+    assert "branch marker" in tool_results(provider)[0]
+    assert _git(repo, "rev-parse", "agent/fromdev") == commit
 
 
 @pytest.mark.asyncio
 async def test_non_git_dir_fails_fast(tmp_path, monkeypatch):
-    # A plain (non-git) project dir: a branch-carrying call must settle error and
-    # create no worktree. No runner should ever run.
-    ran = {"n": 0}
-    class _R:
-        def __init__(self, *a, **k): self.agent_name = "coder"; self.status = "idle"
-        def cancel(self): return True
-        async def run(self, task):
-            ran["n"] += 1
-            return AgentRunOutcome("done", "ok", None, None)
-    reg = _registry(ProjectContext(str(tmp_path)), cap=1)
-    reg.set_loop(asyncio.get_running_loop())
-    monkeypatch.setattr("ayder_cli.agents.registry.AgentRunner", _R)
-
-    rid = reg.create_run("coder", "x", branch_name="agent/x")
-    await reg.await_run(rid, timeout_s=10)
-    assert reg._runs[rid].status == "error"
-    assert "git" in (reg._runs[rid].error or "").lower()
-    assert ran["n"] == 0
-    assert not os.path.isdir(os.path.join(str(tmp_path), ".ayder", "worktrees", "x"))
+    repo, registry, provider, request = _branch_session(tmp_path, monkeypatch, init=False)
+    error = await _refusal(registry, provider, request, branch_name="agent/x")
+    assert "git repository" in error.lower()
+    assert not (repo / ".ayder/worktrees").exists()
 
 
+@needs_git
 @pytest.mark.asyncio
 async def test_queued_branch_run_cancelled_creates_no_worktree(tmp_path, monkeypatch):
-    # cap=1: run1 holds the slot; run2 (branch-carrying) is queued then cancelled.
-    # add_worktree must never be called for run2.
-    adds = []
-    monkeypatch.setattr("ayder_cli.agents.registry.add_worktree",
-                        lambda repo, wt, br, base: adds.append(br))
-    monkeypatch.setattr("ayder_cli.agents.registry.remove_worktree",
-                        lambda repo, wt: None)
-    monkeypatch.setattr("ayder_cli.agents.registry.is_git_repo", lambda root: True)
-
-    gate = asyncio.Event()
-    class _R:
-        def __init__(self, *a, **k): self.agent_name = "coder"; self.status = "idle"
-        def cancel(self): self.status = "cancelled"; return True
-        async def run(self, task):
-            await gate.wait()
-            return AgentRunOutcome("done", "ok", None, None)
-    reg = _registry(ProjectContext(str(tmp_path)), cap=1)
-    reg.set_loop(asyncio.get_running_loop())
-    monkeypatch.setattr("ayder_cli.agents.registry.AgentRunner", _R)
-
-    reg.create_run("coder", "first", branch_name="agent/first")  # takes slot, blocks
-    rid2 = reg.create_run("coder", "second", branch_name="agent/second")  # queued
-    await asyncio.sleep(0.05)
-    reg.cancel("coder")
-    gate.set()
-    for rid in list(reg._runs):
-        await reg.await_run(rid, timeout_s=5)
-    assert reg._runs[rid2].status == "cancelled"
-    assert "agent/second" not in adds  # cancelled-while-queued never made a worktree
+    stall = Stall()
+    repo, _, _, request = _branch_session(tmp_path, monkeypatch, [stall, chunk("ok")])
+    try:
+        await dispatch(request, branch_name="agent/first")
+        await stall.entered.wait()
+        await dispatch(request, 2, branch_name="agent/second")
+        assert (await request("stop", run_id=2))["cancelled"] == [2]
+        assert (await result_of(request, 2))["status"] == "cancelled"
+        assert not _git(repo, "branch", "--list", "agent/second")
+        assert "agent/second" not in _git(repo, "worktree", "list")
+    finally:
+        stall.release.set()
+    await result_of(request)
 
 
 @needs_git
@@ -269,56 +295,32 @@ def test_atexit_prunes_only_session_worktrees(tmp_path):
     assert reg._session_worktrees == set()    # tracking cleared
 
 
-def test_call_threads_base_branch_to_create_run(monkeypatch):
-    # tool.py: base_branch and timeout_s flow from the call into create_run.
-    from ayder_cli.agents.tool import create_agent_handler
-
-    captured = {}
-    class _Reg:
-        _loop = None
-        def _on_loop(self, fn): return fn()
-        def create_run(self, name, task, task_id=None, branch_name=None,
-                       context=None, context_id=None, base_branch=None, timeout=None):
-            captured.update(name=name, branch_name=branch_name,
-                            base_branch=base_branch, timeout=timeout)
-            return 1
-        def run_label(self, rid): return None
-        def dispatch_details(self, rid): return [], [], None
-    handler = create_agent_handler(_Reg())
-    handler(action="call", name="coder", task="x",
-            branch_name="agent/x", base_branch="dev")
-    assert captured["base_branch"] == "dev"
-    assert captured["timeout"] is None  # omitted -> registry default
-
-    handler(action="call", name="coder", task="x", timeout_s=1200)
-    assert captured["timeout"] == 1200  # explicit per-call override threads through
+@needs_git
+@pytest.mark.asyncio
+async def test_call_threads_base_branch_to_create_run(tmp_path, monkeypatch):
+    repo, registry, _, request = _branch_session(tmp_path, monkeypatch)
+    commit = _marker(repo)
+    await dispatch(request, branch_name="agent/x", base_branch="dev")
+    await result_of(request)
+    assert _git(repo, "rev-parse", "agent/x") == commit
+    assert registry._runs[1].timeout == registry._agent_timeout
+    await dispatch(request, 2, timeout_s=1200)
+    await result_of(request, 2)
+    assert registry._runs[2].timeout == 1200
 
 
 @needs_git
 @pytest.mark.asyncio
 async def test_worktree_agent_keeps_the_session_scratch_dir(tmp_path, monkeypatch):
-    """The worktree's ProjectContext still admits the parent's scratch directory."""
-    repo = _init_repo(tmp_path / "repo")
-    scratch = tmp_path / "scratch"
-    scratch.mkdir()
-    seen = {}
-
-    class _R:
-        def __init__(self, *a, **k):
-            self.agent_name = "coder"; self.status = "idle"
-            seen["scratch"] = k["project_ctx"].scratch_dir
-        def cancel(self): return True
-        async def run(self, task):
-            return AgentRunOutcome("done", "ok", None, None)
-
-    reg = _registry(ProjectContext(repo, scratch_dir=scratch), cap=1)
-    reg.set_loop(asyncio.get_running_loop())
-    monkeypatch.setattr("ayder_cli.agents.registry.AgentRunner", _R)
-
-    rid = reg.create_run("coder", "x", branch_name="agent/scratch")
-    await reg.await_run(rid, timeout_s=10)
-
-    assert seen["scratch"] == scratch.resolve()
+    marker = tmp_path / "scratch" / "marker"
+    _, _, provider, request = _branch_session(
+        tmp_path, monkeypatch, [calls(("read_file", {"file_path": str(marker)}))],
+        [chunk("ok")],
+    )
+    marker.write_text("shared scratch")
+    await dispatch(request, branch_name="agent/scratch")
+    await result_of(request)
+    assert "shared scratch" in tool_results(provider)[0]
 
 
 @needs_git

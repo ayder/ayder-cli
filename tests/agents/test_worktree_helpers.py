@@ -80,7 +80,7 @@ def test_add_worktree_reuses_existing_branch(tmp_path):
     root = _init_repo(tmp_path)
     subprocess.run(["git", "branch", "agent/exists"], cwd=root, check=True)
     wt = os.path.join(root, ".ayder", "worktrees", "exists")
-    add_worktree(root, wt, "agent/exists", "main")  # must not error on existing branch
+    add_worktree(root, wt, "agent/exists", None)
     assert os.path.isdir(wt)
     remove_worktree(root, wt)
 
@@ -132,3 +132,15 @@ def test_remove_worktree_failure_logs_path_only_with_stack(monkeypatch, loguru_c
     # The exception is attached rather than interpolated.
     assert hits[0]["exception"] is not None
     assert hits[0]["exception"].type is OSError
+
+
+@needs_git
+def test_detect_remote_default_without_local_counterpart(tmp_path):
+    root = _init_repo(tmp_path)
+    remote = "refs/remotes/origin/dev"
+    subprocess.run(["git", "update-ref", remote, "main"], cwd=root, check=True)
+    subprocess.run(
+        ["git", "symbolic-ref", "refs/remotes/origin/HEAD", remote],
+        cwd=root, check=True,
+    )
+    assert detect_base_branch(root) == remote
