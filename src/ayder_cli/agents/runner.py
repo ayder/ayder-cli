@@ -61,8 +61,10 @@ class AgentRunner:
         record_denial: Callable[[str, str], None] | None = None,
         context: LiveContext | None = None,
         track_tool: Callable[[], Callable[[], None]] | None = None,
+        worktree: bool = False,
     ) -> None:
         self._context = context
+        self._worktree = worktree
         self._track_tool = track_tool
         self._agent_config = agent_config
         self._parent_config = parent_config
@@ -163,6 +165,7 @@ class AgentRunner:
             rt = create_agent_runtime(
                 outcome_recorder=report,
                 context=self._context,
+                worktree=self._worktree,
                 agent_config=self._agent_config,
                 parent_config=self._parent_config,
                 project_ctx=self._project_ctx,

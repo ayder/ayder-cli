@@ -250,13 +250,12 @@ def builtin_names() -> frozenset[str]:
     )
 
 
-def layer_roots(project_root: Path) -> list[tuple[str, Path]]:
+def layer_roots(project_root: Path | None) -> list[tuple[str, Path]]:
     """The layers in lookup order; a later layer overrides an earlier one."""
-    return [
-        ("builtin", builtin_skills_root()),
-        ("user", USER_SKILLS_DIR),
-        ("project", Path(project_root) / ".ayder" / "skills"),
-    ]
+    roots = [("builtin", builtin_skills_root()), ("user", USER_SKILLS_DIR)]
+    if project_root is not None:
+        roots.append(("project", Path(project_root) / ".ayder" / "skills"))
+    return roots
 
 
 def _links_outside(skill_dir: Path, root: Path) -> bool:
@@ -274,7 +273,7 @@ def _links_outside(skill_dir: Path, root: Path) -> bool:
     )
 
 
-def discover_all(project_root: Path) -> list[SkillInfo]:
+def discover_all(project_root: Path | None) -> list[SkillInfo]:
     """Every skill in every layer, overrides applied, sorted by name.
 
     A skill that links outside its layer directory, or whose name takes the
@@ -387,7 +386,7 @@ class SkillScope:
     enables them all (the ``skills`` setting unset).
     """
 
-    project_root: Path
+    project_root: Path | None  # None excludes the project layer, including on later loads.
     enabled: frozenset[str] | None = None
     messages: list[dict[str, Any]] | None = None
     plugins: Callable[[], list[LoadedPlugin]] = _no_plugins
@@ -580,7 +579,7 @@ def resolve_enabled(setting: SkillsSetting) -> frozenset[str]:
 
 
 def build_scope(
-    project_root: Path,
+    project_root: Path | None,
     setting: SkillsSetting,
     plugins: Callable[[], list[LoadedPlugin]] = _no_plugins,
     tool_tags: Callable[[], frozenset[str] | None] = _every_tag,
@@ -597,7 +596,7 @@ def build_scope(
         for name in sorted(enabled - known):
             logger.warning("skills lists {!r}, but no skill directory provides it", name)
     return SkillScope(
-        project_root=Path(project_root),
+        project_root=Path(project_root) if project_root is not None else None,
         enabled=enabled,
         plugins=plugins,
         include_plugin_skills=setting is None,

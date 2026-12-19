@@ -70,6 +70,7 @@ def apply_skill_setting(
     setting: Any,
     messages: list[dict] | None = None,
     tool_tags: Callable[[], frozenset[str] | None] | None = None,
+    include_project: bool = True,
 ) -> None:
     """Scope the registry's skills; hide the skill tool for "none", show it otherwise.
 
@@ -81,7 +82,9 @@ def apply_skill_setting(
     """
     previous = tool_registry.skill_scope
     tool_registry.skill_scope = build_scope(
-        Path(project_ctx.root), setting, functools.partial(_loaded_plugins, tool_registry)
+        Path(project_ctx.root) if include_project else None,
+        setting,
+        functools.partial(_loaded_plugins, tool_registry),
     )
     if tool_tags is None and previous is not None:
         tool_tags = previous.tool_tags
@@ -268,6 +271,7 @@ def create_agent_runtime(
     session_tags: SessionTags = "profile",
     outcome_recorder: OutcomeRecorder | None = None,
     context: LiveContext | None = None,
+    worktree: bool = False,
 ) -> RuntimeComponents:
     """Assemble runtime components for a single agent run.
 
@@ -278,7 +282,8 @@ def create_agent_runtime(
     Args:
         agent_config: Agent-specific configuration.
         parent_config: Parent's Config for inheriting provider/model defaults.
-        project_ctx: Shared project context (same project for all agents).
+        project_ctx: Project directory or the branch checkout for this run.
+        worktree: Exclude checkout-local skills, plugins and MCP servers.
         process_manager: Shared process manager (global process limit).
         permissions: Grants at run start.
         session_tags: Frozen session tags, or use profile tags when omitted.
@@ -309,6 +314,7 @@ def create_agent_runtime(
         project_ctx,
         process_manager=process_manager,
         context_manager=context_mgr,
+        include_project=not worktree,
     )
     tool_tags = _config_tags(cfg) if isinstance(session_tags, str) else session_tags
     # An agent reads its own setting, then its provider profile's; never [app].
@@ -316,6 +322,7 @@ def create_agent_runtime(
     apply_skill_setting(
         tool_registry, project_ctx, skills_setting,
         tool_tags=lambda: tool_tags,
+        include_project=not worktree,
     )
 
     from ayder_cli.agents.tool import REPORT_OUTCOME, OutcomeRecorder

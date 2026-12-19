@@ -527,6 +527,7 @@ class AgentRegistry:
                 if outcome is None:
                     runner = AgentRunner(
                         context=live,
+                        worktree=worktree_path is not None,
                         track_tool=run.track_tool if live else None,
                         agent_config=definition, parent_config=self._read_config(),
                         project_ctx=project_ctx, notes_ctx=notes_ctx,

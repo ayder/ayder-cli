@@ -429,3 +429,112 @@ async def test_stop_during_worktree_setup(tmp_path, monkeypatch):
                 await asyncio.wait_for(registry._runs[2].done_event.wait(), 10)
     assert (await result_of(request, 2))["status"] == "cancelled"
     assert provider.calls == 1 and not (folder.parent / "worktrees/setup").exists()
+
+
+def _skill_in_layer(layer, name, marker):
+    folder = layer / name
+    folder.mkdir(parents=True)
+    (folder / "SKILL.md").write_text(f"---\ndescription: {marker}\n---\n{marker}")
+
+
+@needs_git
+@pytest.mark.asyncio
+async def test_tracked_extensions_excluded(tmp_path, monkeypatch, install_global_plugins):
+    from ayder_cli.core import skills
+    from ayder_cli.tools import mcp
+    from tests.agents.test_integration import (
+        calls, dispatch, offered, result_of, role, session, tool_results,
+    )
+    from tests.loops.turn_fakes import chunk
+    from tests.tools.plugin_fixtures import write_plugin
+    from tests.tools.test_mcp import configure, fake_client, tool
+
+    install_global_plugins(dict(name="demo", tags=("core",), skills=("guide",)))
+    _skill_in_layer(skills.USER_SKILLS_DIR, "personal", "USER_SKILL")
+    _skill_in_layer(skills.PACKAGED_SKILLS_DIR, "builtin", "BUILTIN_SKILL")
+    scripts = [
+        [calls(("skill", {"action": "list"}))],
+        [calls(("skill", {"action": "load", "name": "local"}))],
+        [chunk("done")],
+    ]
+    folder, _, provider, request = session(tmp_path, monkeypatch, *scripts, *scripts)
+    repo = tmp_path / "project"
+    _init_repo(repo)
+    monkeypatch.setattr(mcp, "_clients", {})
+    _, factory = fake_client(monkeypatch, [[tool("search_remote")]] * 2)
+    configure(repo, {"remote": {"url": "http://localhost/mcp"}})
+    write_plugin(folder.parent / "plugins", "localext", tags=("core",), skills=("extra",))
+    _skill_in_layer(folder.parent / "skills", "local", "PROJECT_SKILL")
+    subprocess.run(["git", "add", "-f", ".ayder"], cwd=repo, check=True)
+    subprocess.run(["git", "commit", "-m", "extensions"], cwd=repo, check=True)
+    role(folder, 'skills=["local","personal","builtin","plugin:guide","plugin:extra"]')
+    await dispatch(request, branch_name="agent/x")
+    await result_of(request)
+    assert not factory.called
+    await dispatch(request, 2)
+    assert (await result_of(request, 2))["status"] == "done"
+    factory.assert_called_once_with(repo.resolve())
+    for index in (0, 3):
+        names = offered(provider, index)
+        assert {"demo_tool", "skill"} <= names
+        assert ("localext_tool" in names) == (index == 3)
+        assert ("search_remote" in names) == (index == 3)
+        for catalog in (provider.requests[index][0]["content"], tool_results(provider, index + 1)[0]):
+            assert all(item in catalog for item in ("personal", "builtin", "plugin:guide"))
+            assert ("PROJECT_SKILL" in catalog) == (index == 3)
+            assert ("plugin:extra" in catalog) == (index == 3)
+        loaded = tool_results(provider, index + 2)[-1]
+        assert ("PROJECT_SKILL" in loaded) == (index == 3)
+
+
+@needs_git
+@pytest.mark.asyncio
+async def test_late_project_skill_cannot_shadow_user(
+    tmp_path, monkeypatch, install_global_plugins
+):
+    from pathlib import Path
+
+    from ayder_cli.core import skills
+    from tests.agents.test_integration import calls, dispatch, result_of, role, session, tool_results
+    from tests.loops.turn_fakes import Stall, chunk
+
+    install_global_plugins()
+    _skill_in_layer(skills.USER_SKILLS_DIR, "personal", "USER_BODY")
+    stall = Stall()
+    folder, _, provider, request = session(
+        tmp_path, monkeypatch,
+        [stall, calls(("skill", {"action": "load", "name": "personal"}))],
+        [chunk("ok")],
+    )
+    _init_repo(tmp_path / "project")
+    role(folder, 'skills=["personal"]')
+    try:
+        await dispatch(request, branch_name="agent/x")
+        await stall.entered.wait()
+        checkout = Path((await request("read_result", run_id=1))["worktree_path"])
+        _skill_in_layer(checkout / ".ayder/skills", "personal", "CHECKOUT_BODY")
+    finally:
+        stall.release.set()
+    await result_of(request)
+    loaded = tool_results(provider)[0]
+    assert "USER_BODY" in loaded and "CHECKOUT_BODY" not in loaded
+
+
+@needs_git
+@pytest.mark.asyncio
+async def test_global_plugin_in_untracked_project(
+    tmp_path, monkeypatch, install_global_plugins
+):
+    from tests.agents.test_integration import dispatch, offered, result_of, role, session
+    from tests.loops.turn_fakes import chunk
+
+    install_global_plugins(dict(name="demo", tags=("core",), skills=("guide",)))
+    folder, _, provider, request = session(tmp_path, monkeypatch, [chunk("ok")])
+    _init_repo(tmp_path / "project")
+    _skill_in_layer(folder.parent / "skills", "local", "PROJECT_SKILL")
+    role(folder, 'skills=["local","plugin:guide"]')
+    await dispatch(request, branch_name="agent/x")
+    await result_of(request)
+    assert "demo_tool" in offered(provider)
+    prompt = provider.requests[0][0]["content"]
+    assert "plugin:guide" in prompt and "PROJECT_SKILL" not in prompt
