@@ -104,6 +104,7 @@ def run_tui(
     first_run: bool = False,
     agent_contexts: list[AgentContext] | None = None,
     session_agents: list[AgentDefinition] | None = None,
+    resume_added_directories: tuple[Path, ...] | None = None,
 ) -> None:
     """
     Run the CLI-style TUI application.
@@ -126,6 +127,7 @@ def run_tui(
             session, so the paths in its history stay usable by the file tools.
         agent_contexts: Kept agent conversations loaded from the session file.
         session_agents: Definitions stored in the session, including hidden ones.
+        resume_added_directories: Absolute paths to check before restoring access.
         session_name: Handle peers address this session by on the messaging
             inbox. Defaults to the working directory's name.
         log_settings: Fully-resolved LoggingSettings from the CLI entry point.
@@ -145,6 +147,7 @@ def run_tui(
             agent_mode=agent_mode, system_prompt_override=system_prompt_override,
             provider=provider, initial_messages=initial_messages, resume_session_id=resume_session_id,
             resume_scratch_dir=resume_scratch_dir,
+            resume_added_directories=resume_added_directories,
             agent_contexts=agent_contexts,
             session_agents=session_agents,
             session_name=session_name, log_settings=log_settings, first_run=first_run,
@@ -180,6 +183,9 @@ def run_tui(
                 app.messages,
                 agent_contexts=app.settled_contexts,
                 session_agents=app.settled_agents,
+                added_directories=(
+                    app.added_directories.paths if isinstance(app, _RUNTIME_APP) else ()
+                ),
                 session_id=app.resume_session_id or getattr(app, "_transcript_id", None),
                 model=app.model,
                 agent_mode=agent_mode,

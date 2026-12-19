@@ -441,3 +441,21 @@ def test_one_shot_keeps_workspace_prompt_and_refusal(tmp_path, monkeypatch):
         assert ENVIRONMENT_PROMPT.split("{")[0] in prompt
         assert "Security Error" in refusal and str(outside) in refusal
         assert "/addir" not in prompt and "/addir" not in refusal
+
+
+@pytest.mark.parametrize("bad", [None, 7, "/tmp", {}, [False], ["/tmp", "relative"]])
+def test_bad_added_directories_refuse_resume(tmp_path, monkeypatch, capsys, bad):
+    from tests.core.test_session import session_file
+
+    env, _ = setup_case(tmp_path, monkeypatch, "tag")
+    path = session_file(env.work, added_directories=bad)
+    before = path.read_bytes()
+    with patch("ayder_cli.tui.run_tui") as launch:
+        status = 0
+        try:
+            resume_cli(path.stem)
+        except SystemExit as exc:
+            status = exc.code
+    assert status == 1 and "added_directories" in capsys.readouterr().err
+    assert path.read_bytes() == before
+    launch.assert_not_called()

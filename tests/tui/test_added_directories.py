@@ -25,10 +25,20 @@ from tests.agents.test_integration import (
     write,
 )
 from tests.agents.test_worktree_isolation import _init_repo, needs_git
+from tests.core.test_session import DEFINITION, session_file
 from tests.loops.turn_fakes import ScriptedProvider, Stall, chunk
 from tests.tools.plugin_fixtures import write_plugin
 from tests.tools.test_skill_tool import _write_skill
-from tests.tui.test_agent_contexts import agent, dispatch, entered, project
+from tests.tui.test_agent_contexts import (
+    agent,
+    clear_finished,
+    dispatch,
+    entered,
+    exit_project,
+    headless,
+    project,
+    saved,
+)
 from tests.tui.test_agent_visibility import (
     agent_app,
     setup_case,
@@ -515,3 +525,153 @@ async def test_waiting_run_builds_current_environment(
         await wait_for_child(app, pilot, 2)
         assert str(other) not in system(child)
         assert str(other) in system(child, 1)
+
+
+def notices(app):
+    return "\n".join(item["content"] for item in app.query_one(ChatView).messages)
+
+
+def test_quit_resume_added_directories(tmp_path, monkeypatch):
+    env = exit_project(tmp_path, monkeypatch)
+    other = folder(tmp_path)
+    (env.work / "alias").symlink_to(other)
+    role(env.work / ".ayder/agents")
+    held = Stall()
+
+    async def start(app, pilot):
+        app.chat_loop.llm = ScriptedProvider([held, chunk("ok")])
+        await submit_turn(app, pilot)
+        try:
+            await entered(held)
+            add(app, "alias")
+        finally:
+            held.release.set()
+        await _settle(app, pilot)
+
+    path = saved(env, headless(monkeypatch, ScriptedProvider([chunk("unused")]), start))
+    assert json.loads(path.read_text()).get("added_directories") == [str(other)]
+    child = ScriptedProvider([calls(read(other))], [chunk("done")])
+
+    async def resume(app, pilot):
+        assert str(other) in notices(app)
+        main = app.chat_loop.llm = ScriptedProvider(
+            [calls(read(other))], [chunk("done")]
+        )
+        await _submit(app, pilot, "inspect")
+        await dispatch(app)
+        await wait_for_child(app, pilot, 1)
+        for provider in (main, child):
+            assert str(other) in system(provider)
+            assert "EXTERNAL_TOKEN" in tool_results(provider)[0]
+
+    headless(monkeypatch, child, resume, resume=path.stem)
+
+
+def test_resume_names_skipped_and_restored_paths(tmp_path, monkeypatch):
+    env = exit_project(tmp_path, monkeypatch)
+    kept = folder(tmp_path, "kept")
+    recreated = folder(tmp_path, "recreated")
+    missing = folder(tmp_path, "missing")
+    file = folder(tmp_path, "regular")
+    link = folder(tmp_path, "redirected")
+    parent = tmp_path / "parent"
+    parent.mkdir()
+    nested = folder(parent, "nested")
+    original = [kept, recreated, missing, file, link, nested]
+    path = session_file(env.work, added_directories=list(map(str, original)))
+    for directory in original[1:]:
+        (directory / "marker.txt").unlink()
+        directory.rmdir()
+    folder(tmp_path, "recreated")
+    file.touch()
+    new = folder(tmp_path, "destination")
+    link.symlink_to(new)
+    parent.rmdir()
+    destination = tmp_path / "new_parent"
+    destination.mkdir()
+    new_nested = folder(destination, "nested")
+    parent.symlink_to(destination)
+
+    async def resume(app, pilot):
+        shown = notices(app)
+        assert all(str(item) in shown for item in [*original, new, new_nested])
+        prompt = app.messages[0]["content"]
+        for target in (kept, recreated):
+            assert str(target) in prompt
+            assert "EXTERNAL_TOKEN" in app.registry.execute(*read(target))
+        for target in (missing, file, link, nested, new, new_nested):
+            assert str(target) not in prompt
+            assert isinstance(app.registry.execute(*read(target)), ToolError)
+        await _submit(app, pilot, "save this turn")
+
+    headless(monkeypatch, ScriptedProvider([chunk("unused")]), resume, resume=path.stem)
+    assert json.loads(path.read_text()).get("added_directories") == [
+        str(kept),
+        str(recreated),
+    ]
+
+
+def test_agent_only_resume_announces_directories(tmp_path, monkeypatch):
+    env = exit_project(tmp_path, monkeypatch)
+    other = folder(tmp_path)
+    path = session_file(
+        env.work,
+        messages=[],
+        session_agents=[DEFINITION],
+        added_directories=[str(other)],
+    )
+    child = ScriptedProvider([chunk("done")])
+
+    async def resume(app, pilot):
+        assert str(other) in notices(app)
+        await dispatch(app)
+        await wait_for_child(app, pilot, 1)
+        assert str(other) in system(child)
+
+    headless(monkeypatch, child, resume, resume=path.stem)
+
+
+def test_add_alone_does_not_trigger_save(tmp_path, monkeypatch):
+    env = exit_project(tmp_path, monkeypatch)
+    other = folder(tmp_path)
+    child = ScriptedProvider([chunk("unused")])
+
+    async def fresh(app, pilot):
+        add(app, other)
+
+    headless(monkeypatch, child, fresh)
+    assert not list((env.work / ".ayder/sessions").glob("*.json"))
+    path = session_file(
+        env.work,
+        messages=[
+            {"role": "system", "content": "previous"},
+            {"role": "user", "content": "hi"},
+        ],
+    )
+    original = path.read_bytes()
+
+    async def resume(app, pilot):
+        app._handle_command("/clear")
+        await clear_finished(app)
+        add(app, other)
+
+    headless(monkeypatch, child, resume, resume=path.stem)
+    assert path.read_bytes() == original
+
+
+def test_legacy_session_starts_without_extra_access(tmp_path, monkeypatch):
+    from ayder_cli.core.context import new_scratch_dir
+
+    env = exit_project(tmp_path, monkeypatch)
+    other = folder(tmp_path)
+    scratch = new_scratch_dir(env.work).resolve()
+    path = session_file(env.work, scratch_dir=str(scratch))
+    for root in (env.work, scratch):
+        (root / "marker.txt").write_text("original")
+
+    async def resume(app, pilot):
+        for root in (env.work, scratch):
+            assert "original" in app.registry.execute(*read(root))
+        assert isinstance(app.registry.execute(*read(other)), ToolError)
+
+    headless(monkeypatch, ScriptedProvider([chunk("unused")]), resume, resume=path.stem)
