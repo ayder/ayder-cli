@@ -183,8 +183,9 @@ async def test_branch_run_without_commit_settles_error(tmp_path, monkeypatch):
     await dispatch(request, branch_name="agent/nocommit")
     result = await result_of(request)
     assert result["status"] == "error" and "commit" in result["error"]
-    assert not (repo / result["worktree_path"]).exists()
-    assert "agent/nocommit" not in _git(repo, "worktree", "list")
+    path = repo / result["worktree_path"]
+    assert path.is_dir() and (path / "wip.txt").exists()
+    assert "agent/nocommit" in _git(repo, "worktree", "list")
 
 
 @needs_git
@@ -1115,6 +1116,8 @@ async def test_pending_branch_result_until_tool_returns(
     result = await result_of(request)
     assert result["status"] == "cancelled" and result.get("commits") == 0
     assert result.get("uncommitted") == ["late"]
+    if not kept:
+        assert control.marker.exists() and control.marker.read_text() == "late"
     if kept:
         await result_of(request, 2)
         assert provider.calls == 3
@@ -1143,3 +1146,82 @@ async def test_unreadable_index_keeps_checkout(tmp_path, monkeypatch):
     finally:
         if index.exists():
             index.write_bytes(saved)
+
+
+@needs_git
+@pytest.mark.asyncio
+async def test_temp_without_shell_recovers_edits(tmp_path, monkeypatch):
+    busy = Stall()
+    repo, registry, provider, request = _branch_session(
+        tmp_path, monkeypatch, [calls(write("wip.txt"))], [chunk("ready")],
+        [calls(("read_file", {"file_path": "wip.txt"}))], [busy, chunk("ok")],
+    )
+    role(repo / ".ayder/agents", 'tools=["file_editor"]')
+    role(repo / ".ayder/agents", name="b")
+    await dispatch(request, branch_name="agent/x")
+    result = await result_of(request)
+    path = repo / result["worktree_path"]
+    assert path.is_dir() and (path / "wip.txt").read_text().strip() == "mark"
+    assert result["error_kind"] == "run" and result["status"] == "error"
+    assert result["worktree_path"] in result["result"]
+    assert not registry._provider_failures and result["note_path"]
+    try:
+        reply = await dispatch(request, 2, "b", branch_name="agent/x")
+        assert result["worktree_path"] in reply
+        await busy.entered.wait()
+        assert "mark" in tool_results(provider, 3)[-1]
+        _git(path, "add", "wip.txt")
+        _git(path, "commit", "-m", "recover")
+    finally:
+        busy.release.set()
+    recovered = await result_of(request, 2)
+    assert recovered["commits"] == 1 and recovered["uncommitted"] == []
+    assert not path.exists() and str(path) not in _git(repo, "worktree", "list")
+
+
+@needs_git
+@pytest.mark.asyncio
+@pytest.mark.parametrize("end", ["stop", "timeout", "refused", "provider", "done"])
+async def test_dirty_temp_survives_every_outcome(tmp_path, monkeypatch, end):
+    busy = Stall()
+    follow = (
+        [busy, chunk("free")], [calls(("read_file", {"file_path": "wip.txt"}))],
+        [chunk("ok")],
+    )
+    repo, registry, provider, request, result = await _edited_run(
+        tmp_path, monkeypatch, end, follow=follow
+    )
+    path = repo / result["worktree_path"]
+    assert path.is_dir() and result["uncommitted"] == ["wip.txt"]
+    if end == "done":
+        assert result["status"] == "done" and result["commits"] == 1
+    role(repo / ".ayder/agents", name="b")
+    try:
+        await dispatch(request, 2, "b")
+        await busy.entered.wait()
+        notice = await dispatch(request, 3, "b", branch_name="agent/x")
+        assert result["worktree_path"] in notice
+        await request("stop", run_id=3)
+        _assert_not_started(await result_of(request, 3), "cancelled")
+    finally:
+        busy.release.set()
+    await result_of(request, 2)
+    registry.new_generation()
+    await dispatch(request, 4, "b", branch_name="agent/x")
+    assert (await result_of(request, 4))["worktree_path"] == result["worktree_path"]
+    assert "mark" in tool_results(provider, -1)[-1]
+
+
+@needs_git
+@pytest.mark.asyncio
+async def test_ignored_only_is_clean(tmp_path, monkeypatch):
+    repo, _, _, request = _branch_session(
+        tmp_path, monkeypatch, [calls(write("ignored"))], [chunk("ok")]
+    )
+    (repo / ".gitignore").write_text("ignored\n")
+    _git(repo, "add", ".gitignore")
+    _git(repo, "commit", "-m", "ignore")
+    await dispatch(request, branch_name="agent/x")
+    result = await result_of(request)
+    assert result["uncommitted"] == [] and result["status"] == "error"
+    assert not (repo / result["worktree_path"]).exists()

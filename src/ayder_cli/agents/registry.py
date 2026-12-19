@@ -196,6 +196,7 @@ class AgentRegistry:
         self._settled: dict[str, str] = {}
         self._provider_failures: dict[str, str] = {}
         self._session_worktrees: dict[str, Checkout] = {}
+        self._retained: dict[str, Checkout] = {}
         atexit.register(self._prune_session_worktrees)
 
     def set_loop(self, loop: asyncio.AbstractEventLoop) -> None:
@@ -566,7 +567,10 @@ class AgentRegistry:
         if branch and directory is not None:
             token = kept.id if kept else uuid.uuid4().hex
             destination = directory / f"{slugify_branch(branch)}-{token}"
-            run.planned_worktree_path = self._project_ctx.to_relative(destination)
+            retained = self._retained.get(branch) if not kept else None
+            run.planned_worktree_path = (
+                retained.relative if retained else self._project_ctx.to_relative(destination)
+            )
             self._branches[branch] = self._contexts[kept.id] if kept else run
             self._branch_revision += 1
         self._runs[run_id] = run
@@ -585,6 +589,7 @@ class AgentRegistry:
     ) -> None:
         outcome: AgentRunOutcome | None = None
         worktree_path: str | None = None
+        borrowed: Checkout | None = None
         live = self._contexts[run.context_id] if run.context_id else None
         acquired = False
         try:
@@ -607,14 +612,20 @@ class AgentRegistry:
                         base_branch = live.creation_commit
                         live.setting_up = wt_dir
                         self._branch_revision += 1
+                    borrowed = self._retained.get(run.branch_name) if not live else None
                     try:
-                        checkout = await _off_loop(
-                            add_worktree, repo_root, wt_dir, run.branch_name, base_branch
-                        )
+                        if borrowed:
+                            await _off_loop(borrowed.verify)
+                            checkout = borrowed
+                        else:
+                            checkout = await _off_loop(
+                                add_worktree, repo_root, wt_dir, run.branch_name, base_branch
+                            )
                     except Exception as e:
                         logger.exception("worktree add failed: run_id={}", run.run_id)
                         outcome = AgentRunOutcome(
-                            "error", f"Worktree creation failed: {e}",
+                            "error", f"Worktree setup failed for {run.branch_name} at "
+                            f"{run.planned_worktree_path}: {e}",
                             "worktree add failed", None,
                         )
                     else:
@@ -686,8 +697,10 @@ class AgentRegistry:
                             self._settle(run, outcome)
                             await run.wait_for_tools()
                         outcome = await self._finalize_worktree(run, owned, outcome)
-                    else:
+                    elif not borrowed:
                         run.worktree_error = await self._discard(owned)
+                        if run.worktree_error and not live:
+                            self._retain(owned)
                 if run.stop_requested and (outcome is None or outcome.status != "cancelled"):
                     outcome = AgentRunOutcome("cancelled", "Run stopped.", "cancelled", None)
                 self._settle(run, outcome)
@@ -699,6 +712,12 @@ class AgentRegistry:
                 if run.worktree_state != "pending":
                     self._finalized(run)
 
+    def _retain(self, checkout: Checkout) -> None:
+        # Keep this mapping even while a temp run borrows the folder. The
+        # separate branch claim prevents competing users until finalization.
+        self._retained[checkout.branch] = checkout
+        self._branch_revision += 1
+
     async def _finalize_worktree(
         self, run: AgentRun, checkout: Checkout, outcome: AgentRunOutcome | None,
     ) -> AgentRunOutcome | None:
@@ -706,10 +725,11 @@ class AgentRegistry:
         self._branch_revision += 1
         run.measurement = result
         run.worktree_state = "unknown" if result.error else None
-        if result.error:
-            run.worktree_error = result.error
-        else:
+        run.worktree_error = result.error
+        if not result.error and (run.context_id or not result.files):
             run.worktree_error = await self._discard(checkout)
+        if not run.context_id and (result.files or run.worktree_error):
+            self._retain(checkout)
         if outcome is None or outcome.status != "done":
             return outcome
         if result.error and not run.context_id:
@@ -718,8 +738,11 @@ class AgentRegistry:
                 outcome.note_path,
             )
         if result.commits == 0:
+            detail = f"Agent made no commit on '{run.branch_name}'."
+            if self._retained.get(checkout.branch) is checkout:
+                detail += f" Worktree kept at {checkout.relative}."
             return AgentRunOutcome(
-                "error", f"Agent made no commit on '{run.branch_name}'.",
+                "error", f"{outcome.content}\n{detail}",
                 "no commit on branch", outcome.note_path,
             )
         return outcome
@@ -1050,6 +1073,8 @@ class AgentRegistry:
     def _forget(self, checkout: Checkout) -> None:
         if self._session_worktrees.get(checkout.path) is checkout:
             del self._session_worktrees[checkout.path]
+            if self._retained.get(checkout.branch) is checkout:
+                del self._retained[checkout.branch]
             self._branch_revision += 1
 
     async def _discard(self, checkout: Checkout) -> str | None:
