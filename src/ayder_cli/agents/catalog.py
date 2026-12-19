@@ -10,6 +10,7 @@ from ayder_cli.core import config
 from ayder_cli.core.context import ProjectContext, PathOutsideSandboxError
 
 
+_FILE_MISSING = "file missing"
 IMPORT_HINT = "No project agents. Run `ayder agent import` to import from the config."
 
 
@@ -93,10 +94,15 @@ class AgentCatalog:
         self._session.pop(name, None)
 
     def create(
-        self, item: AgentDefinition, *, replace: bool = False, save: bool = False
+        self,
+        item: AgentDefinition,
+        *,
+        replace: bool = False,
+        save: bool = False,
+        owners: set[str] | None = None,
     ) -> None:
         """Create a session agent or save an exclusive project file on the loop."""
-        snap = self.scan()
+        snap = self.scan(owners)
         if snap.problem:
             raise ValueError(snap.problem)
         name = item.name
@@ -105,6 +111,8 @@ class AgentCatalog:
         if name in snap.session_names:
             if not replace:
                 raise ValueError(f"Name held by session agent '{name}'")
+        elif snap.problems.get(name) == _FILE_MISSING:
+            raise ValueError(f"{name}.md: {_FILE_MISSING}, still owns a context")
         elif name in snap.definitions or name in snap.problems:
             raise ValueError(f"Name held by project file {name}.md")
         if problem := snap.profile_problem(item):
@@ -166,7 +174,7 @@ class AgentCatalog:
                 problems[name] = f"{path.name}: cannot read file"
         return files, problems
 
-    def scan(self) -> Snapshot:
+    def scan(self, owners: set[str] | None = None) -> Snapshot:
         """Read profiles and definitions afresh for a listing or dispatch."""
         try:
             raw = read_config()
@@ -191,4 +199,9 @@ class AgentCatalog:
         for name, item in self._session.items():
             if name not in snap.definitions and name not in snap.problems:
                 snap.add(item, session=True)
+        # A real file, its parse error, or an underlying session definition
+        # takes precedence over a name held only by kept conversations.
+        for name in owners or ():
+            if name not in snap.definitions:
+                snap.problems.setdefault(name, _FILE_MISSING)
         return snap

@@ -2105,3 +2105,48 @@ async def test_destroy_ignores_swapped_link(tmp_path, monkeypatch):
     scratch.symlink_to(outside)
     assert (await destroy(request))["dropped"] == [key]
     assert (outside / "keep").read_text() == "safe"
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("share", [False, True])
+async def test_missing_owner_reserves_name(tmp_path, monkeypatch, share):
+    folder, registry, _, request = session(tmp_path, monkeypatch, [chunk("ok")])
+    role(folder, KEPT)
+    key = await kept_call(request)
+    await collect(request, 1, "ok")
+    path = folder / "a.md"
+    path.unlink()
+    rows = (await request())["agents"]
+    assert rows and rows[0].get("problem") == "file missing"
+    assert rows[0]["source"] == "project" and rows[0]["contexts"][0]["id"] == key
+    result = await request("call", name="a", task="again", context_id=key)
+    assert isinstance(result, ToolError) and "file missing" in result
+    for save in (True, False):
+        for replace in (True, False):
+            error = await create(registry, save=save, replace=replace)
+            assert isinstance(error, ToolError) and "file missing" in error
+            assert not path.exists()
+    if share:
+        role(folder, name="b")
+        await kept_call(request, "review", name="b", key=key)
+        await collect(request, 2, "ok")
+    assert (await destroy(request))["dropped"] == ([] if share else [key])
+    assert not isinstance(await create(registry), ToolError)
+    assert (await request())["agents"][0]["contexts"] == []
+
+
+@pytest.mark.asyncio
+async def test_reappearing_owner(tmp_path, monkeypatch):
+    folder, _, provider, request = session(tmp_path, monkeypatch, [chunk("ok")])
+    role(folder, KEPT)
+    key = await kept_call(request)
+    await collect(request, 1, "ok")
+    path = folder / "a.md"
+    path.unlink()
+    rows = (await request())["agents"]
+    assert rows and rows[0].get("problem") == "file missing"
+    path.write_text("RESTORED")
+    await kept_call(request, "again", key=key)
+    await collect(request, 2, "ok")
+    assert "RESTORED" in provider.requests[-1][0]["content"]
+    assert users(provider.requests[-1]) == ["first", "again"]

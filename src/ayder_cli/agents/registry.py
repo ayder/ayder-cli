@@ -223,9 +223,12 @@ class AgentRegistry:
             future.cancel()
             raise RegistryLoopTimeout(_LOOP_ANSWER_MARGIN_S) from None
 
+    def _owner_names(self) -> set[str]:
+        return {name for live in self._contexts.values() for name in live.history.names}
+
     def get_status(self, name: str) -> str | None:
         """Get agent status: aggregate across all instances."""
-        snapshot = self.catalog.scan()
+        snapshot = self.catalog.scan(self._owner_names())
         if name not in snapshot.definitions and name not in snapshot.problems:
             return None
         return self._status(name)
@@ -256,7 +259,7 @@ class AgentRegistry:
 
     def list_payload(self) -> dict[str, Any]:
         """Combine a single snapshot with loop-owned run state."""
-        snapshot = self.catalog.scan()
+        snapshot = self.catalog.scan(self._owner_names())
         rows = snapshot.rows(self._read_config())
         inventory = self._inventory()
         working = {
@@ -295,7 +298,9 @@ class AgentRegistry:
     ) -> None:
         if replace and any(name == item.name for name, _ in self._destroying):
             raise ValueError(f"Agent {item.name!r} has a destroy in progress")
-        self.catalog.create(item, replace=replace, save=save)
+        self.catalog.create(
+            item, replace=replace, save=save, owners=self._owner_names()
+        )
 
     def _releasing(self, name: str, key: str | None) -> bool:
         return (name, None) in self._destroying or (name, key) in self._destroying
@@ -326,7 +331,7 @@ class AgentRegistry:
             return ToolError("Invalid context_id", "validation")
         if self._releasing(name, context_id):
             return ToolError(f"Agent {name!r} has a destroy in progress", "execution")
-        snapshot = self.catalog.scan()
+        snapshot = self.catalog.scan(self._owner_names())
         if snapshot.problem:
             return ToolError(snapshot.problem, "validation")
         if name in snapshot.problems:
