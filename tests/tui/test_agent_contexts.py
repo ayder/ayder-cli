@@ -1274,3 +1274,25 @@ def test_user_owner_on_resume(tmp_path, monkeypatch):
         assert "PROJECT_ROLE" in child.requests[0][0]["content"]
 
     headless(monkeypatch, child, resume, resume=path.stem)
+
+
+def test_legacy_mode_resumes_normally(tmp_path, monkeypatch):
+    from ayder_cli.prompts import STANDARD_SYSTEM_PROMPT
+    from tests.core.test_session import session_file
+
+    env = exit_project(tmp_path, monkeypatch)
+    metadata_only(env)
+    user = {"role": "user", "content": "saved question"}
+    path = session_file(
+        env.work, agent_mode=True, permissions=["r"],
+        messages=[{"role": "system", "content": "STALE_786"}, user],
+    )
+
+    async def resume(app, pilot):
+        assert app.messages[0]["content"].startswith(STANDARD_SYSTEM_PROMPT)
+        assert app.messages[1:] == [user]
+        assert app.chat_loop.config.permissions == {"r"}
+        restored_tools(app)
+
+    headless(monkeypatch, ScriptedProvider([chunk("done")]), resume, resume=path.stem)
+    assert "agent_mode" not in json.loads(path.read_text())

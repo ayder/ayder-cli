@@ -19,7 +19,6 @@ from ayder_cli.application import runtime_factory
 from ayder_cli.core.config import Config
 from ayder_cli.core.context import ProjectContext, new_scratch_dir
 from ayder_cli.prompts import (
-    AGENTIC_PROMPT,
     EXTENDED_SYSTEM_PROMPT,
     MINIMAL_SYSTEM_PROMPT,
     STANDARD_SYSTEM_PROMPT,
@@ -28,9 +27,9 @@ from ayder_cli.prompts import (
 from ayder_cli.tools.builtins.skill_definitions import SKILL_TOOL_PROMPT
 
 
-def _runtime(tmp_path, monkeypatch, **kwargs):
+def _runtime(tmp_path, monkeypatch, config=None, **kwargs):
     monkeypatch.setattr(runtime_factory.provider_orchestrator, "create", lambda c: MagicMock())
-    return runtime_factory.create_runtime(config=Config(), project_root=str(tmp_path), **kwargs)
+    return runtime_factory.create_runtime(config=config or Config(), project_root=str(tmp_path), **kwargs)
 
 
 def test_runtime_prompt_has_root_and_date_before_tools(tmp_path, monkeypatch):
@@ -135,9 +134,9 @@ def test_environment_section_has_the_markdown_line_once_on_its_own_line(tmp_path
     assert prompt.index("Your workspace is") < prompt.index(MARKDOWN_LINE)
 
 
-@pytest.mark.parametrize("tier", ["MINIMAL", "STANDARD", "EXTENDED", "AGENTIC"])
+@pytest.mark.parametrize("tier", ["MINIMAL", "STANDARD", "EXTENDED"])
 def test_runtime_prompt_has_the_markdown_line_for_every_tier(tmp_path, monkeypatch, tier):
-    rt = _runtime(tmp_path, monkeypatch, prompt_tier=tier)
+    rt = _runtime(tmp_path, monkeypatch, config=Config(prompt=tier))
 
     assert rt.system_prompt.count(MARKDOWN_LINE) == 1
     assert MARKDOWN_LINE in rt.environment_prompt
@@ -157,7 +156,7 @@ def test_agent_prompt_has_the_markdown_line(tmp_path, monkeypatch):
 
 
 def test_base_prompts_do_not_repeat_the_markdown_line():
-    for base in (MINIMAL_SYSTEM_PROMPT, STANDARD_SYSTEM_PROMPT, EXTENDED_SYSTEM_PROMPT, AGENTIC_PROMPT):
+    for base in (MINIMAL_SYSTEM_PROMPT, STANDARD_SYSTEM_PROMPT, EXTENDED_SYSTEM_PROMPT):
         assert MARKDOWN_LINE not in base
 
 
@@ -173,12 +172,12 @@ def test_tui_prompt_builds_carry_the_markdown_line(tmp_path, monkeypatch):
     assert app.messages[0]["content"].count(MARKDOWN_LINE) == 1
 
 
-def test_agentic_prompt_asks_before_git_init(tmp_path, monkeypatch):
-    """Baseline regression: Phase 0 told the orchestrator to initialize a git repo
-    without asking. Presence only, never wording: in the built AGENTIC prompt the
-    old instruction is gone and the one Phase 0 bullet about `git init` asks."""
-    prompt = _runtime(tmp_path, monkeypatch, prompt_tier="AGENTIC").system_prompt
-    phase0 = prompt.split("**Phase 0")[1].split("**Phase 1")[0]
-    bullets = [b for b in re.split(r"\n\s*-", phase0) if "git init" in b]
-    assert "initialize git repo" not in prompt
-    assert len(bullets) == 1 and "ask" in bullets[0], bullets
+def test_retired_tier_uses_standard(tmp_path, monkeypatch):
+    from tests.loops.turn_fakes import ScriptedProvider, chunk
+
+    provider = ScriptedProvider([chunk("ok")])
+    monkeypatch.setattr(runtime_factory.provider_orchestrator, "create", lambda c: provider)
+    rt = runtime_factory.create_runtime(
+        config=Config(prompt="AGENTIC"), project_root=str(tmp_path)
+    )
+    assert rt.system_prompt.startswith(STANDARD_SYSTEM_PROMPT)

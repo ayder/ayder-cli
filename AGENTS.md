@@ -507,7 +507,7 @@ The main session can use `create_agent` to define an agent for this session (`r`
 
 Each agent also has a private `report_outcome` tool to report `refused` or `error` before its final message. It is outside the main session's tool table.
 
-**Tag System:** Tools are filtered by tags. Default enabled tags: `["core", "metadata"]`. A project agent file or `--agent` also enables `agents`. Configure built-in tags in `tool_tags`. Use `/plugin` for installed plugins.
+**Tag System:** Tools are filtered by tags. Default enabled tags: `["core", "metadata"]`. Every main session offers `agent` and `create_agent` regardless of tags. Child agents cannot use either tool. Configure built-in tags in `tool_tags`. Use `/plugin` for installed plugins.
 
 **Discovery Features:**
 - Automatic detection of `*_definitions.py` files at import time

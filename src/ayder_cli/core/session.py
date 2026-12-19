@@ -40,7 +40,6 @@ class SessionData:
     session_id: str
     messages: list[dict]
     model: str | None
-    agent_mode: bool
     safe_mode: bool
     permissions: set[str]
     created_at: str
@@ -84,7 +83,6 @@ def save_session(
     root: Path | None = None,
     session_id: str | None = None,
     model: str | None = None,
-    agent_mode: bool = False,
     safe_mode: bool = False,
     permissions: set[str] | None = None,
     system_prompt_override: str | None = None,
@@ -123,7 +121,6 @@ def save_session(
         "updated_at": now,
         "provider": provider,
         "model": model,
-        "agent_mode": bool(agent_mode),
         "safe_mode": bool(safe_mode),
         "permissions": sorted(permissions) if permissions else [],
         "system_prompt_override": system_prompt_override,
@@ -194,7 +191,6 @@ def load_session(token: str, root: Path | None = None) -> SessionData:
         session_id=data.get("session_id", sid),
         messages=data.get("messages", []),
         model=data.get("model"),
-        agent_mode=bool(data.get("agent_mode", False)),
         safe_mode=bool(data.get("safe_mode", False)),
         permissions=set(data.get("permissions", [])),
         created_at=data.get("created_at", ""),
@@ -230,7 +226,6 @@ def persist_and_announce(
     root: Path | None = None,
     session_id: str | None = None,
     model: str | None = None,
-    agent_mode: bool = False,
     safe_mode: bool = False,
     permissions: set[str] | None = None,
     system_prompt_override: str | None = None,
@@ -257,7 +252,6 @@ def persist_and_announce(
         root=root,
         session_id=session_id,
         model=model,
-        agent_mode=agent_mode,
         safe_mode=safe_mode,
         permissions=permissions,
         system_prompt_override=system_prompt_override,

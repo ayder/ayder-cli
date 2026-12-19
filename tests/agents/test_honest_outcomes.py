@@ -230,6 +230,6 @@ def test_no_prompt_preview_in_list(tmp_path, monkeypatch):
         f.write(f'\n[agents.reviewer]\nsystem_prompt="{body}"\n')
     call = delta("one", "agent", '{"action":"list"}')
     provider = ScriptedProvider([chunk(calls=[call])], [chunk("done")])
-    assert turn(env, monkeypatch, provider, "--agent", "list") == 0
+    assert turn(env, monkeypatch, provider, "list") == 0
     output = [m["content"] for m in provider.requests[-1] if m["role"] == "tool"]
     assert "(no description)" in str(output) and body[:200] not in str(output)

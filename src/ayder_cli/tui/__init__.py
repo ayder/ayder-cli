@@ -93,7 +93,6 @@ def run_tui(
     model: str = "default",
     safe_mode: bool = False,
     permissions: set | None = None,
-    agent_mode: bool = False,
     system_prompt_override: str | None = None,
     provider: str | None = None,
     initial_messages: list[dict] | None = None,
@@ -113,8 +112,6 @@ def run_tui(
         model: The LLM model name to use
         safe_mode: Whether to enable safe mode
         permissions: Set of granted permission levels ("r", "w", "x")
-        agent_mode: When True, inject the AGENTIC orchestrator system prompt
-            so the main LLM drives the multi-agent harness (ayder-cli --agent).
         system_prompt_override: When set, use this text as the system-prompt base
             instead of the built-in prompts.py prompt (ayder --system-prompt FILE).
         provider: When resuming, the provider profile the session last used;
@@ -144,7 +141,7 @@ def run_tui(
     try:
         app = AyderApp(
             model=model, safe_mode=safe_mode, permissions=permissions,
-            agent_mode=agent_mode, system_prompt_override=system_prompt_override,
+            system_prompt_override=system_prompt_override,
             provider=provider, initial_messages=initial_messages, resume_session_id=resume_session_id,
             resume_scratch_dir=resume_scratch_dir,
             resume_added_directories=resume_added_directories,
@@ -188,7 +185,6 @@ def run_tui(
                 ),
                 session_id=app.resume_session_id or getattr(app, "_transcript_id", None),
                 model=app.model,
-                agent_mode=agent_mode,
                 safe_mode=app.safe_mode,
                 permissions=app.permissions,
                 system_prompt_override=system_prompt_override,

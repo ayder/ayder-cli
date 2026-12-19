@@ -170,20 +170,12 @@ AGENT_TOOL_DEFINITION = ToolDefinition(
 )
 
 
-def register_agent_tool(
-    tools: ToolRegistry,
-    registry: AgentRegistry,
-    tags: frozenset[str] | None,
-    enabled: bool,
-) -> frozenset[str] | None:
-    """Always register both main-session handlers. Only filtered sessions need a visibility tag."""
+def register_agent_tool(tools: ToolRegistry, registry: AgentRegistry) -> None:
+    """Bind both agent tools to the main session."""
     tools.register_dynamic_tool(AGENT_TOOL_DEFINITION, create_agent_handler(registry))
     tools.register_dynamic_tool(
         CREATE_AGENT_TOOL_DEFINITION, make_create_agent_handler(registry)
     )
-    if tags is not None and enabled:
-        return tags | {"agents"}
-    return tags
 
 
 # Terminal statuses that mean the run failed; collecting one is a ToolError.

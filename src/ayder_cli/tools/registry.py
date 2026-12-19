@@ -102,7 +102,11 @@ class ToolRegistry:
             td
             for td in all_defs
             if td.name not in self.excluded_tools
-            and (td.name == "report_outcome" or tags is None or set(td.tags) & tags)
+            and (
+                td.name in ("agent", "create_agent", "report_outcome")
+                or tags is None
+                or set(td.tags) & tags
+            )
         ]
 
     def selected_names(self, tags: frozenset[str] | None) -> set[str]:

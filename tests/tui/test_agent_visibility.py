@@ -27,7 +27,6 @@ CASES = [
     "file",
     "broken",
     "tag",
-    "flag",
     "unfiltered",
     "default",
     "custom",
@@ -95,13 +94,12 @@ async def test_tui_agent_visibility(tmp_path, monkeypatch, case):
     provider = ScriptedProvider([chunk("ok")])
     custom = "CUSTOM_872" if case == "custom" else None
     with patch.object(provider_orchestrator, "create", return_value=provider):
-        app = AyderApp(agent_mode=case == "flag", system_prompt_override=custom)
+        app = AyderApp(system_prompt_override=custom)
         app.chat_loop.llm = provider
         async with app.run_test() as pilot:
             await _submit(app, pilot, "hello")
-    enabled = case not in ("empty", "outside")
-    check_pair(*frozen[0], enabled)
-    check_pair(provider.requests[0][0]["content"], provider.schemas[0], enabled)
+    check_pair(*frozen[0], True)
+    check_pair(provider.requests[0][0]["content"], provider.schemas[0], True)
     if custom:
         assert frozen[0][0].startswith(custom)
 
@@ -115,6 +113,8 @@ async def test_late_file_dispatch(tmp_path, monkeypatch):
         app = AyderApp()
         app.chat_loop.llm = main
         async with app.run_test(size=(120, 50)) as pilot:
+            tags = app.chat_loop.config.tool_tags
+            check_pair(app.messages[0]["content"], app.registry.get_schemas(tags), True)
             agent_files(env.work, r="LATE_452")
             await _command(app, pilot, "/agent list")
             text = " ".join(s.text for s in app.screen._compositor.render_strips())
@@ -131,7 +131,7 @@ async def test_late_file_dispatch(tmp_path, monkeypatch):
             assert "late result" in app._agent_registry.read_result(1)["result"]
             tags = app.chat_loop.config.tool_tags
             check_pair(
-                app.messages[0]["content"], app.registry.get_schemas(tags), False
+                app.messages[0]["content"], app.registry.get_schemas(tags), True
             )
 
 
@@ -573,3 +573,27 @@ async def test_picker_name_uses_current_layer(tmp_path, monkeypatch):
             await pilot.press("enter")
             await wait_for_child(app, pilot, 1)
             assert "USER_ROLE" in child.requests[0][0]["content"]
+
+
+@pytest.mark.asyncio
+async def test_empty_pair_survives_rebuild(tmp_path, monkeypatch, install_global_plugins):
+    from tests.tui.test_plugin_toggle_skills import DEMO
+
+    install_global_plugins(DEMO)
+    env, frozen = setup_case(tmp_path, monkeypatch, "empty")
+    env.cfg.write_text(env.cfg.read_text().replace('["core","metadata"]', '["metadata"]'))
+    main = ScriptedProvider([chunk("ok")])
+    with patch.object(provider_orchestrator, "create", return_value=main):
+        app = agent_app(main)
+        async with app.run_test() as pilot:
+            check_pair(*frozen[0], True)
+            for command in ("/model updated", "/plugin demo"):
+                count = len(frozen)
+                await _command(app, pilot, command)
+                assert len(frozen) > count
+                for freeze in frozen[count:]:
+                    check_pair(*freeze, True)
+                assert app.messages[0]["content"] == frozen[-1][0]
+            assert app.model == "updated"
+            await _submit(app, pilot, "hello")
+    check_pair(main.requests[0][0]["content"], main.schemas[0], True)
