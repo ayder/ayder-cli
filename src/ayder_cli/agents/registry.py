@@ -430,8 +430,8 @@ class AgentRegistry:
         if self._releasing(name, context_id):
             return ToolError(f"Agent {name!r} has a destroy in progress", "execution")
         snapshot = self.catalog.scan(self._owner_names())
-        if snapshot.problem:
-            return ToolError(snapshot.problem, "validation")
+        if error := snapshot.folder_errors.get("project"):
+            return ToolError(error, "validation")
         if name in snapshot.problems:
             return ToolError(snapshot.problems[name], "validation")
         definition = snapshot.definitions.get(name)

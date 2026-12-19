@@ -89,7 +89,7 @@ ayder-cli/
 │   │
 │   ├── agents/                 # Multi-agent system
 │   │   ├── definition.py       # AgentDefinition (files and session agents)
-│   │   ├── catalog.py          # AgentCatalog (project files and session agents)
+│   │   ├── catalog.py          # AgentCatalog (project, user-wide and session agents)
 │   │   ├── importer.py         # Explicit import from legacy config
 │   │   ├── contexts.py         # Preserved agent conversations and scratch
 │   │   ├── registry.py         # AgentRegistry (dispatch, queue, lifecycle)

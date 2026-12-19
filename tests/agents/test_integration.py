@@ -2134,7 +2134,7 @@ async def test_missing_owner_reserves_name(tmp_path, monkeypatch, share):
     path.unlink()
     rows = (await request())["agents"]
     assert rows and rows[0].get("problem") == "file missing"
-    assert rows[0]["source"] == "project" and rows[0]["contexts"][0]["id"] == key
+    assert rows[0]["source"] is None and rows[0]["contexts"][0]["id"] == key
     result = await request("call", name="a", task="again", context_id=key)
     assert isinstance(result, ToolError) and "file missing" in result
     for save in (True, False):
@@ -2276,3 +2276,245 @@ async def test_list_tools_explicit_and_broken(tmp_path, monkeypatch):
         ([], None), (["read_*"], ["read_x"]), (None, None)
     ]
     assert rows[-1].get("problem")
+
+
+@pytest.mark.asyncio
+async def test_user_across_projects(tmp_path, monkeypatch):
+    profiles = []
+    _, _, provider, request = session(
+        tmp_path,
+        monkeypatch,
+        [calls(write("denied"))],
+        [chunk("done")],
+        profiles=profiles,
+        grants={"r"},
+    )
+    home = tmp_path / "home/.ayder/agents"
+    role(home, 'provider="remote"')
+    other = tmp_path / "other"
+    other.mkdir()
+    from ayder_cli.core.context import ProjectContext
+
+    for rows in (
+        (await request())["agents"],
+        AgentCatalog(ProjectContext(str(other))).scan().rows(),
+    ):
+        assert [(r["source"], r["model"], r["tools"]) for r in rows] == [
+            ("user", "R", "all")
+        ]
+    await dispatch(request)
+    assert (await result_of(request))["permission_denied"] == ["file_editor (w)"]
+    assert profiles == ["remote"] and "Review." in provider.requests[0][0]["content"]
+    assert not (tmp_path / "project/denied").exists()
+    (home / "a.md").unlink()
+    assert isinstance(await request("call", name="a", task="again"), ToolError)
+
+
+@pytest.mark.asyncio
+async def test_layer_claims(tmp_path, monkeypatch):
+    folder, registry, provider, request = session(
+        tmp_path, monkeypatch, *[[chunk("done")] for _ in range(6)]
+    )
+    await create(registry)
+    home = tmp_path / "home/.ayder/agents"
+    user = home / "a.md"
+    local = folder / "a.md"
+
+    async def check(source, marker=None, name="a"):
+        rows = [r for r in (await request())["agents"] if r["name"] == name]
+        assert [r["source"] for r in rows] == [source]
+        if not marker:
+            assert rows[0].get("problem")
+            assert (
+                await request("call", name=name, task="inspect") == rows[0]["problem"]
+            )
+            return
+        n = provider.calls + 1
+        await dispatch(request, n, name)
+        await collect(request, n, "done")
+        assert marker in provider.requests[-1][0]["content"]
+
+    await check("session", "ROLE_A")
+    home.mkdir(parents=True)
+    user.write_text("USER_BODY")
+    await check("user", "USER_BODY")
+    role(folder, name="b")
+    local.write_text("PROJECT_BODY")
+    await check("project", "PROJECT_BODY")
+    local.write_text("---\n")
+    await check("project")
+    local.unlink()
+    await check("user", "USER_BODY")
+    user.write_text("---\n")
+    await check("user")
+    await check("project", "Review.", "b")
+    user.unlink()
+    await check("session", "ROLE_A")
+
+
+@pytest.mark.asyncio
+async def test_folder_failure_combinations(tmp_path, monkeypatch):
+    folder, registry, _, request = session(
+        tmp_path, monkeypatch, [chunk("done")], [chunk("done")]
+    )
+    home = tmp_path / "home/.ayder/agents"
+    role(home)
+    folder.parent.mkdir(exist_ok=True)
+    folder.touch()
+    listing = await request()
+    assert not listing["agents"] and listing.get("problem")
+    assert await request("call", name="a", task="go") == listing["problem"]
+    assert await create(registry, name="other") == listing["problem"]
+    home.rename(home.with_name("held"))
+    home.touch()
+    assert (await request())["problem"].count(".ayder/agents") == 2
+    folder.unlink()
+    role(folder, name="b")
+    assert not isinstance(await create(registry), ToolError)
+    assert not isinstance(await create(registry, replace=True), ToolError)
+    listing = await request()
+    assert listing.get("problem", "").count(".ayder/agents") == 1
+    assert [r["source"] for r in listing["agents"]] == ["session", "project"]
+    for n, name in enumerate(("a", "b"), 1):
+        await dispatch(request, n, name)
+        await collect(request, n, "done")
+        if n == 2:
+            home.unlink()
+            home.symlink_to(tmp_path)
+        assert not isinstance(
+            await create(registry, name="saved" + name, save=True), ToolError
+        )
+        assert (folder / f"saved{name}.md").is_file()
+    home.unlink()
+    home.with_name("held").rename(home)
+    listing = await request()
+    assert not listing.get("problem") and listing["agents"][0]["source"] == "user"
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("body", ["review", "---\n"])
+async def test_create_checks_user_files(tmp_path, monkeypatch, body):
+    folder, registry, _, _ = session(tmp_path, monkeypatch, [])
+    home = tmp_path / "home/.ayder/agents"
+    home.mkdir(parents=True)
+    (home / "a.md").write_text(body)
+    for save in (True, False):
+        for replace in (True, False):
+            error = await create(registry, replace=replace, save=save)
+            assert isinstance(error, ToolError) and "user" in error and "a.md" in error
+    assert not isinstance(await create(registry, name="b", save=True), ToolError)
+    assert (folder / "b.md").is_file()
+    assert {p.name: p.read_bytes() for p in home.iterdir()} == {"a.md": body.encode()}
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("alias", [True, False])
+async def test_shared_folder_creation(tmp_path, monkeypatch, alias):
+    folder, registry, _, request = session(tmp_path, monkeypatch, [])
+    if alias:
+        monkeypatch.setenv("HOME", str(tmp_path))
+        (tmp_path / ".ayder").mkdir(exist_ok=True)
+        (tmp_path / ".ayder/agents").symlink_to(folder)
+    else:
+        monkeypatch.setenv("HOME", str(tmp_path / "project"))
+    error = await create(registry, save=True)
+    assert isinstance(error, ToolError) and "user" in error and "import" in error
+    assert not folder.exists()
+    role(folder, name="b")
+    await create(registry)
+    assert [r["source"] for r in (await request())["agents"]] == ["session", "project"]
+
+
+class SecondTrip:
+    """Forward registry calls, holding the worker before its second loop trip."""
+
+    def __init__(self, registry):
+        import threading
+
+        self.registry = registry
+        self.loop = asyncio.get_running_loop()
+        self.entered = asyncio.Event()
+        self.release = threading.Event()
+        self.trips = 0
+
+    def __getattr__(self, name):
+        return getattr(self.registry, name)
+
+    def _on_loop(self, fn):
+        self.trips += 1
+        if self.trips == 2:
+            self.loop.call_soon_threadsafe(self.entered.set)
+            self.release.wait()
+        return self.registry._on_loop(fn)
+
+
+@pytest.mark.asyncio
+async def test_user_queued_then_shadowed(tmp_path, monkeypatch):
+    stall = Stall()
+    folder, registry, provider, request = session(
+        tmp_path, monkeypatch, [stall, chunk("done")], [chunk("done")], [chunk("done")]
+    )
+    home = tmp_path / "home/.ayder/agents"
+    role(home, 'tools=["unmatched_xyz"]')
+    assert [r["source"] for r in (await request())["agents"]] == ["user"]
+    role(folder, name="b")
+    gate = SecondTrip(registry)
+    try:
+        await dispatch(request, name="b")
+        await stall.entered.wait()
+        pending = asyncio.create_task(
+            asyncio.to_thread(
+                create_agent_handler(gate), action="call", name="a", task="inspect"
+            )
+        )
+        await gate.entered.wait()
+        (folder / "a.md").write_text("PROJECT_ROLE")
+        gate.release.set()
+        assert "unmatched_xyz" in await pending
+    finally:
+        gate.release.set()
+        stall.release.set()
+    await collect(request, 2, "done")
+    assert "Review." in provider.requests[1][0]["content"]
+    await dispatch(request, 3)
+    await collect(request, 3, "done")
+    assert "PROJECT_ROLE" in provider.requests[2][0]["content"]
+
+
+@pytest.mark.asyncio
+async def test_create_task_rescans_user(tmp_path, monkeypatch):
+    _, registry, provider, request = session(tmp_path, monkeypatch, [chunk("done")])
+    gate = SecondTrip(registry)
+    pending = asyncio.create_task(create(gate, task="inspect"))
+    try:
+        await gate.entered.wait()
+        role(tmp_path / "home/.ayder/agents")
+    finally:
+        gate.release.set()
+    assert "run #1" in await pending
+    await collect(request, 1, "done")
+    assert "Review." in provider.requests[0][0]["content"]
+
+
+@pytest.mark.asyncio
+async def test_user_file_during_destroy(tmp_path, monkeypatch):
+    stall = Stall()
+    hold = stall.release = HoldCancellation()
+    _, registry, _, request = session(tmp_path, monkeypatch, [stall])
+    home = tmp_path / "home/.ayder/agents"
+    role(home, name="b")
+    assert not isinstance(await request("stop", name="b", raw=True), ToolError)
+    await create(registry, context="preserved")
+    await kept_call(request)
+    await stall.entered.wait()
+    draining = asyncio.create_task(destroy(request))
+    try:
+        await hold.stopping.wait()
+        role(home)
+    finally:
+        hold.finish.set()
+        hold.set()
+    assert (await draining)["dropped"]
+    assert not registry.catalog.session_definitions()
+    assert (home / "a.md").read_text() == "Review."
+    assert [r["source"] for r in (await request())["agents"]] == ["user", "user"]

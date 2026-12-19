@@ -521,3 +521,31 @@ async def test_create_save_confirmation(tmp_path, monkeypatch, save, write, appr
                 [] if approve is False else [expected]
             )
             assert path.exists() is saved
+
+
+@pytest.mark.asyncio
+async def test_user_appears_during_save_confirmation(tmp_path, monkeypatch):
+    from ayder_cli.tui.screens import CLIConfirmScreen
+    from ayder_cli.tui.widgets import _SubmitTextArea
+    from tests.agents.test_integration import CREATION, tool_results
+
+    env, _ = setup_case(tmp_path, monkeypatch, "tag")
+    main = ScriptedProvider(
+        [calls(("create_agent", CREATION | {"save": True}))], [chunk("ack")]
+    )
+    with patch.object(provider_orchestrator, "create", return_value=main):
+        app = agent_app(main, permissions={"r"})
+        async with app.run_test(size=(120, 50)) as pilot:
+            box = app.query_one("#chat-input", _SubmitTextArea)
+            box.focus()
+            await pilot.pause()
+            box.text = "inspect"
+            await pilot.press("enter")
+            while not isinstance(app.screen, CLIConfirmScreen):
+                assert main.calls < 2
+                await pilot.pause()
+            role(env.home / ".ayder/agents")
+            await pilot.press("enter")
+            await _settle(app, pilot)
+            assert not (env.work / ".ayder/agents/a.md").exists()
+            assert "user" in tool_results(main)[0]

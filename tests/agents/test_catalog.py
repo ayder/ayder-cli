@@ -68,17 +68,19 @@ def test_direct_files_are_read_afresh(tmp_path, monkeypatch):
         assert not snap.problem
         return {k: v.system_prompt for k, v in snap.definitions.items()}
 
-    assert bodies() == {} and not folder.exists()
+    assert bodies() == {"global": ""} and not folder.exists()
     (folder / "nested").mkdir(parents=True)
     (folder / "nested/n.md").touch()
     (folder / "x.txt").touch()
     (folder / "d.md").mkdir()
     r = folder / "r.md"
     r.write_text("A")
-    assert bodies() == {"r": "A"}
+    assert bodies() == {"global": "", "r": "A"}
+    (other / "global.md").write_text("new")
     r.write_text("B")
     (folder / "z.md").touch()
-    assert bodies() == {"r": "B", "z": ""}
+    assert bodies() == {"global": "new", "r": "B", "z": ""}
+    (other / "global.md").unlink()
     r.unlink()
     assert bodies() == {"z": ""}
 
@@ -174,3 +176,24 @@ def agent_files(root, **files):
     for name, text in files.items():
         (folder / f"{name}.md").write_text(text)
     return AgentCatalog(ctx)
+
+
+@pytest.mark.parametrize("parent", [True, False])
+def test_home_matrix_and_boundaries(tmp_path, monkeypatch, parent):
+    catalog = AgentCatalog(setup_project(tmp_path, monkeypatch))
+    folder = tmp_path / "home/.ayder/agents"
+    causes = matrix(folder)
+    snap = catalog.scan()
+    assert set(snap.definitions) == {"good", "pinned"}
+    assert snap.problems.keys() == causes.keys()
+    assert all(row["source"] == "user" for row in snap.rows())
+    for name, cause in causes.items():
+        assert cause in snap.problems[name]
+    assert "SECRET" not in str(snap.rows()) and "SENTINEL" not in str(snap.rows())
+    (folder / "open.md").write_text("fixed")
+    assert "open" in catalog.scan().definitions
+    link = folder.parent if parent else folder
+    link.rename(tmp_path / "old")
+    link.symlink_to(tmp_path / "old")
+    snap = catalog.scan()
+    assert not snap.present and snap.problem and snap.problem.count("~/.ayder") == 1

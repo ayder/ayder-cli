@@ -1428,3 +1428,32 @@ async def test_destroy_waits_for_last_write(tmp_path, monkeypatch, install_globa
     assert reply.get("uncommitted") == {result["context_id"]: 1}
     assert not control.marker.parent.exists()
     assert str(control.marker.parent) not in _git(tmp_path / "project", "worktree", "list")
+
+
+@needs_git
+@pytest.mark.asyncio
+async def test_user_wins_at_admission(tmp_path, monkeypatch):
+    from ayder_cli.agents.tool import create_agent_handler
+    from tests.agents.test_integration import SecondTrip, create
+
+    repo, registry, provider, request = _branch_session(tmp_path, monkeypatch)
+    (repo / ".ayder/agents/a.md").unlink()
+    await create(registry)
+    gate = SecondTrip(registry)
+    pending = asyncio.create_task(
+        asyncio.to_thread(
+            create_agent_handler(gate),
+            action="call",
+            name="a",
+            task="inspect",
+            branch_name="agent/user",
+        )
+    )
+    try:
+        await gate.entered.wait()
+        role(tmp_path / "home/.ayder/agents")
+    finally:
+        gate.release.set()
+    assert "run #1" in await pending
+    await result_of(request)
+    assert "Review." in provider.requests[0][0]["content"]

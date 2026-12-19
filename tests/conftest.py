@@ -363,3 +363,9 @@ def _isolated_skill_layers(tmp_path_factory, monkeypatch):
     monkeypatch.setattr(skills, "USER_SKILLS_DIR", base / "user")
     monkeypatch.setattr(skills, "BUILTIN_HOME", base / "builtin")
     monkeypatch.setattr(skills, "_builtin_root", None)
+
+
+@pytest.fixture(autouse=True)
+def _isolated_agent_home(tmp_path_factory, monkeypatch):
+    """Agent discovery must never inherit the developer's home directory."""
+    monkeypatch.setenv("HOME", str(tmp_path_factory.mktemp("agent-home")))
