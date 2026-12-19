@@ -1121,7 +1121,7 @@ class ChatLoop:
                 args, arg_status = parsed_call.args, parsed_call.status
                 from ayder_cli.tools.registry import ungiven_tool_error
 
-                refusal = _argument_refusal(tc.function.name, arg_status)
+                refusal = _argument_refusal(tc.function.name, arg_status, args)
                 if refusal is None:
                     refusal = ungiven_tool_error(self.registry, tc.function.name)
                 if refusal is not None:
@@ -1560,7 +1560,7 @@ def _plan_tool_segments(
     return segments
 
 
-def _argument_refusal(tool_name: str, status: str) -> str | None:
+def _argument_refusal(tool_name: str, status: str, args: dict) -> str | None:
     """The tool result for a call that must not run, or None if it may run.
 
     Non-object arguments never run (F11). Arguments repaired after being cut
@@ -1572,7 +1572,13 @@ def _argument_refusal(tool_name: str, status: str) -> str | None:
             f"Error: arguments for '{tool_name}' must be a JSON object. "
             "Nothing was executed."
         )
-    if status == "repaired" and TOOL_PERMISSIONS.get(tool_name) != "r":
+    if status == "repaired":
+        from ayder_cli.tools.definition import TOOL_DEFINITIONS_BY_NAME
+
+        definition = TOOL_DEFINITIONS_BY_NAME.get(tool_name)
+        refuse = definition.refuse_repaired if definition else None
+        if TOOL_PERMISSIONS.get(tool_name) == "r" and not (refuse and refuse(args)):
+            return None
         return (
             f"Error: the arguments for '{tool_name}' were cut off (likely the "
             "output token limit), so nothing was executed. Resend the call, "

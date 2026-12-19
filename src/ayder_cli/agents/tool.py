@@ -39,6 +39,9 @@ _AGENT_USAGE = "\n".join([
     "with the run. A temp call discards its conversation at the end. "
     "Omit context to use the agent's default.",
     "",
+    "Use stop with name to stop all runs of an agent or run_id for one run. "
+    "Queued runs cancel immediately. Collect working runs after they settle.",
+    "",
     "**You pull results — they are not delivered automatically.** "
     '`agent(action="call", name=…, task=…)` returns a run id (and echoes the task '
     'it bound the run to). Use `agent(action="status")` to see what is working/done, '
@@ -76,16 +79,16 @@ AGENT_TOOL_DEFINITION = ToolDefinition(
         "properties": {
             "action": {
                 "type": "string",
-                "enum": ["call", "list", "status", "read_result"],
+                "enum": ["call", "list", "status", "read_result", "stop"],
                 "description": (
                     "list: enumerate configured agents. call: dispatch `name` with "
                     "`task` (+ optional task_id/branch_name/timeout_s). status: list your "
-                    "runs. read_result: collect `run_id` (optionally wait)."
+                    "runs. stop: stop by name or run_id. read_result: collect `run_id` (optionally wait)."
                 ),
             },
             "name": {
                 "type": "string",
-                "description": "[call] Exact agent name from action=list.",
+                "description": "[call, stop] Exact agent name from action=list.",
             },
             "task": {
                 "type": "string",
@@ -128,7 +131,7 @@ AGENT_TOOL_DEFINITION = ToolDefinition(
             },
             "run_id": {
                 "type": "integer",
-                "description": "[read_result] The run id from action=call / action=status.",
+                "description": "[read_result, stop] The run id from action=call / action=status.",
             },
             "wait": {
                 "type": "boolean",
@@ -148,6 +151,8 @@ AGENT_TOOL_DEFINITION = ToolDefinition(
         "required": ["action"],
     },
     permission="r",
+    refuse_repaired=lambda args: str(args.get("action", "")).strip().lower()
+    in ("stop", "destroy"),
     parallel_safe=parallel_safe_when("action", "list", "status", "read_result"),
     tags=("agents",),
     max_result_chars=0,
@@ -312,6 +317,10 @@ def create_agent_handler(registry: AgentRegistry) -> Callable[..., str]:
                 )
             return result
 
+        if act == "stop":
+            reply = registry._on_loop(lambda: registry.stop(name, run_id))
+            return reply if isinstance(reply, ToolError) else json.dumps(reply)
+
         if act == "read_result":
             if run_id is None:
                 return ToolError(
@@ -348,7 +357,7 @@ def create_agent_handler(registry: AgentRegistry) -> Callable[..., str]:
 
         return ToolError(
             json.dumps(
-                {"error": f"Unknown action '{action}'. Valid: call, list, status, read_result."}
+                {"error": f"Unknown action '{action}'. Valid: call, list, status, read_result, stop."}
             ),
             "validation",
         )

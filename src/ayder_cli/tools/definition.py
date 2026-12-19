@@ -61,6 +61,9 @@ class ToolDefinition:
     # Any positive int → custom max_chars for this tool.
     max_result_chars: Optional[int] = None
 
+    # Read-only tools can still have actions unsafe to infer from partial JSON.
+    refuse_repaired: Callable[[dict[str, Any]], bool] | None = None
+
     def to_openai_schema(self) -> Dict[str, Any]:
         """Return the OpenAI function-calling dict for this tool.
 

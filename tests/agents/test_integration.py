@@ -1706,3 +1706,160 @@ async def test_context_listing_matches_history(tmp_path, monkeypatch):
         stall.release.set()
     await collect(request, 3, "done")
     assert (await request())["agents"][0]["contexts"][0]["run_id"] is None
+
+
+class HoldCancellation(asyncio.Event):
+    """Let a scripted stream acknowledge cancellation before it exits."""
+
+    def __init__(self):
+        super().__init__()
+        self.stopping = asyncio.Event()
+        self.finish = asyncio.Event()
+
+    async def wait(self):
+        try:
+            return await super().wait()
+        except asyncio.CancelledError:
+            self.stopping.set()
+            await self.finish.wait()
+            raise
+
+
+@pytest.mark.asyncio
+async def test_cancel_settles_queue_immediately(tmp_path, monkeypatch):
+    stall = Stall()
+    folder, registry, provider, request = session(tmp_path, monkeypatch, [stall, chunk("ok")])
+    role(folder)
+    role(folder, name="b")
+    completed = []
+    registry._on_complete = lambda rid, run: completed.append(rid)
+    try:
+        await dispatch(request)
+        await asyncio.wait_for(stall.entered.wait(), 5)
+        await dispatch(request, 2, "b")
+        started = asyncio.Event()
+
+        async def read():
+            started.set()
+            return await registry.await_run(2, 5)
+
+        waiter = asyncio.create_task(read())
+        await started.wait()
+        assert registry.cancel("b")
+        assert registry._runs[2].done_event.is_set()
+        assert (await waiter)["status"] == "cancelled"
+        assert registry.create_run("b", "also queued") == 3
+        assert registry.cancel("b") and registry._runs[3].done_event.is_set()
+    finally:
+        stall.release.set()
+    await collect(request, 1, "ok")
+    assert completed == [2, 3, 1] and provider.calls == 1
+
+
+@pytest.mark.asyncio
+async def test_stop_name_and_continue(tmp_path, monkeypatch):
+    stall = Stall()
+    hold = stall.release = HoldCancellation()
+    folder, _, provider, request = session(
+        tmp_path, monkeypatch, [calls(READ)], [stall], [chunk("done")]
+    )
+    role(folder, KEPT)
+    try:
+        key = await kept_call(request)
+        await asyncio.wait_for(stall.entered.wait(), 5)
+        await kept_call(request, "second", key=key)
+        waiting = asyncio.create_task(result_of(request, 2))
+        reply = await request("stop", name="a")
+        assert reply.get("cancelled") == [2] and reply.get("stopping") == [1]
+        await asyncio.wait_for(hold.stopping.wait(), 5)
+        assert (await waiting)["status"] == "cancelled"
+        assert (await request("read_result", run_id=1))["status"] == "working"
+    finally:
+        hold.finish.set()
+        hold.set()
+    assert (await result_of(request))["status"] == "cancelled"
+    await kept_call(request, "third", key=key)
+    await collect(request, 3, "done")
+    assert users(provider.requests[-1]) == ["first", "third"]
+    assert tool_results(provider, 2)
+    check_pairs(provider.requests[-1])
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("reset", [False, True])
+async def test_stop_one_visible_run(tmp_path, monkeypatch, reset):
+    first, second = Stall(), Stall()
+    folder, registry, _, request = session(
+        tmp_path, monkeypatch, [first], [second, chunk("ok")], slots=2
+    )
+    role(folder, KEPT)
+    try:
+        await kept_call(request)
+        await asyncio.wait_for(first.entered.wait(), 5)
+        if reset:
+            registry.new_generation()
+        await kept_call(request, "other")
+        await asyncio.wait_for(second.entered.wait(), 5)
+        assert (await request("stop", run_id=1)).get("stopping") == [1]
+        await asyncio.wait_for(registry._runs[1].done_event.wait(), 5)
+        assert registry._runs[1].status == "cancelled"
+        assert (await request("read_result", run_id=2))["status"] == "working"
+    finally:
+        first.release.set()
+        second.release.set()
+    await collect(request, 2, "ok")
+
+
+@pytest.mark.asyncio
+async def test_stop_target_validation(tmp_path, monkeypatch):
+    folder, _, _, request = session(tmp_path, monkeypatch, [chunk("ok")])
+    role(folder)
+    idle = await request("stop", name="a", raw=True)
+    assert not isinstance(idle, ToolError)
+    await dispatch(request)
+    await collect(request, 1, "ok")
+    for reply in (json.loads(idle), await request("stop", run_id=1)):
+        assert reply["cancelled"] == reply["stopping"] == []
+        assert reply["message"]
+    for args in (dict(name="ghost"), dict(run_id=999), {}, dict(name="a", run_id=1)):
+        result = await request("stop", raw=True, **args)
+        assert isinstance(result, ToolError) and result.category == "validation"
+
+
+async def repaired_agent_call(registry, args):
+    from tests.loops.turn_fakes import make_loop, tool_messages
+
+    main = ScriptedProvider(
+        [chunk(calls=[delta("cut", "agent", json.dumps(args)[:-1])])],
+        [chunk("ack")],
+    )
+    loop = make_loop(main, registry=creation_tools(registry), tool_tags=frozenset({"agents"}))
+    await loop.run()
+    return tool_messages(loop)[0]["content"]
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("action", ["stop"])
+async def test_repaired_agent_control(tmp_path, monkeypatch, action):
+    stall = Stall()
+    _, registry, _, request = session(tmp_path, monkeypatch, [stall])
+    await create(registry, context="preserved")
+    try:
+        key = await kept_call(request)
+        await asyncio.wait_for(stall.entered.wait(), 5)
+        message = await repaired_agent_call(registry, dict(action=action, name="a"))
+        assert "cut off" in message and "resend" in message.lower()
+        assert (await request("read_result", run_id=1))["status"] == "working"
+        assert (await request())["agents"][0]["contexts"][0]["id"] == key
+        assert not isinstance(await request(action, name="a", raw=True), ToolError)
+        assert (await result_of(request))["status"] == "cancelled"
+    finally:
+        stall.release.set()
+
+
+@pytest.mark.asyncio
+async def test_repaired_agent_list(tmp_path, monkeypatch):
+    folder, registry, _, _ = session(tmp_path, monkeypatch, [chunk("ok")])
+    role(folder)
+    message = await repaired_agent_call(registry, dict(action="list"))
+    assert '"name": "a"' in message

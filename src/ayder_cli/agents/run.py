@@ -31,6 +31,7 @@ class AgentRun:
     permission_flags: list[str] = field(default_factory=list)
 
     context_id: str | None = None
+    stop_requested: bool = False
 
     _denied: list[str] = field(default_factory=list, init=False, repr=False)
     _denied_lock: Lock = field(default_factory=Lock, init=False, repr=False, compare=False)
