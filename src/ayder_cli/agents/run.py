@@ -3,6 +3,8 @@
 from __future__ import annotations
 
 import asyncio
+from collections.abc import Callable
+from concurrent.futures import Future
 from dataclasses import dataclass, field
 from threading import Lock
 
@@ -34,15 +36,41 @@ class AgentRun:
     stop_requested: bool = False
 
     _denied: list[str] = field(default_factory=list, init=False, repr=False)
-    _denied_lock: Lock = field(default_factory=Lock, init=False, repr=False, compare=False)
+    _worker_lock: Lock = field(default_factory=Lock, init=False, repr=False, compare=False)
+
+    _inflight: set[Future[None]] = field(
+        default_factory=set, init=False, repr=False, compare=False
+    )
+
+    def track_tool(self) -> Callable[[], None]:
+        """Called by the worker under the batch's start/cancel lock."""
+        done: Future[None] = Future()
+        with self._worker_lock:
+            self._inflight.add(done)
+
+        def finish() -> None:
+            with self._worker_lock:
+                self._inflight.remove(done)
+            done.set_result(None)
+
+        return finish
+
+    async def wait_for_tools(self) -> None:
+        """After settlement no new call can cross the batch cancellation latch."""
+        with self._worker_lock:
+            pending = list(self._inflight)
+        if pending:
+            await asyncio.gather(*(
+                asyncio.shield(asyncio.wrap_future(future)) for future in pending
+            ))
 
     def record_denial(self, name: str, permission: str) -> None:
         """Workers may finish concurrently or while the loop reads status."""
-        with self._denied_lock:
+        with self._worker_lock:
             self._denied.append(f"{name} ({permission})")
 
     def permission_denied(self) -> list[str]:
-        with self._denied_lock:
+        with self._worker_lock:
             return self._denied.copy()
 
     def working_time(self, *, now: float) -> int:

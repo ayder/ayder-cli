@@ -60,8 +60,10 @@ class AgentRunner:
         read_permissions: Callable[[], set[str]] | None = None,
         record_denial: Callable[[str, str], None] | None = None,
         context: LiveContext | None = None,
+        track_tool: Callable[[], Callable[[], None]] | None = None,
     ) -> None:
         self._context = context
+        self._track_tool = track_tool
         self._agent_config = agent_config
         self._parent_config = parent_config
         self._project_ctx = project_ctx
@@ -195,6 +197,7 @@ class AgentRunner:
                 tool_tags=rt.tool_tags,
                 agent_permissions=self._read_permissions,
                 record_denial=self._record_denial,
+                track_tool=self._track_tool,
                 max_history=rt.config.max_history_messages,
                 max_iterations=self._agent_config.max_iterations or 0,
                 session_id=self._session_id,

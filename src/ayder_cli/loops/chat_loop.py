@@ -66,6 +66,7 @@ class ChatLoopConfig:
     run_id: int | None = None  # set only for agent loops; None for parent loops
     agent_permissions: Callable[[], set[str]] | None = field(default=None, kw_only=True)
     record_denial: Callable[[str, str], None] | None = field(default=None, kw_only=True)
+    track_tool: Callable[[], Callable[[], None]] | None = field(default=None, kw_only=True)
 
 
 @dataclass(frozen=True)
@@ -1393,6 +1394,7 @@ class ChatLoop:
         state = batch if batch is not None else _ToolBatch()
 
         def run() -> dict:
+            finish_tool = None
             settled = False  # True once no exception can leave the worker any more
             reached = False  # True once the call is handed to the policy
             started = 0.0
@@ -1407,6 +1409,8 @@ class ChatLoop:
                             "status": "not_run",
                         }
                     state.started.add(tc.id)
+                    if self.config.track_tool is not None:
+                        finish_tool = self.config.track_tool()
                 reached = True
                 started = time.perf_counter()
                 read_grants = self.config.agent_permissions
@@ -1425,6 +1429,8 @@ class ChatLoop:
                         self.config.record_denial(name, error.required_permission)
                 settled = True
             finally:
+                if finish_tool is not None:
+                    finish_tool()
                 if not settled:
                     # The start check or the policy call raised (e.g. a
                     # middleware's PermissionError). Record the terminal

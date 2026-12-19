@@ -1863,3 +1863,79 @@ async def test_repaired_agent_list(tmp_path, monkeypatch):
     role(folder)
     message = await repaired_agent_call(registry, dict(action="list"))
     assert '"name": "a"' in message
+
+
+async def held_tool(tmp_path, monkeypatch, parallel):
+    import threading
+    from types import ModuleType
+
+    from tests.tools.plugin_fixtures import write_plugin
+
+    stall, next_call = Stall(), Stall()
+    folder, registry, provider, request = session(
+        tmp_path, monkeypatch, [stall, calls(("hold_tool", {}))],
+        [next_call, chunk("free result")], [chunk("follow-up")],
+    )
+    role(folder, KEPT)
+    role(folder, name="b")
+    plugin = write_plugin(folder.parent / "plugins", "hold", tags=("core",))
+    definition = plugin / "hold_defs.py"
+    definition.write_text(definition.read_text().replace(
+        "parameters=", f"parallel_safe={parallel}, parameters="
+    ))
+    control = ModuleType("held_tool_control")
+    control.entered = asyncio.Event()
+    control.loop = asyncio.get_running_loop()
+    control.release = threading.Event()
+    control.written = threading.Event()
+    monkeypatch.setitem(sys.modules, control.__name__, control)
+    (plugin / "hold_impl.py").write_text(
+        "import held_tool_control as control\n"
+        "from ayder_cli.core.result import ToolSuccess\n\n"
+        "def run():\n"
+        "    control.loop.call_soon_threadsafe(control.entered.set)\n"
+        "    if not control.release.wait(15):\n"
+        "        raise TimeoutError('test never released worker')\n"
+        "    control.marker.write_text('finished')\n"
+        "    control.written.set()\n"
+        "    return ToolSuccess('late answer')\n"
+    )
+    try:
+        key = await kept_call(request)
+        await asyncio.wait_for(stall.entered.wait(), 5)
+        control.marker = tmp_path / "scratch" / key / "marker"
+        stall.release.set()
+        await asyncio.wait_for(control.entered.wait(), 5)
+        assert (await request("stop", name="a"))["stopping"] == [1]
+        assert (await result_of(request))["status"] == "cancelled"
+        return key, control, next_call, provider, request, registry
+    finally:
+        stall.release.set()
+        if not control.entered.is_set():
+            control.release.set()
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("parallel", [False, True])
+async def test_stopped_tool_delays_reuse_only(
+    tmp_path, monkeypatch, restore_tool_tables, parallel
+):
+    key, control, next_call, provider, request, _ = await held_tool(
+        tmp_path, monkeypatch, parallel
+    )
+    try:
+        await kept_call(request, "review", name="b", key=key)
+        await request("call", name="b", task="free")
+        await asyncio.wait_for(next_call.entered.wait(), 5)
+        assert users(provider.requests[-1]) == ["free"]
+        assert (await request("read_result", run_id=2))["status"] == "queued"
+    finally:
+        control.release.set()
+        next_call.release.set()
+    await collect(request, 3, "free result")
+    await collect(request, 2, "follow-up")
+    assert control.marker.read_text() == "finished"
+    assert users(provider.requests[-1]) == ["first", "review"]
+    assert len(tool_results(provider, 2)) == 1
+    assert "late answer" not in tool_results(provider, 2)[0]
+    check_pairs(provider.requests[-1])

@@ -479,6 +479,7 @@ class AgentRegistry:
                 if outcome is None:
                     runner = AgentRunner(
                         context=live,
+                        track_tool=run.track_tool if live else None,
                         agent_config=definition, parent_config=self._read_config(),
                         project_ctx=project_ctx, notes_ctx=notes_ctx,
                         process_manager=self._process_manager,
@@ -544,11 +545,16 @@ class AgentRegistry:
                     logger.exception("worktree cleanup failed: {}", worktree_path)
                 finally:
                     self._session_worktrees.discard(worktree_path)
-            if acquired and live:
-                live.lock.release()
             if run.stop_requested and (outcome is None or outcome.status != "cancelled"):
                 outcome = AgentRunOutcome("cancelled", "Run stopped.", "cancelled", None)
             self._settle(run, outcome)
+            if acquired and live:
+                # The result is readable and the slot free while a late tool
+                # finishes. Only the next user of this context has to wait.
+                try:
+                    await run.wait_for_tools()
+                finally:
+                    live.lock.release()
 
     def _settle(self, run: AgentRun, outcome: AgentRunOutcome | None) -> None:
         """Publish exactly once, including for tasks stopped before first entry."""
