@@ -210,3 +210,38 @@ def test_shared_escaping_folder_reports_one_problem(tmp_path, monkeypatch):
     snapshot = AgentCatalog(ProjectContext()).scan()
     assert set(snapshot.folder_errors) == {"project"}
     assert snapshot.problem and snapshot.problem.count(".ayder/agents") == 1
+
+
+def test_example_fleet(install_global_plugins):
+    import tomllib
+    from pathlib import Path
+
+    from ayder_cli.agents.definition import AgentDefinition
+    from ayder_cli.tools.definition import TOOL_DEFINITIONS
+
+    install_global_plugins()
+    docs = Path(__file__).resolve().parents[2] / "docs"
+    files = sorted((docs / "agents").glob("*.md"))
+    readers = {
+        "pm_spec", "pm_review", "architect", "architect_review",
+        "code_reviewer", "acceptance_gate",
+    }
+    assert {path.stem for path in files} == readers | {
+        "senior_coder", "junior_coder", "qa_engineer",
+    }
+    example = tomllib.loads((docs / "config.toml.example").read_text())
+    assert "agents" not in example
+    builtins = {tool.name for tool in TOOL_DEFINITIONS}
+    for path in files:
+        role = AgentDefinition.parse(path.name, path.read_text())
+        assert role.provider in example["llm"]
+        assert role.provider == (
+            "ollama_local" if role.name == "junior_coder" else "ollama_cloud"
+        )
+        assert role.model and role.system_prompt.strip()
+        assert set(role.tools or []) | set(role.deny_tools or []) <= builtins
+        if role.name in readers:
+            assert role.tools == ["read_file", "file_explorer", "search_codebase"]
+        else:
+            assert role.tools is None
+        assert role.deny_tools == (["task"] if role.name == "qa_engineer" else None)
