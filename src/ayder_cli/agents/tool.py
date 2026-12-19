@@ -15,7 +15,7 @@ from typing import TYPE_CHECKING, Callable
 
 from ayder_cli.agents.definition import AgentDefinition
 from ayder_cli.agents.registry import _LOOP_ANSWER_MARGIN_S, RegistryLoopTimeout
-from ayder_cli.agents.worktree import check_branch
+from ayder_cli.agents.worktree import BranchBinding, check_branch
 from ayder_cli.core.result import ToolError, ToolSuccess
 from ayder_cli.tools.definition import ToolDefinition, parallel_safe_when
 
@@ -303,25 +303,38 @@ def create_agent_handler(registry: AgentRegistry) -> Callable[..., str]:
                 )
             branch = (branch_name or "").strip() or None
             base = (base_branch or "").strip() or None
-            checked = None
+            binding = None
             if branch or context_id is not None:
                 binding = registry._on_loop(
                     lambda: registry.branch_binding(context_id, branch)
                 )
+            while True:
+                checked = None
                 if isinstance(binding, ToolError):
                     return binding
-                try:
-                    checked = check_branch(binding, base)
-                except (ValueError, OSError, subprocess.SubprocessError) as exc:
-                    return ToolError(f"Branch check failed: {exc}", "validation")
-            result = registry._on_loop(
-                lambda: registry.create_run(
-                    name, task, task_id=task_id,
-                    context=context, context_id=context_id,
-                    branch_name=branch, base_branch=base, checked=checked,
-                    timeout=timeout_s,
+                if binding is not None:
+                    try:
+                        checked = check_branch(binding, base)
+                    except (ValueError, OSError, subprocess.SubprocessError) as exc:
+                        fresh = registry._on_loop(
+                            lambda: registry.branch_binding(context_id, branch)
+                        )
+                        if (isinstance(fresh, BranchBinding) and fresh == binding
+                                and fresh.revision != binding.revision):
+                            binding = fresh
+                            continue
+                        return ToolError(f"Branch check failed: {exc}", "validation")
+                result = registry._on_loop(
+                    lambda: registry.create_run(
+                        name, task, task_id=task_id,
+                        context=context, context_id=context_id,
+                        branch_name=branch, base_branch=base, checked=checked,
+                        timeout=timeout_s,
+                    )
                 )
-            )
+                if not isinstance(result, BranchBinding):
+                    break
+                binding = result
             if isinstance(result, int):
                 label = registry._on_loop(lambda: registry.run_label(result))
                 warnings, flags, key = registry._on_loop(

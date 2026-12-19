@@ -759,3 +759,94 @@ async def test_worktree_root_rejects_link_to_scratch(tmp_path, monkeypatch):
     reply = await _refusal(registry, provider, request, branch_name="agent/x")
     assert "worktrees" in reply
     assert not list((tmp_path / "scratch").iterdir())
+
+
+@needs_git
+@pytest.mark.asyncio
+@pytest.mark.parametrize("join", [True, False])
+@pytest.mark.parametrize("handler", [False, True])
+async def test_admission_rechecks_changed_checkout(tmp_path, monkeypatch, join, handler):
+    """Hold the handoff after a real probe, then complete creation or removal."""
+    import threading
+
+    from ayder_cli.agents.tool import create_agent_handler
+    from ayder_cli.agents.worktree import BranchBinding, check_branch
+    from tests.agents.test_integration import context_id
+
+    occupied, active = Stall(), Stall()
+    repo, registry, provider, request = _branch_session(
+        tmp_path, monkeypatch, [occupied, chunk("ok")], [active, chunk("ok")],
+        [chunk("ok")],
+    )
+    checked = asyncio.Event()
+    resume = threading.Event()
+    loop = asyncio.get_running_loop()
+
+    class Handoff:
+        """Forward all operations, gating only the second trip to the loop."""
+
+        trips = 0
+
+        def __getattr__(self, name):
+            return getattr(registry, name)
+
+        def _on_loop(self, fn):
+            self.trips += 1
+            if self.trips == 2:
+                loop.call_soon_threadsafe(checked.set)
+                resume.wait()
+            return registry._on_loop(fn)
+
+    target = "agent/x"
+    key = None
+    try:
+        await dispatch(request)
+        await occupied.entered.wait()
+        first = await dispatch(
+            request, 2, branch_name=target, context="preserved" if join else "temp"
+        )
+        if join:
+            key = context_id(first)
+        else:
+            occupied.release.set()
+            await active.entered.wait()
+        branch = None if join else target
+        opts = dict(branch_name=branch, context_id=key)
+        if handler:
+            call = create_agent_handler(Handoff())
+            pending = asyncio.create_task(asyncio.to_thread(
+                call, action="call", name="a", task="next", **opts
+            ))
+            await checked.wait()
+        else:
+            binding = registry.branch_binding(key, branch)
+            proof = await asyncio.to_thread(check_branch, binding, None)
+            assert proof.existing is not join
+            assert bool(proof.checkouts) is not join
+
+        if join:
+            occupied.release.set()
+            await active.entered.wait()
+            assert _git(repo, "branch", "--list", target)
+        else:
+            active.release.set()
+            await result_of(request, 2)
+            assert target not in _git(repo, "worktree", "list")
+        resume.set()
+        if handler:
+            reply = await pending
+            assert not isinstance(reply, ToolError) and "run #3" in reply
+        else:
+            fresh = registry.create_run("a", "next", checked=proof, **opts)
+            assert isinstance(fresh, BranchBinding), fresh
+            assert len(registry.snapshot()) == 2
+            proof = await asyncio.to_thread(check_branch, fresh, None)
+            assert registry.create_run("a", "next", checked=proof, **opts) == 3
+        active.release.set()
+        await result_of(request, 3)
+        assert provider.calls == 3
+    finally:
+        resume.set()
+        occupied.release.set()
+        active.release.set()
+        await registry.stop_and_settle()

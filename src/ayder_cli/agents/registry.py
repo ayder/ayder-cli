@@ -159,6 +159,7 @@ class AgentRegistry:
         self._tasks: dict[int, asyncio.Task[None]] = {}
         self._active: dict[int, AgentRunner] = {}  # run_id -> runner
         self._contexts: dict[str, LiveContext] = {}
+        self._branch_revision = 0
         self._branches: dict[str, LiveContext | AgentRun] = {}
         self._closing = False
         self._destroy_waiters: set[asyncio.Task] = set()
@@ -348,7 +349,10 @@ class AgentRegistry:
                 )
             branch = kept.branch
             identity = live.identity
-        return BranchBinding(str(self._project_ctx.root), self.clear_epoch, identity, branch)
+        return BranchBinding(
+            str(self._project_ctx.root), self.clear_epoch, identity, branch,
+            self._branch_revision,
+        )
 
     def _branch_conflict(self, branch: str, owner: LiveContext | AgentRun) -> ToolError:
         if isinstance(owner, AgentRun):
@@ -380,7 +384,7 @@ class AgentRegistry:
         timeout: int | None = None,
         context_id: str | None = None,
         context: str | None = None,
-    ) -> int | str:
+    ) -> int | str | BranchBinding:
         """Create an AgentRun and schedule it. MUST run on the event loop.
 
         Returns run_id (int) or an error string. When task_id is given it is
@@ -478,6 +482,9 @@ class AgentRegistry:
             return binding
         if checked and checked.binding != binding:
             return ToolError("Session or context changed during branch check", "execution")
+        if checked and binding.branch and checked.binding.revision != binding.revision:
+            # Retry the read-only probes outside the loop, before any mutation.
+            return binding
         branch = binding.branch
         start = None
         notice = ""
@@ -539,6 +546,7 @@ class AgentRegistry:
             destination = directory / f"{slugify_branch(branch)}-{token}"
             run.planned_worktree_path = self._project_ctx.to_relative(destination)
             self._branches[branch] = self._contexts[kept.id] if kept else run
+            self._branch_revision += 1
         self._runs[run_id] = run
         logger.debug("agent dispatch: run #{} agent='{}' gen={} task_id={} branch={}",
                      run_id, name, self._current_generation, resolved_task_id or "-", branch or "-")
@@ -577,6 +585,7 @@ class AgentRegistry:
                         # Read after the lock. An earlier turn may have created it.
                         base_branch = live.creation_commit
                         live.setting_up = wt_dir
+                        self._branch_revision += 1
                     try:
                         await asyncio.to_thread(
                             add_worktree, repo_root, wt_dir, run.branch_name, base_branch
@@ -593,6 +602,7 @@ class AgentRegistry:
                             live.restored_branch = False
                         worktree_path = wt_dir
                         self._session_worktrees.add(wt_dir)
+                        self._branch_revision += 1
                         run.worktree_path = run.planned_worktree_path
                         project_ctx = ProjectContext(
                             wt_dir, scratch_dir=self._project_ctx.scratch_dir
@@ -604,6 +614,7 @@ class AgentRegistry:
                     finally:
                         if live:
                             live.setting_up = None
+                            self._branch_revision += 1
                 if run.stop_requested:
                     outcome = AgentRunOutcome("cancelled", "Stopped during setup.", "cancelled", None)
                 if outcome is None:
@@ -676,6 +687,7 @@ class AgentRegistry:
                     logger.exception("worktree cleanup failed: {}", worktree_path)
                 finally:
                     self._session_worktrees.discard(worktree_path)
+                    self._branch_revision += 1
             if run.stop_requested and (outcome is None or outcome.status != "cancelled"):
                 outcome = AgentRunOutcome("cancelled", "Run stopped.", "cancelled", None)
             self._settle(run, outcome)
@@ -694,6 +706,7 @@ class AgentRegistry:
         self._tasks.pop(run.run_id, None)
         if run.branch_name and self._branches.get(run.branch_name) is run:
             del self._branches[run.branch_name]
+            self._branch_revision += 1
         if outcome is not None:
             run.status = outcome.status
             run.result = outcome.content
@@ -904,6 +917,7 @@ class AgentRegistry:
                         )
                     if history.branch:
                         self._branches.pop(history.branch, None)
+                        self._branch_revision += 1
                     del self._contexts[history.id]
                     dropped.append(history.id)
                 history.names.remove(name)
@@ -933,6 +947,7 @@ class AgentRegistry:
             self._contexts[history.id] = live
             if history.branch:
                 self._branches[history.branch] = live
+                self._branch_revision += 1
 
     async def finish_session(self) -> tuple[list[AgentContext], list[AgentDefinition]]:
         """Settle turns while the loop is alive. Quit leaves scratch in place."""
@@ -970,6 +985,7 @@ class AgentRegistry:
                 )
             self._contexts.clear()
             self._branches.clear()
+            self._branch_revision += 1
             self.catalog.clear_session()
             self.clear_provider_blocks()
         finally:
@@ -999,6 +1015,7 @@ class AgentRegistry:
         for wt in list(self._session_worktrees):
             remove_worktree(repo_root, wt)
             self._session_worktrees.discard(wt)
+            self._branch_revision += 1
 
     def clear_provider_blocks(self) -> None:
         """Only a new user input can lift a provider failure."""

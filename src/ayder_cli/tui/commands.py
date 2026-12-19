@@ -1497,8 +1497,7 @@ def handle_agent(app: "AyderApp", args: str, chat_view: "ChatView") -> None:
             f"Agent '{agent_name}' dispatched as run #{run_id}.\n"
             'Use agent(action="status") / agent(action="read_result") to collect it.'
         )
-    else:
-        # Error — error string returned
+    elif isinstance(result, str):
         chat_view.add_system_message(result)
 
     # Update activity bar with agent count and start timer

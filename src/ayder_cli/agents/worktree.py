@@ -10,7 +10,7 @@ from __future__ import annotations
 import os
 import re
 import subprocess
-from dataclasses import dataclass
+from dataclasses import dataclass, field
 from pathlib import Path
 
 from ayder_cli.core.context import PathOutsideSandboxError, ProjectContext
@@ -98,6 +98,7 @@ class BranchBinding:
     epoch: int
     identity: object | None
     branch: str | None
+    revision: int = field(compare=False)
 
 
 @dataclass(frozen=True)
