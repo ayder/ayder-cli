@@ -11,7 +11,10 @@ from ayder_cli.core.context import ProjectContext, PathOutsideSandboxError
 
 
 _FILE_MISSING = "file missing"
-IMPORT_HINT = "No project agents. Run `ayder agent import` to import from the config."
+IMPORT_HINT = (
+    "No agents. `ayder agent import` writes to ~/.ayder/agents/ by default. "
+    "Add `--project` for this project only."
+)
 
 
 FileLayer = tuple[dict[str, str], dict[str, str]]

@@ -262,6 +262,7 @@ async def test_empty_catalog_suggests_import(tmp_path, monkeypatch, remove):
             assert not isinstance(app.screen, AgentListScreen)
             text = "\n".join(s.text for s in app.screen._compositor.render_strips())
             assert "ayder agent import" in text
+            assert "~/.ayder/agents/" in text and "--project" in text
 
 
 @pytest.mark.anyio

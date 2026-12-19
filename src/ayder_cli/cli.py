@@ -194,11 +194,18 @@ def create_parser() -> argparse.ArgumentParser:
     # The metavar keeps the old commands out of usage lines and help.
     subparsers = parser.add_subparsers(dest="subcommand", metavar="{agent,plugin}")
 
-    agents = subparsers.add_parser("agent", help="Manage project agent files")
+    agents = subparsers.add_parser("agent", help="Manage agent files")
     agent_verbs = agents.add_subparsers(dest="agent_verb", required=True)
-    agent_verbs.add_parser("list", help="List project agents")
+    agent_verbs.add_parser("list", help="List project and user agents")
 
-    importer = agent_verbs.add_parser("import", help="Import agents from config.toml")
+    importer = agent_verbs.add_parser(
+        "import",
+        help="Import from config.toml into ~/.ayder/agents/ or use --project",
+        description="Import agents from config.toml into ~/.ayder/agents/ by default.",
+    )
+    importer.add_argument(
+        "--project", action="store_true", help="Write to this project's .ayder/agents/"
+    )
     importer.add_argument("names", nargs="*", metavar="NAME")
     importer.add_argument("--force", action="store_true", help="Replace existing files")
 
@@ -371,7 +378,7 @@ def main():
         if args.agent_verb == "import":
             from ayder_cli.agents.importer import import_agents
 
-            sys.exit(import_agents(catalog, args.names, args.force))
+            sys.exit(import_agents(catalog, args.names, args.force, project=args.project))
         snapshot = catalog.scan()
         if snapshot.problem:
             print(snapshot.problem)

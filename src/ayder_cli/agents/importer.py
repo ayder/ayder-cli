@@ -33,7 +33,9 @@ def _write_file(path: Path, text: str, force: bool) -> None:
         Path(temp.name).unlink(missing_ok=True)
 
 
-def import_agents(catalog: AgentCatalog, names: list[str], force: bool) -> int:
+def import_agents(
+    catalog: AgentCatalog, names: list[str], force: bool, *, project: bool = False
+) -> int:
     """Convert requested tables independently and report all refusals."""
     try:
         raw = read_config()
@@ -65,7 +67,7 @@ def import_agents(catalog: AgentCatalog, names: list[str], force: bool) -> int:
         if folder_blocked:
             continue
         try:
-            directory = catalog.directory()
+            directory = catalog.directory(user=not project)
         except ValueError as exc:
             print(exc)
             folder_blocked = True
@@ -75,7 +77,7 @@ def import_agents(catalog: AgentCatalog, names: list[str], force: bool) -> int:
         path = directory / f"{name}.md"
         try:
             if not force and os.path.lexists(path):
-                print(f"Skipped existing {path.name}")
+                print(f"Skipped existing {path}")
                 continue
             values = tables[name]
             if not isinstance(values, dict):
@@ -102,7 +104,7 @@ def import_agents(catalog: AgentCatalog, names: list[str], force: bool) -> int:
             print(f"{name}: cannot write agent file")
             result = 1
             continue
-        print(f"Imported {path.name}")
+        print(f"Imported {path}")
         if definition.provider is not None and definition.provider not in profiles:
             print(
                 f"Warning: {name} names missing provider profile {definition.provider!r}"

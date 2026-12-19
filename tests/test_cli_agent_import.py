@@ -1,4 +1,6 @@
-"""The importer reads raw config and confines every write to the project."""
+"""The importer reads raw config and confines writes to the selected root."""
+
+from dataclasses import replace
 
 import pytest
 
@@ -17,6 +19,10 @@ def setup(tmp_path, tables="", base=CONFIG):
 
 
 def run(env, *args, code=0, options=()):
+    return checked_import(env, "--project", *args, code=code, options=options)
+
+
+def checked_import(env, *args, code=0, options=()):
     paths = [env.home / ".ayder/config.toml", env.cfg]
     before = [p.read_bytes() for p in paths]
     p = env.run(*options, "agent", "import", *args)
@@ -257,3 +263,81 @@ def test_reserved_command_import(tmp_path, name):
     assert name in output and "name" in output
     assert "reserved" in output.lower() and "/agent" in output
     assert not (folder / f"{name}.md").exists()
+
+
+def test_default_import_shared_across_projects(tmp_path):
+    env, project = setup(tmp_path, "[agents.other]")
+    home = env.home / ".ayder/agents"
+    env.cfg.write_text(CONFIG + '[agents.a]\nsystem_prompt="shared"\n[agents.b]')
+    options = ("-c", str(env.cfg))
+    out = checked_import(env, "a", options=options)
+    assert str(home) in out and not project.exists()
+    assert list(home.iterdir()) == [home / "a.md"]
+    assert read(home, "a").system_prompt == "shared"
+    second = replace(env, work=tmp_path / "second")
+    second.work.mkdir()
+    listing = second.run("agent", "list")
+    assert listing.returncode == 0 and " | user" in listing.stdout
+    project.mkdir(parents=True)
+    local = project / "a.md"
+    local.write_bytes(b"local")
+    env.cfg.write_text(CONFIG + '[agents.a]\nsystem_prompt="updated"')
+    skipped = checked_import(env, "a", options=options)
+    assert str(home) in skipped and "skip" in skipped.lower()
+    assert read(home, "a").system_prompt == "shared"
+    assert str(home) in checked_import(env, "a", "--force", options=options)
+    assert read(home, "a").system_prompt == "updated"
+    assert local.read_bytes() == b"local"
+
+
+def test_project_import_ignores_home_collision(tmp_path):
+    env, project = setup(tmp_path, '[agents.a]\nsystem_prompt="new"')
+    shared = env.home / ".ayder/agents/a.md"
+    shared.parent.mkdir()
+    shared.write_bytes(b"shared")
+    assert str(project) in run(env, "a")
+    assert read(project, "a").system_prompt == "new"
+    local = project / "a.md"
+    local.write_bytes(b"old")
+    assert str(project) in run(env, "a") and local.read_bytes() == b"old"
+    assert str(project) in run(env, "a", "--force")
+    assert read(project, "a").system_prompt == "new"
+    assert shared.read_bytes() == b"shared"
+
+
+def test_import_shared_destination(tmp_path):
+    env, _ = setup(tmp_path, "[agents.a]")
+    env = replace(env, work=env.home)
+    folder = env.home / ".ayder/agents"
+    assert str(folder) in checked_import(env, "a")
+    out = run(env, "a")
+    assert str(folder) in out and "skip" in out.lower()
+    assert list(folder.iterdir()) == [folder / "a.md"]
+    listing = env.run("agent", "list")
+    assert listing.returncode == 0 and " | project" in listing.stdout
+
+
+def test_home_import_boundaries(tmp_path):
+    env, project = setup(tmp_path, "[agents.a]\n[agents.b]")
+    home = env.home / ".ayder/agents"
+    outside = tmp_path / "outside"
+    outside.mkdir()
+    home.symlink_to(outside)
+    for flags in ((), ("--force",)):
+        out = checked_import(env, *flags, code=1)
+        assert out.count(".ayder/agents: outside home") == 1
+        assert not list(outside.iterdir()) and not project.exists()
+    home.unlink()
+    roles = env.home / "roles"
+    roles.mkdir()
+    home.symlink_to(roles)
+    checked_import(env, "a")
+    assert read(roles, "a").name == "a"
+    target = outside / "target"
+    target.write_bytes(b"sentinel")
+    link = roles / "b.md"
+    link.symlink_to(target)
+    assert "skip" in checked_import(env, "b").lower() and link.is_symlink()
+    checked_import(env, "b", "--force")
+    assert not link.is_symlink() and read(roles, "b").name == "b"
+    assert target.read_bytes() == b"sentinel"
