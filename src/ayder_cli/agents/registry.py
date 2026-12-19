@@ -157,6 +157,7 @@ class AgentRegistry:
         self._tasks: dict[int, asyncio.Task[None]] = {}
         self._active: dict[int, AgentRunner] = {}  # run_id -> runner
         self._contexts: dict[str, LiveContext] = {}
+        self._destroying: set[tuple[str, str | None]] = set()
         self._run_counter: int = 0
         self._runs: dict[int, AgentRun] = {}
         self._current_generation: int = 0
@@ -289,6 +290,16 @@ class AgentRegistry:
     def list_agents(self) -> list[dict[str, Any]]:
         return self.list_payload()["agents"]
 
+    def create_definition(
+        self, item: AgentDefinition, *, replace: bool, save: bool
+    ) -> None:
+        if replace and any(name == item.name for name, _ in self._destroying):
+            raise ValueError(f"Agent {item.name!r} has a destroy in progress")
+        self.catalog.create(item, replace=replace, save=save)
+
+    def _releasing(self, name: str, key: str | None) -> bool:
+        return (name, None) in self._destroying or (name, key) in self._destroying
+
     def create_run(
         self,
         name: str,
@@ -311,6 +322,10 @@ class AgentRegistry:
         (clamped to [_MIN_AGENT_TIMEOUT, _MAX_AGENT_TIMEOUT]); None uses the
         default. Returns run_id (int) or a ToolError: `validation` for a bad
         request, `execution` when the registry cannot dispatch now."""
+        if context_id is not None and not isinstance(context_id, str):
+            return ToolError("Invalid context_id", "validation")
+        if self._releasing(name, context_id):
+            return ToolError(f"Agent {name!r} has a destroy in progress", "execution")
         snapshot = self.catalog.scan()
         if snapshot.problem:
             return ToolError(snapshot.problem, "validation")
@@ -394,6 +409,10 @@ class AgentRegistry:
             if live is None:
                 return ToolError(f"Unknown context {context_id}", "validation")
             kept = live.history
+            if all(self._releasing(owner, context_id) for owner in kept.names):
+                return ToolError(
+                    f"Context {context_id} has a destroy in progress", "execution"
+                )
             if branch is not None and kept.branch != branch:
                 location = f"branch {kept.branch}" if kept.branch else "the project directory"
                 return ToolError(
@@ -709,6 +728,63 @@ class AgentRegistry:
         if not cancelled and not stopping:
             payload["message"] = "Nothing to stop."
         return payload
+
+    async def destroy(self, name: str, context_id: str | None = None) -> dict | ToolError:
+        """Drain the selected runs before releasing this agent's references."""
+        if any(
+            owner == name and (context_id is None or key in (None, context_id))
+            for owner, key in self._destroying
+        ):
+            return ToolError(f"Agent {name!r} has a destroy in progress", "execution")
+        histories = [
+            live.history for key, live in self._contexts.items()
+            if (context_id is None or key == context_id) and name in live.history.names
+        ]
+        if context_id is not None and not histories:
+            return ToolError(
+                f"Agent {name!r} does not own context {context_id}", "validation"
+            )
+        runs = [
+            run for run in self._runs.values()
+            if run.agent_name == name and (context_id is None or run.context_id == context_id)
+        ]
+        if not histories and self.get_status(name) is None and not any(
+            run.status in ("queued", "working") for run in runs
+        ):
+            return ToolError(f"Unknown agent {name!r}", "validation")
+
+        scope = (name, context_id)
+        self._destroying.add(scope)
+        try:
+            self._stop_runs(runs)
+            for run in runs:
+                await run.done_event.wait()
+                await run.wait_for_tools()
+
+            dropped = []
+            for history in histories:
+                # Another owner may have left while we drained. The last
+                # release guards the id through the entire filesystem operation.
+                if history.names == {name}:
+                    try:
+                        await asyncio.to_thread(
+                            history.remove_scratch, self._project_ctx.scratch_dir
+                        )
+                    except OSError as exc:
+                        return ToolError(
+                            f"Cannot remove scratch for {history.id}: {exc}", "execution"
+                        )
+                    del self._contexts[history.id]
+                    dropped.append(history.id)
+                history.names.remove(name)
+            if context_id is None:
+                self.catalog.remove_session(name)
+            reply: dict = {"dropped": dropped}
+            if not histories:
+                reply["message"] = f"Agent {name!r} had no context references."
+            return reply
+        finally:
+            self._destroying.remove(scope)
 
     def cancel(self, name: str) -> bool:
         """Compatibility adapter for /agent cancel."""

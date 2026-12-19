@@ -41,6 +41,9 @@ _AGENT_USAGE = "\n".join([
     "",
     "Use stop with name to stop all runs of an agent or run_id for one run. "
     "Queued runs cancel immediately. Collect working runs after they settle.",
+    "Use destroy with name and context_id to release one conversation. Omit "
+    "context_id to stop all runs and remove the session agent. Project files "
+    "stay intact. The last release deletes the conversation and its scratch.",
     "",
     "**You pull results — they are not delivered automatically.** "
     '`agent(action="call", name=…, task=…)` returns a run id (and echoes the task '
@@ -70,6 +73,7 @@ AGENT_TOOL_DEFINITION = ToolDefinition(
         "dispatched on `action`: list (configured agents), call (dispatch one; "
         "returns a run id immediately), status (your runs this turn), read_result "
         "(collect a finished run by run_id; set wait=true to block up to timeout_s). "
+        "Use stop to interrupt runs and destroy to release conversations. "
         "You PULL results — they are not pushed. When the work is a task file under "
         ".ayder/tasks/, pass its task_id and the harness hands the agent the file itself."
     ),
@@ -79,16 +83,17 @@ AGENT_TOOL_DEFINITION = ToolDefinition(
         "properties": {
             "action": {
                 "type": "string",
-                "enum": ["call", "list", "status", "read_result", "stop"],
+                "enum": ["call", "list", "status", "read_result", "stop", "destroy"],
                 "description": (
                     "list: enumerate configured agents. call: dispatch `name` with "
                     "`task` (+ optional task_id/branch_name/timeout_s). status: list your "
-                    "runs. stop: stop by name or run_id. read_result: collect `run_id` (optionally wait)."
+                    "runs. stop: stop by name or run_id. destroy: release by name "
+                    "and optional context_id. read_result: collect `run_id` (optionally wait)."
                 ),
             },
             "name": {
                 "type": "string",
-                "description": "[call, stop] Exact agent name from action=list.",
+                "description": "[call, stop, destroy] Exact agent name from action=list.",
             },
             "task": {
                 "type": "string",
@@ -105,7 +110,10 @@ AGENT_TOOL_DEFINITION = ToolDefinition(
             },
             "context_id": {
                 "type": "string",
-                "description": "[call] Continue a kept context. Incompatible with temp.",
+                "description": (
+                    "[call] Continue a kept context (never temp). "
+                    "[destroy] Release only this id."
+                ),
             },
             "task_id": {
                 "type": "string",
@@ -321,6 +329,19 @@ def create_agent_handler(registry: AgentRegistry) -> Callable[..., str]:
             reply = registry._on_loop(lambda: registry.stop(name, run_id))
             return reply if isinstance(reply, ToolError) else json.dumps(reply)
 
+        if act == "destroy":
+            if not isinstance(name, str) or not name or run_id is not None:
+                return ToolError("destroy requires name and accepts no run_id", "validation")
+            # Bound only the handoff. A started tool may need arbitrarily
+            # long to finish before its scratch directory can be removed.
+            future = registry._on_loop(
+                lambda: asyncio.run_coroutine_threadsafe(
+                    registry.destroy(name, context_id), asyncio.get_running_loop()
+                )
+            )
+            reply = future.result()
+            return reply if isinstance(reply, ToolError) else json.dumps(reply)
+
         if act == "read_result":
             if run_id is None:
                 return ToolError(
@@ -357,7 +378,7 @@ def create_agent_handler(registry: AgentRegistry) -> Callable[..., str]:
 
         return ToolError(
             json.dumps(
-                {"error": f"Unknown action '{action}'. Valid: call, list, status, read_result, stop."}
+                {"error": f"Unknown action '{action}'. Valid: call, list, status, read_result, stop, destroy."}
             ),
             "validation",
         )
@@ -401,7 +422,7 @@ def make_create_agent_handler(registry: AgentRegistry) -> Callable[..., str]:
                 context=context,
             )
             registry._on_loop(
-                lambda: registry.catalog.create(item, replace=replace, save=save)
+                lambda: registry.create_definition(item, replace=replace, save=save)
             )
         except ValueError as exc:
             return ToolError(str(exc), "validation")

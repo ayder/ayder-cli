@@ -57,7 +57,7 @@ def test_builtin_classification(name, args, expected):
 
 
 @pytest.mark.parametrize("action,expected", [
-    ("list", True), ("status", True), ("read_result", True), ("call", False), ("stop", False)])
+    ("list", True), ("status", True), ("read_result", True), ("call", False), ("stop", False), ("destroy", False)])
 def test_agent_classification(monkeypatch, action, expected):
     """New interface: agent call dispatches a run, so it is a barrier."""
     monkeypatch.setitem(TOOL_DEFINITIONS_BY_NAME, "agent", AGENT_TOOL_DEFINITION)

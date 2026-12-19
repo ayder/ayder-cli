@@ -2,6 +2,7 @@
 
 import asyncio
 import json
+import shutil
 import uuid
 from dataclasses import dataclass, field
 from pathlib import Path
@@ -16,6 +17,24 @@ class AgentContext:
     branch: str | None
     scratch_dir: Path | None
     messages: list[dict] = field(default_factory=list)
+
+    def remove_scratch(self, parent: Path | None) -> None:
+        """Only remove our real, direct child of the session scratch directory."""
+        path = self.scratch_dir
+        if (
+            parent is None or path is None or path.parent != parent
+            or path.name != self.id or self.id in ("", ".", "..")
+        ):
+            return
+        try:
+            if (
+                _owned_private_dir(parent)
+                and parent.resolve() == parent
+                and _owned_private_dir(path)
+            ):
+                shutil.rmtree(path)
+        except FileNotFoundError:
+            pass  # A tool may already have removed the directory.
 
     def summary(self, run_id: int | None) -> dict:
         """Measure the full history before any provider-specific trimming."""

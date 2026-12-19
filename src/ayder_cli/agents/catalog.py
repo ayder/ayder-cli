@@ -88,6 +88,10 @@ class AgentCatalog:
         self.ctx = ctx
         self._session: dict[str, AgentDefinition] = {}
 
+    def remove_session(self, name: str) -> None:
+        """Remove even a session definition currently shadowed by a file."""
+        self._session.pop(name, None)
+
     def create(
         self, item: AgentDefinition, *, replace: bool = False, save: bool = False
     ) -> None:

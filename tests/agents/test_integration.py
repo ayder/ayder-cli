@@ -1839,7 +1839,7 @@ async def repaired_agent_call(registry, args):
 
 
 @pytest.mark.asyncio
-@pytest.mark.parametrize("action", ["stop"])
+@pytest.mark.parametrize("action", ["stop", "destroy"])
 async def test_repaired_agent_control(tmp_path, monkeypatch, action):
     stall = Stall()
     _, registry, _, request = session(tmp_path, monkeypatch, [stall])
@@ -1939,3 +1939,169 @@ async def test_stopped_tool_delays_reuse_only(
     assert len(tool_results(provider, 2)) == 1
     assert "late answer" not in tool_results(provider, 2)[0]
     check_pairs(provider.requests[-1])
+
+
+async def destroy(request, name="a", **options):
+    reply = await request("destroy", name=name, raw=True, **options)
+    assert not isinstance(reply, ToolError), reply
+    return json.loads(reply)
+
+
+@pytest.mark.asyncio
+async def test_destroy_shared_then_last(tmp_path, monkeypatch):
+    folder, registry, _, request = session(tmp_path, monkeypatch, [chunk("ok")])
+    await create(registry, context="preserved")
+    role(folder, name="b")
+    key = await kept_call(request)
+    await collect(request, 1, "ok")
+    scratch = tmp_path / "scratch" / key
+    marker = scratch / "keep"
+    marker.write_text("ok")
+    await kept_call(request, "review", name="b", key=key)
+    await collect(request, 2, "ok")
+    for invalid in ({"name": "a", "context_id": ""}, {"name": "a", "run_id": 1}, {}):
+        error = await request("destroy", raw=True, **invalid)
+        assert isinstance(error, ToolError) and error.category == "validation"
+    assert (await destroy(request, context_id=key))["dropped"] == []
+    a_row, b_row = (await request())["agents"]
+    assert a_row["contexts"] == [] and b_row["contexts"][0]["other_agents"] == []
+    assert marker.read_text() == "ok"
+    await kept_call(request, "again", name="b", key=key)
+    await collect(request, 3, "ok")
+    assert (await destroy(request, "b"))["dropped"] == [key]
+    assert not scratch.exists() and (folder / "b.md").read_text() == "Review."
+    assert isinstance(await request("call", name="b", task="new", context_id=key), ToolError)
+    assert (await destroy(request))["message"]
+    assert [row["name"] for row in (await request())["agents"]] == ["b"]
+    assert (await result_of(request))["status"] == "done"
+
+
+@pytest.mark.asyncio
+async def test_destroy_stops_only_its_scope(tmp_path, monkeypatch):
+    stalls = [Stall() for _ in range(3)]
+    _, registry, _, request = session(
+        tmp_path, monkeypatch, *([s] for s in stalls), slots=3
+    )
+    await create(registry, context="preserved")
+    try:
+        first = await kept_call(request)
+        await asyncio.wait_for(stalls[0].entered.wait(), 5)
+        second = await kept_call(request, "other")
+        await asyncio.wait_for(stalls[1].entered.wait(), 5)
+        await dispatch(request, 3, context="temp")
+        await asyncio.wait_for(stalls[2].entered.wait(), 5)
+        assert (await destroy(request, context_id=first))["dropped"] == [first]
+        assert (await result_of(request))["status"] == "cancelled"
+        assert [r["status"] for r in registry.snapshot()[:2]] == ["working", "working"]
+        assert (await destroy(request))["dropped"] == [second]
+        assert all(r["status"] == "cancelled" for r in registry.snapshot())
+        assert not (await request())["agents"]
+    finally:
+        for stall in stalls:
+            stall.release.set()
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("scoped", [False, True])
+async def test_destroy_hidden_session(tmp_path, monkeypatch, scoped):
+    folder, registry, _, request = session(tmp_path, monkeypatch, [chunk("ok")])
+    await create(registry, context="preserved")
+    key = await kept_call(request)
+    await collect(request, 1, "ok")
+    role(folder)
+    await destroy(request, **({"context_id": key} if scoped else {}))
+    assert (folder / "a.md").read_text() == "Review."
+    (folder / "a.md").unlink()
+    rows = (await request())["agents"]
+    assert [row["source"] for row in rows] == (["session"] if scoped else [])
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("scoped", [False, True])
+@pytest.mark.parametrize("shared", [False, True])
+async def test_destroy_excludes_new_work(tmp_path, monkeypatch, shared, scoped):
+    stall = Stall()
+    hold = stall.release = HoldCancellation()
+    folder, registry, _, request = session(
+        tmp_path, monkeypatch, [stall], [chunk("ok")], slots=2
+    )
+    await create(registry, context="preserved")
+    role(folder, name="b")
+    key = await kept_call(request)
+    await asyncio.wait_for(stall.entered.wait(), 5)
+    if shared:
+        await kept_call(request, "join", name="b", key=key)
+    draining = asyncio.create_task(destroy(request, context_id=key if scoped else None))
+    stopping = asyncio.create_task(hold.stopping.wait())
+
+    def refused(reply):
+        assert isinstance(reply, ToolError) and "destroy" in reply.lower()
+
+    try:
+        await asyncio.wait([draining, stopping], return_when=asyncio.FIRST_COMPLETED)
+        if draining.done():
+            await draining
+            pytest.fail("destroy returned before cancellation cleanup")
+        assert (tmp_path / "scratch" / key).is_dir()
+        assert (await request())["agents"][0]["contexts"][0]["id"] == key
+        refused(await request("call", name="a", task="again", context_id=key))
+        refused(await request("destroy", name="a", raw=True))
+        refused(await create(registry, replace=True))
+        independent = await request("call", name="a", task="separate")
+        if scoped:
+            assert not isinstance(independent, ToolError)
+        else:
+            refused(independent)
+        other = await request("call", name="b", task="again", context_id=key)
+        if shared:
+            assert not isinstance(other, ToolError)
+        else:
+            refused(other)
+    finally:
+        stopping.cancel()
+        hold.finish.set()
+        hold.set()
+    reply = await draining
+    assert reply["dropped"] == ([] if shared else [key])
+    for row in registry.snapshot():
+        if row["run_id"] != 1:
+            await collect(request, row["run_id"], "ok")
+    assert (tmp_path / "scratch" / key).exists() is shared
+
+
+@pytest.mark.asyncio
+async def test_destroy_waits_for_started_tool(tmp_path, monkeypatch, restore_tool_tables):
+    key, control, _, _, request, registry = await held_tool(tmp_path, monkeypatch, False)
+    entered = asyncio.Event()
+
+    async def remove():
+        entered.set()
+        return await registry.destroy("a")
+
+    try:
+        draining = asyncio.create_task(remove())
+        await entered.wait()
+        assert not draining.done()
+        reply = await request("call", name="b", task="join", context_id=key)
+        assert isinstance(reply, ToolError) and "destroy" in reply.lower()
+        assert control.marker.parent.is_dir()
+    finally:
+        control.release.set()
+    assert (await draining)["dropped"] == [key]
+    assert control.written.is_set() and not control.marker.parent.exists()
+
+
+@pytest.mark.asyncio
+async def test_destroy_ignores_swapped_link(tmp_path, monkeypatch):
+    folder, _, _, request = session(tmp_path, monkeypatch, [chunk("ok")])
+    role(folder, KEPT)
+    key = await kept_call(request)
+    await collect(request, 1, "ok")
+    scratch = tmp_path / "scratch" / key
+    scratch.rename(tmp_path / "original")
+    outside = tmp_path / "outside"
+    outside.mkdir()
+    (outside / "keep").write_text("safe")
+    scratch.symlink_to(outside)
+    assert (await destroy(request))["dropped"] == [key]
+    assert (outside / "keep").read_text() == "safe"
