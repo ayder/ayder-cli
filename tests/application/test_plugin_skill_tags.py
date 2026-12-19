@@ -85,18 +85,19 @@ def test_a_skills_only_plugin_is_listed_whatever_the_tags(install_global_plugins
     assert "- plugin:howto (plugin:guide)" in _listed(rt.tool_registry)
 
 
-# -- Agents and /provider keep their own tags (step 8) ---------------------------
+# -- Agents inherit session tags across profile switches ---------------------------
 
 
-def test_an_agent_follows_its_own_tags(install_global_plugins, tmp_path):
-    from ayder_cli.agents.config import AgentConfig
+def test_agent_skill_list_uses_session_tags(install_global_plugins, tmp_path):
+    from ayder_cli.agents.definition import AgentDefinition
     from ayder_cli.core.context import ProjectContext
 
     install_global_plugins(DEMO)
     main = _runtime(tmp_path, CORE_ONLY + ["demo"])
 
     agent = runtime_factory.create_agent_runtime(
-        agent_config=AgentConfig(name="a"),
+        agent_config=AgentDefinition.parse("a.md", "Review."),
+        session_tags=frozenset(CORE_ONLY + ["demo"]),
         parent_config=Config(tool_tags=CORE_ONLY),
         project_ctx=ProjectContext(str(tmp_path)),
         process_manager=MagicMock(),
@@ -104,7 +105,7 @@ def test_an_agent_follows_its_own_tags(install_global_plugins, tmp_path):
     )
 
     assert "- plugin:demo-skill (plugin:demo)" in _listed(main.tool_registry)
-    assert "plugin:demo-skill" not in _listed(agent.tool_registry)
+    assert "plugin:demo-skill" in _listed(agent.tool_registry)
 
 
 def test_after_a_provider_switch_skills_still_follow_the_loops_tags(

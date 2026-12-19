@@ -27,7 +27,8 @@ class ToolDefinition:
     parameters: Dict[str, Any]  # OpenAI "parameters" object
 
     # ---- permission & flags ----
-    permission: str = "r"  # "r", "w", "x", or "http"
+    # Main-session tools may choose a token from canonical arguments.
+    permission: str | Callable[[dict[str, Any]], str] = "r"
     is_terminal: bool = False
     safe_mode_blocked: bool = False
     # Whether consecutive auto-approved calls may run concurrently: a bool, or a
@@ -59,6 +60,9 @@ class ToolDefinition:
     #        a deliberately-bounded payload).
     # Any positive int → custom max_chars for this tool.
     max_result_chars: Optional[int] = None
+
+    # Read-only tools can still have actions unsafe to infer from partial JSON.
+    refuse_repaired: Callable[[dict[str, Any]], bool] | None = None
 
     def to_openai_schema(self) -> Dict[str, Any]:
         """Return the OpenAI function-calling dict for this tool.

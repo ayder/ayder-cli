@@ -6,6 +6,9 @@ from ayder_cli.agents.run import AgentRun
 
 
 class FakeReg:
+    draining = False
+    clear_epoch = 0
+
     def __init__(self, runs):
         self._runs = runs
 
@@ -56,13 +59,15 @@ def test_no_nudge_without_pending():
 
 
 def test_do_clear_bumps_generation():
-    from unittest.mock import MagicMock, patch
+    import asyncio
+    from unittest.mock import AsyncMock, MagicMock, patch
     from ayder_cli.tui.commands import do_clear
     app = MagicMock()
-    app._agent_registry = MagicMock()
+    app._agent_registry = MagicMock(clear_session=AsyncMock())
     app.messages = []
     # do_clear now enqueues via request_turn(prepare=...); run the captured prepare.
-    app.request_turn.side_effect = lambda prepare=None, **kw: prepare() if prepare else None
+    app.request_turn.side_effect = lambda prepare, **kw: asyncio.run(prepare())
     with patch("ayder_cli.tools.builtins.context.snapshot_conversation_for_clear", return_value=None):
         do_clear(app, MagicMock())
+    app._agent_registry.clear_session.assert_awaited_once()
     app._agent_registry.new_generation.assert_called_once()

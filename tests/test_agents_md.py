@@ -13,7 +13,7 @@ from pathlib import Path
 
 import pytest
 
-from ayder_cli.agents.tool import AGENT_TOOL_DEFINITION
+from ayder_cli.agents.tool import AGENT_TOOL_DEFINITION, CREATE_AGENT_TOOL_DEFINITION
 from ayder_cli.tools.definition import TOOL_DEFINITIONS
 
 ROOT = Path(__file__).resolve().parents[1]
@@ -60,7 +60,8 @@ def _table_rows(text: str) -> list[list[str]]:
 
 def _builtin_tools() -> dict[str, tuple[str, ...]]:
     tools = {td.name: td.tags for td in TOOL_DEFINITIONS if td.func_ref.startswith("ayder_cli.")}
-    tools[AGENT_TOOL_DEFINITION.name] = AGENT_TOOL_DEFINITION.tags
+    for definition in (AGENT_TOOL_DEFINITION, CREATE_AGENT_TOOL_DEFINITION):
+        tools[definition.name] = definition.tags
     return tools
 
 
@@ -112,3 +113,32 @@ def test_key_files_exist():
         if not (_documented(f"src/ayder_cli/{rel}") or _documented(rel)):
             missing.append(rel)
     assert not missing, missing
+
+
+def test_dynamic_agents_guide_link():
+    readme = ROOT / "README.md"
+    guide = ROOT / "docs/README_AGENTS.md"
+    config = ROOT / "docs/config.toml.example"
+    fleet = ROOT / "docs/agents"
+
+    def links(page):
+        for target in re.findall(r"\]\(([^)]+)\)", page.read_text(encoding="utf-8")):
+            path, _, anchor = target.partition("#")
+            if "://" not in path:
+                yield (page.parent / path).resolve() if path else page, anchor
+
+    entry = set(links(readme))
+    assert (guide, "") in entry
+    assert guide.is_file()
+    references = set(links(guide))
+    assert (config, "") in references and config.is_file()
+    assert (fleet, "") in references and fleet.is_dir()
+    assert guide.name in config.read_text(encoding="utf-8")
+    for page, links_to_page in ((readme, references), (guide, entry)):
+        anchors = {anchor for target, anchor in links_to_page if target == page and anchor}
+        assert anchors
+        headings = re.findall(r"^#+ (.+)$", page.read_text(encoding="utf-8"), re.M)
+        assert anchors <= {
+            re.sub(r"[^\w -]", "", heading.lower()).replace(" ", "-")
+            for heading in headings
+        }

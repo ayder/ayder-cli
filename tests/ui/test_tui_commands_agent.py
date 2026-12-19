@@ -9,7 +9,7 @@ from ayder_cli.tui.screens import AgentListScreen
 
 def _make_registry(names):
     reg = MagicMock()
-    reg.agents = {n: MagicMock() for n in names}
+    reg.list_payload.side_effect = lambda: {"agents": reg.list_agents()}
     reg.list_agents.return_value = [
         {"name": n, "description": "", "status": "idle", "running_count": 0}
         for n in names
@@ -39,16 +39,6 @@ def _make_app(registry=None):
 
 def test_agent_command_registered():
     assert "/agent" in COMMAND_MAP
-
-
-def test_handle_agent_no_args_with_no_registry_warns():
-    app, _input = _make_app(registry=None)
-    chat_view = MagicMock()
-    handle_agent(app, "", chat_view)
-    chat_view.add_system_message.assert_called_once()
-    msg = chat_view.add_system_message.call_args[0][0]
-    assert "No agents configured" in msg
-    app.push_screen.assert_not_called()
 
 
 def test_handle_agent_no_args_pushes_agent_list_screen():

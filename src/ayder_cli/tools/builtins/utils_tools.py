@@ -98,7 +98,7 @@ def manage_environment_vars(
             )
 
         # Get .env file path (always at project root)
-        env_path = project_ctx.validate_path(".env")
+        env_path = project_ctx.validate_path(".env", allow_added=False)
 
         # Mode-specific validation
         if mode in ["validate", "generate", "set"]:

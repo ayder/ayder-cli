@@ -321,7 +321,7 @@ def test_stats_no_context_manager_returns_error(project_ctx):
 
 
 def test_clear_creates_auto_compact_slot(project_ctx):
-    fake_app = MagicMock()
+    fake_app = MagicMock(_agent_registry=None)
     fake_app._pending_compact = None
     fake_app.messages = [{"role": "user", "content": "x"}]
 
@@ -340,7 +340,7 @@ def test_clear_creates_auto_compact_slot(project_ctx):
 
 
 def test_clear_sets_pending_compact_on_app(project_ctx):
-    fake_app = MagicMock()
+    fake_app = MagicMock(_agent_registry=None)
     fake_app._pending_compact = None
     fake_app.messages = [{"role": "user", "content": "x"}] * 5
 
@@ -359,7 +359,7 @@ def test_clear_sets_pending_compact_on_app(project_ctx):
 
 
 def test_clear_uses_explicit_name_when_provided(project_ctx):
-    fake_app = MagicMock(_pending_compact=None, messages=[])
+    fake_app = MagicMock(_agent_registry=None, _pending_compact=None, messages=[])
 
     context(
         project_ctx=project_ctx,
@@ -399,7 +399,7 @@ def test_clear_writes_recovery_snapshot_with_live_messages(project_ctx):
     """`context(action='clear')` must auto-save the conversation to
     `latest-context-before-clear` BEFORE the deferred wipe so recovery is
     possible without relying on the summary content alone."""
-    fake_app = MagicMock()
+    fake_app = MagicMock(_agent_registry=None)
     fake_app._pending_compact = None
     fake_app.messages = [
         {"role": "system", "content": "You are Claude"},
@@ -429,7 +429,7 @@ def test_clear_writes_recovery_snapshot_with_live_messages(project_ctx):
 
 def test_clear_recovery_snapshot_overwrites_previous(project_ctx):
     """A second clear must overwrite the recovery slot, not version it."""
-    fake_app = MagicMock()
+    fake_app = MagicMock(_agent_registry=None)
     fake_app._pending_compact = None
     fake_app.messages = [{"role": "user", "content": "first"}]
 
@@ -447,7 +447,7 @@ def test_clear_recovery_snapshot_overwrites_previous(project_ctx):
 
 
 def test_clear_returns_projected_counts(project_ctx):
-    fake_app = MagicMock()
+    fake_app = MagicMock(_agent_registry=None)
     fake_app._pending_compact = None
     fake_app.messages = [{"role": "user", "content": "x"}] * 10
 

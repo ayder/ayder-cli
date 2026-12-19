@@ -587,6 +587,22 @@ class TaskEditScreen(ModalScreen[str | None]):
         self.dismiss(None)
 
 
+def context_lines(row: dict) -> list[str]:
+    """Plain context details shared by the picker and chat listing."""
+    lines = []
+    for entry in row.get("contexts", []):
+        peers = ", ".join(entry["other_agents"])
+        run = f"run #{entry['run_id']}" if entry["run_id"] is not None else "idle"
+        place = (entry["branch"] or "project").replace("\n", " ").replace("\r", " ")
+        lines.append(
+            f"{entry['id']} · {place} · {entry['message_count']} messages · "
+            f"{entry['characters']} chars · {run}"
+            + (f" · shared with {peers}" if peers else "")
+            + (f" · {entry['worktree_path']}" if entry.get("worktree_path") else "")
+        )
+    return lines
+
+
 class AgentListScreen(AnswerOnceScreen[str | None]):
     """
     Modal popup listing all configured agents with live status.
@@ -598,18 +614,25 @@ class AgentListScreen(AnswerOnceScreen[str | None]):
 
     REFRESH_INTERVAL = 1.0  # seconds; status pulled from registry
 
-    def __init__(self, registry):
+    def __init__(self, registry, initial: dict | None = None):
         super().__init__()
         self._registry = registry
         self._snapshot: list[dict] = []
         self.selected_index = 0
-        self._refresh_handle = None
+        from textual.timer import Timer
+
+        self._refresh_handle: Timer | None = None
         # Both live-refresh paths below run on a 1 s timer, so each records its
         # stack once and then switches itself off; a persistent failure must not
         # write one traceback per tick.
         self._snapshot_refresh_off = False
         self._display_refresh_off = False
-        self._refresh_snapshot()
+        self._problem: str | None = None
+        if initial is None:
+            self._refresh_snapshot()
+        else:
+            self._snapshot = initial["agents"]
+            self._problem = initial.get("problem")
 
     def _refresh_snapshot(self) -> None:
         """Pull the latest agent rows from the registry."""
@@ -619,7 +642,9 @@ class AgentListScreen(AnswerOnceScreen[str | None]):
         if self._snapshot_refresh_off:
             return                      # gave up refreshing; keep the last rows
         try:
-            self._snapshot = list(self._registry.list_agents())
+            payload = self._registry.list_payload()
+            self._snapshot = payload["agents"]
+            self._problem = payload.get("problem")
         except Exception:  # noqa: BLE001 - registry snapshot guard: a failing refresh disables itself instead of killing the screen
             self._snapshot_refresh_off = True
             logger.opt(exception=True).warning(
@@ -644,9 +669,10 @@ class AgentListScreen(AnswerOnceScreen[str | None]):
                 classes="description",
                 markup=False,
             )
-            yield Static(self._render_list(), id="agent-list", classes="select-list")
+            with VerticalScroll(classes="select-list"):
+                yield Static(self._render_list(), id="agent-list")
             yield Label(
-                "↑↓ to navigate, Enter to fill /agent <name>, Esc to cancel",
+                "↑↓ select, PgUp/PgDn scroll details, Enter to fill /agent <name>, Esc cancel",
                 classes="hint",
             )
 
@@ -671,9 +697,13 @@ class AgentListScreen(AnswerOnceScreen[str | None]):
         """Render the agent list with live status icons."""
         result = Text()
         if not self._snapshot:
-            result.append("  (no agents configured)\n", style="dim")
+            from ayder_cli.agents.catalog import IMPORT_HINT
+
+            result.append(f"  {self._problem or IMPORT_HINT}\n", style="dim")
             return result
 
+        if self._problem:
+            result.append(f"  {self._problem}\n", style="red")
         total = len(self._snapshot)
         half = self.MAX_VISIBLE // 2
         start = max(0, self.selected_index - half)
@@ -697,7 +727,7 @@ class AgentListScreen(AnswerOnceScreen[str | None]):
             status = row.get("status", "unknown")
             count = int(row.get("running_count", 0) or 0)
             description = row.get("description", "") or ""
-            description = description.strip().splitlines()[0] if description else ""
+            description = description.strip().partition("\n")[0]
             if len(description) > 60:
                 description = description[:57] + "..."
 
@@ -721,9 +751,15 @@ class AgentListScreen(AnswerOnceScreen[str | None]):
             result.append(f"  {label}", style=label_style)
             if count > 1:
                 result.append(f" x{count}", style="bold yellow")
-            if description:
+            if source := row.get("source"):
+                result.append(f" ({source})", style="dim")
+            if row.get("problem"):
+                result.append(f"  — {row['problem']}", style="red")
+            elif description:
                 result.append(f"  — {description}", style="dim")
             result.append("\n")
+            for line in context_lines(row):
+                result.append(f"     {line}\n", style="dim")
 
         remaining = total - end
         if remaining > 0:
@@ -742,8 +778,8 @@ class AgentListScreen(AnswerOnceScreen[str | None]):
             return ("✓", "bold green", "completed", "green")
         if status == "timeout":
             return ("⏱", "bold yellow", "timeout", "yellow")
-        if status == "error":
-            return ("✗", "bold red", "error", "red")
+        if status in ("error", "refused"):
+            return ("✗", "bold red", status, "red")
         return ("·", "dim", status, "dim")
 
     def _update_display(self) -> None:

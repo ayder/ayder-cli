@@ -11,7 +11,7 @@ def anyio_backend():
 
 
 def _make_app(messages, pending):
-    app = MagicMock()
+    app = MagicMock(_agent_registry=None)
     app.messages = messages
     app._pending_compact = pending
     app.context_manager = MagicMock()

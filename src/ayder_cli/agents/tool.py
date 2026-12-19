@@ -9,104 +9,160 @@ from __future__ import annotations
 
 import asyncio
 import json
+import subprocess
+from dataclasses import dataclass
 from typing import TYPE_CHECKING, Callable
 
+from ayder_cli.agents.definition import AgentDefinition
 from ayder_cli.agents.registry import _LOOP_ANSWER_MARGIN_S, RegistryLoopTimeout
-from ayder_cli.core.result import ToolError
+from ayder_cli.agents.worktree import BranchBinding, check_branch
+from ayder_cli.core.result import ToolError, ToolSuccess
 from ayder_cli.tools.definition import ToolDefinition, parallel_safe_when
 
 if TYPE_CHECKING:
     from ayder_cli.agents.registry import AgentRegistry
+    from ayder_cli.tools.registry import ToolRegistry
+
+_AGENT_USAGE = """
+## Agent runs
+
+Every main session has `agent` and `create_agent`, even with filtered tags.
+Both require read access except when saving a new role. Background agents
+have their own model, inherit session limits and cannot delegate.
+
+- list returns agents, profiles and any permission flags or folder problems.
+- call takes an exact name and a nonempty task, a task_id, or both. The
+  harness embeds the matching file from .ayder/tasks/ and rejects unknown
+  task IDs. The reply identifies the run and any kept context.
+  The role sets the default context. An existing context_id conflicts with
+  explicit context="temp" or a different branch_name. The run limit defaults
+  to agent_timeout. A timeout_s override is clamped to 1–3600 seconds.
+- status lists runs with IDs, assignments, states and unread-result flags.
+- read_result takes run_id. It returns the current state or the finished result
+  with any error and saved note_path. The default is wait=false. With
+  wait=true, timeout_s limits the wait (default 60 seconds).
+- stop takes either run_id or name. It returns cancelled and stopping IDs.
+- destroy takes name and optionally context_id. It returns dropped contexts,
+  any remaining owners, discarded file counts and cleanup failures.
+"""
 
 AGENT_TOOL_DEFINITION = ToolDefinition(
     name="agent",
-    description=(
-        "Discover and delegate to specialized background agents. Single tool, "
-        "dispatched on `action`: list (configured agents), call (dispatch one; "
-        "returns a run id immediately), status (your runs this turn), read_result "
-        "(collect a finished run by run_id; set wait=true to block up to timeout_s). "
-        "You PULL results — they are not pushed. When the work is a task file under "
-        ".ayder/tasks/, pass its task_id and the harness hands the agent the file itself."
-    ),
+    description="Background agent discovery, dispatch, results and lifecycle.",
     description_template="agent `{action}`",
     parameters={
         "type": "object",
         "properties": {
             "action": {
                 "type": "string",
-                "enum": ["call", "list", "status", "read_result"],
-                "description": (
-                    "list: enumerate configured agents. call: dispatch `name` with "
-                    "`task` (+ optional task_id/branch_name/timeout_s). status: list your "
-                    "runs. read_result: collect `run_id` (optionally wait)."
-                ),
+                "enum": ["call", "list", "status", "read_result", "stop", "destroy"],
+                "description": "Operation on the catalog, runs or kept contexts.",
             },
             "name": {
                 "type": "string",
-                "description": "[call] Exact agent name from action=list.",
+                "description": "[call, stop, destroy] Exact agent name from action=list.",
             },
             "task": {
                 "type": "string",
-                "description": (
-                    "[call] The agent's entire user turn — it has no other context. Optional "
-                    "ONLY when task_id is given; otherwise concrete and non-empty: what to do, "
-                    "the files/branch, the acceptance criteria."
-                ),
+                "description": "[call] New instructions, optional with a task_id.",
+            },
+            "context": {
+                "type": "string",
+                "enum": ["temp", "preserved"],
+                "description": "[call] Context mode for a new conversation.",
+            },
+            "context_id": {
+                "type": "string",
+                "description": "[call, destroy] ID of a preserved conversation.",
             },
             "task_id": {
                 "type": "string",
-                "description": (
-                    "[call] Optional task this implements, e.g. 'TASK-003' (or '3'). Resolved "
-                    "against .ayder/tasks/ and FAILS FAST if missing; on resolution the file is "
-                    "embedded in the agent's prompt."
-                ),
+                "description": "[call] Project task identifier, e.g. TASK-003 or 3.",
             },
             "branch_name": {
                 "type": "string",
                 "description": (
-                    "[call] Optional git branch the agent must work and COMMIT on, e.g. "
-                    "'agent/add-auth'. Folded into the agent's instructions."
+                    "[call] Local branch for an isolated Git worktree, e.g. "
+                    "'agent/add-auth'. The harness creates it if missing."
                 ),
             },
             "base_branch": {
                 "type": "string",
                 "description": (
-                    "[call] Optional base ref the worktree branch forks from "
-                    "(default: the repo's detected default branch)."
+                    "[call] Starting point for a new branch only."
                 ),
             },
             "run_id": {
                 "type": "integer",
-                "description": "[read_result] The run id from action=call / action=status.",
+                "description": "[read_result, stop] The run id from action=call / action=status.",
             },
             "wait": {
                 "type": "boolean",
-                "description": "[read_result] Block until the agent finishes (default false).",
+                "description": "[read_result] Whether to wait for completion.",
             },
             "timeout_s": {
                 "type": "integer",
-                "description": (
-                    "[call] Max seconds the agent may run before it is timed out "
-                    "(default: the configured agent_timeout). Raise it for long "
-                    "spec / plan / review tasks, and after a timeout failure re-dispatch "
-                    "with a larger value. [read_result] Max seconds to block when "
-                    "wait=true (default 60)."
-                ),
+                "description": "[call] Run limit. [read_result] Wait limit. Both in seconds.",
             },
         },
         "required": ["action"],
     },
     permission="r",
+    refuse_repaired=lambda args: str(args.get("action", "")).strip().lower()
+    in ("stop", "destroy"),
     parallel_safe=parallel_safe_when("action", "list", "status", "read_result"),
-    tags=("core", "agents"),
+    tags=("agents",),
     max_result_chars=0,
-    system_prompt="",
+    system_prompt=_AGENT_USAGE,
 )
 
 
+def register_agent_tool(tools: ToolRegistry, registry: AgentRegistry) -> None:
+    """Bind both agent tools to the main session."""
+    tools.register_dynamic_tool(AGENT_TOOL_DEFINITION, create_agent_handler(registry))
+    tools.register_dynamic_tool(
+        CREATE_AGENT_TOOL_DEFINITION, make_create_agent_handler(registry)
+    )
+
 
 # Terminal statuses that mean the run failed; collecting one is a ToolError.
-_FAILED_STATUSES = ("error", "timeout", "cancelled")
+_FAILED_STATUSES = ("error", "timeout", "cancelled", "refused")
+
+
+REPORT_OUTCOME = ToolDefinition(
+    name="report_outcome",
+    description=(
+        "Report refused if the task requires something you cannot do, or error "
+        "if you cannot complete it. Follow with your final message."
+    ),
+    parameters={
+        "type": "object",
+        "properties": {
+            "status": {"type": "string", "enum": ["refused", "error"]},
+            "reason": {"type": "string", "description": "Why you cannot finish."},
+        },
+        "required": ["status", "reason"],
+    },
+    system_prompt=(
+        "\nIf the task requires a tool or permission you lack, call report_outcome "
+        "with status refused and a reason, then give your final answer. "
+        "Use status error for other failures.\n"
+    ),
+)
+
+
+@dataclass
+class OutcomeRecorder:
+    """One agent run's last valid report, independent of the turn outcome."""
+
+    status: str | None = None
+    reason: str = ""
+
+    def record(self, status: str, reason: str) -> ToolSuccess | ToolError:
+        if status not in ("refused", "error"):
+            return ToolError("Status must be refused or error.", "validation")
+        self.status, self.reason = status, reason
+        return ToolSuccess("Outcome recorded. End with your final message now.")
 
 
 def create_agent_handler(registry: AgentRegistry) -> Callable[..., str]:
@@ -123,6 +179,8 @@ def create_agent_handler(registry: AgentRegistry) -> Callable[..., str]:
         name: str | None = None,
         task: str = "",
         task_id: str | None = None,
+        context: str | None = None,
+        context_id: str | None = None,
         branch_name: str | None = None,
         base_branch: str | None = None,
         run_id: int | None = None,
@@ -133,6 +191,7 @@ def create_agent_handler(registry: AgentRegistry) -> Callable[..., str]:
         try:
             return _handle_agent(
                 action=action, name=name, task=task, task_id=task_id,
+                context=context, context_id=context_id,
                 branch_name=branch_name, base_branch=base_branch,
                 run_id=run_id, wait=wait, timeout_s=timeout_s,
             )
@@ -154,6 +213,8 @@ def create_agent_handler(registry: AgentRegistry) -> Callable[..., str]:
         name: str | None = None,
         task: str = "",
         task_id: str | None = None,
+        context: str | None = None,
+        context_id: str | None = None,
         branch_name: str | None = None,
         base_branch: str | None = None,
         run_id: int | None = None,
@@ -164,7 +225,7 @@ def create_agent_handler(registry: AgentRegistry) -> Callable[..., str]:
 
         if act == "list":
             return json.dumps(
-                {"agents": registry._on_loop(lambda: registry.list_agents())}, indent=2
+                registry._on_loop(registry.list_payload), indent=2
             )
 
         if act == "status":
@@ -179,22 +240,79 @@ def create_agent_handler(registry: AgentRegistry) -> Callable[..., str]:
                     '(use agent(action="list") to discover names).',
                     "validation",
                 )
-            result = registry._on_loop(
-                lambda: registry.create_run(
-                    name, task, task_id=task_id,
-                    branch_name=branch_name, base_branch=base_branch,
-                    timeout=timeout_s,
+            branch = (branch_name or "").strip() or None
+            base = (base_branch or "").strip() or None
+            binding = None
+            if branch or context_id is not None:
+                binding = registry._on_loop(
+                    lambda: registry.branch_binding(context_id, branch)
                 )
-            )
+            while True:
+                checked = None
+                if isinstance(binding, ToolError):
+                    return binding
+                if binding is not None:
+                    try:
+                        checked = check_branch(binding, base)
+                    except (ValueError, OSError, subprocess.SubprocessError) as exc:
+                        fresh = registry._on_loop(
+                            lambda: registry.branch_binding(context_id, branch)
+                        )
+                        if (isinstance(fresh, BranchBinding) and fresh == binding
+                                and fresh.revision != binding.revision):
+                            binding = fresh
+                            continue
+                        return ToolError(f"Branch check failed: {exc}", "validation")
+                result = registry._on_loop(
+                    lambda: registry.create_run(
+                        name, task, task_id=task_id,
+                        context=context, context_id=context_id,
+                        branch_name=branch, base_branch=base, checked=checked,
+                        timeout=timeout_s,
+                    )
+                )
+                if not isinstance(result, BranchBinding):
+                    break
+                binding = result
             if isinstance(result, int):
                 label = registry._on_loop(lambda: registry.run_label(result))
+                warnings, flags, key = registry._on_loop(
+                    lambda: registry.dispatch_details(result)
+                )
+                location = notice = ""
+                if checked and checked.binding.branch:
+                    path, notice = registry._on_loop(lambda: registry.branch_details(result))
+                    location = f", worktree {path}"
+                permissions = f" Permissions: {', '.join(flags)}." if flags else ""
+                details = " ".join(warnings)
+                kept = f" on context {key} (kept)" if key else ""
                 bound = f" for {label}" if label else ""
                 return (
-                    f"Dispatched '{name}' as run #{result}{bound}. "
+                    f"Dispatched '{name}' as run #{result}{bound}{kept}{location}. "
                     f'Poll with agent(action="status"); collect with '
                     f'agent(action="read_result", run_id={result}).'
+                    + notice
+                    + permissions
+                    + (f" {details}" if details else "")
                 )
             return result
+
+        if act == "stop":
+            reply = registry._on_loop(lambda: registry.stop(name, run_id))
+            return reply if isinstance(reply, ToolError) else json.dumps(reply)
+
+        if act == "destroy":
+            if not isinstance(name, str) or not name or run_id is not None:
+                return ToolError("destroy requires name and accepts no run_id", "validation")
+            # Bound only the handoff. A started tool may need arbitrarily
+            # long to finish before its scratch directory can be removed.
+            future = registry._on_loop(
+                lambda: asyncio.run_coroutine_threadsafe(
+                    registry.destroy(name, context_id), asyncio.get_running_loop()
+                )
+            )
+            reply = future.result()
+            return reply if isinstance(reply, ToolError) else json.dumps(reply)
 
         if act == "read_result":
             if run_id is None:
@@ -232,9 +350,116 @@ def create_agent_handler(registry: AgentRegistry) -> Callable[..., str]:
 
         return ToolError(
             json.dumps(
-                {"error": f"Unknown action '{action}'. Valid: call, list, status, read_result."}
+                {"error": f"Unknown action '{action}'. Valid: call, list, status, read_result, stop, destroy."}
             ),
             "validation",
         )
 
     return handle_agent
+
+
+def make_create_agent_handler(registry: AgentRegistry) -> Callable[..., str]:
+    """Bind session creation to the same loop-owned catalog as dispatch."""
+
+    dispatch = create_agent_handler(registry)
+
+    def create_agent(
+        *,
+        name: str,
+        description: str,
+        system_prompt: str,
+        provider: str | None = None,
+        model: str | None = None,
+        tools: list[str] | None = None,
+        deny_tools: list[str] | None = None,
+        context: str = "temp",
+        replace: bool = False,
+        save: bool = False,
+        task: str | None = None,
+    ) -> str:
+        if not description.strip():
+            return ToolError("Missing description", "validation")
+        if not system_prompt.strip():
+            return ToolError("Missing system_prompt", "validation")
+        try:
+            item = AgentDefinition.from_fields(
+                name,
+                name=name,
+                description=description,
+                system_prompt=system_prompt,
+                provider=provider,
+                model=model,
+                tools=tools,
+                deny_tools=deny_tools,
+                context=context,
+            )
+            registry._on_loop(
+                lambda: registry.create_definition(item, replace=replace, save=save)
+            )
+        except ValueError as exc:
+            return ToolError(str(exc), "validation")
+        except RegistryLoopTimeout as exc:
+            return ToolError(f"{exc}. Check the agent list before retrying.", "execution")
+        except OSError as exc:
+            return ToolError(f"Cannot save {name}.md: {exc.strerror}", "execution")
+        source = "project" if save else "session"
+        created = f"Created {source} agent '{name}'."
+        if task is None:
+            return ToolSuccess(created)
+        result = dispatch(action="call", name=name, task=task)
+        reply = f"{created}\n{result}"
+        if isinstance(result, ToolError):
+            return ToolError(reply, result.category)
+        return ToolSuccess(reply)
+
+    return create_agent
+
+
+CREATE_AGENT_TOOL_DEFINITION = ToolDefinition(
+    name="create_agent",
+    description="Creates a session or project role with optional dispatch.",
+    parameters={
+        "type": "object",
+        "properties": {
+            "name": {"type": "string", "description": "Letters, digits, _ or -."},
+            "description": {"type": "string", "description": "When to use the agent."},
+            "system_prompt": {"type": "string", "description": "The agent's role."},
+            "provider": {"type": "string", "description": "Configured profile name."},
+            "model": {"type": "string", "description": "Model override for the profile."},
+            "tools": {
+                "type": "array",
+                "items": {"type": "string"},
+                "description": "Allowed tool names or * patterns.",
+            },
+            "deny_tools": {
+                "type": "array",
+                "items": {"type": "string"},
+                "description": "Excluded tool names or * patterns.",
+            },
+            "context": {"type": "string", "enum": ["temp", "preserved"]},
+            "save": {"type": "boolean", "description": "Creates a project file."},
+            "replace": {"type": "boolean", "description": "Replaces a session agent."},
+            "task": {"type": "string", "description": "Task for immediate dispatch."},
+        },
+        "required": ["name", "description", "system_prompt"],
+    },
+    tags=("agents",),
+    permission=lambda args: "w" if args.get("save") is True else "r",
+    system_prompt="""
+## Creating agents
+
+create_agent requires a name, a short description and the full role in
+system_prompt. Names contain ASCII letters, digits, _ or - and exclude list,
+cancel, stop and destroy. The default is a session role with temp context.
+The provider field selects a profile (default current). The model field
+overrides its model. The optional tools list accepts names or * patterns.
+Omission allows all available tools. The deny_tools list removes matches.
+
+replace=true can redefine a visible session role. save=true requires write
+permission and creates a new project file. Neither option overwrites project
+or user definitions, even broken ones. A project sharing the user agents
+folder cannot save there. The reply identifies the created role and includes
+the dispatch response if task was supplied. Dispatch failure leaves the role
+in place.
+""",
+)

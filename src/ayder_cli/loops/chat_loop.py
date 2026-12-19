@@ -25,6 +25,7 @@ from typing import TYPE_CHECKING, Any, Callable, List, Protocol, runtime_checkab
 from ayder_cli.application.execution_policy import (
     ExecutionPolicy,
     ExecutionResult,
+    PermissionDeniedError,
     ToolRequest,
 )
 from ayder_cli.core.context_manager import ContextManager, truncate_tool_result
@@ -63,6 +64,9 @@ class ChatLoopConfig:
     pre_iteration_hook: Any | None = None  # async callable(messages) -> None
     session_id: str | None = None
     run_id: int | None = None  # set only for agent loops; None for parent loops
+    agent_permissions: Callable[[], set[str]] | None = field(default=None, kw_only=True)
+    record_denial: Callable[[str, str], None] | None = field(default=None, kw_only=True)
+    track_tool: Callable[[], Callable[[], None]] | None = field(default=None, kw_only=True)
 
 
 @dataclass(frozen=True)
@@ -660,7 +664,10 @@ class ChatLoop:
                                 "(0 = unlimited)."
                             )
                         else:
-                            remedy = "Raise [agents.<name>] max_iterations (0 = unlimited) to allow more."
+                            remedy = (
+                                "Raise max_iterations in .ayder/agents/<name>.md "
+                                "(0 = unlimited) to allow more."
+                            )
                         llm_log.error("Turn stopped after {} LLM calls (max_iterations)", cap)
                         self._fail(
                             end,
@@ -1113,7 +1120,11 @@ class ChatLoop:
                 # tool call while putting the real content in reasoning.
                 parsed_call = parsed_by_call[id(tc)]
                 args, arg_status = parsed_call.args, parsed_call.status
-                refusal = _argument_refusal(tc.function.name, arg_status)
+                from ayder_cli.tools.registry import ungiven_tool_error
+
+                refusal = _argument_refusal(tc.function.name, arg_status, args)
+                if refusal is None:
+                    refusal = ungiven_tool_error(self.registry, tc.function.name)
                 if refusal is not None:
                     rd = {
                         "tool_call_id": tc.id,
@@ -1159,7 +1170,7 @@ class ChatLoop:
                     continue
 
                 runnable.append(tc)
-                if self._tool_needs_confirmation(tc.function.name):
+                if self._tool_needs_confirmation(tc.function.name, parsed_call.arguments()):
                     confirm_ids.add(tc.id)
                 if self._guarded(
                     "parallel_safe predicate", is_parallel_safe, tc.function.name,
@@ -1380,10 +1391,10 @@ class ChatLoop:
         name = tc.function.name
         # The executor's own deep copy of the validated arguments; called directly, it parses them.
         args = (parsed if parsed is not None else _ParsedCall.of(tc.function.arguments)).arguments()
-        policy = ExecutionPolicy(self.config.permissions)
         state = batch if batch is not None else _ToolBatch()
 
         def run() -> dict:
+            finish_tool = None
             settled = False  # True once no exception can leave the worker any more
             reached = False  # True once the call is handed to the policy
             started = 0.0
@@ -1398,15 +1409,28 @@ class ChatLoop:
                             "status": "not_run",
                         }
                     state.started.add(tc.id)
+                    if self.config.track_tool is not None:
+                        finish_tool = self.config.track_tool()
                 reached = True
                 started = time.perf_counter()
+                read_grants = self.config.agent_permissions
+                if read_grants is None:
+                    policy = ExecutionPolicy(self.config.permissions)
+                else:
+                    policy = ExecutionPolicy(set(read_grants()), agent=True)
                 exec_result = policy.execute_with_registry(
                     ToolRequest(name, args),
                     self.registry,
-                    pre_approved=True,
+                    pre_approved=read_grants is None,
                 )
+                if read_grants is not None and self.config.record_denial is not None:
+                    error = exec_result.error
+                    if isinstance(error, PermissionDeniedError):
+                        self.config.record_denial(name, error.required_permission)
                 settled = True
             finally:
+                if finish_tool is not None:
+                    finish_tool()
                 if not settled:
                     # The start check or the policy call raised (e.g. a
                     # middleware's PermissionError). Record the terminal
@@ -1505,10 +1529,16 @@ class ChatLoop:
             "if the result did not change, change approach or ask the user."
         )
 
-    def _tool_needs_confirmation(self, tool_name: str) -> bool:
+    def _tool_needs_confirmation(
+        self, tool_name: str, arguments: dict | None = None
+    ) -> bool:
         """Delegate to shared ExecutionPolicy — same check for CLI and TUI."""
+        if self.config.agent_permissions is not None:
+            return False
         policy = ExecutionPolicy(self.config.permissions)
-        return policy.get_confirmation_requirement(tool_name).requires_confirmation
+        return policy.get_confirmation_requirement(
+            tool_name, arguments=arguments
+        ).requires_confirmation
 
 
 def _plan_tool_segments(
@@ -1536,7 +1566,7 @@ def _plan_tool_segments(
     return segments
 
 
-def _argument_refusal(tool_name: str, status: str) -> str | None:
+def _argument_refusal(tool_name: str, status: str, args: dict) -> str | None:
     """The tool result for a call that must not run, or None if it may run.
 
     Non-object arguments never run (F11). Arguments repaired after being cut
@@ -1548,7 +1578,13 @@ def _argument_refusal(tool_name: str, status: str) -> str | None:
             f"Error: arguments for '{tool_name}' must be a JSON object. "
             "Nothing was executed."
         )
-    if status == "repaired" and TOOL_PERMISSIONS.get(tool_name) != "r":
+    if status == "repaired":
+        from ayder_cli.tools.definition import TOOL_DEFINITIONS_BY_NAME
+
+        definition = TOOL_DEFINITIONS_BY_NAME.get(tool_name)
+        refuse = definition.refuse_repaired if definition else None
+        if TOOL_PERMISSIONS.get(tool_name) == "r" and not (refuse and refuse(args)):
+            return None
         return (
             f"Error: the arguments for '{tool_name}' were cut off (likely the "
             "output token limit), so nothing was executed. Resend the call, "

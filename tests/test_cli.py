@@ -1,10 +1,13 @@
 """Tests for cli.py — coverage for run_command, main(), and task runners."""
 
-import contextlib
 import sys
 import pytest
 from unittest.mock import patch, MagicMock, AsyncMock
 from io import StringIO
+
+from ayder_cli.core.config import Config
+from ayder_cli.core.context import ProjectContext
+from tests.cli_harness import process_hook_isolation, session_factory
 
 
 def _close_coro(coro):
@@ -17,50 +20,10 @@ def _close_coro(coro):
     coro.close()
 
 
-@contextlib.contextmanager
-def _process_hook_isolation():
-    """Snapshot and restore everything ``install_exception_hooks`` mutates.
-
-    ``main()`` installs the excepthook and both signal wrappers process-wide, so
-    a test that calls it leaks them into every later test — and into every later
-    file in the same pytest process. Snapshot the three hook objects and the two
-    ``diagnostics`` flags, clear only the flags so an in-test install is
-    observable, and put all five back afterwards.
-
-    The flags are RESTORED to their entering values rather than reset to False,
-    so a process that legitimately entered with hooks installed leaves this
-    context with its wrappers and its flags still agreeing.
-
-    pytest (and each xdist worker) runs tests on the main thread, so the
-    teardown ``signal.signal`` calls cannot raise ``ValueError``; a genuine
-    failure surfaces as a visible teardown error instead of being swallowed.
-    """
-    import signal
-
-    import ayder_cli.diagnostics as d
-
-    saved_hook = sys.excepthook
-    saved_sigint = signal.getsignal(signal.SIGINT)
-    saved_sigterm = signal.getsignal(signal.SIGTERM)
-    saved_hooks_installed = d._hooks_installed
-    saved_signals_installed = d._signals_installed
-
-    d._hooks_installed = False
-    d._signals_installed = False
-    try:
-        yield
-    finally:
-        sys.excepthook = saved_hook
-        signal.signal(signal.SIGINT, saved_sigint)
-        signal.signal(signal.SIGTERM, saved_sigterm)
-        d._hooks_installed = saved_hooks_installed
-        d._signals_installed = saved_signals_installed
-
-
 @pytest.fixture(autouse=True)
 def _reset_hook_state():
     """Isolate process-level hook state around every test in this module."""
-    with _process_hook_isolation():
+    with process_hook_isolation():
         yield
 
 
@@ -76,7 +39,7 @@ class TestRunCommand:
 
         assert result == 0
         mock_run_loop.assert_called_once_with(
-            "test prompt", permissions={"r"}, agent_mode=False,
+            "test prompt", permissions={"r"},
             system_prompt_override=None,
         )
 
@@ -99,20 +62,7 @@ class TestRunCommand:
 
         assert result == 0
         mock_run_loop.assert_called_once_with(
-            "test prompt", permissions={"r", "w"}, agent_mode=False,
-            system_prompt_override=None,
-        )
-
-    @patch('ayder_cli.cli_runner._run_loop', return_value=0)
-    def test_run_command_agent_mode_propagates(self, mock_run_loop):
-        """--agent flows through run_command -> _run_loop as agent_mode=True."""
-        from ayder_cli.cli_runner import run_command
-
-        result = run_command("build X", permissions={"r"}, agent_mode=True)
-
-        assert result == 0
-        mock_run_loop.assert_called_once_with(
-            "build X", permissions={"r"}, agent_mode=True,
+            "test prompt", permissions={"r", "w"},
             system_prompt_override=None,
         )
 
@@ -120,20 +70,17 @@ class TestRunCommand:
 class TestRunLoop:
     """Test _run_loop helper — the shared CLI→ChatLoop bridge."""
 
-    def test_run_loop_creates_chat_loop(self):
+    def test_run_loop_creates_chat_loop(self, tmp_path):
         """_run_loop must create a ChatLoop with CliCallbacks and call asyncio.run."""
         from ayder_cli.cli_runner import _run_loop
 
         mock_rt = MagicMock()
-        mock_rt.config.model = "test-model"
-        mock_rt.config.num_ctx = 4096
-        mock_rt.config.max_output_tokens = 2048
-        mock_rt.config.stop_sequences = []
-        mock_rt.config.verbose = False
-        mock_rt.config.tool_tags = None
+        mock_rt.project_ctx = ProjectContext(str(tmp_path))
+        mock_rt.config = Config(model="test-model")
+        mock_rt.tool_registry.project_plugins = []
         mock_rt.system_prompt = "system"
 
-        with patch('ayder_cli.cli_runner.create_runtime', return_value=mock_rt) as mock_create, \
+        with patch('ayder_cli.cli_runner.create_runtime', side_effect=session_factory(mock_rt)) as mock_create, \
              patch('ayder_cli.cli_runner.asyncio.run', side_effect=_close_coro) as mock_asyncio_run:
             result = _run_loop("hello", permissions={"r"})
 
@@ -141,20 +88,17 @@ class TestRunLoop:
         mock_create.assert_called_once()
         mock_asyncio_run.assert_called_once()
 
-    def test_run_loop_passes_system_and_user_messages(self):
+    def test_run_loop_passes_system_and_user_messages(self, tmp_path):
         """_run_loop must prepend system prompt and user prompt to messages."""
         from ayder_cli.cli_runner import _run_loop
 
         mock_rt = MagicMock()
-        mock_rt.config.model = "test-model"
-        mock_rt.config.num_ctx = 4096
-        mock_rt.config.max_output_tokens = 2048
-        mock_rt.config.stop_sequences = []
-        mock_rt.config.verbose = False
-        mock_rt.config.tool_tags = None
+        mock_rt.project_ctx = ProjectContext(str(tmp_path))
+        mock_rt.config = Config(model="test-model")
+        mock_rt.tool_registry.project_plugins = []
         mock_rt.system_prompt = "You are a helpful assistant."
 
-        with patch('ayder_cli.cli_runner.create_runtime', return_value=mock_rt), \
+        with patch('ayder_cli.cli_runner.create_runtime', side_effect=session_factory(mock_rt)), \
              patch('ayder_cli.cli_runner.ChatLoop') as MockLoop, \
              patch('ayder_cli.cli_runner.asyncio.run', side_effect=_close_coro):
             MockLoop.return_value.run = AsyncMock()
@@ -445,31 +389,6 @@ class TestMainPermissionHandling:
             assert 'http' in call_kwargs['permissions']
             assert 'r' in call_kwargs['permissions']
 
-    def test_main_agent_flag_implies_write_execute_http(self):
-        """--agent implies w+x+http and forwards agent_mode=True to run_command."""
-        from ayder_cli.cli import main
-        from ayder_cli.core.config import Config
-
-        mock_config = Config(
-            base_url="http://localhost:11434/v1",
-            api_key="test-key",
-            model="test-model",
-            num_ctx=4096,
-            verbose=False,
-        )
-
-        with patch.object(sys, 'argv', ['ayder', '--agent', 'build a feature']), \
-             patch.object(sys.stdin, 'isatty', return_value=True), \
-             patch('ayder_cli.core.config.load_config', return_value=mock_config), \
-             patch('ayder_cli.cli_runner.run_command', return_value=0) as mock_run:
-
-            with pytest.raises(SystemExit):
-                main()
-
-            call_kwargs = mock_run.call_args[1]
-            assert {'r', 'w', 'x', 'http'} <= call_kwargs['permissions']
-            assert call_kwargs['agent_mode'] is True
-
     def test_main_default_permissions_only_read(self):
         """Test that default permissions only include 'r'."""
         from ayder_cli.cli import main
@@ -666,7 +585,7 @@ def test_previous_cli_test_did_not_leak_process_hooks():
 def test_isolation_restores_entering_installed_flags():
     """The helper restores the entering flags, not a False default.
 
-    Driving ``_process_hook_isolation()`` directly (the autouse fixture cannot
+    Driving ``process_hook_isolation()`` directly (the autouse fixture cannot
     be called from a test) shows the full lifecycle: both flags cleared inside,
     hooks untouched on entry, and every entering object and flag value back in
     place on exit even though an install happened in between.
@@ -682,7 +601,7 @@ def test_isolation_restores_entering_installed_flags():
     entering_term = signal.getsignal(signal.SIGTERM)
     entering_int = signal.getsignal(signal.SIGINT)
 
-    with _process_hook_isolation():
+    with process_hook_isolation():
         assert d._hooks_installed is False
         assert d._signals_installed is False
         assert sys.excepthook is entering_hook
@@ -1014,7 +933,7 @@ class TestMainResume:
         sid = save_session(
             [{"role": "system", "content": "SYS"},
              {"role": "user", "content": "hi"}],
-            model="qwen", agent_mode=True, permissions={"r", "w", "x", "http"},
+            model="qwen", permissions={"r", "w", "x", "http"},
         )
 
         with patch.object(sys, 'argv', ['ayder', '--resume', sid]), \
@@ -1027,7 +946,7 @@ class TestMainResume:
         kwargs = mock_run_tui.call_args[1]
         assert kwargs['resume_session_id'] == sid
         assert kwargs['initial_messages'][1]['content'] == "hi"
-        assert kwargs['agent_mode'] is True
+        assert 'agent_mode' not in kwargs
         assert kwargs['permissions'] == {"r", "w", "x", "http"}
 
     def test_resume_passes_saved_provider(self, tmp_path, monkeypatch):
@@ -1167,7 +1086,7 @@ class TestLoggingIsConfiguredEarly:
 
         monkeypatch.chdir(tmp_path)
         sid = save_session([{"role": "system", "content": "S"}], model="m",
-                           agent_mode=False, permissions={"r"})
+                           permissions={"r"})
         order = []
         with patch.object(sys, "argv", ["ayder", "--resume", sid]), \
              patch.object(sys.stdin, "isatty", return_value=True), \
@@ -1186,7 +1105,7 @@ class TestLoggingIsConfiguredEarly:
 
         monkeypatch.chdir(tmp_path)
         sid = save_session([{"role": "system", "content": "S"}], model="m",
-                           agent_mode=False, permissions={"r"})
+                           permissions={"r"})
         seen = []
 
         def _capture(settings):

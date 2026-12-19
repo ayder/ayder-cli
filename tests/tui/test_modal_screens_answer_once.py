@@ -7,7 +7,7 @@ multi-select and agent-list screens now answer once in the same way.
 
 Kind: baseline regression unless a docstring says preservation. Environment: local (no network).
 Layer: tui, under ``App.run_test()`` with the ayder theme, the real screens and real key events;
-the agent list reads a fake registry through its ``list_agents()`` interface. Every assertion is
+the agent list reads a fake registry through its ``list_payload()`` interface. Every assertion is
 made after the UI queue has drained.
 """
 
@@ -46,8 +46,8 @@ class _Registry:
     def __init__(self, rows: list[dict]) -> None:
         self._rows = rows
 
-    def list_agents(self) -> list[dict]:
-        return self._rows
+    def list_payload(self) -> dict:
+        return {"agents": self._rows}
 
 
 class _Host(App):

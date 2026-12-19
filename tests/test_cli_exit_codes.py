@@ -19,14 +19,25 @@ from unittest.mock import MagicMock, patch
 
 import pytest
 
+from tests.cli_harness import session_factory
 from ayder_cli.cli_runner import _run_loop, run_command
 from ayder_cli.providers.base import NormalizedStreamChunk
 from tests.loops.test_chat_loop_errors import _Raising
 from tests.loops.test_chat_loop_guards import _Context, _Provider, _Registry
 
 
+@pytest.fixture(autouse=True)
+def project(tmp_path, monkeypatch):
+    monkeypatch.chdir(tmp_path)
+
+
 def _runtime(provider) -> MagicMock:
+    from ayder_cli.core.context import ProjectContext
+
     rt = MagicMock()
+    rt.project_ctx = ProjectContext()
+    rt.config.agent_timeout = 600
+    rt.config.max_concurrent_agents = 5
     rt.config.model = "m"
     rt.config.provider = "ollama"
     rt.config.num_ctx = 4096
@@ -36,17 +47,17 @@ def _runtime(provider) -> MagicMock:
     rt.config.tool_tags = None
     rt.config.max_history_messages = 0
     rt.config.max_iterations = 0
-    rt.config.agents = {}
     rt.system_prompt = "system"
     rt.llm_provider = provider
     rt.tool_registry = _Registry()
+    rt.tool_registry.register_dynamic_tool = MagicMock()
     rt.tool_registry.project_plugins = []  # as the real registry has
     rt.context_manager = _Context()
     return rt
 
 
 def _exit_code(provider) -> int:
-    with patch("ayder_cli.cli_runner.create_runtime", return_value=_runtime(provider)):
+    with patch("ayder_cli.cli_runner.create_runtime", side_effect=session_factory(_runtime(provider))):
         return _run_loop("hello", permissions={"r"})
 
 
@@ -60,7 +71,7 @@ def test_the_max_iterations_stop_exits_1():
     """Baseline regression: exit 0 today."""
     rt = _runtime(_Provider({"tool": ("read_file", '{"file_path": "a.py"}')}))
     rt.config.max_iterations = 2
-    with patch("ayder_cli.cli_runner.create_runtime", return_value=rt):
+    with patch("ayder_cli.cli_runner.create_runtime", side_effect=session_factory(rt)):
         assert _run_loop("hello", permissions={"r"}) == 1
 
 
@@ -78,7 +89,7 @@ def test_run_command_returns_the_error_exit_code():
     """Baseline regression: the single-command entry point inherits the 0."""
     with patch(
         "ayder_cli.cli_runner.create_runtime",
-        return_value=_runtime(_Raising(RuntimeError("boom"))),
+        side_effect=session_factory(_runtime(_Raising(RuntimeError("boom")))),
     ):
         assert run_command("hello", permissions={"r"}) == 1
 
@@ -91,7 +102,7 @@ def test_ctrl_c_exits_130_and_prints_interrupted(capsys):
         raise KeyboardInterrupt
 
     with patch(
-        "ayder_cli.cli_runner.create_runtime", return_value=_runtime(_Provider({"content": "x"}))
+        "ayder_cli.cli_runner.create_runtime", side_effect=session_factory(_runtime(_Provider({"content": "x"})))
     ), patch("ayder_cli.cli_runner.asyncio.run", side_effect=interrupt):
         assert _run_loop("hello", permissions={"r"}) == 130
 
@@ -182,7 +193,7 @@ def _ctrl_c_during_the_stream() -> tuple[int | None, bool]:
     try:
         with patch(
             "ayder_cli.cli_runner.create_runtime",
-            return_value=_runtime(_StallingProvider(awaiting)),
+            side_effect=session_factory(_runtime(_StallingProvider(awaiting))),
         ):
             code = _run_loop("hello", permissions={"r"})
     except KeyboardInterrupt:

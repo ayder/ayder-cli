@@ -19,6 +19,8 @@ from ayder_cli.tui.app import AyderApp
 
 def _fake_app(scratch: Path | None) -> MagicMock:
     app = MagicMock()
+    app.settled_contexts = []
+    app.settled_agents = []
     app.return_code = 0  # a bare MagicMock is truthy
     app.messages = [{"role": "system", "content": "SYS"}, {"role": "user", "content": "hi"}]
     app.resume_session_id = None

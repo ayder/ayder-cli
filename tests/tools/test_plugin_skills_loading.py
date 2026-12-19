@@ -114,3 +114,38 @@ def test_the_rejection_names_both_plugins_and_the_skill(global_dir, loguru_caplo
 
     warnings = loguru_caplog.at_level("WARNING").text
     assert "'b'" in warnings and "'a'" in warnings and "plugin:browser" in warnings
+
+
+@pytest.mark.parametrize("scope", ["global", "project"])
+@pytest.mark.parametrize("reserved", ["agent", "create_agent", "report_outcome"])
+def test_reserved_agent_tool_skips_entire_plugin(
+    tmp_path, global_dir, restore_tool_tables, loguru_caplog, scope, reserved
+):
+    root = global_dir if scope == "global" else _project_plugins_dir(tmp_path)
+    bad = write_plugin(root, "bad", tags=("bad",), skills=("hidden",))
+    module = bad / "bad_defs.py"
+    module.write_text(
+        module.read_text()
+        + "\nfrom dataclasses import replace\n"
+        + f"TOOL_DEFINITIONS += (replace(TOOL_DEFINITIONS[0], name={reserved!r}),)\n"
+    )
+    write_plugin(root, "good", tags=("good",), skills=("visible",))
+    if scope == "global":
+        definitions, handlers = discover_global_plugins()
+        names = {td.name for td in definitions}
+        assert names == set(handlers)
+        plugins = global_plugins()
+    else:
+        registry = _project_registry(tmp_path)
+        names = set(registry.get_registered_tools())
+        plugins = registry.project_plugins
+    assert names.isdisjoint({"bad_tool", reserved})
+    assert "good_tool" in names
+    assert [p.name for p in plugins] == ["good"]
+    assert [s.name for s in plugins[0].skills] == ["plugin:visible"]
+    assert any(
+        "bad" in record["message"]
+        and record["exception"]
+        and reserved in str(record["exception"].value)
+        for record in loguru_caplog.at_level("WARNING").records
+    )

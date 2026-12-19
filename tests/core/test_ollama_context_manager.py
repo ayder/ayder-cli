@@ -191,17 +191,11 @@ def test_adaptive_compaction_delays_when_hot():
 
 
 def test_first_call_captures_agent_prompts_appended_after_freeze():
-    """System message modified AFTER freeze (e.g., agent prompts) must be captured.
-
-    Regression test: freeze_system_prompt() is called in create_runtime() BEFORE
-    agents are registered. Agent capability prompts are appended to messages[0]
-    afterwards. The first prepare_messages() call must capture the full content
-    and freeze it for KV-cache stability on all subsequent calls.
-    """
+    """A first request that changes a frozen prompt establishes the stable prefix."""
     mgr = make_manager(ctx_length=100000)
     mgr.freeze_system_prompt("You are helpful.", [])
 
-    # Simulate what TUI/CLI does: append agent prompts to messages[0] AFTER freeze
+    # Simulate an independent caller changing messages[0] after freeze.
     full_prompt = "You are helpful.\n\n## Registered Agents\n- code_reviewer"
     messages = [
         {"role": "system", "content": full_prompt},

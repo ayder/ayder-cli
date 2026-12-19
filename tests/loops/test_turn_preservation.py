@@ -141,3 +141,24 @@ def test_a_denied_confirmation_gives_a_result_and_nothing_runs():
     assert callbacks.completes_by_key() == {"call_1": ["Tool call denied by user."]}
     assert provider.calls == 2
     assert loop.error is None
+
+
+def test_agent_mode_never_requests_confirmation(tmp_path):
+    from ayder_cli.core.context import ProjectContext
+    from ayder_cli.tools.registry import create_default_registry
+    from tests.agents.test_integration import DENIAL
+
+    provider = ScriptedProvider(
+        [chunk(calls=[delta("call_1", "file_editor", _WRITE_ARGS)])],
+        [chunk(content="done")],
+    )
+    loop = make_loop(
+        provider,
+        registry=create_default_registry(ProjectContext(str(tmp_path))),
+        permissions={"r"},
+        agent_permissions=lambda: {"r"},
+    )
+    run_turn(loop)
+    assert not loop.cb.of("request_confirmation")
+    assert tool_messages(loop)[0]["content"] == DENIAL
+    assert not (tmp_path / "a.py").exists()

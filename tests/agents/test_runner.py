@@ -4,7 +4,7 @@ import asyncio
 import pytest
 from unittest.mock import AsyncMock, MagicMock, patch
 
-from ayder_cli.agents.config import AgentConfig
+from ayder_cli.agents.definition import AgentDefinition
 from ayder_cli.agents.runner import AgentRunner, AgentRunOutcome
 from ayder_cli.loops.chat_loop import TurnOutcome
 
@@ -17,7 +17,7 @@ SYSTEM_ERROR_SENTINEL = (
 
 class TestAgentRunner:
     def _make_runner(self, **overrides):
-        agent_cfg = AgentConfig(name="test-agent", system_prompt="You are a test.")
+        agent_cfg = AgentDefinition(name="test-agent", system_prompt="You are a test.")
         parent_cfg = MagicMock()
         parent_cfg.model_copy.return_value = parent_cfg
         parent_cfg.model = "test-model"
@@ -52,7 +52,7 @@ class TestAgentRunner:
     @pytest.mark.anyio
     async def test_run_passes_configured_agent_identity_prompt_to_chat_loop(self):
         """AgentRunner sends the configured agent name in the ChatLoop system prompt."""
-        agent_cfg = AgentConfig(
+        agent_cfg = AgentDefinition(
             name="file_lister",
             system_prompt="You are a filesystem specialist.",
         )
@@ -164,7 +164,7 @@ def _fake_rt():
 @pytest.mark.anyio
 async def test_run_returns_final_message_not_transcript(tmp_path):
     from ayder_cli.core.context import ProjectContext
-    cfg = AgentConfig(name="reporter", system_prompt="Write a report.")
+    cfg = AgentDefinition(name="reporter", system_prompt="Write a report.")
     runner = AgentRunner(
         agent_config=cfg, parent_config=MagicMock(), project_ctx=ProjectContext(str(tmp_path)),
         process_manager=MagicMock(), permissions=set(), timeout=5, run_id=42, generation=3,
@@ -196,7 +196,7 @@ async def test_run_returns_final_message_not_transcript(tmp_path):
 
 @pytest.mark.anyio
 async def test_run_reports_error_when_stream_fails_after_text(loguru_caplog):
-    cfg = AgentConfig(name="x", system_prompt="s")
+    cfg = AgentDefinition(name="x", system_prompt="s")
     runner = AgentRunner(
         agent_config=cfg, parent_config=MagicMock(), project_ctx=MagicMock(),
         process_manager=MagicMock(), permissions=set(), timeout=5, run_id=1, generation=1,
@@ -295,9 +295,9 @@ def test_is_vacuous_detects_empty_and_echo_only():
     # empty / whitespace
     assert AgentRunner._is_vacuous("") is True
     assert AgentRunner._is_vacuous("   \n\t ") is True
-    # echo-only (the mandated task_id/task_preview lines and a lone verdict)
+    # Only the task echoes are vacuous.
     assert AgentRunner._is_vacuous("task_id: none") is True
-    assert AgentRunner._is_vacuous("task_id: TASK-1\nVERDICT: APPROVED") is True
+    assert AgentRunner._is_vacuous("task_id: TASK-1\nVERDICT: APPROVED") is False
     assert AgentRunner._is_vacuous("task_preview: x\ntask_id: none") is True
     # real deliverable -> not vacuous
     assert AgentRunner._is_vacuous("task_id: TASK-1\nLGTM, ships.\nVERDICT: APPROVED") is False
@@ -309,7 +309,7 @@ async def test_run_flags_echo_only_deliverable_as_error(tmp_path):
     """F1b: an agent that only echoes the task_id (no real deliverable) must
     settle 'error', not 'done' with a placeholder."""
     from ayder_cli.core.context import ProjectContext
-    cfg = AgentConfig(name="coder", system_prompt="x")
+    cfg = AgentDefinition(name="coder", system_prompt="x")
     runner = AgentRunner(
         agent_config=cfg, parent_config=MagicMock(),
         project_ctx=ProjectContext(str(tmp_path)), process_manager=MagicMock(),
@@ -346,7 +346,7 @@ async def test_run_reports_an_empty_provider_response_as_the_agents_error(tmp_pa
     from ayder_cli.core.context import ProjectContext
     from tests.loops.turn_fakes import FakeContext, RecordingRegistry, ScriptedProvider
 
-    cfg = AgentConfig(name="coder", system_prompt="x")
+    cfg = AgentDefinition(name="coder", system_prompt="x")
     runner = AgentRunner(
         agent_config=cfg, parent_config=MagicMock(),
         project_ctx=ProjectContext(str(tmp_path)), process_manager=MagicMock(),
@@ -382,7 +382,7 @@ async def test_run_times_out_when_the_stream_stalls_past_the_deadline(tmp_path):
     from ayder_cli.core.context import ProjectContext
     from tests.loops.turn_fakes import FakeContext, RecordingRegistry, ScriptedProvider, Stall
 
-    cfg = AgentConfig(name="coder", system_prompt="x")
+    cfg = AgentDefinition(name="coder", system_prompt="x")
     runner = AgentRunner(
         agent_config=cfg, parent_config=MagicMock(),
         project_ctx=ProjectContext(str(tmp_path)), process_manager=MagicMock(),

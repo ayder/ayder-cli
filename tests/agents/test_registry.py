@@ -2,9 +2,13 @@
 
 import asyncio
 import pytest
+
+from tests.agents.test_worktree_isolation import _branch_session, needs_git
+from tests.agents.test_integration import result_of
 from unittest.mock import AsyncMock, MagicMock, patch
 
-from ayder_cli.agents.config import AgentConfig
+from ayder_cli.core.config import Config
+from tests.agents.test_catalog import agent_files
 from ayder_cli.agents.registry import AgentRegistry, _compose_agent_prompt
 from ayder_cli.agents.run import AgentRun
 from ayder_cli.agents.runner import AgentRunOutcome
@@ -26,7 +30,7 @@ class TestComposeAgentPrompt:
         assert "TASK-003" in out
         assert "SPEC BODY" in out                         # file embedded in full
         assert ".ayder/tasks/TASK-003-add-auth.md" in out  # provenance for re-reads
-        assert "agent/add-auth" in out and "COMMIT" in out
+        assert "agent/add-auth" in out
         assert "focus on the edge cases" in out
 
     def test_branch_only(self):
@@ -39,31 +43,26 @@ class TestComposeAgentPrompt:
 
 
 @pytest.fixture
-def agent_configs():
-    return {
-        "reviewer": AgentConfig(name="reviewer", system_prompt="You review code."),
-        "writer": AgentConfig(name="writer", system_prompt="You write tests."),
-    }
+def agent_configs(tmp_path):
+    return agent_files(tmp_path, reviewer="You review code.", writer="You write tests.")
+
+
+def make_registry(catalog):
+    return AgentRegistry(
+        catalog=catalog, parent_config=Config(model="parent-model"),
+        project_ctx=catalog.ctx, process_manager=MagicMock(),
+        permissions={"r", "w"}, agent_timeout=300,
+    )
 
 
 @pytest.fixture
 def registry(agent_configs):
-    parent_config = MagicMock()
-    parent_config.model = "parent-model"
-    return AgentRegistry(
-        agents=agent_configs,
-        parent_config=parent_config,
-        project_ctx=MagicMock(),
-        process_manager=MagicMock(),
-        permissions={"r", "w"},
-        agent_timeout=300,
-    )
+    return make_registry(agent_configs)
 
 
 class TestAgentRegistry:
-    def test_init(self, registry, agent_configs):
-        assert len(registry.agents) == 2
-        assert "reviewer" in registry.agents
+    def test_init(self, registry):
+        assert [r["name"] for r in registry.list_agents()] == ["reviewer", "writer"]
 
     def test_get_status_idle(self, registry):
         assert registry.get_status("reviewer") == "idle"
@@ -71,90 +70,17 @@ class TestAgentRegistry:
     def test_get_status_unknown(self, registry):
         assert registry.get_status("nonexistent") is None
 
-    def test_get_capability_prompts(self, registry):
-        prompts = registry.get_capability_prompts()
-        assert 'agent(action="list")' in prompts
-        assert 'agent(action="call"' in prompts
-        assert "reviewer" not in prompts
-        assert "writer" not in prompts
-
-    def test_capability_prompt_is_pull(self, registry):
-        p = registry.get_capability_prompts()
-        assert 'action="status"' in p and 'action="read_result"' in p
-        assert "after all agents complete" not in p
-        assert "Batch behavior" not in p
-        assert "pull" in p.lower()
-        assert "note_path" in p          # points the model at the saved deliverable
-
     def test_list_agents_returns_structured_status(self, registry):
-        agents = registry.list_agents()
-        assert agents == [
-            {
-                "name": "reviewer",
-                "description": "You review code.",
-                "model": "parent-model",
-                "status": "idle",
-                "running_count": 0,
-            },
-            {
-                "name": "writer",
-                "description": "You write tests.",
-                "model": "parent-model",
-                "status": "idle",
-                "running_count": 0,
-            },
+        assert registry.list_agents() == [
+            dict(name=name, description="(no description)", source="project",
+                 model="parent-model", provider="openai", status="idle", running_count=0,
+                 tools="all", deny_tools=None, context="temp", contexts=[])
+            for name in ("reviewer", "writer")
         ]
 
-    def test_list_agents_prefers_agent_model_override(self):
-        agents = {
-            "custom": AgentConfig(
-                name="custom",
-                system_prompt="custom",
-                model="agent-specific-model",
-            ),
-        }
-        parent_config = MagicMock()
-        parent_config.model = "parent-model"
-        reg = AgentRegistry(
-            agents=agents,
-            parent_config=parent_config,
-            project_ctx=MagicMock(),
-            process_manager=MagicMock(),
-            permissions={"r"},
-            agent_timeout=300,
-        )
-        listed = reg.list_agents()
-        assert listed[0]["model"] == "agent-specific-model"
-
-    def test_get_capability_prompts_empty(self):
-        reg = AgentRegistry(
-            agents={},
-            parent_config=MagicMock(),
-            project_ctx=MagicMock(),
-            process_manager=MagicMock(),
-            permissions={"r"},
-            agent_timeout=300,
-        )
-        assert reg.get_capability_prompts() == ""
-
-    def test_list_agents_description_truncation(self):
-        """System prompts exposed through list_agents are bounded."""
-        agents = {
-            "verbose": AgentConfig(
-                name="verbose",
-                system_prompt="A" * 250,
-            ),
-        }
-        reg = AgentRegistry(
-            agents=agents,
-            parent_config=MagicMock(),
-            project_ctx=MagicMock(),
-            process_manager=MagicMock(),
-            permissions={"r"},
-            agent_timeout=300,
-        )
-        listed = reg.list_agents()
-        assert listed[0]["description"] == "A" * 200
+    def test_list_agents_prefers_agent_model_override(self, tmp_path):
+        files = agent_files(tmp_path, custom='---\nmodel="agent-specific-model"\n---')
+        assert make_registry(files).list_agents()[0]["model"] == "agent-specific-model"
 
     def test_create_run_unknown_agent(self, registry):
         """create_run on an unknown agent returns error string with discovery guidance."""
@@ -192,36 +118,22 @@ class TestAgentRegistry:
         assert registry._runs == {} and registry._run_counter == 0
 
     @pytest.mark.anyio
-    async def test_create_run_task_id_embeds_file_and_records(self, registry, monkeypatch):
-        """A resolved task_id embeds the file in the prompt and is recorded on the run."""
-        registry.set_loop(asyncio.get_running_loop())
-        monkeypatch.setattr(
-            "ayder_cli.agents.registry.read_task",
-            lambda ctx, ident: ("TASK-003", ".ayder/tasks/TASK-003-add-auth.md", "DO THE AUTH WORK"),
+    @needs_git
+    async def test_create_run_task_id_embeds_file_and_records(self, tmp_path, monkeypatch):
+        repo, _, provider, request = _branch_session(tmp_path, monkeypatch)
+        tasks = repo / ".ayder/tasks"
+        tasks.mkdir(exist_ok=True)
+        (tasks / "TASK-003-add-auth.md").write_text("DO THE AUTH WORK")
+        reply = await request(
+            "call", name="a", task="", task_id="3", branch_name="agent/add-auth"
         )
-        # branch_name now triggers the worktree path; stub the git helpers so this
-        # prompt-composition test stays hermetic (worktree behavior is covered in
-        # tests/agents/test_worktree_isolation.py).
-        monkeypatch.setattr("ayder_cli.agents.registry.is_git_repo", lambda root: True)
-        monkeypatch.setattr("ayder_cli.agents.registry.detect_base_branch", lambda root: "main")
-        monkeypatch.setattr("ayder_cli.agents.registry.add_worktree",
-                            lambda repo, wt, br, base: None)
-        monkeypatch.setattr("ayder_cli.agents.registry.remove_worktree", lambda repo, wt: None)
-        with patch("ayder_cli.agents.registry.AgentRunner") as MockRunner:
-            mock_runner = MockRunner.return_value
-            mock_runner.agent_name = "reviewer"
-            mock_runner.run = AsyncMock(return_value=AgentRunOutcome("done", "ok", None, None))
-            # task may be empty when task_id carries the work.
-            rid = registry.create_run("reviewer", "", task_id="3", branch_name="agent/add-auth")
-            assert isinstance(rid, int)
-            await registry._runs[rid].done_event.wait()
-
-        prompt = mock_runner.run.call_args.args[0]
-        assert "TASK-003" in prompt
-        assert "DO THE AUTH WORK" in prompt          # the file is embedded, not just referenced
-        assert "agent/add-auth" in prompt            # branch directive folded in
-        assert registry._runs[rid].task_id == "TASK-003"
-        assert registry._runs[rid].branch_name == "agent/add-auth"
+        assert "run #1" in reply
+        result = await result_of(request)
+        prompt = provider.requests[0][-1]["content"]
+        assert "TASK-003" in prompt and "DO THE AUTH WORK" in prompt
+        assert "agent/add-auth" in prompt
+        assert result["task_id"] == "TASK-003"
+        assert result["branch_name"] == "agent/add-auth"
 
     @pytest.mark.anyio
     async def test_create_run_records_task_preview_and_run_label(self, registry):
@@ -340,21 +252,25 @@ class TestAgentRegistry:
         assert registry._runs[run1].status == "done"
         assert registry._runs[run2].status == "done"
 
-    def test_cancel_all_by_name(self, registry):
-        """cancel() cancels all instances with the given name."""
-        mock1 = MagicMock()
-        mock1.agent_name = "reviewer"
-        mock1.cancel.return_value = True
-        mock2 = MagicMock()
-        mock2.agent_name = "reviewer"
-        mock2.cancel.return_value = True
+    @pytest.mark.asyncio
+    async def test_cancel_all_by_name(self, tmp_path, monkeypatch):
+        from tests.agents.test_integration import Stall, dispatch, role, session
 
-        registry._active[1] = mock1
-        registry._active[2] = mock2
-
-        assert registry.cancel("reviewer") is True
-        mock1.cancel.assert_called_once()
-        mock2.cancel.assert_called_once()
+        one, two = Stall(), Stall()
+        folder, registry, _, request = session(
+            tmp_path, monkeypatch, [one], [two], slots=2
+        )
+        role(folder)
+        try:
+            for n, gate in enumerate((one, two), 1):
+                await dispatch(request, n)
+                await asyncio.wait_for(gate.entered.wait(), 5)
+            assert registry.cancel("a") is True
+            for n in (1, 2):
+                assert (await registry.await_run(n, 5))["status"] == "cancelled"
+        finally:
+            one.release.set()
+            two.release.set()
 
     def test_cancel_not_running(self, registry):
         assert registry.cancel("reviewer") is False
@@ -363,9 +279,9 @@ class TestAgentRegistry:
         """on_complete is stored and accessible."""
         callback = MagicMock()
         reg = AgentRegistry(
-            agents=agent_configs,
-            parent_config=MagicMock(),
-            project_ctx=MagicMock(),
+            catalog=agent_configs,
+            parent_config=Config(),
+            project_ctx=agent_configs.ctx,
             process_manager=MagicMock(),
             permissions={"r"},
             agent_timeout=300,
@@ -385,23 +301,41 @@ class TestAgentRegistry:
         }
         assert registry.active_count == 2
 
-    def test_get_running_count(self, registry):
-        """get_running_count returns count of active instances by name."""
-        mock1 = MagicMock()
-        mock1.agent_name = "reviewer"
-        mock2 = MagicMock()
-        mock2.agent_name = "reviewer"
-        registry._active[1] = mock1
-        registry._active[2] = mock2
-        assert registry.get_running_count("reviewer") == 2
-        assert registry.get_running_count("writer") == 0
+    @pytest.mark.asyncio
+    async def test_get_running_count(self, tmp_path, monkeypatch):
+        from tests.agents.test_integration import Stall, chunk, dispatch, role, session
 
-    def test_get_status_running_aggregate(self, registry):
-        """get_status returns 'running' if any instance is active."""
-        mock1 = MagicMock()
-        mock1.agent_name = "reviewer"
-        registry._active[1] = mock1
-        assert registry.get_status("reviewer") == "running"
+        one, two = Stall(), Stall()
+        folder, registry, _, request = session(
+            tmp_path, monkeypatch, [one, chunk("ok")], [two, chunk("ok")], slots=2
+        )
+        role(folder)
+        try:
+            for n, gate in enumerate((one, two), 1):
+                await dispatch(request, n)
+                await asyncio.wait_for(gate.entered.wait(), 5)
+            assert registry.get_running_count("a") == 2
+            assert registry.get_running_count("b") == 0
+        finally:
+            one.release.set()
+            two.release.set()
+        for n in (1, 2):
+            await registry.await_run(n, 5)
+
+    @pytest.mark.asyncio
+    async def test_get_status_running_aggregate(self, tmp_path, monkeypatch):
+        from tests.agents.test_integration import Stall, chunk, dispatch, role, session
+
+        stall = Stall()
+        folder, registry, _, request = session(tmp_path, monkeypatch, [stall, chunk("ok")])
+        role(folder)
+        try:
+            await dispatch(request)
+            await asyncio.wait_for(stall.entered.wait(), 5)
+            assert registry.get_status("a") == "running"
+        finally:
+            stall.release.set()
+        await registry.await_run(1, 5)
 
     def test_get_status_settled(self, registry):
         """get_status returns settled status when not running."""
@@ -413,9 +347,9 @@ class TestAgentRegistry:
         """on_complete callback fires with (run_id, AgentRun) after the agent finishes."""
         callback = MagicMock()
         reg = AgentRegistry(
-            agents=agent_configs,
-            parent_config=MagicMock(),
-            project_ctx=MagicMock(),
+            catalog=agent_configs,
+            parent_config=Config(),
+            project_ctx=agent_configs.ctx,
             process_manager=MagicMock(),
             permissions={"r"},
             agent_timeout=300,
@@ -441,18 +375,6 @@ class TestAgentRegistry:
         assert called_run.result == "Done."
         # Agent should be removed from _active
         assert rid not in reg._active
-
-    def test_settled_blocks_failed_agent_redispatch(self, registry):
-        """Cannot re-create a run for an agent that errored in this cycle."""
-        registry._settled = {"reviewer": "error"}
-        result = registry.create_run("reviewer", "try again")
-        assert "failed in this cycle" in result.lower() and "handle the task directly" in result.lower()
-
-    def test_settled_blocks_timed_out_agent_redispatch(self, registry):
-        """Cannot re-create a run for an agent that timed out in this cycle."""
-        registry._settled = {"reviewer": "timeout"}
-        result = registry.create_run("reviewer", "try again")
-        assert "failed in this cycle" in result.lower() and "handle the task directly" in result.lower()
 
     @pytest.mark.anyio
     async def test_settled_allows_completed_agent_redispatch(self, registry):
@@ -480,12 +402,13 @@ class TestAgentRegistry:
 @pytest.mark.anyio
 async def test_create_run_then_snapshot_and_read(registry):
     registry.set_loop(asyncio.get_running_loop())
-    rid = registry.create_run("reviewer", "do it")
-    assert isinstance(rid, int)
-    # simulate completion
-    run = registry._runs[rid]
-    run.status, run.result, run.drained = "done", "THE RESULT", False
-    run.done_event.set()
+    with patch("ayder_cli.agents.registry.AgentRunner") as runner:
+        runner.return_value.run = AsyncMock(
+            return_value=AgentRunOutcome("done", "THE RESULT", None, None)
+        )
+        rid = registry.create_run("reviewer", "do it")
+        assert isinstance(rid, int)
+        await registry._runs[rid].done_event.wait()
     snap = registry.snapshot()
     assert snap[0]["run_id"] == rid and snap[0]["has_unread_result"] is True
     assert "result" not in snap[0]                 # status omits the body

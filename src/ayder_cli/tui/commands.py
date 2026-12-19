@@ -145,7 +145,6 @@ def _apply_provider_switch(
         _agent_reg = getattr(app, "_agent_registry", None)
         if _agent_reg is not None:
             _agent_reg.set_parent_config(new_config)
-            _agent_reg.new_generation()
 
         status_bar = app.query_one("#status-bar", StatusBar)
         status_bar.set_model(new_config.model)
@@ -164,6 +163,7 @@ def open_config_wizard(
     """Push the config wizard; its provider switches go through _apply_provider_switch."""
     app.push_screen(
         ConfigWizardScreen(
+            project_root=app.registry.project_ctx.root,
             session_provider=lambda: app.config.provider,
             on_switch=lambda name: _apply_provider_switch(app, name, chat_view),
             first_run=first_run,
@@ -195,9 +195,6 @@ async def _list_and_show_models(
                     app.model = new_model
                     app.chat_loop.config.model = new_model
                     app.update_system_prompt_model()
-                    _agent_reg = getattr(app, "_agent_registry", None)
-                    if _agent_reg is not None:
-                        _agent_reg.new_generation()
                     status_bar = app.query_one("#status-bar", StatusBar)
                     status_bar.set_model(new_model)
                     chat_view.add_system_message(f"Switched to model: {new_model}")
@@ -282,9 +279,6 @@ def handle_model(app: AyderApp, args: str, chat_view: ChatView) -> None:
             app.model = new_model
             app.chat_loop.config.model = new_model
             app.update_system_prompt_model()
-            _agent_reg = getattr(app, "_agent_registry", None)
-            if _agent_reg is not None:
-                _agent_reg.new_generation()
             status_bar = app.query_one("#status-bar", StatusBar)
             status_bar.set_model(new_model)
             chat_view.add_system_message(f"Switched to model: {new_model}")
@@ -582,13 +576,29 @@ def handle_compact(app: AyderApp, args: str, chat_view: ChatView) -> None:
     """Handle /compact command."""
     from ayder_cli.prompts import COMPACT_COMMAND_PROMPT_TEMPLATE
 
+    registry = getattr(app, "_agent_registry", None)
+
+    def blocked() -> bool:
+        if registry is None:
+            return False
+        _, names = registry.compaction_check()
+        if names:
+            chat_view.add_system_message(f"Cannot compact. Busy agents: {', '.join(names)}.")
+        return bool(names)
+
+    if blocked():
+        return
     if len(app.messages) <= 1:
         chat_view.add_system_message("No conversation to compact.")
         return
 
     chat_view.add_system_message("Compacting: summarize → save → clear → load")
+    prepared = False
 
     def _prepare() -> None:
+        nonlocal prepared
+        if blocked():
+            return
         # Read post-turn state (not a stale snapshot taken at dispatch).
         from ayder_cli.application.message_contract import (
             get_message_role,
@@ -613,11 +623,11 @@ def handle_compact(app: AyderApp, args: str, chat_view: ChatView) -> None:
             conversation_text=conversation_text
         )
         app.messages.append({"role": "user", "content": compact_prompt})
-        _agent_reg = getattr(app, "_agent_registry", None)
-        if _agent_reg is not None:
-            _agent_reg.new_generation()
+        if registry is not None:
+            registry.new_generation()
+        prepared = True
 
-    app.request_turn(prepare=_prepare)
+    app.request_turn(prepare=_prepare, run_loop=lambda: prepared)
 
 
 def handle_plan(app: AyderApp, args: str, chat_view: ChatView) -> None:
@@ -928,6 +938,36 @@ def handle_archive(app: AyderApp, args: str, chat_view: ChatView) -> None:
         )
 
 
+def handle_addir(app: AyderApp, args: str, chat_view: ChatView) -> None:
+    """List or extend this session's file tool roots, even during a turn."""
+    project = app.registry.project_ctx
+    added = app.added_directories
+    if not args.strip():
+        chat_view.add_system_message(
+            "\n".join(map(str, added.paths)) or "No added directories."
+        )
+        return
+
+    try:
+        path = project.resolve_path(args)
+        if not path.exists():
+            chat_view.add_system_message(f"Directory does not exist: {path}")
+            return
+        if not path.is_dir():
+            chat_view.add_system_message(f"Not a directory: {path}")
+            return
+    except (OSError, RuntimeError, ValueError) as exc:
+        chat_view.add_system_message(f"Could not resolve {args}: {exc}")
+        return
+
+    if project.contains(path):
+        chat_view.add_system_message(f"Already reachable: {path}")
+        return
+    added.paths += (path,)
+    app.refresh_workspace()
+    chat_view.add_system_message(f"Added directory: {path}")
+
+
 def handle_permission(app: AyderApp, args: str, chat_view: ChatView) -> None:
     """Handle /permission command -- open permission toggle screen."""
 
@@ -1045,7 +1085,7 @@ def do_clear(app: AyderApp, chat_view: ChatView) -> None:
     inspect what was cleared by loading it.
     """
 
-    def _prepare() -> None:
+    async def _prepare() -> None:
         from ayder_cli.application.message_contract import get_message_role
         from ayder_cli.tools.builtins.context import snapshot_conversation_for_clear
 
@@ -1054,6 +1094,19 @@ def do_clear(app: AyderApp, chat_view: ChatView) -> None:
         recovery_slot = None
         if project_ctx is not None:
             recovery_slot = snapshot_conversation_for_clear(project_ctx, app)
+
+        agents = getattr(app, "_agent_registry", None)
+        if agents is not None:
+            failure = await agents.clear_session()
+            if isinstance(failure, ToolError):
+                chat_view.add_system_message(
+                    f"Could not clear all agent contexts. {failure}"
+                )
+                return
+            agents.new_generation()
+            app.query_one("#activity-bar", ActivityBar).set_agents_running(0)
+            app._maybe_stop_activity_timer()
+        app._pending_compact = None
 
         if app.messages:
             if get_message_role(app.messages[0]) == "system":
@@ -1066,10 +1119,6 @@ def do_clear(app: AyderApp, chat_view: ChatView) -> None:
         context_manager = getattr(app, "context_manager", None)
         if context_manager is not None and hasattr(context_manager, "clear"):
             context_manager.clear()
-
-        _agent_reg = getattr(app, "_agent_registry", None)
-        if _agent_reg is not None:
-            _agent_reg.new_generation()
 
         chat_view.clear_messages()
         if recovery_slot is not None:
@@ -1235,26 +1284,18 @@ def handle_context(app: AyderApp, args: str, chat_view: ChatView) -> None:
 
 
 
-def _available_plugin_tags(
-    tool_definitions, statuses: dict[str, tuple[str, str]]
-) -> list[str]:
-    """Capability tags to offer in /plugin.
+def _builtin_tags() -> set[str]:
+    from ayder_cli.tools.definition import _BUILTIN_DEFINITIONS
 
-    Combines tags from currently-loaded tools (and recorded project plugins:
-    ``tool_definitions`` is anything with ``tags``) with tags for installed plugins
-    that published a status badge but contribute no live tools right now (e.g.
-    the mcp-tool plugin when its MCP server is configured but unreachable) — so
-    an installed plugin stays visible/toggleable regardless of live state. The
-    always-on ``core``/``metadata`` tags are excluded.
-    """
-    tags = {
-        tag
-        for td in tool_definitions
-        for tag in td.tags
-        if tag not in ("core", "metadata")
-    }
-    tags.update(name for name in statuses if name not in ("core", "metadata"))
-    return sorted(tags)
+    tags = {tag for tool in _BUILTIN_DEFINITIONS for tag in tool.tags}
+    return tags | {"agents"}  # registered dynamically
+
+
+def _available_plugin_tags(tool_definitions, statuses) -> list[str]:
+    """Include inactive plugins with badges and exclude every built-in tag."""
+    tags = {tag for tool in tool_definitions for tag in tool.tags}
+    tags.update(statuses)
+    return sorted(tags - _builtin_tags())
 
 
 def _refresh_status_badges(app: "AyderApp") -> None:
@@ -1271,7 +1312,7 @@ def _refresh_status_badges(app: "AyderApp") -> None:
 def _enabled_tags(tool_tags, available: list[str]) -> set[str]:
     """The enabled tags; ``None`` (no filter) means every available one."""
     if tool_tags is None:
-        return {"core", "metadata", *available}
+        return _builtin_tags().union(available)
     return set(tool_tags)
 
 
@@ -1298,12 +1339,12 @@ def _after_plugin_change(app: "AyderApp", chat_view: ChatView) -> None:
 
 
 def handle_plugin(app: "AyderApp", args: str, chat_view: ChatView) -> None:
-    """Toggle dynamic tool plugins (e.g. venv, http, background)."""
-    from ayder_cli.tools.definition import TOOL_DEFINITIONS
+    """Toggle installed plugins by tag."""
+    from ayder_cli.tools.definition import _GLOBAL_PLUGIN_DEFS
     from ayder_cli.tools import plugin_status
 
     available_plugins_list = _available_plugin_tags(
-        (*TOOL_DEFINITIONS, *app.registry.project_plugins), plugin_status.get_all()
+        (*_GLOBAL_PLUGIN_DEFS, *app.registry.project_plugins), plugin_status.get_all()
     )
 
     # Read current tags for the (eager) picker display; the MUTATION of
@@ -1312,6 +1353,9 @@ def handle_plugin(app: "AyderApp", args: str, chat_view: ChatView) -> None:
 
     if args.strip():
         plugin_name = args.strip().lower()
+        if plugin_name in _builtin_tags():
+            chat_view.add_system_message(f"'{plugin_name}' is a built-in tag, not a plugin.")
+            return
         if plugin_name not in available_plugins_list:
             chat_view.add_system_message(
                 f"Unknown plugin: '{plugin_name}'. "
@@ -1349,10 +1393,10 @@ def handle_plugin(app: "AyderApp", args: str, chat_view: ChatView) -> None:
                 return  # Cancelled
 
             def _prepare() -> None:
-                # Apply the new set of enabled plugins
-                base_tags = {"core", "metadata"}
-                new_tags = base_tags | result
-                app.chat_loop.config.tool_tags = frozenset(new_tags)
+                tags = _enabled_tags(app.chat_loop.config.tool_tags, available_plugins_list)
+                tags.difference_update(available_plugins_list)
+                tags.update(result.intersection(available_plugins_list))
+                app.chat_loop.config.tool_tags = frozenset(tags)
                 _refresh_status_badges(app)
                 enabled = sorted(result)
                 chat_view.add_system_message(
@@ -1374,17 +1418,22 @@ def handle_plugin(app: "AyderApp", args: str, chat_view: ChatView) -> None:
 
 
 def handle_agent(app: "AyderApp", args: str, chat_view: "ChatView") -> None:
-    """Handle /agent command: dispatch, list, or cancel agents."""
+    """Dispatch, list, stop or destroy agents."""
+    from ayder_cli.agents.definition import AGENT_NAME
+    from ayder_cli.tui.screens import context_lines
+    from ayder_cli.agents.catalog import IMPORT_HINT
+
     parts = args.strip().split(None, 1)
-    if not parts:
-        if not hasattr(app, "_agent_registry") or app._agent_registry is None:
-            chat_view.add_system_message(
-                "No agents configured. Add [agents.*] sections to config.toml."
-            )
+    registry = app._agent_registry
+    if not parts or parts[0] == "list":
+        payload = registry.list_payload()
+        if not payload["agents"]:
+            chat_view.add_system_message(payload.get("problem") or IMPORT_HINT)
             return
 
+    if not parts:
         def on_agent_selected(name: str | None) -> None:
-            if not name:
+            if not name or not AGENT_NAME.fullmatch(name):
                 return
             from textual.widgets import TextArea
 
@@ -1404,40 +1453,70 @@ def handle_agent(app: "AyderApp", args: str, chat_view: "ChatView") -> None:
                 )
 
         app.push_screen(
-            AgentListScreen(registry=app._agent_registry),
+            AgentListScreen(registry=registry, initial=payload),
             on_agent_selected,
         )
         return
 
     subcommand = parts[0]
 
-    if not hasattr(app, "_agent_registry") or app._agent_registry is None:
-        chat_view.add_system_message("No agents configured. Add [agents.*] sections to config.toml.")
-        return
-
     if subcommand == "list":
-        agents = app._agent_registry.agents
-        if not agents:
-            chat_view.add_system_message("No agents configured.")
-            return
+        agents = payload["agents"]
         lines = ["**Agents**", ""]
-        for name in agents:
-            status = app._agent_registry.get_status(name)
-            count = app._agent_registry.get_running_count(name)
+        if warning := payload.get("problem"):
+            lines.extend(_code(line) for line in warning.splitlines())
+            lines.append("")
+        for row in agents:
+            name = row["name"]
+            status = row["status"]
+            count = row["running_count"]
             instances = f" ({count} instances)" if count > 1 else ""
-            lines.append(f"- {_code(name)} — {status}{instances}")
+            problem = f" — {_code(row['problem'])}" if row.get("problem") else ""
+            source = f" ({row['source']})" if row.get("source") else ""
+            lines.append(f"- {_code(name)} — {status}{instances}{source}{problem}")
+            lines.extend(f"  - {_code(line)}" for line in context_lines(row))
         chat_view.add_command_output("\n".join(lines))
         return
 
-    if subcommand == "cancel":
-        cancel_name = parts[1].strip() if len(parts) > 1 else ""
-        if not cancel_name:
-            chat_view.add_system_message("Usage: /agent cancel <name>")
+    if subcommand in ("stop", "cancel", "destroy"):
+        target = parts[1].strip() if len(parts) > 1 else ""
+        if not target:
+            chat_view.add_system_message(f"Usage: /agent {subcommand} <name>")
             return
-        if app._agent_registry.cancel(cancel_name):
-            chat_view.add_system_message(f"Cancelling agent '{cancel_name}'...")
+
+        async def destroy() -> None:
+            result = await registry.destroy(target)
+            if isinstance(result, ToolError):
+                if not result.startswith("{"):
+                    chat_view.add_system_message(str(result))
+                    return
+                result = json.loads(result)
+            dropped = ", ".join(result["dropped"]) or "none"
+            detail = result.get("message") or f"Dropped contexts: {dropped}."
+            for entry in result.get("shared", []):
+                owners = ", ".join(entry["agents"])
+                detail += f" Context {entry['id']} remains with {owners}."
+            for key, count in result.get("uncommitted", {}).items():
+                noun = "file" if count == 1 else "files"
+                detail += f" Removed {key} with {count} uncommitted {noun}."
+            failures = result.get("failures", {})
+            if failures:
+                detail += " " + " ".join(failures.values())
+                chat_view.add_system_message(f"Could not fully destroy '{target}'. {detail}")
+            else:
+                chat_view.add_system_message(f"Destroyed '{target}'. {detail}")
+
+        if subcommand == "destroy":
+            app.run_worker(destroy(), exclusive=False)
         else:
-            chat_view.add_system_message(f"Agent '{cancel_name}' is not running.")
+            reply = registry.stop(target, None)
+            if isinstance(reply, ToolError):
+                chat_view.add_system_message(str(reply))
+            else:
+                chat_view.add_system_message(
+                    reply.get("message") or
+                    f"Cancelled {reply['cancelled']}. Stopping {reply['stopping']}."
+                )
         return
 
     # /agent <name> <task>
@@ -1447,32 +1526,27 @@ def handle_agent(app: "AyderApp", args: str, chat_view: "ChatView") -> None:
         chat_view.add_system_message(f"Usage: /agent {agent_name} <task description>")
         return
 
-    if agent_name not in app._agent_registry.agents:
-        chat_view.add_system_message(f"Unknown agent: '{agent_name}'")
-        return
-
     # Create the run (runs on the event loop) and show it in the chat
-    result = app._agent_registry.create_run(agent_name, task)
+    result = registry.create_run(agent_name, task)
 
     if isinstance(result, int):
         # Success — run_id returned
         run_id = result
         try:
             chat_view.agent_event(
-                run_id, agent_name, "dispatch", None, app._agent_registry.run_label(run_id)
+                run_id, agent_name, "dispatch", None, registry.run_label(run_id)
             )
         except Exception:  # noqa: BLE001 - agent panel guard: showing the new run is cosmetic and must not kill the app
-            # agent_name is a validated key of the configured agents mapping.
+            # agent_name is validated by the catalog.
             logger.opt(exception=True).debug(
                 "Agent panel could not show run {} of agent {}", run_id, agent_name
             )
 
         chat_view.add_system_message(
-            f"Agent '{agent_name}' dispatched as run #{run_id} (working).\n"
+            f"Agent '{agent_name}' dispatched as run #{run_id}.\n"
             'Use agent(action="status") / agent(action="read_result") to collect it.'
         )
-    else:
-        # Error — error string returned
+    elif isinstance(result, str):
         chat_view.add_system_message(result)
 
     # Update activity bar with agent count and start timer
@@ -1513,6 +1587,7 @@ COMMAND_MAP: dict[str, Callable] = {
     "/implement": handle_implement,
     "/notes": handle_notes,
     "/archive-completed-tasks": handle_archive,
+    "/addir": handle_addir,
     "/permission": handle_permission,
     "/skill": handle_skill,
     "/plugin": handle_plugin,
@@ -1546,13 +1621,13 @@ COMMAND_HELP: dict[str, tuple[str, str]] = {
     "/notes": ("/notes [file]", "Browse and edit notes in .ayder/notes/, or open one"),
     "/archive-completed-tasks": ("/archive-completed-tasks", "Move completed tasks "
                                  "to .ayder/task_archive/"),
+    "/addir": ("/addir <directory>", "Add a directory or list added directories with /addir"),
     "/permission": ("/permission", "Toggle the permission levels (r/w/x/http)"),
     "/skill": ("/skill <name> [request]", "Load a skill as a user message, "
                "or pick one"),
-    "/plugin": ("/plugin [tag]", "Toggle tool plugins by tag (e.g. venv, http, "
-                "background)"),
-    "/agent": ("/agent list | <name> <task> | cancel <name>", "List agents, "
-               "dispatch one to a task, or cancel one"),
+    "/plugin": ("/plugin [tag]", "Toggle installed plugins by tag (e.g. mcp)"),
+    "/agent": ("/agent list | <name> <task> | stop/cancel/destroy <name>",
+               "List conversations, dispatch a task, stop runs or release contexts"),
     "/rename": ("/rename <name>", "Rename this session's messaging handle"),
 }
 

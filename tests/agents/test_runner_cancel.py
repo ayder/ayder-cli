@@ -18,25 +18,27 @@ Layer: unit.
 from __future__ import annotations
 
 import asyncio
-import os
 import time
 from unittest.mock import MagicMock, patch
 
 import pytest
 
+from tests.agents.test_worktree_isolation import needs_git
+
+from ayder_cli.core.config import Config
+from tests.agents.test_catalog import agent_files
+
 import ayder_cli.agents.runner as runner_module
-from ayder_cli.agents.config import AgentConfig
+from ayder_cli.agents.definition import AgentDefinition
 from ayder_cli.agents.registry import AgentRegistry
 from ayder_cli.agents.runner import AgentRunner
 from ayder_cli.core.context import ProjectContext
 from tests.loops.turn_fakes import (
     FakeContext,
-    HeldRegistry,
     RecordingRegistry,
     ScriptedProvider,
     Stall,
     chunk,
-    delta,
 )
 
 _CANCELLED_CONTENT = "Agent cancelled before finishing."
@@ -67,7 +69,7 @@ def _runtime(provider, registry=None):
 
 def _runner(tmp_path, *, timeout=1.0) -> AgentRunner:
     return AgentRunner(
-        agent_config=AgentConfig(name="coder", system_prompt="x"),
+        agent_config=AgentDefinition(name="coder", system_prompt="x"),
         parent_config=MagicMock(),
         project_ctx=ProjectContext(str(tmp_path)),
         process_manager=MagicMock(),
@@ -379,10 +381,11 @@ async def test_the_registry_shows_a_run_cancelled_not_working_after_a_stale_canc
     monkeypatch.setattr(
         runner_module, "create_agent_runtime", lambda **kwargs: _runtime(provider)
     )
+    files = agent_files(tmp_path, coder="x")
     registry = AgentRegistry(
-        agents={"coder": AgentConfig(name="coder", system_prompt="x")},
-        parent_config=MagicMock(),
-        project_ctx=ProjectContext(str(tmp_path)),
+        catalog=files,
+        parent_config=Config(),
+        project_ctx=files.ctx,
         process_manager=MagicMock(),
         permissions={"r"},
         agent_timeout=30,
@@ -429,81 +432,74 @@ async def test_the_parents_cancellation_at_the_same_moment_as_cancel_still_propa
 # -- A branch run cancelled while its call runs -----------------------------------------------------------
 
 
-class _BranchRun:
-    """A branch run through the real registry and runner.
+async def _cancel_during_branch_tool(tmp_path, monkeypatch, install_global_plugins):
+    """Cancel an undrained branch run while its global plugin is working."""
+    import sys
+    import threading
+    from types import ModuleType
 
-    The worktree creation, its removal and the branch-head check are faked (they shell out to git);
-    the head never moves, so a run that settles ``done`` is relabelled "no commit on branch". The
-    first reply has substantive text and a tool call, which a held registry keeps running; the
-    provider never stalls.
-    """
+    from ayder_cli.tools import plugin_manager
+    from tests.agents.test_integration import calls, dispatch, role, session
+    from tests.agents.test_worktree_isolation import _init_repo
+    from tests.tools.plugin_fixtures import write_plugin
 
-    def __init__(self, tmp_path, monkeypatch):
-        import ayder_cli.agents.registry as registry_module
-
-        self.tool = HeldRegistry()
-        provider = ScriptedProvider(
-            [chunk(content="Working on it. ", calls=[delta("c1", "read_file", '{"file_path": "a.py"}')])],
-            [chunk(content="done")],
-        )
-        monkeypatch.setattr(registry_module, "is_git_repo", lambda root: True)
-        monkeypatch.setattr(registry_module, "detect_base_branch", lambda root: "main")
-        monkeypatch.setattr(
-            registry_module, "add_worktree",
-            lambda root, wt_dir, branch, base: os.makedirs(wt_dir, exist_ok=True),
-        )
-        monkeypatch.setattr(registry_module, "branch_head", lambda root, branch: "abc123")
-        monkeypatch.setattr(registry_module, "remove_worktree", lambda root, wt: None)
-        monkeypatch.setattr(
-            runner_module, "create_agent_runtime", lambda **kwargs: _runtime(provider, self.tool)
-        )
-        self.registry = AgentRegistry(
-            agents={"coder": AgentConfig(name="coder", system_prompt="x")},
-            parent_config=MagicMock(),
-            project_ctx=ProjectContext(str(tmp_path)),
-            process_manager=MagicMock(),
-            permissions={"r"},
-            agent_timeout=30,
-            max_concurrent_agents=1,
-        )
-
-    async def cancelled_while_its_call_runs(self) -> int:
-        self.registry.set_loop(asyncio.get_running_loop())
-        run_id = self.registry.create_run("coder", "do it", branch_name="agent/cancel-me")
-        deadline = time.monotonic() + 5
-        while not self.tool.entered.is_set():
-            assert time.monotonic() < deadline, "the call never started"
-            await asyncio.sleep(0.01)
-        self.registry.cancel("coder")
-        self.tool.release.set()  # the held call ends; the run is already cancelled
-        # Not await_run: reading the result drains it, which would hide it from pending_nudge().
-        await asyncio.wait_for(self.registry._runs[run_id].done_event.wait(), 10)
-        return run_id
+    control = ModuleType("branch_control")
+    control.loop = asyncio.get_running_loop()
+    control.entered = asyncio.Event()
+    control.release = threading.Event()
+    monkeypatch.setitem(sys.modules, control.__name__, control)
+    plugin = write_plugin(plugin_manager.GLOBAL_PLUGINS_DIR, "holding", tags=("core",))
+    (plugin / "holding_impl.py").write_text(
+        "import branch_control as control\n"
+        "from ayder_cli.core.result import ToolSuccess\n\n"
+        "def run():\n"
+        "    control.loop.call_soon_threadsafe(control.entered.set)\n"
+        "    control.release.wait()\n"
+        "    return ToolSuccess('done')\n"
+    )
+    install_global_plugins()
+    stall = Stall()
+    folder, registry, _, request = session(
+        tmp_path, monkeypatch, [stall, calls(("holding_tool", {}), text="Working.")],
+        [chunk("done")],
+    )
+    _init_repo(tmp_path / "project")
+    role(folder)
+    try:
+        await dispatch(request, branch_name="agent/cancel-me")
+        await stall.entered.wait()
+        stall.release.set()
+        await control.entered.wait()
+        assert (await request("stop", run_id=1))["stopping"] == [1]
+    finally:
+        stall.release.set()
+        control.release.set()
+    await registry._runs[1].done_event.wait()
+    return registry, registry._runs[1]
 
 
+@needs_git
 @pytest.mark.anyio
-async def test_a_branch_run_cancelled_while_its_call_runs_settles_cancelled(tmp_path, monkeypatch):
-    """Baseline regression: the flag stops the loop before the next request, the runner settles
-    ``done`` with the reply's text, and the registry relabels it ``error``."""
-    branch = _BranchRun(tmp_path, monkeypatch)
-    run_id = await branch.cancelled_while_its_call_runs()
-
-    assert branch.registry._runs[run_id].status == "cancelled"
+async def test_a_branch_run_cancelled_while_its_call_runs_settles_cancelled(
+    tmp_path, monkeypatch, install_global_plugins
+):
+    _, run = await _cancel_during_branch_tool(tmp_path, monkeypatch, install_global_plugins)
+    assert run.status == "cancelled"
 
 
+@needs_git
 @pytest.mark.anyio
-async def test_a_cancelled_branch_run_is_not_relabelled_no_commit(tmp_path, monkeypatch):
-    """Baseline regression: the no-commit relabel applies to ``done`` only."""
-    branch = _BranchRun(tmp_path, monkeypatch)
-    run_id = await branch.cancelled_while_its_call_runs()
+async def test_a_cancelled_branch_run_is_not_relabelled_no_commit(
+    tmp_path, monkeypatch, install_global_plugins
+):
+    _, run = await _cancel_during_branch_tool(tmp_path, monkeypatch, install_global_plugins)
+    assert run.error != "no commit on branch"
 
-    assert branch.registry._runs[run_id].error != "no commit on branch"
 
-
+@needs_git
 @pytest.mark.anyio
-async def test_a_cancelled_branch_run_is_not_nudged(tmp_path, monkeypatch):
-    """Baseline regression: the relabelled ``error`` is unread and unnudged today."""
-    branch = _BranchRun(tmp_path, monkeypatch)
-    run_id = await branch.cancelled_while_its_call_runs()
-
-    assert run_id not in [run.run_id for run in branch.registry.pending_nudge()]
+async def test_a_cancelled_branch_run_is_not_nudged(
+    tmp_path, monkeypatch, install_global_plugins
+):
+    registry, run = await _cancel_during_branch_tool(tmp_path, monkeypatch, install_global_plugins)
+    assert run not in registry.pending_nudge()

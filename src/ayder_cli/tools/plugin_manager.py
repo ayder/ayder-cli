@@ -735,7 +735,14 @@ def load_plugin_definitions(
                 "missing TOOL_DEFINITIONS"
             )
 
+        from ayder_cli.agents.definition import RESERVED_AGENT_TOOLS
+
         defs = module.TOOL_DEFINITIONS
+        for td in defs:
+            if td.name in RESERVED_AGENT_TOOLS:
+                raise ValueError(
+                    f"Plugin '{manifest.name}' conflicts with reserved tool '{td.name}'"
+                )
 
         # Eagerly resolve func_refs
         handlers: dict[str, Callable] = {}

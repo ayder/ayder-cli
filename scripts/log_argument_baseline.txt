@@ -1,5 +1,5 @@
 {"class":"dynamic-residual:known-shape-masked","site":{"arg_index":"bind:lib","expr":"record.name","message":null,"method":"bind","path":"logging_config.py","qualname":"_InterceptHandler.emit"}}
-{"class":"R-name","site":{"arg_index":"kw:agent","expr":"run.agent_name","message":null,"method":"emit_event","path":"agents/registry.py","qualname":"AgentRegistry._run_and_queue"}}
+{"class":"R-name","site":{"arg_index":"kw:agent","expr":"run.agent_name","message":null,"method":"emit_event","path":"agents/registry.py","qualname":"AgentRegistry._settle"}}
 {"class":"R-count","site":{"arg_index":"kw:arg_chars","expr":"arg_chars","message":null,"method":"emit_event","path":"loops/chat_loop.py","qualname":"ChatLoop._emit_tool_call_received"}}
 {"class":"R-count","site":{"arg_index":"kw:args_len","expr":"len(str(args or ''))","message":null,"method":"emit_event","path":"loops/chat_loop.py","qualname":"ChatLoop._emit_tool_call"}}
 {"class":"R-id","site":{"arg_index":"kw:call_id","expr":"call_id","message":null,"method":"emit_event","path":"loops/chat_loop.py","qualname":"ChatLoop._emit_tool_call_received"}}
@@ -14,10 +14,10 @@
 {"class":"R-name","site":{"arg_index":"kw:name","expr":"name","message":null,"method":"emit_event","path":"loops/chat_loop.py","qualname":"ChatLoop._emit_tool_call_received"}}
 {"class":"R-status","site":{"arg_index":"kw:ok","expr":"ok","message":null,"method":"emit_event","path":"loops/chat_loop.py","qualname":"ChatLoop._emit_tool_call"}}
 {"class":"R-count","site":{"arg_index":"kw:reasoning_len","expr":"reasoning_len","message":null,"method":"emit_event","path":"loops/chat_loop.py","qualname":"ChatLoop.run"}}
-{"class":"R-id","site":{"arg_index":"kw:run_id","expr":"run.run_id","message":null,"method":"emit_event","path":"agents/registry.py","qualname":"AgentRegistry._run_and_queue"}}
-{"class":"R-count","site":{"arg_index":"kw:secs","expr":"run.working_time(now=run.finished_at)","message":null,"method":"emit_event","path":"agents/registry.py","qualname":"AgentRegistry._run_and_queue"}}
-{"class":"R-id","site":{"arg_index":"kw:session_id","expr":"self._session_id","message":null,"method":"emit_event","path":"agents/registry.py","qualname":"AgentRegistry._run_and_queue"}}
-{"class":"R-status","site":{"arg_index":"kw:status","expr":"run.status","message":null,"method":"emit_event","path":"agents/registry.py","qualname":"AgentRegistry._run_and_queue"}}
+{"class":"R-id","site":{"arg_index":"kw:run_id","expr":"run.run_id","message":null,"method":"emit_event","path":"agents/registry.py","qualname":"AgentRegistry._settle"}}
+{"class":"R-count","site":{"arg_index":"kw:secs","expr":"run.working_time(now=run.finished_at)","message":null,"method":"emit_event","path":"agents/registry.py","qualname":"AgentRegistry._settle"}}
+{"class":"R-id","site":{"arg_index":"kw:session_id","expr":"self._session_id","message":null,"method":"emit_event","path":"agents/registry.py","qualname":"AgentRegistry._settle"}}
+{"class":"R-status","site":{"arg_index":"kw:status","expr":"run.status","message":null,"method":"emit_event","path":"agents/registry.py","qualname":"AgentRegistry._settle"}}
 {"class":"R-count","site":{"arg_index":"kw:tool_calls","expr":"tool_call_count","message":null,"method":"emit_event","path":"loops/chat_loop.py","qualname":"ChatLoop.run"}}
 {"class":"R-count","site":{"arg_index":"pos:0","expr":"' -> '.join(history_summary)","message":"Calling LLM with history: {}","method":"debug","path":"loops/chat_loop.py","qualname":"ChatLoop.run"}}
 {"class":"R-name","site":{"arg_index":"pos:0","expr":"', '.join(sorted((k for k in kwargs if k != 'messages')))","message":"Stream kwargs keys: {}","method":"trace","path":"providers/impl/openai.py","qualname":"OpenAIProvider.stream_with_tools"}}
@@ -57,7 +57,6 @@
 {"class":"R-count","site":{"arg_index":"pos:0","expr":"len(definitions)","message":"Auto-discovered {} tool definitions from {} modules: {}","method":"info","path":"tools/definition.py","qualname":"_discover_definitions"}}
 {"class":"R-count","site":{"arg_index":"pos:0","expr":"len(identifier)","message":"Strategy 1 (relative path) failed ({} chars)","method":"debug","path":"tools/builtins/tasks.py","qualname":"resolve_task_path"}}
 {"class":"R-count","site":{"arg_index":"pos:0","expr":"len(module_defs)","message":"Discovered {} tools from {}","method":"debug","path":"tools/definition.py","qualname":"_discover_definitions"}}
-{"class":"R-count","site":{"arg_index":"pos:0","expr":"len(rt.config.agents)","message":"Registered {} agent(s): {}","method":"info","path":"cli_runner.py","qualname":"_run_loop"}}
 {"class":"R-count","site":{"arg_index":"pos:0","expr":"len(self._frozen_system or '')","message":"Context: system prompt updated on first call ({} \u2192 {} chars)","method":"info","path":"core/ollama_context_manager.py","qualname":"OllamaContextManager.prepare_messages"}}
 {"class":"R-count","site":{"arg_index":"pos:0","expr":"len(system_content)","message":"Context: system prompt frozen ({} chars, {} tool schemas, ctx={})","method":"info","path":"core/ollama_context_manager.py","qualname":"OllamaContextManager.freeze_system_prompt"}}
 {"class":"R-count","site":{"arg_index":"pos:0","expr":"len(text)","message":"Encoder failed unexpectedly on a string of length {}; disabling it for the rest of this session","method":"debug","path":"core/default_context_manager.py","qualname":"TokenCounter._estimate_string"}}
@@ -117,7 +116,7 @@
 {"class":"R-status","site":{"arg_index":"pos:0","expr":"response.status_code","message":"Qwen streaming error: status={} message_chars={}","method":"error","path":"providers/impl/qwen.py","qualname":"QwenNativeProvider.stream_with_tools"}}
 {"class":"R-status","site":{"arg_index":"pos:0","expr":"result.category","message":"Recovery snapshot save returned error: category={} chars={}","method":"warning","path":"tools/builtins/context.py","qualname":"snapshot_conversation_for_clear"}}
 {"class":"R-name","site":{"arg_index":"pos:0","expr":"result.tool_name","message":"Post-execute callback failed for {}","method":"warning","path":"tools/hooks.py","qualname":"HookManager.run_post_callbacks"}}
-{"class":"R-id","site":{"arg_index":"pos:0","expr":"run.run_id","message":"agent done: run #{} agent='{}' status='{}' {}s","method":"debug","path":"agents/registry.py","qualname":"AgentRegistry._run_and_queue"}}
+{"class":"R-id","site":{"arg_index":"pos:0","expr":"run.run_id","message":"agent done: run #{} agent='{}' status='{}' {}s","method":"debug","path":"agents/registry.py","qualname":"AgentRegistry._settle"}}
 {"class":"R-id","site":{"arg_index":"pos:0","expr":"run.run_id","message":"agent result drained: run #{} agent='{}' status='{}'","method":"debug","path":"agents/registry.py","qualname":"AgentRegistry._result_payload"}}
 {"class":"R-id","site":{"arg_index":"pos:0","expr":"run.run_id","message":"agent run crashed: run_id={}","method":"exception","path":"agents/registry.py","qualname":"AgentRegistry._run_and_queue"}}
 {"class":"R-id","site":{"arg_index":"pos:0","expr":"run.run_id","message":"worktree add failed: run_id={}","method":"exception","path":"agents/registry.py","qualname":"AgentRegistry._run_and_queue"}}
@@ -133,7 +132,6 @@
 {"class":"R-name","site":{"arg_index":"pos:0","expr":"self._model","message":"Context: model '{}' did not report context_length, using configured num_ctx={}","method":"info","path":"core/ollama_context_manager.py","qualname":"OllamaContextManager.detect_context_length"}}
 {"class":"R-count","site":{"arg_index":"pos:0","expr":"self._refused_count","message":"Refused {} unattributable tool-call fragment(s) ({} chars)","method":"warning","path":"loops/chat_loop.py","qualname":"_ToolCallAssembler.refusals"}}
 {"class":"R-path","site":{"arg_index":"pos:0","expr":"self._sock_path","message":"Messaging inbox listening at {}","method":"info","path":"services/messaging_inbox.py","qualname":"MessagingInbox.start"}}
-{"class":"R-name","site":{"arg_index":"pos:0","expr":"self.agent_name","message":"Agent '{}' auto-approving tool: {}","method":"debug","path":"agents/callbacks.py","qualname":"AgentCallbacks.request_confirmation"}}
 {"class":"R-name","site":{"arg_index":"pos:0","expr":"self.agent_name","message":"Agent '{}' failed","method":"exception","path":"agents/runner.py","qualname":"AgentRunner.run"}}
 {"class":"R-name","site":{"arg_index":"pos:0","expr":"self.agent_name","message":"agent token_usage: agent='{}' run_id={} tokens={}","method":"debug","path":"agents/callbacks.py","qualname":"AgentCallbacks.on_token_usage"}}
 {"class":"R-name","site":{"arg_index":"pos:0","expr":"self.agent_name","message":"agent tool_complete: agent='{}' run_id={} call_id='{}' result_chars={}","method":"trace","path":"agents/callbacks.py","qualname":"AgentCallbacks.on_tool_complete"}}
@@ -166,9 +164,8 @@
 {"class":"R-class","site":{"arg_index":"pos:0","expr":"type(usage_obj).__name__","message":"Provider usage is malformed ({}); using the estimate","method":"warning","path":"loops/chat_loop.py","qualname":"ChatLoop.run"}}
 {"class":"R-count","site":{"arg_index":"pos:0","expr":"used","message":"Context: compaction triggered \u2014 {} tokens used, budget={}, threshold={:.0f}%","method":"info","path":"core/ollama_context_manager.py","qualname":"OllamaContextManager.should_compact"}}
 {"class":"R-name","site":{"arg_index":"pos:0","expr":"what","message":"{} raised; continuing without it","method":"warning","path":"loops/chat_loop.py","qualname":"ChatLoop._guarded"}}
-{"class":"R-path","site":{"arg_index":"pos:0","expr":"worktree_path","message":"worktree cleanup failed: {}","method":"exception","path":"agents/registry.py","qualname":"AgentRegistry._run_and_queue"}}
+{"class":"R-path","site":{"arg_index":"pos:0","expr":"worktree_path","message":"worktree cleanup failed: {}","method":"exception","path":"agents/registry.py","qualname":"AgentRegistry._remove_owned"}}
 {"class":"R-path","site":{"arg_index":"pos:0","expr":"worktree_path","message":"worktree remove/prune failed for {}","method":"warning","path":"agents/worktree.py","qualname":"remove_worktree"}}
-{"class":"R-name","site":{"arg_index":"pos:1","expr":"', '.join(rt.config.agents.keys())","message":"Registered {} agent(s): {}","method":"info","path":"cli_runner.py","qualname":"_run_loop"}}
 {"class":"R-status","site":{"arg_index":"pos:1","expr":"', '.join(valid)","message":"Unsupported driver (value_chars={}); must be one of: {}. Fix the driver in your [llm.<provider>] profile.","method":"error","path":"core/config.py","qualname":"Config.validate_driver"}}
 {"class":"R-name","site":{"arg_index":"pos:1","expr":"agent_name","message":"Agent panel could not show run {} of agent {}","method":"debug","path":"tui/commands.py","qualname":"handle_agent"}}
 {"class":"R-id","site":{"arg_index":"pos:1","expr":"commit_sha[:7]","message":"Downloading '{}' at {}","method":"info","path":"tools/plugin_github.py","qualname":"download_plugin"}}
@@ -204,7 +201,6 @@
 {"class":"R-count","site":{"arg_index":"pos:1","expr":"message_chars","message":"Qwen streaming error: status={} message_chars={}","method":"error","path":"providers/impl/qwen.py","qualname":"QwenNativeProvider.stream_with_tools"}}
 {"class":"R-name","site":{"arg_index":"pos:1","expr":"missing","message":"Tool '{}' called with missing args {} ({} chars raw, keys={})","method":"warning","path":"loops/chat_loop.py","qualname":"ChatLoop._execute_tool_calls"}}
 {"class":"R-name","site":{"arg_index":"pos:1","expr":"model","message":"Driver {} self-claimed {!r}","method":"debug","path":"providers/impl/ollama_drivers/registry.py","qualname":"DriverRegistry.resolve"}}
-{"class":"R-name","site":{"arg_index":"pos:1","expr":"name","message":"Agent '{}' auto-approving tool: {}","method":"debug","path":"agents/callbacks.py","qualname":"AgentCallbacks.request_confirmation"}}
 {"class":"R-name","site":{"arg_index":"pos:1","expr":"name","message":"Discovered {} tools from {}","method":"debug","path":"tools/definition.py","qualname":"_discover_definitions"}}
 {"class":"R-name","site":{"arg_index":"pos:1","expr":"name","message":"Tool call id {} in one response; generated a new id for '{}'","method":"warning","path":"loops/chat_loop.py","qualname":"_ToolCallAssembler.settle_ids"}}
 {"class":"R-name","site":{"arg_index":"pos:1","expr":"name","message":"agent dispatch: run #{} agent='{}' gen={} task_id={} branch={}","method":"debug","path":"agents/registry.py","qualname":"AgentRegistry.create_run"}}
@@ -216,7 +212,7 @@
 {"class":"R-name","site":{"arg_index":"pos:1","expr":"provider","message":"Provider {!r} has no [llm.{}] profile and no default [llm.{}] profile exists; the driver will default to 'openai' with built-in endpoint defaults. Available profiles: {}. Fix the provider name or add an [llm.{}] section.","method":"error","path":"core/config.py","qualname":"Config.flatten_nested_sections"}}
 {"class":"R-name","site":{"arg_index":"pos:1","expr":"provider","message":"Provider {!r} has no [llm.{}] profile; falling back to the default [llm.{}] profile. Available profiles: {}. Fix the provider name or add an [llm.{}] section.","method":"error","path":"core/config.py","qualname":"Config.flatten_nested_sections"}}
 {"class":"R-count","site":{"arg_index":"pos:1","expr":"remaining","message":"Empty response from provider; retrying in {:.2f}s ({} attempts left)","method":"info","path":"providers/retry.py","qualname":"RetryingProvider.stream_with_tools"}}
-{"class":"R-name","site":{"arg_index":"pos:1","expr":"run.agent_name","message":"agent done: run #{} agent='{}' status='{}' {}s","method":"debug","path":"agents/registry.py","qualname":"AgentRegistry._run_and_queue"}}
+{"class":"R-name","site":{"arg_index":"pos:1","expr":"run.agent_name","message":"agent done: run #{} agent='{}' status='{}' {}s","method":"debug","path":"agents/registry.py","qualname":"AgentRegistry._settle"}}
 {"class":"R-name","site":{"arg_index":"pos:1","expr":"run.agent_name","message":"agent result drained: run #{} agent='{}' status='{}'","method":"debug","path":"agents/registry.py","qualname":"AgentRegistry._result_payload"}}
 {"class":"R-id","site":{"arg_index":"pos:1","expr":"run_id","message":"write_agent_note failed for agent '{}' run {}","method":"warning","path":"tools/builtins/notes.py","qualname":"write_agent_note"}}
 {"class":"R-count","site":{"arg_index":"pos:1","expr":"self._actual_context_length","message":"Context: model '{}' did not report context_length, using configured num_ctx={}","method":"info","path":"core/ollama_context_manager.py","qualname":"OllamaContextManager.detect_context_length"}}
@@ -257,7 +253,7 @@
 {"class":"R-name","site":{"arg_index":"pos:2","expr":"name","message":"agent tool_start: agent='{}' run_id={} tool='{}' call_id='{}'","method":"debug","path":"agents/callbacks.py","qualname":"AgentCallbacks.on_tool_start"}}
 {"class":"R-count","site":{"arg_index":"pos:2","expr":"remaining","message":"Provider stream failed ({}); retrying in {:.2f}s ({} attempts left)","method":"info","path":"providers/retry.py","qualname":"RetryingProvider.stream_with_tools"}}
 {"class":"R-status","site":{"arg_index":"pos:2","expr":"rule.note or 'no note'","message":"Matrix matched {!r} to {} ({})","method":"debug","path":"providers/impl/ollama_drivers/registry.py","qualname":"DriverRegistry.resolve"}}
-{"class":"R-status","site":{"arg_index":"pos:2","expr":"run.status","message":"agent done: run #{} agent='{}' status='{}' {}s","method":"debug","path":"agents/registry.py","qualname":"AgentRegistry._run_and_queue"}}
+{"class":"R-status","site":{"arg_index":"pos:2","expr":"run.status","message":"agent done: run #{} agent='{}' status='{}' {}s","method":"debug","path":"agents/registry.py","qualname":"AgentRegistry._settle"}}
 {"class":"R-status","site":{"arg_index":"pos:2","expr":"run.status","message":"agent result drained: run #{} agent='{}' status='{}'","method":"debug","path":"agents/registry.py","qualname":"AgentRegistry._result_payload"}}
 {"class":"R-count","site":{"arg_index":"pos:2","expr":"self._actual_context_length","message":"Context: system prompt frozen ({} chars, {} tool schemas, ctx={})","method":"info","path":"core/ollama_context_manager.py","qualname":"OllamaContextManager.freeze_system_prompt"}}
 {"class":"R-name","site":{"arg_index":"pos:2","expr":"self._agent_config.model or '(default)'","message":"run started: agent='{}' run_id={} model='{}' timeout={}s task_chars={}","method":"info","path":"agents/runner.py","qualname":"AgentRunner.run"}}
@@ -277,7 +273,7 @@
 {"class":"R-count","site":{"arg_index":"pos:3","expr":"len(content) if hasattr(content, '__len__') else 0","message":"  Message {} [{}] content_type={} content_len={}","method":"trace","path":"loops/chat_loop.py","qualname":"ChatLoop.run"}}
 {"class":"R-count","site":{"arg_index":"pos:3","expr":"len(result)","message":"agent tool_complete: agent='{}' run_id={} call_id='{}' result_chars={}","method":"trace","path":"agents/callbacks.py","qualname":"AgentCallbacks.on_tool_complete"}}
 {"class":"R-id","site":{"arg_index":"pos:3","expr":"resolved_task_id or '-'","message":"agent dispatch: run #{} agent='{}' gen={} task_id={} branch={}","method":"debug","path":"agents/registry.py","qualname":"AgentRegistry.create_run"}}
-{"class":"R-count","site":{"arg_index":"pos:3","expr":"run.working_time(now=run.finished_at)","message":"agent done: run #{} agent='{}' status='{}' {}s","method":"debug","path":"agents/registry.py","qualname":"AgentRegistry._run_and_queue"}}
+{"class":"R-count","site":{"arg_index":"pos:3","expr":"run.working_time(now=run.finished_at)","message":"agent done: run #{} agent='{}' status='{}' {}s","method":"debug","path":"agents/registry.py","qualname":"AgentRegistry._settle"}}
 {"class":"R-count","site":{"arg_index":"pos:3","expr":"self._timeout","message":"run started: agent='{}' run_id={} model='{}' timeout={}s task_chars={}","method":"info","path":"agents/runner.py","qualname":"AgentRunner.run"}}
 {"class":"R-count","site":{"arg_index":"pos:3","expr":"utilization","message":"Context[{}]: {}/{} tokens ({:.0f}%), completion={}, speed={}{}","method":"debug","path":"core/ollama_context_manager.py","qualname":"OllamaContextManager.update_from_response"}}
 {"class":"R-name","site":{"arg_index":"pos:4","expr":"branch or '-'","message":"agent dispatch: run #{} agent='{}' gen={} task_id={} branch={}","method":"debug","path":"agents/registry.py","qualname":"AgentRegistry.create_run"}}

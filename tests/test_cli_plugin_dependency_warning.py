@@ -23,9 +23,14 @@ SOURCE = "https://github.com/ayder/ayder-plugins/lazy"
 
 
 def _run(tmp_path, entry=_run_loop) -> int:
-    rt = create_runtime(config=Config(tool_tags=["core", "lazy"]), project_root=str(tmp_path))
-    rt.llm_provider = ScriptedProvider([chunk(content="done")])
-    with patch("ayder_cli.cli_runner.create_runtime", return_value=rt):
+    def make_runtime(**kwargs):
+        rt = create_runtime(
+            config=Config(tool_tags=["core", "lazy"]), project_root=str(tmp_path), **kwargs
+        )
+        rt.llm_provider = ScriptedProvider([chunk(content="done")])
+        return rt
+
+    with patch("ayder_cli.cli_runner.create_runtime", side_effect=make_runtime):
         return entry("hi", permissions={"r"})
 
 

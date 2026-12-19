@@ -23,14 +23,17 @@ class TestDefinition:
 
     def test_action_enum_and_required(self):
         props = AGENT_TOOL_DEFINITION.parameters["properties"]
-        assert set(props["action"]["enum"]) == {"call", "list", "status", "read_result"}
+        assert set(props["action"]["enum"]) == {"call", "list", "status", "read_result", "stop", "destroy"}
         assert AGENT_TOOL_DEFINITION.parameters["required"] == ["action"]
+        assert props["context_id"]["type"] == "string"
+        assert props["context"]["enum"] == ["temp", "preserved"]
         for p in ("name", "task", "task_id", "branch_name", "run_id", "wait", "timeout_s"):
             assert p in props
 
     def test_exposure_and_budget(self):
         assert AGENT_TOOL_DEFINITION.permission == "r"
-        assert "core" in AGENT_TOOL_DEFINITION.tags and "agents" in AGENT_TOOL_DEFINITION.tags
+        assert AGENT_TOOL_DEFINITION.tags == ("agents",)
+        assert AGENT_TOOL_DEFINITION.system_prompt
         assert AGENT_TOOL_DEFINITION.max_result_chars == 0
 
 
@@ -38,7 +41,11 @@ class TestDispatch:
     def test_list_returns_agents_json(self):
         reg = _reg()
         reg.list_agents.return_value = [{"name": "reviewer"}]
+        reg.list_payload.return_value = {
+            "agents": [{"name": "reviewer"}], "profiles": ["local", "remote"]
+        }
         assert json.loads(create_agent_handler(reg)(action="list")) == {
+            "profiles": ["local", "remote"],
             "agents": [{"name": "reviewer"}]
         }
 
@@ -51,6 +58,7 @@ class TestDispatch:
         reg = _reg()
         reg.create_run.return_value = 7
         reg.run_label.return_value = "TASK-003"
+        reg.dispatch_details.return_value = ([], [], None)
         out = create_agent_handler(reg)(action="call", name="coder", task="do it")
         assert "run #7" in out and "read_result" in out and "TASK-003" in out
         assert "(working)" not in out

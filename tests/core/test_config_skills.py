@@ -8,7 +8,7 @@ from __future__ import annotations
 
 import pytest
 
-from ayder_cli.agents.config import AgentConfig
+from ayder_cli.agents.definition import AgentDefinition
 from ayder_cli.core import config as config_module
 from ayder_cli.core.config import Config, load_config_for_provider
 
@@ -48,7 +48,7 @@ skills = ["design"]
 )
 def test_setting_is_normalized(value, expected):
     assert Config(skills=value).skills == expected
-    assert AgentConfig(name="a", skills=value).skills == expected
+    assert AgentDefinition(name="a", skills=value).skills == expected
 
 
 @pytest.mark.parametrize("value", ["all", "", [""], [1]])
@@ -56,7 +56,7 @@ def test_invalid_setting_is_a_config_error(value):
     with pytest.raises(ValueError):
         Config(skills=value)
     with pytest.raises(ValueError):
-        AgentConfig(name="a", skills=value)
+        AgentDefinition(name="a", skills=value)
 
 
 def test_profile_wins_over_app_for_the_session(tmp_path, monkeypatch):

@@ -10,9 +10,17 @@ from __future__ import annotations
 
 import json
 import uuid
-from dataclasses import dataclass
+from dataclasses import dataclass, field
 from datetime import datetime
 from pathlib import Path
+
+from ayder_cli.agents.contexts import (
+    AgentContext,
+    definition_record,
+    load_contexts,
+    load_definitions,
+)
+from ayder_cli.agents.definition import AgentDefinition
 
 
 class SessionError(Exception):
@@ -32,7 +40,6 @@ class SessionData:
     session_id: str
     messages: list[dict]
     model: str | None
-    agent_mode: bool
     safe_mode: bool
     permissions: set[str]
     created_at: str
@@ -41,6 +48,9 @@ class SessionData:
     system_prompt_override: str | None = None
     provider: str | None = None
     scratch_dir: str | None = None
+    agent_contexts: list[AgentContext] = field(default_factory=list)
+    session_agents: list[AgentDefinition] = field(default_factory=list)
+    added_directories: tuple[Path, ...] = ()
 
 
 def sessions_dir(root: Path | None = None) -> Path:
@@ -73,12 +83,14 @@ def save_session(
     root: Path | None = None,
     session_id: str | None = None,
     model: str | None = None,
-    agent_mode: bool = False,
     safe_mode: bool = False,
     permissions: set[str] | None = None,
     system_prompt_override: str | None = None,
     provider: str | None = None,
     scratch_dir: Path | str | None = None,
+    agent_contexts: list[AgentContext] | None = None,
+    session_agents: list[AgentDefinition] | None = None,
+    added_directories: tuple[Path, ...] = (),
 ) -> str:
     """Write *messages* + settings to .ayder/sessions/<id>.json; return the id.
 
@@ -109,7 +121,6 @@ def save_session(
         "updated_at": now,
         "provider": provider,
         "model": model,
-        "agent_mode": bool(agent_mode),
         "safe_mode": bool(safe_mode),
         "permissions": sorted(permissions) if permissions else [],
         "system_prompt_override": system_prompt_override,
@@ -118,6 +129,12 @@ def save_session(
         "message_count": len(messages),
         "messages": messages,
     }
+    if added_directories:
+        payload["added_directories"] = [str(path) for path in added_directories]
+    if agent_contexts:
+        payload["agent_contexts"] = [ctx.to_record() for ctx in agent_contexts]
+    if session_agents:
+        payload["session_agents"] = [definition_record(item) for item in session_agents]
     path.write_text(json.dumps(payload, indent=2), encoding="utf-8")
     return session_id
 
@@ -153,11 +170,27 @@ def load_session(token: str, root: Path | None = None) -> SessionData:
         data = json.loads(path.read_text(encoding="utf-8"))
     except (OSError, json.JSONDecodeError) as exc:
         raise SessionError(f"could not read session {sid}: {exc}") from exc
+    if not isinstance(data, dict):
+        raise SessionError(f"session {sid} must be an object")
+    directories = data.get("added_directories", [])
+    if not isinstance(directories, list) or not all(
+        isinstance(item, str) and "\0" not in item and Path(item).is_absolute()
+        for item in directories
+    ):
+        raise SessionError(
+            f"invalid session {sid}: added_directories must be a list of absolute paths"
+        )
+    try:
+        contexts = load_contexts(data)
+        agents = load_definitions(data)
+    except ValueError as exc:
+        raise SessionError(f"invalid session {sid}: {exc}") from exc
     return SessionData(
+        agent_contexts=contexts,
+        session_agents=agents,
         session_id=data.get("session_id", sid),
         messages=data.get("messages", []),
         model=data.get("model"),
-        agent_mode=bool(data.get("agent_mode", False)),
         safe_mode=bool(data.get("safe_mode", False)),
         permissions=set(data.get("permissions", [])),
         created_at=data.get("created_at", ""),
@@ -166,12 +199,20 @@ def load_session(token: str, root: Path | None = None) -> SessionData:
         system_prompt_override=data.get("system_prompt_override"),
         provider=data.get("provider"),
         scratch_dir=data.get("scratch_dir"),
+        added_directories=tuple(Path(item) for item in directories),
     )
 
 
-def should_save_session(messages: list[dict]) -> bool:
-    """True if the conversation has at least one user turn worth saving."""
-    return any(m.get("role") == "user" for m in messages)
+def should_save_session(
+    messages: list[dict],
+    *,
+    agent_contexts: list[AgentContext] | None = None,
+    session_agents: list[AgentDefinition] | None = None,
+) -> bool:
+    """Keep sessions with a user turn, a conversation or a session agent."""
+    return bool(agent_contexts or session_agents) or any(
+        m.get("role") == "user" for m in messages
+    )
 
 
 def resume_hint(session_id: str) -> str:
@@ -185,19 +226,23 @@ def persist_and_announce(
     root: Path | None = None,
     session_id: str | None = None,
     model: str | None = None,
-    agent_mode: bool = False,
     safe_mode: bool = False,
     permissions: set[str] | None = None,
     system_prompt_override: str | None = None,
     provider: str | None = None,
     scratch_dir: Path | str | None = None,
+    agent_contexts: list[AgentContext] | None = None,
+    session_agents: list[AgentDefinition] | None = None,
+    added_directories: tuple[Path, ...] = (),
     out=print,
 ) -> str | None:
     """Save the session on exit and print the resume hint.
 
     Returns the session id, or None when there is nothing worth saving.
     """
-    if not should_save_session(messages):
+    if not should_save_session(
+        messages, agent_contexts=agent_contexts, session_agents=session_agents
+    ):
         # Nothing to resume from an empty conversation — don't write a useless
         # file, but don't exit silently either (the user expects feedback).
         out("No conversation to save this session.")
@@ -207,12 +252,14 @@ def persist_and_announce(
         root=root,
         session_id=session_id,
         model=model,
-        agent_mode=agent_mode,
         safe_mode=safe_mode,
         permissions=permissions,
         system_prompt_override=system_prompt_override,
         provider=provider,
         scratch_dir=scratch_dir,
+        added_directories=added_directories,
+        agent_contexts=agent_contexts,
+        session_agents=session_agents,
     )
     out(resume_hint(sid))
     return sid

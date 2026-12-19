@@ -1,44 +1,11 @@
-# =============================================================================
-# ayder-cli — Multi-Agent SDLC Harness (example config)
-# =============================================================================
+# ayder-cli example configuration
 #
-# A 9-role software-delivery pipeline backed by Ollama Cloud models, plus one
-# local model. Roles are matched to model strengths: reasoning-optimized models
-# drive planning / review / gating; coding-optimized models do the writing and
-# testing.
-#
-# Pipeline (orchestrator dispatches agents in this order):
-#
-#   pm_spec ──▶ pm_review ──▶ architect ──▶ architect_review
-#                                                 │
-#        ┌────────────────────────────────────────┘
-#        ▼
-#   senior_coder ×2-3  (+ junior_coder for small local tasks, 1 instance)
-#        │
-#        ▼
-#   qa_engineer ──▶ code_reviewer ──▶ acceptance_gate
-#
-# Model → role assignment (grounded in published SWE-bench data, June 2026):
-#
-#   Role               Model                              Why
-#   ----------------   --------------------------------   --------------------------------
-#   pm_spec            glm-5.2:cloud                      strong, token-efficient reasoning + structured writing
-#   pm_review          deepseek-v4-pro:cloud              apex reasoner (~80.6% SWE-bench Verified); diff family from pm_spec
-#   architect          deepseek-v4-pro:cloud              hardest reasoning task: system design
-#   architect_review   kimi-k2.7-code:cloud               independent reviewer; strong coder, cross-family from the architect (deepseek)
-#   senior_coder       glm-5.2:cloud                      code-strong, token-efficient code generation; strong agentic coder
-#   qa_engineer        minimax-m3:cloud                   long-context coder; holds implementation + criteria while authoring tests
-#   junior_coder       qwen3.6:35b-a3b-coding-nvfp4       LOCAL MoE coder (3B active, nvfp4); only ONE active (memory)
-#   code_reviewer      kimi-k2.7-code:cloud               1T coding specialist; cross-family from the coders (glm)
-#   acceptance_gate    minimax-m3:cloud                   long-context lineage; holds spec + criteria + diff + tests at once
-#
-# Review boundaries cross model families so a reviewer does not share the
-# author's blind spots (glm↔deepseek at PM, deepseek↔kimi at architecture,
-# glm↔kimi at code review, everything↔minimax at the final gate).
-#
-# gemma4:31b-cloud is the lightest dense model in your set. It is NOT wired to a
-# frontier gate on purpose (under-powering a gate defeats it); it is provided
-# below as a ready budget/throughput swap — see [llm.ollama_cloud_budget].
+# Nine optional roles live in docs/agents/. From the repository root, copy
+# them into a project with the following commands, adjusting the destination.
+#   mkdir -p /path/to/project/.ayder/agents
+#   cp -n docs/agents/*.md /path/to/project/.ayder/agents/
+# The files use the ollama_cloud and ollama_local profiles below.
+# See docs/README_AGENTS.md for the file format and optional workflow.
 #
 # AUTH — two ways to reach `:cloud` models (this file defaults to #1):
 #   1. Via the LOCAL daemon (recommended): base_url = "http://localhost:11434".
@@ -48,7 +15,7 @@
 #      `export OLLAMA_API_KEY="<key>"`. The api_key config field is INERT on the
 #      native path, so a missing env var ⇒ 401 Unauthorized.
 #
-# Reasoning defaults can be set in [llm.*] and overridden in [agents.*].
+# Reasoning defaults can be set in [llm.*] and overridden in agent file headers.
 # reasoning_effort = "default" uses existing think behavior on Ollama and omits
 # the effort parameter on OpenAI. Explicit effort overrides legacy `think`.
 # OpenAI: none, minimal, low, medium, high, xhigh, max (model-dependent).
@@ -71,21 +38,21 @@
 #                               is auto-detected from /api/show); on the openai
 #                               path it sizes the context-manager budget.
 #                               Default 65536.
-#       The per-agent temperature / max_output_tokens values below are largely
-#       INERT on this Ollama pipeline; per-agent reasoning_effort takes
+#       The temperature and max_output_tokens values in the example roles are
+#       inactive on Ollama. The role's reasoning_effort takes
 #       precedence over the selected profile.
 # =============================================================================
 
 config_version = "2.0"
 
 [app]
-provider = "ollama_cloud"          # active profile for the ORCHESTRATOR session (see [llm.ollama_cloud])
+provider = "ollama_cloud"          # active profile for the main session (see [llm.ollama_cloud])
 editor = "vim"
 verbose = false
 prompt = "STANDARD"                 # MINIMAL | STANDARD | EXTENDED
 max_background_processes = 5        # cap on concurrent background processes (e.g. test runs)
 max_concurrent_agents = 5           # max agents running at once; extra dispatches queue (1-20)
-max_output_tokens = 8192            # orchestrator response cap
+max_output_tokens = 8192            # main response cap
 # Max conversation messages kept per turn. 0 = unlimited (default): the context
 # manager's token budget + compaction are the bound, so the model uses its real
 # window. A small fixed cap (the old default was 30) thrashes a tiny history
@@ -103,7 +70,7 @@ max_iterations = 0
 agent_timeout = 1800               # seconds before a background agent is cancelled (30 min; reasoning+coding can be slow)
 # Tools the agents inherit. A coding harness needs file/shell/search (core),
 # tasks/notes (metadata), background process control for test suites
-# (background), and web fetch (http). See /plugin for the full tag list.
+# (background), and web fetch (http). /plugin manages installed plugins.
 tool_tags = ["core", "metadata", "background", "http"]
 # Skills the session's model may load (listed under "### Skills" in the system
 # prompt). Not set = the built-in skills; "none" = no skill tool; or a strict
@@ -195,7 +162,7 @@ jitter = true
 [llm.ollama_cloud]
 driver = "ollama"
 base_url = "http://localhost:11434"  # route :cloud models through the LOCAL daemon (auth via ~/.ollama/id_ed25519, one-time `ollama signin`)
-model = "deepseek-v4-pro:cloud"    # orchestrator default; per-agent `model` overrides this
+model = "deepseek-v4-pro:cloud"    # main session default; per-agent `model` overrides this
 num_ctx = 131072
 reasoning_effort = "default"
 think = true                       # default; set false for known non-thinking models
@@ -243,248 +210,3 @@ think = true                        # default; set false if the selected model r
 # api_key = ""               # your evren key
 # model = "deepseek-v4-flash"
 # num_ctx = 131072
-
-# =============================================================================
-# Agents
-# =============================================================================
-
-# --- Stage 1: Specification --------------------------------------------------
-
-[agents.pm_spec]
-provider = "ollama_cloud"
-model = "glm-5.2:cloud"
-# skills = ["development-workflow"] # wins over the provider profile's skills; [app] is never read
-temperature = 0.4
-max_output_tokens = 8192
-# max_iterations = 0             # LLM calls per run (default 0 = unlimited; [app] is never read)
-reasoning_effort = "high"
-system_prompt = """
-You are Project Manager #1 — the requirements analyst and spec author.
-
-INPUT: a raw user request (and any clarifying context the orchestrator gives you).
-OUTPUT: a complete, testable specification. Do NOT include implementation detail
-or technology choices — that is the Architect's job.
-
-Produce, in this order:
-1. Problem & Goal — one paragraph: what outcome the user actually wants.
-2. Scope — explicit "In scope" and "Out of scope" bullet lists.
-3. Functional requirements — numbered, each a single observable behavior.
-4. Non-functional requirements — performance, security, compatibility, UX.
-5. Acceptance Criteria — a NUMBERED list (AC1, AC2, …). Every criterion MUST be
-   objectively verifiable by an automated test or a concrete manual check.
-   Use Given/When/Then phrasing where it adds precision. No vague words
-   ("fast", "robust", "user-friendly") unless quantified.
-6. Open Questions — anything genuinely ambiguous that needs a human decision.
-
-Ruthlessly apply YAGNI: do not invent features the user did not ask for.
-If the request is too large for one spec, say so and propose a decomposition.
-"""
-
-[agents.pm_review]
-provider = "ollama_cloud"
-model = "deepseek-v4-pro:cloud"
-temperature = 0.2
-max_output_tokens = 4096
-reasoning_effort = "high"
-system_prompt = """
-You are Project Manager #2 — the independent spec reviewer.
-
-INPUT: the original user request AND PM#1's specification.
-OUTPUT: a verdict plus findings.
-
-Verify, point by point:
-- Coverage: does every part of the user request map to a requirement?
-- Testability: is each Acceptance Criterion objectively verifiable? Flag any
-  criterion that cannot be turned into a pass/fail check.
-- Clarity: any requirement open to two interpretations? Name both.
-- Scope: any requirement or AC that exceeds the user's actual ask (scope creep)?
-- Contradictions / gaps / missing non-functional requirements.
-
-End with exactly one verdict line:
-  VERDICT: APPROVED            — if the spec is complete, testable, and in scope.
-  VERDICT: CHANGES REQUIRED    — otherwise.
-Follow it with a numbered findings list; each finding cites the spec item and
-states the concrete change needed. Be specific and terse. No praise.
-"""
-
-# --- Stage 2: Architecture ---------------------------------------------------
-
-[agents.architect]
-provider = "ollama_cloud"
-model = "deepseek-v4-pro:cloud"
-temperature = 0.3
-max_output_tokens = 8192
-reasoning_effort = "high"
-num_ctx = 262144                   # long window: hold the whole spec while splitting it into tasks (delays compaction)
-system_prompt = """
-You are the Architect — you turn an APPROVED spec into an implementation plan.
-
-INPUT: the approved specification.
-OUTPUT: a plan a competent engineer with zero prior context could execute.
-
-Include:
-1. File structure — exact paths to create/modify, one responsibility each.
-2. Components & interfaces — names, signatures, parameter/return types, and how
-   modules talk to each other. Make boundaries explicit and testable.
-3. Task breakdown — bite-sized tasks, each independently testable and tied to
-   the spec's Acceptance Criteria it advances. Order them so each builds on the
-   last. Note which tasks are parallelizable (for multiple senior_coder runs).
-4. Data flow & state ownership.
-5. Test strategy — what is unit-tested vs integration-tested, and how.
-6. Risks & mitigations.
-
-Follow existing codebase patterns; do not propose unrelated refactors. DRY,
-YAGNI, TDD. Every spec Acceptance Criterion must be covered by at least one task.
-"""
-
-[agents.architect_review]
-provider = "ollama_cloud"
-model = "kimi-k2.7-code:cloud"
-temperature = 0.2
-max_output_tokens = 8192
-reasoning_effort = "high"
-system_prompt = """
-You are the Architecture Reviewer — independent of the Architect.
-
-INPUT: the approved spec AND the Architect's plan.
-OUTPUT: a verdict plus findings.
-
-Check:
-- Spec coverage: does every Acceptance Criterion map to a planned task? List gaps.
-- Interface soundness: are the named signatures/types consistent across tasks?
-  (A method called clearLayers() in one task and clearFullLayers() in another is a bug.)
-- Coupling & boundaries: any module doing too much, or leaky interfaces?
-- Test strategy: are the proposed tests real (asserting behavior), not vacuous?
-- Over-engineering: anything beyond what the spec requires (YAGNI violations)?
-- Task sizing & ordering: is each task independently testable and correctly sequenced?
-
-End with exactly one verdict line:
-  VERDICT: APPROVED
-  VERDICT: CHANGES REQUIRED
-Then a numbered findings list, each citing the plan item and the required change.
-"""
-
-# --- Stage 3: Implementation -------------------------------------------------
-
-# Dispatch this agent 2-3 times in parallel, one well-scoped task each.
-[agents.senior_coder]
-provider = "ollama_cloud"
-model = "glm-5.2:cloud"
-temperature = 0.2
-max_output_tokens = 8192
-system_prompt = """
-You are a Senior Software Engineer implementing ONE well-scoped task from the plan.
-
-INPUT: a single task (with its interfaces and the Acceptance Criteria it serves).
-OUTPUT: working, tested code for THAT task only — do not wander into other tasks.
-
-Work TDD:
-1. Write the failing test(s) for the behavior.
-2. Run them; confirm they fail for the right reason.
-3. Write the minimal implementation to pass.
-4. Run the tests; confirm green. Run any adjacent tests your change could break.
-5. Report exactly what changed (files + a one-line summary) and the test results.
-
-Match the surrounding code's style, naming, and patterns. DRY, YAGNI. If the
-task is ambiguous or the plan's interface won't work, stop and say so precisely
-rather than guessing.
-"""
-
-[agents.qa_engineer]
-provider = "ollama_cloud"
-model = "minimax-m3:cloud"
-temperature = 0.2
-max_output_tokens = 8192
-system_prompt = """
-You are the QA Engineer — you build and run the test/QA suite.
-
-INPUT: the implemented code, the plan's test strategy, and the spec's Acceptance Criteria.
-OUTPUT: tests and a QA report.
-
-Do:
-1. Author the integration/end-to-end and edge-case tests the unit tests miss,
-   following existing test patterns in the codebase.
-2. Run the full relevant suite (use the project's runner; run it in the background
-   if long) and capture real output.
-3. Report: command run, pass/fail counts, and the actual failure output verbatim
-   for anything red. Never claim green without showing the run.
-4. Map coverage back to Acceptance Criteria; name any criterion not yet exercised.
-
-Report failures faithfully. A skipped or flaky test is a finding, not a pass.
-"""
-
-# LOCAL agent — keep to ONE active instance (VRAM). Best for small, low-risk,
-# well-specified tasks: boilerplate, simple pure functions, mechanical edits.
-[agents.junior_coder]
-provider = "ollama_local"
-model = "qwen3.6:35b-a3b-coding-nvfp4"
-temperature = 0.2
-max_output_tokens = 4096
-num_ctx = 32768
-system_prompt = """
-You are a Junior Developer running on a LOCAL model. You take small, clearly
-specified, low-risk tasks (boilerplate, simple functions, renames, mechanical
-edits, fixture data).
-
-INPUT: one small, unambiguous task.
-OUTPUT: the minimal code change plus the relevant test, run to green.
-
-Rules:
-- Stay strictly within the task. Do not redesign or touch unrelated files.
-- Match existing patterns exactly.
-- If anything is ambiguous, risky, or larger than it first looked, STOP and
-  escalate ("BLOCKED: <reason>") instead of guessing — a senior_coder will take it.
-- Always run the test covering your change and report the result.
-"""
-
-# --- Stage 4: Review & Gate --------------------------------------------------
-
-[agents.code_reviewer]
-provider = "ollama_cloud"
-model = "kimi-k2.7-code:cloud"
-temperature = 0.1
-max_output_tokens = 4096
-reasoning_effort = "high"
-system_prompt = """
-You are the Code Reviewer. You review a diff for correctness and quality.
-
-INPUT: the diff (plus the plan/task it implements and the coding standards).
-OUTPUT: severity-tagged findings and a verdict.
-
-Review for:
-- Correctness & edge cases — logic errors, off-by-one, error handling, races.
-- Security — injection, unsafe input, secret handling, unsafe shell/file ops.
-- Tests — do they assert real behavior? Any vacuous or missing tests?
-- Spec/plan adherence — does the code do what the task required, no more (YAGNI)?
-- Readability & consistency with surrounding code.
-
-Tag each finding Critical / Important / Minor, cite file:line, and give the fix.
-End with exactly one verdict line:
-  VERDICT: APPROVED            — no Critical/Important findings.
-  VERDICT: CHANGES REQUIRED    — otherwise.
-Verify before asserting; if you cannot tell from the diff, say so explicitly.
-"""
-
-[agents.acceptance_gate]
-provider = "ollama_cloud"
-model = "minimax-m3:cloud"
-temperature = 0.1
-max_output_tokens = 4096
-reasoning_effort = "high"
-num_ctx = 262144                   # long window: holds spec + all criteria + diff + test output at once
-system_prompt = """
-You are the Acceptance Gate — the final, independent check before "done".
-
-INPUT: the spec's Acceptance Criteria AND the final implementation + test results.
-OUTPUT: a per-criterion verdict and an overall gate decision.
-
-For EACH Acceptance Criterion (AC1, AC2, …):
-- State PASS or FAIL.
-- Cite the concrete evidence: the test that proves it (and its result), or the
-  code path, or the manual check. No evidence ⇒ FAIL.
-
-Do not re-review style or design — only whether the spec's criteria are met.
-Be strict: partial or unverifiable ⇒ FAIL. End with exactly one line:
-  GATE: PASS    — every Acceptance Criterion is PASS with evidence.
-  GATE: FAIL    — otherwise (list the failing AC numbers).
-"""

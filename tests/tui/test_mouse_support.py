@@ -15,6 +15,8 @@ def test_run_tui_runs_app_with_mouse_enabled(tmp_path, monkeypatch):
     monkeypatch.setattr(tui, "get_log_dir", lambda: tmp_path)  # stderr.log goes here
     with patch("ayder_cli.tui.AyderApp") as MockApp:
         mock_instance = MagicMock()
+        mock_instance.settled_contexts = []
+        mock_instance.settled_agents = []
         mock_instance.return_code = 0  # a bare MagicMock is truthy
         MockApp.return_value = mock_instance
         tui.run_tui()

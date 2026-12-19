@@ -42,3 +42,11 @@ def test_ignores_core_and_metadata():
 def test_returns_same_when_no_plugins():
     base = frozenset({"core", "metadata"})
     assert _enable_installed_plugin_tags(base, (), []) == base
+
+
+def test_ignores_builtin_tags():
+    base = frozenset({"core", "metadata"})
+    names = ("agents", "background", "http", "env", "mcp")
+    defs = (_td(names),)
+    for tools, badges in [(defs, []), ((), names), (defs, names)]:
+        assert _enable_installed_plugin_tags(base, tools, badges) == base | {"mcp"}

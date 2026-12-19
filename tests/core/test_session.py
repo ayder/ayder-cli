@@ -46,14 +46,14 @@ def test_new_session_id_unique_vs_existing(tmp_path):
 
 def test_save_load_roundtrip(tmp_path):
     sid = save_session(
-        _msgs(), root=tmp_path, model="qwen", agent_mode=True,
+        _msgs(), root=tmp_path, model="qwen",
         safe_mode=False, permissions={"r", "w", "x", "http"},
     )
     data = load_session(sid, root=tmp_path)
     assert data.session_id == sid
     assert data.messages == _msgs()              # verbatim, incl. system + tool_calls
     assert data.model == "qwen"
-    assert data.agent_mode is True
+    assert "agent_mode" not in json.loads(data.path.read_text())
     assert data.permissions == {"r", "w", "x", "http"}
 
 
@@ -212,3 +212,117 @@ def test_legacy_session_has_no_scratch_dir(tmp_path):
     data.pop("scratch_dir", None)
     path.write_text(json.dumps(data), encoding="utf-8")
     assert load_session(sid, root=tmp_path).scratch_dir is None
+
+
+AGENT_RECORD = {
+    "id": "1234-abcd",
+    "branch": "agent/x",
+    "names": ["a", "b"],
+    "messages": [
+        {"role": "system", "content": "OLD"},
+        {"role": "user", "content": "first"},
+        {"role": "assistant", "content": "réponse"},
+    ],
+}
+DEFINITION = {
+    "name": "a",
+    "description": "Reviewer",
+    "context": "preserved",
+    "system_prompt": "ROLE_A",
+}
+
+
+def session_file(root, **extra):
+    path = sessions_dir(root) / "aaaa-bbbb.json"
+    path.parent.mkdir(parents=True, exist_ok=True)
+    path.write_text(json.dumps({
+        "schema_version": 1, "session_id": path.stem,
+        "messages": _msgs()[:1], **extra,
+    }))
+    return path
+
+
+@pytest.mark.parametrize("history,definition", [(True, False), (False, True), (True, True)])
+def test_agent_only_save_round_trip(tmp_path, history, definition):
+    from ayder_cli.agents.contexts import AgentContext
+    from ayder_cli.agents.definition import AgentDefinition
+    from ayder_cli.core.session import persist_and_announce
+
+    contexts = [
+        AgentContext("1234-abcd", {"b", "a"}, "agent/x", tmp_path, AGENT_RECORD["messages"]),
+        AgentContext("2345-bcde", {"a"}, None, None),
+    ] if history else []
+    agents = [AgentDefinition(**DEFINITION)] if definition else []
+    sid = persist_and_announce(
+        _msgs()[:1], root=tmp_path, session_id="aaaa-bbbb",
+        agent_contexts=contexts, session_agents=agents,
+    )
+    assert sid == "aaaa-bbbb"
+    data = load_session(sid, tmp_path)
+    raw = json.loads(data.path.read_text())
+    assert raw["schema_version"] == 1
+    expected = [AGENT_RECORD, {"id": "2345-bcde", "names": ["a"], "branch": None,
+                               "messages": []}] if history else []
+    assert raw.get("agent_contexts", []) == expected
+    assert raw.get("session_agents", []) == ([DEFINITION] if definition else [])
+    assert data.session_agents == agents
+    if history:
+        contexts[0].scratch_dir = None
+    assert data.agent_contexts == contexts
+
+
+@pytest.mark.parametrize("field,bad", [
+    *((section, value) for section in ("agent_contexts", "session_agents")
+      for value in ({}, None, [1])),
+    ("agent_contexts", [dict(AGENT_RECORD, id="../bad")]),
+    ("agent_contexts", [AGENT_RECORD, AGENT_RECORD]),
+    ("agent_contexts", [dict(AGENT_RECORD, names=["stop"])]),
+    ("agent_contexts", [dict(AGENT_RECORD, names=[])]),
+    ("agent_contexts", [dict(AGENT_RECORD, messages="no")]),
+    ("agent_contexts", [dict(AGENT_RECORD, messages=[False])]),
+    ("agent_contexts", [dict(AGENT_RECORD, branch=7)]),
+    ("session_agents", [dict(DEFINITION, name="destroy")]),
+    ("session_agents", [DEFINITION, DEFINITION]),
+    ("session_agents", [dict(DEFINITION, tools="broken")]),
+    ("session_agents", [{"name": "a"}]),
+])
+def test_invalid_agent_sections(tmp_path, field, bad):
+    from ayder_cli.core.session import SessionError
+
+    path = session_file(tmp_path, **{field: bad})
+    original = path.read_bytes()
+    with pytest.raises(SessionError, match=field):
+        load_session(path.stem, tmp_path)
+    assert path.read_bytes() == original
+
+
+def test_unknown_agent_record_key(tmp_path):
+    path = session_file(
+        tmp_path, agent_contexts=[dict(AGENT_RECORD, future=1, scratch_dir="/bad")],
+        session_agents=[dict(DEFINITION, provider="gone", future=1)],
+    )
+    data = load_session(path.stem, tmp_path)
+    assert getattr(data, "session_agents", [])
+    assert data.session_agents[0].provider == "gone"
+    assert data.agent_contexts[0].names == {"a", "b"}
+    assert data.agent_contexts[0].scratch_dir is None
+
+
+def test_empty_resume_does_not_overwrite(tmp_path):
+    from ayder_cli.core.session import persist_and_announce
+
+    path = session_file(tmp_path, agent_contexts=[AGENT_RECORD])
+    original = path.read_bytes()
+    assert persist_and_announce(_msgs()[:1], root=tmp_path, session_id=path.stem) is None
+    assert path.read_bytes() == original
+
+
+@pytest.mark.parametrize("bad", [7, "bad/name"])
+def test_invalid_last_agent_refuses_resume(tmp_path, bad):
+    from ayder_cli.core.session import SessionError
+
+    path = session_file(tmp_path, agent_contexts=[dict(AGENT_RECORD, last_agent=bad)])
+    original = path.read_bytes()
+    with pytest.raises(SessionError, match="last_agent"):
+        load_session(path.stem, tmp_path)
+    assert path.read_bytes() == original

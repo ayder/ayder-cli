@@ -21,10 +21,11 @@ import inspect
 import uuid
 
 from ayder_cli.application.execution_policy import ExecutionPolicy, ToolRequest
-from ayder_cli.application.runtime_factory import create_runtime
+from ayder_cli.application.runtime_factory import create_runtime, session_prompt
 from ayder_cli.core.config import Config, load_config_for_provider
-from ayder_cli.core.context import PathOutsideSandboxError
+from ayder_cli.core.context import AddedDirectories, PathOutsideSandboxError
 from ayder_cli.core.reasoning import get_effort_label
+from ayder_cli.prompts import build_environment_prompt
 from ayder_cli.diagnostics import install_asyncio_handler
 from ayder_cli.log import get_logger
 from ayder_cli.logging_config import (
@@ -44,11 +45,11 @@ from ayder_cli.tui.theme_manager import (
 from ayder_cli.themes.ayder import AYDER_TEXTUAL_THEMES
 from ayder_cli.tui.types import ConfirmResult
 from ayder_cli.tui.screens import CLIConfirmScreen, CLIHelpScreen
+from ayder_cli.agents.catalog import AgentCatalog
+from ayder_cli.agents.contexts import AgentContext
+from ayder_cli.agents.definition import AgentDefinition
 from ayder_cli.agents.registry import AgentRegistry
-from ayder_cli.agents.tool import (
-    AGENT_TOOL_DEFINITION,
-    create_agent_handler,
-)
+from ayder_cli.agents.tool import register_agent_tool
 from ayder_cli.tui.widgets import (
     ChatView,
     ActivityBar,
@@ -57,6 +58,7 @@ from ayder_cli.tui.widgets import (
 )
 from ayder_cli.tui.commands import (
     COMMAND_MAP,
+    _available_plugin_tags,
     REMOVED_COMMANDS,
     command_offered,
     do_clear,
@@ -181,13 +183,7 @@ def _enable_installed_plugin_tags(tool_tags, plugin_defs, status_names) -> froze
     """
     if tool_tags is None:
         return None
-    extra = {
-        tag
-        for td in plugin_defs
-        for tag in td.tags
-        if tag not in ("core", "metadata")
-    }
-    extra.update(name for name in status_names if name not in ("core", "metadata"))
+    extra = set(_available_plugin_tags(plugin_defs, status_names))
     return frozenset(tool_tags | extra) if extra else tool_tags
 
 
@@ -226,16 +222,11 @@ class AyderApp(App):
         ("pagedown", "scroll_chat_down", "Scroll Down"),
     ]
 
-    # Agent capability prompts appended to the system prompt; kept so every
-    # rebuild (/model, resume) re-appends them.
-    _capability_prompts: str = ""
-
     def __init__(
         self,
         model: str = "default",
         safe_mode: bool = False,
         permissions: set | None = None,
-        agent_mode: bool = False,
         system_prompt_override: str | None = None,
         provider: str | None = None,
         initial_messages: list[dict] | None = None,
@@ -243,6 +234,9 @@ class AyderApp(App):
         resume_scratch_dir: str | None = None,
         log_settings=None,
         first_run: bool = False,
+        agent_contexts: list[AgentContext] | None = None,
+        session_agents: list[AgentDefinition] | None = None,
+        resume_added_directories: tuple[Path, ...] | None = None,
         **kwargs,
     ):
         """
@@ -252,13 +246,12 @@ class AyderApp(App):
             model: The LLM model name to use
             safe_mode: Whether to enable safe mode
             permissions: Set of granted permission levels ("r", "w", "x")
-            agent_mode: When True, drive the multi-agent harness — inject the
-                AGENTIC orchestrator system prompt (ayder-cli --agent).
             system_prompt_override: When set, use this text as the system-prompt base
                 instead of the built-in prompts.py prompt (ayder --system-prompt FILE).
             log_settings: Fully-resolved LoggingSettings from the CLI entry point.
                 When None, resolved from config via build_logging_settings (e.g.
                 when AyderApp is constructed directly in tests).
+            resume_added_directories: Saved paths to recheck for this session.
             first_run: When True (no config.toml existed at startup), open the
                 config wizard after mount.
         """
@@ -327,18 +320,123 @@ class AyderApp(App):
         self._verbose_mode: bool = False
         self._show_thinking: bool = False
 
+        # Agent progress fires once per streamed chunk. A persistent failure
+        # would otherwise write one traceback per chunk, so the first
+        # unexpected error records its stack and then switches this purely
+        # cosmetic mirroring off for the rest of the session.
+        self._agent_registry: AgentRegistry
+        self.settled_contexts: list[AgentContext] = []
+        self.settled_agents: list[AgentDefinition] = []
+        self._agent_ui_sync_off = False
+
+        def _agent_progress(run_id, name, event, data):
+            """Forward agent events to the chat items and sync activity bar."""
+            if self._agent_ui_sync_off or self._agent_registry.draining:
+                return
+            epoch = self._agent_registry.clear_epoch
+            try:
+                chat = self.query_one("#chat-view", ChatView)
+                label = self._agent_registry.run_label(run_id) if self._agent_registry else None
+
+                def show_progress():
+                    if self._agent_registry.clear_epoch == epoch:
+                        chat.agent_event(run_id, name, event, data, label)
+
+                self.call_later(show_progress)
+            except NoMatches:
+                pass                      # chat not mounted (yet) — nothing to mirror
+            except Exception:  # noqa: BLE001 - agent-event guard: residual after NoMatches; a raise in this callback would kill the app
+                self._agent_ui_sync_off = True
+                logger.opt(exception=True).warning(
+                    "Agent panel update failed; agent UI mirroring disabled for this session"
+                )
+                return
+            # Keep activity bar agent count in sync and ensure spinner animates
+            try:
+                activity = self.query_one("#activity-bar", ActivityBar)
+                count = self._agent_registry.active_count if self._agent_registry else 0
+                self.call_later(lambda: activity.set_agents_running(count))
+                self.call_later(self._start_activity_timer)
+            except NoMatches:
+                pass                      # activity bar not mounted (yet)
+            except Exception:  # noqa: BLE001 - agent-event guard: residual after NoMatches; a raise in this callback would kill the app
+                self._agent_ui_sync_off = True
+                logger.opt(exception=True).warning(
+                    "Activity bar sync failed; agent UI mirroring disabled for this session"
+                )
+
+        def _agent_complete(run_id, run):
+            """Handle agent completion: update UI and nudge the idle LLM."""
+            if self._agent_registry.draining:
+                return
+            epoch = self._agent_registry.clear_epoch
+            try:
+                chat = self.query_one("#chat-view", ChatView)
+
+                def show_completion():
+                    if self._agent_registry.clear_epoch == epoch:
+                        chat.agent_completed(run_id, run.agent_name, run.result, run.status)
+
+                self.call_later(show_completion)
+            except Exception:  # noqa: BLE001 - agent-completion guard: panel mirroring is cosmetic and must not kill the app
+                logger.opt(exception=True).debug(
+                    "Agent panel completion update failed for run {}", run_id
+                )
+            try:
+                activity = self.query_one("#activity-bar", ActivityBar)
+                count = self._agent_registry.active_count if self._agent_registry else 0
+                self.call_later(lambda: activity.set_agents_running(count))
+            except Exception:  # noqa: BLE001 - agent-completion guard: activity-bar mirroring is cosmetic and must not kill the app
+                logger.opt(exception=True).debug(
+                    "Activity bar agent count update failed after run {}", run_id
+                )
+            self._maybe_nudge()                 # event-driven nudge (spec §7)
+
+        self.added_directories = AddedDirectories()
+
+        def prepare_session(cfg, project, processes, tools, tags):
+            from ayder_cli.tools import plugin_status
+            from ayder_cli.tools.definition import _GLOBAL_PLUGIN_DEFS
+
+            tags = _enable_installed_plugin_tags(
+                tags, (*_GLOBAL_PLUGIN_DEFS, *tools.project_plugins), plugin_status.get_all()
+            )
+            self._directory_notices = self._restore_directories(resume_added_directories or ())
+            project.added_directories = self.added_directories
+            catalog = AgentCatalog(project)
+            self._agent_registry = AgentRegistry(
+                catalog=catalog,
+                parent_config=cfg,
+                project_ctx=project,
+                process_manager=processes,
+                permissions=self.permissions,
+                read_config=lambda: self.config,
+                read_permissions=lambda: self.chat_loop.config.permissions,
+                read_tags=lambda: self.chat_loop.config.tool_tags,
+                read_inventory=lambda tags: tools.selected_names(tags),
+                agent_timeout=cfg.agent_timeout,
+                max_concurrent_agents=cfg.max_concurrent_agents,
+                on_progress=_agent_progress,
+                on_complete=_agent_complete,
+                session_id=self._session_id,
+            )
+            self._agent_registry.restore_session(agent_contexts or [], session_agents or [])
+            register_agent_tool(tools, self._agent_registry)
+            return tags
+
         # Build all shared runtime components via the factory. An explicit
         # model argument is used for resumed sessions so they continue with the
         # model saved in the session file instead of the current config default.
         rt = create_runtime(
             config=load_config_for_provider(provider) if provider else None,
-            prompt_tier="AGENTIC" if agent_mode else None,
             model_name=None if model == "default" else model,
             system_prompt_override=system_prompt_override,
             resume_scratch_dir=resume_scratch_dir,
+            prepare_session=prepare_session,
         )
         self.config = rt.config
         self._environment_prompt = rt.environment_prompt
+        self._session_started_at = rt.started_at
         if self._log_settings is None:
             from ayder_cli.cli import build_logging_settings
 
@@ -382,109 +480,13 @@ class AyderApp(App):
         self._setup_registry_callbacks()
         self._setup_registry_middleware()
 
-        # Settled before the first prompt, so installed plugins' tool prompts
-        # and skills are in it: config tags plus installed plugins' tags.
-        from ayder_cli.tools import plugin_status
-        from ayder_cli.tools.definition import _GLOBAL_PLUGIN_DEFS
-
-        self._startup_tool_tags = _enable_installed_plugin_tags(
-            frozenset(self.config.tool_tags) if self.config.tool_tags else None,
-            (*_GLOBAL_PLUGIN_DEFS, *self.registry.project_plugins),
-            plugin_status.get_all().keys(),
-        )
-
         self.messages: list[dict] = list(initial_messages) if initial_messages else []
-        if not self._resuming:
-            self._init_system_prompt()
-
-        # Initialize agent registry if agents are configured (Part 1)
-        self._agent_registry: AgentRegistry | None = None
-        if self.config.agents:
-            # Agent progress fires once per streamed chunk. A persistent failure
-            # would otherwise write one traceback per chunk, so the first
-            # unexpected error records its stack and then switches this purely
-            # cosmetic mirroring off for the rest of the session.
-            self._agent_ui_sync_off = False
-
-            def _agent_progress(run_id, name, event, data):
-                """Forward agent events to the chat items and sync activity bar."""
-                if self._agent_ui_sync_off:
-                    return
-                try:
-                    chat = self.query_one("#chat-view", ChatView)
-                    label = self._agent_registry.run_label(run_id) if self._agent_registry else None
-                    self.call_later(lambda: chat.agent_event(run_id, name, event, data, label))
-                except NoMatches:
-                    pass                      # chat not mounted (yet) — nothing to mirror
-                except Exception:  # noqa: BLE001 - agent-event guard: residual after NoMatches; a raise in this callback would kill the app
-                    self._agent_ui_sync_off = True
-                    logger.opt(exception=True).warning(
-                        "Agent panel update failed; agent UI mirroring disabled for this session"
-                    )
-                    return
-                # Keep activity bar agent count in sync and ensure spinner animates
-                try:
-                    activity = self.query_one("#activity-bar", ActivityBar)
-                    count = self._agent_registry.active_count if self._agent_registry else 0
-                    self.call_later(lambda: activity.set_agents_running(count))
-                    self.call_later(self._start_activity_timer)
-                except NoMatches:
-                    pass                      # activity bar not mounted (yet)
-                except Exception:  # noqa: BLE001 - agent-event guard: residual after NoMatches; a raise in this callback would kill the app
-                    self._agent_ui_sync_off = True
-                    logger.opt(exception=True).warning(
-                        "Activity bar sync failed; agent UI mirroring disabled for this session"
-                    )
-
-            def _agent_complete(run_id, run):
-                """Handle agent completion: update UI and nudge the idle LLM."""
-                try:
-                    chat = self.query_one("#chat-view", ChatView)
-                    self.call_later(
-                        lambda: chat.agent_completed(run_id, run.agent_name, run.result, run.status)
-                    )
-                except Exception:  # noqa: BLE001 - agent-completion guard: panel mirroring is cosmetic and must not kill the app
-                    logger.opt(exception=True).debug(
-                        "Agent panel completion update failed for run {}", run_id
-                    )
-                try:
-                    activity = self.query_one("#activity-bar", ActivityBar)
-                    count = self._agent_registry.active_count if self._agent_registry else 0
-                    self.call_later(lambda: activity.set_agents_running(count))
-                except Exception:  # noqa: BLE001 - agent-completion guard: activity-bar mirroring is cosmetic and must not kill the app
-                    logger.opt(exception=True).debug(
-                        "Activity bar agent count update failed after run {}", run_id
-                    )
-                self._maybe_nudge()                 # event-driven nudge (spec §7)
-
-            self._agent_registry = AgentRegistry(
-                agents=self.config.agents,
-                parent_config=self.config,
-                project_ctx=rt.project_ctx,
-                process_manager=self._process_manager,
-                permissions=self.permissions,
-                agent_timeout=self.config.agent_timeout,
-                max_concurrent_agents=self.config.max_concurrent_agents,
-                on_progress=_agent_progress,
-                on_complete=_agent_complete,
-                session_id=self._session_id,
-            )
-
-            # Register agent tool
-            self.registry.register_dynamic_tool(
-                AGENT_TOOL_DEFINITION, create_agent_handler(self._agent_registry)
-            )
-
-            # Append capability prompts to system prompt
-            cap_prompts = self._agent_registry.get_capability_prompts()
-            self._capability_prompts = cap_prompts or ""
-            if (
-                not self._resuming
-                and cap_prompts
-                and self.messages
-                and self.messages[0].get("role") == "system"
-            ):
-                self.messages[0]["content"] += cap_prompts
+        # Replace the saved session's stale environment, preserving the conversation.
+        system = {"role": "system", "content": rt.system_prompt}
+        if self._resuming:
+            self.messages[0] = system
+        else:
+            self.messages.insert(0, system)
 
         # Initialize command list from tui.commands
         self.commands = sorted(name for name in COMMAND_MAP if command_offered(self, name))
@@ -510,7 +512,7 @@ class AyderApp(App):
                 max_output_tokens=max_output_tokens,
                 stop_sequences=stop_sequences,
                 permissions=self.permissions,
-                tool_tags=self._startup_tool_tags,
+                tool_tags=rt.tool_tags,
                 max_history=self.config.max_history_messages,
                 max_iterations=self.config.max_iterations,
                 session_id=self._session_id,
@@ -539,23 +541,6 @@ class AyderApp(App):
         except (AttributeError, TypeError):
             pass
 
-        # A restored system prompt names the old session's scratch directory,
-        # start time and tool set; rebuild it for this session.
-        if self._resuming:
-            self.update_system_prompt_model()
-
-    def _init_system_prompt(self) -> None:
-        """Build and set the system prompt: the base prompt plus tool prompts."""
-        from ayder_cli.prompts import get_system_prompt
-
-        if self._system_prompt_override is not None:
-            base_prompt = self._system_prompt_override
-        else:
-            base_prompt = get_system_prompt(self.config.prompt)
-        tool_prompts = self.registry.get_system_prompts(tags=self._startup_tool_tags)
-        system_prompt = base_prompt + self._environment_prompt + tool_prompts
-        self.messages.append({"role": "system", "content": system_prompt})
-
     def _replay_history(self, chat_view) -> None:
         """Render restored user/assistant turns into the chat view on resume."""
         from ayder_cli.core.session import messages_to_replay_items
@@ -566,22 +551,46 @@ class AyderApp(App):
             else:
                 chat_view.add_assistant_message(content)
 
+    def _restore_directories(self, saved: tuple[Path, ...]) -> list[str]:
+        """Restore canonical directories without following a redirected grant."""
+        restored = []
+        notices = []
+        for path in dict.fromkeys(saved):
+            try:
+                target = path.resolve()
+                if target != path:
+                    notices.append(f"Skipped {path} (now resolves to {target}).")
+                elif not path.is_dir():
+                    notices.append(f"Skipped {path} (missing or no longer a directory).")
+                else:
+                    restored.append(path)
+                    notices.append(f"Restored directory: {path}")
+            except (OSError, RuntimeError, ValueError) as exc:
+                notices.append(f"Skipped {path} ({exc}).")
+        self.added_directories.paths = tuple(restored)
+        return notices
+
+    def refresh_workspace(self) -> None:
+        """Apply a new grant to the main model's next request."""
+        project = self.registry.project_ctx
+        self._environment_prompt = build_environment_prompt(
+            project.root, self._session_started_at, project.scratch_dir,
+            added_directories=self.added_directories.paths,
+        )
+        self.update_system_prompt_model()
+
     def update_system_prompt_model(self) -> None:
         """Rebuild the system prompt (after /model, /provider, /plugin, and on resume).
 
         The context manager's frozen copy is replaced too, so a manager that
         sends its frozen prompt (Ollama) sends the new one.
         """
-        from ayder_cli.prompts import get_system_prompt
-
         if self.messages and self.messages[0].get("role") == "system":
             tags = self.chat_loop.config.tool_tags
-            tool_prompts = self.registry.get_system_prompts(tags=tags)
-            if self._system_prompt_override is not None:
-                base_prompt = self._system_prompt_override
-            else:
-                base_prompt = get_system_prompt(self.config.prompt)
-            prompt = base_prompt + self._environment_prompt + tool_prompts + self._capability_prompts
+            prompt = session_prompt(
+                self.config, self._system_prompt_override, self._environment_prompt,
+                self.registry, tags,
+            )
             self.messages[0]["content"] = prompt
             self.context_manager.freeze_system_prompt(prompt, self.registry.get_schemas(tags=tags))
 
@@ -766,9 +775,8 @@ class AyderApp(App):
             asyncio.create_task(self._start_inbox())
 
         # Set the event loop on the agent registry now that it's running (Part 3)
-        if self._agent_registry:
-            self._agent_registry.set_loop(asyncio.get_running_loop())
-            self.set_interval(1.0, self._maybe_nudge)   # recovery fallback (spec §7)
+        self._agent_registry.set_loop(asyncio.get_running_loop())
+        self.set_interval(1.0, self._maybe_nudge)   # recovery fallback (spec §7)
 
         # Show the banner as scrollable content in the chat view
         chat_view = self.query_one("#chat-view", ChatView)
@@ -783,6 +791,9 @@ class AyderApp(App):
         if self._resuming:
             chat_view.add_system_message(f"↻ Resumed session {self.resume_session_id}")
             self._replay_history(chat_view)
+
+        if self._directory_notices:
+            chat_view.add_system_message("\n".join(self._directory_notices))
 
         # After layout is computed, size the spacer to push the banner near the input
         self.call_after_refresh(self._position_banner)
@@ -1088,6 +1099,8 @@ class AyderApp(App):
         so message order across messages and commands is unambiguous.
         """
         user_input = event.value
+        if user_input.startswith(("/", "!")) and self._agent_registry:
+            self._agent_registry.clear_provider_blocks()
         if user_input.startswith("/"):
             self._handle_command(user_input)
             return
@@ -1103,6 +1116,7 @@ class AyderApp(App):
 
         def _prepare(text=user_input):
             if self._agent_registry:
+                self._agent_registry.clear_provider_blocks()
                 self._agent_registry.reset_settled()   # finding 5: at turn-prep, not submit
             self.messages.append({"role": "user", "content": text})
 
@@ -1126,11 +1140,18 @@ class AyderApp(App):
             self._inbox = inbox
         self._show_session_name()
 
+    def finish_agent_worktrees(self) -> list[str]:
+        """Called by run_tui after the app and its tool executor have stopped."""
+        return self._agent_registry.cleanup_after_loop()
+
     async def on_unmount(self) -> None:
-        """Remove this session's inbox and discovery files on exit."""
-        if self._inbox is not None:
-            await self._inbox.stop()
-            self._inbox = None
+        """Snapshot settled agents before the loop closes and remove the inbox."""
+        try:
+            self.settled_contexts, self.settled_agents = await self._agent_registry.finish_session()
+        finally:
+            if self._inbox is not None:
+                await self._inbox.stop()
+                self._inbox = None
 
     def _on_peer_message(self, text: str) -> None:
         """Run a prompt received from a peer as an ordinary user turn.
@@ -1205,6 +1226,8 @@ class AyderApp(App):
         """Wake the LLM once when it left a finished agent result unread while idle."""
         if self._is_processing or not self._agent_registry:
             return
+        if self._agent_registry.draining:
+            return
         pending = self._agent_registry.pending_nudge()
         if not pending:
             return
@@ -1217,11 +1240,18 @@ class AyderApp(App):
         # Defer the append into the request's prepare so ALL self.messages writes
         # are uniformly deferred — a user message submitted just before this nudge
         # (whose append is also deferred) keeps its submission order.
+        epoch = self._agent_registry.clear_epoch
+
+        def current() -> bool:
+            reg = self._agent_registry
+            return reg.clear_epoch == epoch and not reg.draining
+
         def _prepare(msg=text):
-            self.messages.append({"role": "user", "content": msg})
+            if current():
+                self.messages.append({"role": "user", "content": msg})
 
         logger.debug("agent nudge: {} unread result(s) -> waking LLM", n)
-        self.request_turn(prepare=_prepare)         # serial consumer enqueues the nudge turn
+        self.request_turn(prepare=_prepare, run_loop=current)
         self._agent_registry.mark_nudged(pending)   # finding A: AFTER enqueue
 
     def action_cancel(self) -> None:
@@ -1323,6 +1353,19 @@ async def apply_pending_compact(app, messages: list[dict]) -> None:
     if not pending:
         return
 
+    registry = getattr(app, "_agent_registry", None)
+    if registry is not None:
+        _, names = registry.compaction_check(pending.get("dispatch_checkpoint"))
+        if names:
+            app._pending_compact = None
+            notice = (
+                "Summary saved, but compaction cancelled due to activity by "
+                f"agents: {', '.join(names)}. Conversation retained."
+            )
+            app._report_turn_message(notice)
+            messages.append({"role": "user", "content": f"[system] {notice}"})
+            return
+
     summary_content = pending.get("summary_content", "")
     keep_last_n = max(0, int(pending.get("keep_last_n", 0)))
 
@@ -1351,8 +1394,7 @@ async def apply_pending_compact(app, messages: list[dict]) -> None:
     if context_manager is not None and hasattr(context_manager, "clear"):
         context_manager.clear()
 
-    _agent_reg = getattr(app, "_agent_registry", None)
-    if _agent_reg is not None:
-        _agent_reg.new_generation()
+    if registry is not None:
+        registry.new_generation()
 
     app._pending_compact = None

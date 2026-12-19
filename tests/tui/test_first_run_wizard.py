@@ -86,6 +86,8 @@ def test_run_tui_passes_first_run_to_the_app(monkeypatch, tmp_path):
     class FakeApp:
         def __init__(self, **kwargs):
             seen.update(kwargs)
+            self.settled_contexts = []
+            self.settled_agents = []
             self.return_code = 0
             self.messages = []
 

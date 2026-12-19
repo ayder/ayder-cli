@@ -7,7 +7,7 @@ from unittest.mock import MagicMock
 import pytest
 from pydantic import ValidationError
 
-from ayder_cli.agents.config import AgentConfig
+from ayder_cli.agents.definition import AgentDefinition
 from ayder_cli.application import runtime_factory
 from ayder_cli.core import config as config_module
 from ayder_cli.core.config import Config
@@ -19,7 +19,7 @@ from ayder_cli.core.reasoning import OPENAI_EFFORTS
 def test_openai_effort_in_config_and_agent(effort):
     assert Config(reasoning_effort=effort).reasoning_effort == effort
     assert (
-        AgentConfig(name="reviewer", reasoning_effort=effort).overrides()[
+        AgentDefinition(name="reviewer", reasoning_effort=effort).overrides()[
             "reasoning_effort"
         ]
         == effort
@@ -28,7 +28,7 @@ def test_openai_effort_in_config_and_agent(effort):
 
 @pytest.mark.parametrize("effort", ["extreme", True, 4, ""])
 def test_invalid_effort_rejected(effort):
-    for cls, kwargs in [(Config, {}), (AgentConfig, {"name": "reviewer"})]:
+    for cls, kwargs in [(Config, {}), (AgentDefinition, {"name": "reviewer"})]:
         with pytest.raises(ValidationError):
             cls(**kwargs, reasoning_effort=effort)
 
@@ -43,17 +43,17 @@ def test_default_effort_and_normalization():
     assert Config().reasoning_effort is None
     assert Config(reasoning_effort="DEFAULT").reasoning_effort is None
     assert Config(reasoning_effort=" HIGH ").reasoning_effort == "high"
-    assert AgentConfig(name="inherit").overrides() == {}
-    assert AgentConfig(name="reset", reasoning_effort="default").overrides() == {
+    assert AgentDefinition(name="inherit").overrides() == {}
+    assert AgentDefinition(name="reset", reasoning_effort="default").overrides() == {
         "reasoning_effort": None
     }
 
 
 @pytest.mark.parametrize("think", [True, False, "low", "medium", "high"])
 def test_legacy_agent_think_overrides_profile_effort(think):
-    agent = AgentConfig(name="legacy", think=think)
+    agent = AgentDefinition(name="legacy", think=think)
     assert agent.overrides() == {"think": think, "reasoning_effort": None}
-    alias = AgentConfig(name="alias", thinking=think)
+    alias = AgentDefinition(name="alias", thinking=think)
     assert alias.think == think
 
 
@@ -77,7 +77,7 @@ reasoning_effort = "high"
     remote = config_module.load_config_for_provider("remote")
     assert local.reasoning_effort == "low"
     assert remote.reasoning_effort == "xhigh"
-    assert local.agents["reviewer"].reasoning_effort == "high"
+    assert "agents" not in local.model_dump()
 
 
 @pytest.mark.parametrize(
@@ -99,7 +99,7 @@ def test_agent_runtime_inheritance(tmp_path, monkeypatch, agent_values, expected
     monkeypatch.setattr(runtime_factory.context_manager_factory, "create", MagicMock())
     monkeypatch.setattr(runtime_factory, "create_default_registry", MagicMock())
     runtime = runtime_factory.create_agent_runtime(
-        agent_config=AgentConfig(name="reviewer", **agent_values),
+        agent_config=AgentDefinition(name="reviewer", **agent_values),
         parent_config=parent,
         project_ctx=ProjectContext(str(tmp_path)),
         process_manager=MagicMock(),
@@ -115,7 +115,7 @@ def test_agent_override_validated_after_driver_resolution(tmp_path, monkeypatch)
     monkeypatch.setattr(runtime_factory.provider_orchestrator, "create", factory)
     with pytest.raises(ValueError, match="Ollama reasoning_effort"):
         runtime_factory.create_agent_runtime(
-            agent_config=AgentConfig(name="reviewer", reasoning_effort="xhigh"),
+            agent_config=AgentDefinition(name="reviewer", reasoning_effort="xhigh"),
             parent_config=Config(driver="ollama"),
             project_ctx=ProjectContext(str(tmp_path)),
             process_manager=MagicMock(),
@@ -127,4 +127,6 @@ def test_agent_override_validated_after_driver_resolution(tmp_path, monkeypatch)
 def test_example_config_parses():
     path = Path(__file__).parents[2] / "docs/config.toml.example"
     cfg = Config(**tomllib.loads(path.read_text()))
-    assert cfg.agents["pm_spec"].reasoning_effort == "high"
+    assert cfg.provider == "ollama_cloud"
+    assert cfg.model == "deepseek-v4-pro:cloud"
+    assert "agents" not in cfg.model_dump()

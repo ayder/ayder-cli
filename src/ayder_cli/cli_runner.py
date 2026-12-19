@@ -12,11 +12,9 @@ import asyncio
 import sys
 from pathlib import Path
 
+from ayder_cli.agents.catalog import AgentCatalog
 from ayder_cli.agents.registry import AgentRegistry
-from ayder_cli.agents.tool import (
-    AGENT_TOOL_DEFINITION,
-    create_agent_handler,
-)
+from ayder_cli.agents.tool import register_agent_tool
 from ayder_cli.application.runtime_factory import create_runtime
 from ayder_cli.providers import ProviderUnavailableError
 from ayder_cli.cli_callbacks import CliCallbacks
@@ -48,7 +46,6 @@ def _warn_missing_plugin_dependencies(tool_registry) -> None:
 def _run_loop(
     prompt: str,
     permissions: set | None = None,
-    agent_mode: bool = False,
     system_prompt_override: str | None = None,
 ) -> int:
     """Create a ChatLoop with CliCallbacks and run it.
@@ -59,8 +56,6 @@ def _run_loop(
     Args:
         prompt: The user prompt to send to the loop.
         permissions: Granted permission categories.
-        agent_mode: When True, inject the AGENTIC orchestrator system prompt
-            (ayder-cli --agent) so the main LLM drives the multi-agent harness.
         system_prompt_override: When set, use this text as the system prompt base
             instead of the built-in prompts.py prompt (ayder --system-prompt FILE).
 
@@ -68,9 +63,32 @@ def _run_loop(
         Exit code: 0 when the turn finished, 1 when it ended in an error (stream
         failure, empty response, reasoning-only limit, max_iterations), 130 on Ctrl+C.
     """
+    session_id = new_session_id()
+    agent_registry: AgentRegistry
+
+    def prepare_session(cfg, project, processes, tools, tags):
+        nonlocal agent_registry
+        catalog = AgentCatalog(project)
+        agent_registry = AgentRegistry(
+            catalog=catalog,
+            parent_config=cfg,
+            project_ctx=project,
+            process_manager=processes,
+            permissions=set(permissions or {"r"}),
+            read_config=lambda: rt.config,
+            read_permissions=lambda: config.permissions,
+            read_tags=lambda: config.tool_tags,
+            read_inventory=lambda tags: tools.selected_names(tags),
+            agent_timeout=cfg.agent_timeout,
+            max_concurrent_agents=cfg.max_concurrent_agents,
+            session_id=session_id,
+        )
+        register_agent_tool(tools, agent_registry)
+        return tags
+
     rt = create_runtime(
-        prompt_tier="AGENTIC" if agent_mode else None,
         system_prompt_override=system_prompt_override,
+        prepare_session=prepare_session,
     )
     _warn_missing_plugin_dependencies(rt.tool_registry)
 
@@ -79,35 +97,6 @@ def _run_loop(
         {"role": "user", "content": prompt},
     ]
 
-    # One id per invocation, shared by the registry and the loop so agent
-    # events correlate with the turn that spawned them (C11b).
-    session_id = new_session_id()
-
-    agent_registry: AgentRegistry | None = None
-    if hasattr(rt.config, "agents") and isinstance(rt.config.agents, dict) and rt.config.agents:
-        agent_registry = AgentRegistry(
-            agents=rt.config.agents,
-            parent_config=rt.config,
-            project_ctx=rt.project_ctx,
-            process_manager=rt.process_manager,
-            permissions=set(permissions or {"r"}),
-            agent_timeout=getattr(rt.config, "agent_timeout", 600),
-            max_concurrent_agents=getattr(rt.config, "max_concurrent_agents", 5),
-            session_id=session_id,
-        )
-        rt.tool_registry.register_dynamic_tool(
-            AGENT_TOOL_DEFINITION, create_agent_handler(agent_registry)
-        )
-
-        cap_prompts = agent_registry.get_capability_prompts()
-        if cap_prompts and messages[0].get("role") == "system":
-            messages[0]["content"] += cap_prompts
-            logger.info(
-                "Registered {} agent(s): {}",
-                len(rt.config.agents),
-                ", ".join(rt.config.agents.keys()),
-            )
-
     config = ChatLoopConfig(
         model=rt.config.model,
         provider=rt.config.provider,
@@ -115,7 +104,7 @@ def _run_loop(
         max_output_tokens=rt.config.max_output_tokens,
         stop_sequences=list(rt.config.stop_sequences),
         permissions=set(permissions or {"r"}),
-        tool_tags=frozenset(rt.config.tool_tags) if rt.config.tool_tags else None,
+        tool_tags=rt.tool_tags,
         max_history=rt.config.max_history_messages,
         max_iterations=rt.config.max_iterations,
         session_id=session_id,
@@ -136,8 +125,7 @@ def _run_loop(
         # AgentRegistry.dispatch needs a running loop to schedule agent runs
         # via run_coroutine_threadsafe. Wire it before entering the chat loop
         # so agent(action="call") works in single-shot CLI mode too.
-        if agent_registry is not None:
-            agent_registry.set_loop(asyncio.get_running_loop())
+        agent_registry.set_loop(asyncio.get_running_loop())
         await loop.run()
 
     try:
@@ -161,11 +149,10 @@ def _run_loop(
 class CommandRunner:
     """Runner for single command execution mode."""
 
-    def __init__(self, prompt: str, permissions=None, agent_mode: bool = False,
+    def __init__(self, prompt: str, permissions=None,
                  system_prompt_override: str | None = None):
         self.prompt = prompt
         self.permissions = permissions
-        self.agent_mode = agent_mode
         self.system_prompt_override = system_prompt_override
 
     def run(self) -> int:
@@ -178,7 +165,6 @@ class CommandRunner:
             return _run_loop(
                 self.prompt,
                 permissions=self.permissions,
-                agent_mode=self.agent_mode,
                 system_prompt_override=self.system_prompt_override,
             )
         except ProviderUnavailableError as e:
@@ -190,14 +176,13 @@ class CommandRunner:
             return 1
 
 
-def run_command(prompt: str, permissions=None, agent_mode: bool = False,
+def run_command(prompt: str, permissions=None,
                 system_prompt_override: str | None = None) -> int:
     """Execute a single command and return exit code.
 
     Args:
         prompt: The command/prompt to execute
         permissions: Set of granted permission categories (e.g. {"r", "w", "x", "http"})
-        agent_mode: When True, inject the AGENTIC orchestrator system prompt (ayder-cli --agent).
         system_prompt_override: When set, use this text as the system prompt base
             instead of the built-in prompts.py prompt (ayder --system-prompt FILE).
 
@@ -205,7 +190,7 @@ def run_command(prompt: str, permissions=None, agent_mode: bool = False,
         Exit code (0 for success, 1 for error)
     """
     runner = CommandRunner(
-        prompt, permissions=permissions, agent_mode=agent_mode,
+        prompt, permissions=permissions,
         system_prompt_override=system_prompt_override,
     )
     return runner.run()
@@ -261,9 +246,7 @@ class TaskRunner:
                 task_id = int(task_query)
                 task_path = _get_task_path_by_id(project_ctx, task_id)
                 if task_path:
-                    return TaskRunner._execute_task(
-                        task_path, project_ctx, permissions
-                    )
+                    return TaskRunner._execute_task(task_path, project_ctx, permissions)
             except ValueError:
                 pass
 
@@ -275,9 +258,7 @@ class TaskRunner:
                     continue
                 title = _parse_title(task_file)
                 if query_lower in title.lower():
-                    return TaskRunner._execute_task(
-                        task_file, project_ctx, permissions
-                    )
+                    return TaskRunner._execute_task(task_file, project_ctx, permissions)
 
             print(f"No tasks found matching: {task_query}", file=sys.stderr)
             return 1
@@ -338,9 +319,7 @@ def _run_tasks_cli() -> int:
 
 def _run_implement_cli(task_query: str, permissions=None) -> int:
     """Implement a specific task by ID or name."""
-    return TaskRunner.implement_task(
-        task_query, permissions=permissions
-    )
+    return TaskRunner.implement_task(task_query, permissions=permissions)
 
 
 def _run_implement_all_cli(permissions=None) -> int:

@@ -8,7 +8,7 @@ from __future__ import annotations
 from pathlib import Path
 from unittest.mock import MagicMock
 
-from ayder_cli.agents.config import AgentConfig
+from ayder_cli.agents.definition import AgentDefinition
 from ayder_cli.application import runtime_factory
 from ayder_cli.core import skills as sk
 from ayder_cli.core.config import Config
@@ -118,7 +118,7 @@ def test_agent_setting_wins(tmp_path, monkeypatch):
     _packaged()
     monkeypatch.setattr(runtime_factory.provider_orchestrator, "create", lambda c: MagicMock())
     parent = Config(skills="none", profile_skills=None)
-    rt = _agent_runtime(tmp_path, AgentConfig(name="a", skills=["engineering"]), parent)
+    rt = _agent_runtime(tmp_path, AgentDefinition(name="a", skills=["engineering"]), parent)
     assert rt.tool_registry.skill_scope.enabled == frozenset({"engineering"})
 
 
@@ -126,7 +126,7 @@ def test_agent_ignores_app_and_uses_its_profile(tmp_path, monkeypatch):
     _packaged()
     monkeypatch.setattr(runtime_factory.provider_orchestrator, "create", lambda c: MagicMock())
     parent = Config(skills="none", profile_skills=None)  # [app] says none
-    rt = _agent_runtime(tmp_path, AgentConfig(name="a"), parent)
+    rt = _agent_runtime(tmp_path, AgentDefinition(name="a"), parent)
     assert rt.tool_registry.skill_scope.enabled == frozenset({"engineering"})  # built-in default
     assert "skill" not in rt.tool_registry.excluded_tools
 
@@ -180,3 +180,84 @@ def test_provider_switch_applies_the_new_profiles_skills(tmp_path, monkeypatch):
     assert app.registry.skill_scope.enabled == frozenset({"engineering"})
     assert app.registry.skill_scope.messages is app.messages
     assert "### Skills\n- engineering: Build\n" in app.registry.get_system_prompts(tags=frozenset({"core"}))
+
+
+USAGE = "agentic-usage"
+
+
+def _main_runtime(tmp_path, monkeypatch):
+    from ayder_cli.agents.catalog import AgentCatalog
+    from ayder_cli.agents.registry import AgentRegistry
+    from ayder_cli.agents.tool import register_agent_tool
+    from tests.loops.turn_fakes import ScriptedProvider, chunk
+
+    def prepare(cfg, project, processes, tools, tags):
+        agents = AgentRegistry(AgentCatalog(project), cfg, project, processes, {"r"})
+        register_agent_tool(tools, agents)
+        return tags
+
+    provider = ScriptedProvider([chunk("ok")])
+    monkeypatch.setattr(runtime_factory.provider_orchestrator, "create", lambda c: provider)
+    return runtime_factory.create_runtime(
+        config=Config(), project_root=str(tmp_path), prepare_session=prepare
+    )
+
+
+def test_packaged_agentic_usage(tmp_path, monkeypatch, install_global_plugins):
+    install_global_plugins()
+    assets = Path(sk.__file__).resolve().parent.parent / "skills"
+    monkeypatch.setattr(sk, "PACKAGED_SKILLS_DIR", assets)
+    rt = _main_runtime(tmp_path, monkeypatch)
+    assert USAGE in sk.builtin_names()
+    synced = sk.BUILTIN_HOME / "skills" / USAGE / "SKILL.md"
+    assert synced.read_bytes() == (assets / USAGE / "SKILL.md").read_bytes()
+    assert f"- {USAGE}:" in rt.system_prompt
+    registry = rt.tool_registry
+    assert USAGE in registry.execute("skill", {"action": "list"})
+    loaded = registry.execute("skill", {"action": "load", "name": USAGE})
+    assert not isinstance(loaded, ToolError) and sk.is_skill_block(loaded)
+    assert synced.read_text().split("---", 2)[2].strip()
+
+
+def test_usage_override_in_child(tmp_path, monkeypatch, install_global_plugins):
+    install_global_plugins()
+    _packaged(USAGE)
+    _project_skill(tmp_path, USAGE, "Project override")
+    _project_skill(tmp_path, "other", "Other skill")
+    main = _main_runtime(tmp_path, monkeypatch)
+    block = main.tool_registry.execute("skill", {"action": "load", "name": USAGE})
+    assert sk.is_skill_block(block)
+    agent = AgentDefinition(name="a", skills=[USAGE, "other"])
+    rt = _agent_runtime(tmp_path, agent, Config())
+    registry = rt.tool_registry
+    assert "skill" in registry.get_registered_tools()
+    assert f"- {USAGE}:" not in rt.system_prompt and "Other skill" in rt.system_prompt
+    history = [{"role": "tool", "content": str(block)}]
+    registry.skill_scope.messages = history
+    assert sk.active_skills(history)[0].name == USAGE
+    listing = registry.execute("skill", {"action": "list"})
+    assert USAGE not in listing and "other" in listing
+    for action in ("load", "read"):
+        args = {"action": action, "name": USAGE}
+        if action == "read":
+            args["path"] = "SKILL.md"
+        assert isinstance(registry.execute("skill", args), ToolError)
+
+
+def test_usage_respects_main_settings(tmp_path, monkeypatch, install_global_plugins):
+    install_global_plugins()
+    _packaged(USAGE)
+    _project_skill(tmp_path, USAGE, "Project override")
+    _packaged("other")
+    rt = _main_runtime(tmp_path, monkeypatch)
+    assert f"- {USAGE}: Project override" in rt.system_prompt
+    commands, app = _switch_app(tmp_path)
+    app.registry = rt.tool_registry
+    tags = frozenset({"core"})
+    for setting in (["other"], [USAGE], "none"):
+        _switch(commands, app, monkeypatch, Config(profile_skills=setting))
+        prompts = app.registry.get_system_prompts(tags=tags)
+        assert (f"- {USAGE}: Project override" in prompts) == (setting == [USAGE])
+        assert ("skill" in app.registry.selected_names(tags)) == (setting != "none")
+        loaded = app.registry.execute("skill", {"action": "load", "name": USAGE})
+        assert isinstance(loaded, ToolError) == (setting != [USAGE])
