@@ -97,10 +97,10 @@ ayder-cli is an AI agent chat client with a modular, layered architecture:
 1. **Layered Architecture**: Clear separation between entry → app → service → core → tools
 2. **Protocol-Based**: `ChatCallbacks` protocol decouples the chat loop from UI concerns; `InteractionSink` decouples LLM providers from UI for debug events
 3. **Single Composition Root**: `application/runtime_factory.create_runtime()` assembles all dependencies — no duplicated wiring between CLI and TUI
-4. **Single Loop**: `ChatLoop` (in `loops/chat_loop.py`) owns the full async LLM + tool execution loop; both CLI and TUI route through it. A run ends on a text-only reply, a cancel, an error, `max_iterations` LLM calls when set (default 0 = unlimited; `[agents.<name>]` does not inherit `[app]`), or 3 reasoning-only replies in a row; from the 3rd identical tool call in a row, the result carries a `[harness]` note
+4. **Single loop.** CLI, TUI and background agents use `ChatLoop` in `loops/chat_loop.py`. Each agent has its own loop and iteration budget. The file's `max_iterations` limits model calls per run, with zero or omission allowing unlimited calls.
 5. **Single Execution Path**: `ExecutionPolicy.execute_with_registry()` is the sole tool execution entry point; validation → permission → execute, no inline policy in loop code
 6. **Single Validation Path**: `ValidationAuthority → SchemaValidator` is the only validation stage; schema derived from live `TOOL_DEFINITIONS` registry (no hardcoded lists)
-7. **Sandboxed Paths**: All file operations go through `ProjectContext` for security (project root plus the session scratch directory from `new_scratch_dir`). Only a path outside the sandbox (`PathOutsideSandboxError`) is reported as a security error; other bad input, such as a binary file or a non-numeric line number, is a validation error
+7. **Sandboxed Paths**: All file operations go through `ProjectContext` for security (project, session scratch and user-added directories for eligible tools). Only a path outside the sandbox (`PathOutsideSandboxError`) is reported as a security error; other bad input, such as a binary file or a non-numeric line number, is a validation error
 8. **Single Execution Engine**: Both TUI and CLI drive `ChatLoop.run()` through the `ChatCallbacks` protocol (`AppCallbacks` and `CliCallbacks` respectively); CLI runs it via `asyncio.run`
 
 ---
@@ -136,6 +136,8 @@ python3 src/ayder_cli/cli.py [args]
 
 ```
 cli.py:main()
+    ├── agent list / import → AgentCatalog / import_agents
+    ├── --resume → load_session() → run_tui()
     ├── --tasks → TaskRunner.list_tasks()
     ├── --implement → TaskRunner.implement_task()
     ├── --implement-all → TaskRunner.implement_all()
@@ -157,7 +159,8 @@ cli.py:main()
 | `core/context.py` | Project sandboxing | `ProjectContext` |
 | `core/result.py` | Tool result types | `ToolSuccess`, `ToolError` |
 | `core/skills.py` | Skill discovery (built-in, user, project and plugin skills), delivery, built-in sync and the session filter | `SkillInfo`, `SkillScope`, `LoadedPlugin`, `discover_all()`, `plugin_skills()`, `plugin_available()`, `render_skill_block()`, `active_skills()`, `builtin_skills_root()`, `build_scope()`, `format_catalog()` |
-| `skills/<name>/SKILL.md` | Packaged built-in skills (data only, shipped in the wheel); synced to `~/.ayder/builtin/skills` when `~/.ayder/builtin/STAMP` (version + SHA-256) differs | - |
+| `core/session.py` | TUI transcript, provider, grants, added directories, session agents and preserved contexts | `save_session()`, `load_session()` |
+| `skills/<name>/SKILL.md` | Packaged `development-workflow` and `agentic-usage` skills (data only, shipped in the wheel); synced to `~/.ayder/builtin/skills` when `~/.ayder/builtin/STAMP` (version + SHA-256) differs | - |
 | `core/context_manager.py` | ContextManager Protocol + shared utilities | `ContextManagerProtocol`, `ContextStats`, `truncate_tool_result()` |
 | `core/default_context_manager.py` | Tiered context manager for non-Ollama providers | `DefaultContextManager`, `TokenCounter`, `MessageTier` |
 | `core/ollama_context_manager.py` | KV-cache-aware context manager for Ollama | `OllamaContextManager`, `OllamaContextStats` |
@@ -183,21 +186,25 @@ cli.py:main()
 
 | Module | Purpose |
 |--------|---------|
-| `agents/config.py` | `AgentConfig` Pydantic model for `[agents.*]` TOML sections |
-| `agents/summary.py` | `AgentSummary` dataclass — structured result of agent runs |
-| `agents/callbacks.py` | `AgentCallbacks` — `ChatCallbacks` for autonomous agents |
-| `agents/runner.py` | `AgentRunner` — wraps one `ChatLoop` per agent dispatch |
-| `agents/registry.py` | `AgentRegistry` — dispatch, cancel, status, capability prompts |
-| `agents/tool.py` | `agent` tool definition (`action`: call / list / status / read_result) + handler factory |
+| `agents/definition.py` | `AgentDefinition` parses Markdown files and validates role settings and tool patterns |
+| `agents/catalog.py` | `AgentCatalog` resolves project, user and session definitions, including broken files and missing owners |
+| `agents/importer.py` | `import_agents` converts legacy tables on explicit CLI request |
+| `agents/contexts.py` | `AgentContext` stores a conversation, owners and scratch location. `LiveContext` adds the lock and checkout |
+| `agents/registry.py` | `AgentRegistry` admits runs on the event loop, queues work, owns branch claims and settles results |
+| `agents/run.py` | `AgentRun` tracks one dispatch, denied operations, assignment and unread result |
+| `agents/runner.py` | `AgentRunner` builds an isolated runtime and runs one `ChatLoop` |
+| `agents/callbacks.py` | `AgentCallbacks` forwards progress, tool events and token usage to the TUI |
+| `agents/worktree.py` | Checks Git branches, manages checkouts and measures changes |
+| `agents/tool.py` | Binds the main `agent` and `create_agent` handlers and the private child `report_outcome` handler |
 
-**Agent dispatch flow (Approach A — all non-blocking):**
-1. Config parsed → `AgentConfig` objects in `Config.agents`
-2. `AyderApp.__init__` creates `AgentRegistry` if agents configured
-3. LLM calls the `agent` tool with `action="call"` → `registry.create_run()` (sync, fire-and-forget)
-4. User runs `/agent <name> <task>` → same `registry.create_run()`
-5. Agent runs `ChatLoop` with isolated runtime + `AgentCallbacks` in background
-6. Summary parsed from `<agent-summary>` block → `AgentSummary` → `_summary_queue`
-7. `pre_iteration_hook` drains queue → injects summaries as system messages
+**Dispatch and collection**
+
+1. CLI and TUI pass a session preparation callback to `create_runtime`. It binds both main tools before skill selection and prompt freezing. The TUI restores session definitions and kept contexts here.
+2. A model call or `/agent <name> <task>` reaches `AgentRegistry.create_run`. Admission resolves the current role and assigns a run ID. A shared conversation serializes its calls.
+3. `create_agent_runtime` selects the profile and freezes the permitted child inventory. The runner supplies the current role and any kept history to its loop.
+4. The registry stores the final response and outcome. The main model reads it through `agent(action="read_result", run_id=...)`. The TUI can remind it of unread results.
+
+See [Dynamic Agents](README_AGENTS.md) for the file format and lifecycle.
 
 ### Shared Application Modules (`application/`)
 
@@ -519,13 +526,11 @@ class CliCallbacks:
 ### Building Services
 
 ```python
-# From application/runtime_factory.py
-def create_runtime():
-    cfg = load_config()
-    project_ctx = ProjectContext(".")
-    tool_registry = create_default_registry(project_ctx)
-    llm_provider = create_provider(cfg)
-    # Returns RuntimeContext with all assembled services
+from ayder_cli.application.runtime_factory import create_runtime
+
+# CLI and TUI supply their own prepare_session callback.
+runtime = create_runtime(prepare_session=prepare_session)
+schemas = runtime.tool_registry.get_schemas(runtime.tool_tags)
 ```
 
 ### Path Security Pattern
@@ -597,16 +602,16 @@ AyderApp is the main Textual application implementing a chat-style interface:
 The application manages:
 - LLM provider setup and configuration
 - Tool registry initialization with middleware
-- System prompt construction (base prompt + environment section + tool prompts + skill catalog; no project tree). The environment section (`prompts.build_environment_prompt`) gives the absolute working directory and the session start date and time (ISO 8601, local time with UTC offset). It also tells the model that replies render as Markdown (paragraphs separated by a blank line, no fixed-width wrapping). It is built once per session and reused on `/model` rebuilds. A resumed session (`--resume`) restores the provider it last used (the session file stores it; a provider no longer configured falls back to the default with a warning) and its `--system-prompt` text, keeps its history, and rebuilds the system prompt for the current session, so the scratch directory, start time, tool prompts and agent capability prompts are current; `/model` rebuilds keep the capability prompts.
+- System prompt construction (base prompt + environment section + tool prompts + skill catalog; no project tree). The environment section (`prompts.build_environment_prompt`) gives the absolute working directory and the session start date and time (ISO 8601, local time with UTC offset). It also tells the model that replies render as Markdown (paragraphs separated by a blank line, no fixed-width wrapping). It is built once per session and reused on `/model` rebuilds. A resumed session (`--resume`) restores the provider it last used (the session file stores it; a provider no longer configured falls back to the default with a warning) and its `--system-prompt` text, keeps its history, and rebuilds the system prompt for the current session, so the scratch directory, start time, tool prompts and skill catalog are current. `/model` rebuilds keep both agent tools.
 - Process manager for background operations
 
 ### Chat Loop Summary (src/ayder_cli/loops/chat_loop.py)
 
-`ChatLoop` implements the core async agentic process in a single class (the
-previously-split `AgentLoopBase` and `LoopConfig` were merged back in):
-- Handles repeated LLM calls with tool execution until completion
-- Supports multiple tool call formats: OpenAI native (`tool_calls`), XML custom, JSON fallback
-- Private helpers `_route_tool_calls()`, `_increment_iteration()`, `_is_escalation_result()` encapsulate routing, counting, and escalation detection
+`ChatLoop.run()` drives one turn in the CLI, TUI or a background agent.
+
+- Repeats model calls and tool execution until the turn settles
+- Handles native tool calls and parsed XML or JSON calls
+- Tracks the turn's final text, errors and cancellations through `TurnOutcome`
 - Communicates with UI exclusively through the `ChatCallbacks` protocol; no Textual imports
 - Extracts and emits `<think>` blocks separately from display content
 - Routes *every* LLM response through the injected `ContextManagerProtocol` (`prepare_messages()` / `update_from_response()`); tool outputs are truncated at insertion time via `truncate_tool_result()` so the KV-cache prefix remains stable
@@ -618,7 +623,7 @@ Key features:
 - Argument integrity: `_ParsedCall` (through `_parse_arguments()`) reports `ok`, `repaired` or `invalid`. Non-object arguments never run. Arguments repaired after being cut off (output token limit) run only for tools registered explicitly as `r`; other tools get an error asking the model to resend in smaller calls
 - Cancellation: each batch owns a `_ToolBatch`. Workers refuse to start once the batch is cancelled and record their own result and `tool_call` event. When a batch ends early (Ctrl+C or a raising callback), a `finally` appends exactly one tool message per unanswered call: its result, an "interrupted, may have partially applied" notice, or a "cancelled before it ran" notice. Running workers are not awaited, so Ctrl+C returns at once
 - Token usage tracking and iteration limiting
-- Pre-iteration hook (`pre_iteration_hook`) used by the agent system to inject summaries
+- The loop exposes the turn outcome to the caller. Agent result collection uses ordinary tool calls.
 - Graceful cancellation via `is_cancelled()`
 
 ### Tool Registry Summary (src/ayder_cli/tools/registry.py)
@@ -666,7 +671,7 @@ Schema-driven tool definitions with auto-discovery:
 - Environment (1): `manage_environment_vars`
 - Web (1): `fetch_web`
 
-Registered at run time, not counted above: `agent` (when agents are configured) and the tools of configured MCP servers.
+Runtime additions include `agent` and `create_agent` in main sessions, `report_outcome` in child runs, and tools from configured MCP servers.
 
 > The authoritative count comes from `len(_BUILTIN_DEFINITIONS)` (`TOOL_DEFINITIONS` also includes installed plugins); run `python -c "from ayder_cli.tools.definition import _BUILTIN_DEFINITIONS; print(len(_BUILTIN_DEFINITIONS))"` to verify.
 
@@ -700,7 +705,7 @@ Registered at run time, not counted above: `agent` (when agents are configured) 
 
 ### Phase — Shared Agent Loop Base (reverted)
 
-`AgentLoopBase` was briefly extracted to `loops/base.py` with `LoopConfig` in `loops/config.py`, then flattened back into `loops/chat_loop.py` (the indirection was paying no rent). The helpers (`_increment_iteration`, `_reset_iterations`, `_route_tool_calls`, `_is_escalation_result`) now live as private methods on `ChatLoop`; `ChatLoopConfig` is a dataclass at the top of the same file.
+`AgentLoopBase` was briefly extracted to `loops/base.py` with `LoopConfig` in `loops/config.py`, then flattened back into `loops/chat_loop.py` (the indirection was paying no rent). `ChatLoopConfig` and `TurnOutcome` now live in the same file as `ChatLoop`.
 
 ### Phase — Validation Unification (Phase 4)
 

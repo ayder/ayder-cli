@@ -5,6 +5,7 @@
 #   mkdir -p /path/to/project/.ayder/agents
 #   cp -n docs/agents/*.md /path/to/project/.ayder/agents/
 # The files use the ollama_cloud and ollama_local profiles below.
+# See docs/README_AGENTS.md for the file format and optional workflow.
 #
 # AUTH — two ways to reach `:cloud` models (this file defaults to #1):
 #   1. Via the LOCAL daemon (recommended): base_url = "http://localhost:11434".

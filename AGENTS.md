@@ -76,9 +76,9 @@ ayder-cli/
 │   │   ├── config.py           # Pydantic config with validation
 │   │   ├── config_migration.py # Config schema v2.0 migration
 │   │   ├── config_editor.py    # Comment-preserving [llm.*] profile edits (config wizard)
-│   │   ├── context.py          # ProjectContext (path sandboxing, scratch dir)
+│   │   ├── context.py          # ProjectContext (project, added directories and scratch)
 │   │   ├── result.py           # ToolSuccess/ToolError types
-│   │   ├── session.py          # Save/restore TUI sessions (.ayder/sessions/)
+│   │   ├── session.py          # TUI history, grants, added directories, roles and contexts
 │   │   ├── skills.py           # Skill discovery, scope, load blocks, active set
 │   │   ├── reasoning.py        # Reasoning settings (think / reasoning_effort)
 │   │   ├── context_manager.py  # ContextManager protocol + shared helpers
@@ -90,7 +90,7 @@ ayder-cli/
 │   ├── agents/                 # Multi-agent system
 │   │   ├── definition.py       # AgentDefinition (files and session agents)
 │   │   ├── catalog.py          # AgentCatalog (project, user-wide and session agents)
-│   │   ├── importer.py         # Explicit import from legacy config
+│   │   ├── importer.py         # Import legacy tables into user or project files
 │   │   ├── contexts.py         # Preserved agent conversations and scratch
 │   │   ├── registry.py         # AgentRegistry (dispatch, queue, lifecycle)
 │   │   ├── run.py              # AgentRun (per-dispatch state the main LLM polls)
@@ -171,7 +171,11 @@ ayder-cli/
 │   │   ├── types.py            # MessageType, ConfirmResult
 │   │   └── widgets.py          # ChatView (+ thinking/tool/agent items), CLIInputBar, StatusBar, …
 │   │
-│   ├── skills/                 # Packaged built-in skills (development-workflow, agentic-usage)
+│   ├── skills/                 # Packaged built-in skills
+│   │   ├── development-workflow/
+│   │   │   └── SKILL.md
+│   │   └── agentic-usage/
+│   │       └── SKILL.md
 │   │
 │   └── themes/                 # TUI themes
 │       ├── claude.py           # Claude theme CSS (RGB)
@@ -201,6 +205,10 @@ ayder-cli/
 | `tools/registry.py` | ToolRegistry: schemas, execution, system prompts, tag filtering |
 | `core/config.py` | Configuration with Pydantic validation |
 | `core/context.py` | ProjectContext for path sandboxing |
+| `core/session.py` | Save and restore TUI sessions in `.ayder/sessions/` |
+| `agents/catalog.py` | Live file precedence and session roles |
+| `agents/importer.py` | Explicit conversion of legacy agent tables |
+| `docs/agents/` | Nine example agent files for the profiles in `docs/config.toml.example` |
 | `providers/orchestrator.py` | Factory dispatching to correct driver |
 | `providers/impl/ollama_drivers/` | Per-family Ollama chat-driver package (matrix, registry, drivers, error classifier) |
 | `providers/impl/ollama_inspector.py` | `OllamaInspector` with `probe_native_tool_calling()` for empirical model verification |
@@ -503,11 +511,13 @@ TOOL_DEFINITIONS: tuple[ToolDefinition, ...] = (
 | **Web** | `http` | `fetch_web` |
 | **Environment** | `env` | `manage_environment_vars` |
 
-The main session can use `create_agent` to define an agent for this session (`r`) or save a new project file (`save=true`, `w`). Only session definitions can be replaced. Supplying `task` dispatches the agent immediately. Child agents receive neither main-session agent tool.
+[Dynamic Agents](docs/README_AGENTS.md) describes agent files and run results. `ayder agent import` reads legacy tables and writes to `~/.ayder/agents/` by default. The `--project` option writes to the project's `.ayder/agents/`. Lookup order is project, user, then session.
+
+The main session can use `create_agent` to define an agent for this session (`r`) or save a new project file (`save=true`, `w`). Only session definitions can be replaced. Supplying `task` dispatches the agent immediately.
 
 Each agent also has a private `report_outcome` tool to report `refused` or `error` before its final message. It is outside the main session's tool table.
 
-**Tag System:** Tools are filtered by tags. Default enabled tags: `["core", "metadata"]`. Every main session offers `agent` and `create_agent` regardless of tags. Child agents cannot use either tool. Configure built-in tags in `tool_tags`. Use `/plugin` for installed plugins.
+**Tag System:** Tools are filtered by tags. Default enabled tags: `["core", "metadata"]`. Every main session offers `agent` and `create_agent` regardless of tags. Child agents cannot use either tool. Configure built-in tags in `tool_tags`. Use `/plugin` for installed plugins. The main-only `agentic-usage` skill follows the usual skill settings and `skill` tool visibility.
 
 **Discovery Features:**
 - Automatic detection of `*_definitions.py` files at import time
