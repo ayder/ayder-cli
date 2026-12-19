@@ -12,6 +12,7 @@ from __future__ import annotations
 import asyncio
 import atexit
 import copy
+import json
 import time
 import uuid
 from typing import Any, Callable
@@ -27,6 +28,7 @@ from ayder_cli.agents.worktree import (
     add_worktree,
     branch_head,
     Checkout,
+    Removal,
     measure,
     slugify_branch,
     worktree_root,
@@ -706,7 +708,7 @@ class AgentRegistry:
                             await run.wait_for_tools()
                         outcome = await self._finalize_worktree(run, owned, outcome)
                     elif not borrowed and not live:
-                        run.worktree_error = await self._discard(owned)
+                        run.worktree_error = (await self._discard(owned)).error
                         if run.worktree_error:
                             self._retain(owned)
                 if run.stop_requested and (outcome is None or outcome.status != "cancelled"):
@@ -735,7 +737,7 @@ class AgentRegistry:
         run.worktree_state = "unknown" if result.error else None
         run.worktree_error = result.error
         if not run.context_id and not result.error and not result.files:
-            run.worktree_error = await self._discard(checkout)
+            run.worktree_error = (await self._discard(checkout)).error
         if not run.context_id and (result.files or run.worktree_error):
             self._retain(checkout)
         if run.context_id or outcome is None or outcome.status != "done":
@@ -919,13 +921,17 @@ class AgentRegistry:
             payload["message"] = "Nothing to stop."
         return payload
 
-    async def _drop_context(self, history: AgentContext) -> str | None:
+    async def _drop_context(
+        self, history: AgentContext, counts: dict[str, int] | None = None,
+    ) -> str | None:
         """Only give up ownership once both checkout and scratch are released."""
         live = self._contexts[history.id]
         if live.checkout:
-            failure = await self._discard(live.checkout, inspect=True)
-            if failure:
-                return f"Context {history.id}: {failure}"
+            removed = await self._discard(live.checkout, inspect=True)
+            if removed.error:
+                return f"Context {history.id}: {removed.error}"
+            if counts is not None and removed.uncommitted is not None:
+                counts[history.id] = removed.uncommitted
             live.checkout = None
         try:
             await _off_loop(history.remove_scratch, self._project_ctx.scratch_dir)
@@ -985,22 +991,30 @@ class AgentRegistry:
                 return ToolError("Agent session is closing", "execution")
             dropped = []
             shared = []
+            counts: dict[str, int] = {}
+            failures = {}
             for history in histories:
                 # Another owner may have left while we drained. The last
                 # release guards the id through the entire filesystem operation.
                 if history.names == {name}:
-                    failure = await self._drop_context(history)
+                    failure = await self._drop_context(history, counts)
                     if failure:
-                        return ToolError(failure, "execution")
+                        failures[history.id] = failure
+                        continue
                     dropped.append(history.id)
                 history.names.remove(name)
                 if history.names:
                     shared.append({"id": history.id, "agents": sorted(history.names)})
-            if context_id is None:
+            if context_id is None and not failures:
                 self.catalog.remove_session(name)
             reply: dict = {"dropped": dropped}
             if shared:
                 reply["shared"] = shared
+            if counts:
+                reply["uncommitted"] = counts
+            if failures:
+                reply["failures"] = failures
+                return ToolError(json.dumps(reply), "execution")
             if not histories:
                 reply["message"] = f"Agent {name!r} had no context references."
             return reply
@@ -1086,14 +1100,14 @@ class AgentRegistry:
             logger.debug("cancel: agent='{}' — no running/queued instances", name)
         return len(cancelled) > 0
 
-    def _remove_owned(self, checkout: Checkout, inspect: bool = False) -> str | None:
+    def _remove_owned(self, checkout: Checkout, inspect: bool = False) -> Removal:
         """Common guard for run cleanup, context release and exit."""
         worktree_path = checkout.path
         try:
             return checkout.remove(inspect=inspect)
         except Exception:
             logger.exception("worktree cleanup failed: {}", worktree_path)
-            return f"Worktree cleanup failed: {worktree_path}"
+            return Removal(f"Worktree cleanup failed: {worktree_path}")
 
     def _forget(self, checkout: Checkout) -> None:
         if self._session_worktrees.get(checkout.path) is checkout:
@@ -1102,16 +1116,16 @@ class AgentRegistry:
                 del self._retained[checkout.branch]
             self._branch_revision += 1
 
-    async def _discard(self, checkout: Checkout, *, inspect: bool = False) -> str | None:
-        failure = await _off_loop(self._remove_owned, checkout, inspect)
-        if failure is None:
+    async def _discard(self, checkout: Checkout, *, inspect: bool = False) -> Removal:
+        result = await _off_loop(self._remove_owned, checkout, inspect)
+        if result.error is None:
             self._forget(checkout)
-        return failure
+        return result
 
     def _prune_session_worktrees(self) -> None:
         """Synchronous backstop after the loop and tool workers have exited."""
         for checkout in list(self._session_worktrees.values()):
-            if self._remove_owned(checkout) is None:
+            if self._remove_owned(checkout).error is None:
                 self._forget(checkout)
 
     def clear_provider_blocks(self) -> None:

@@ -1143,3 +1143,31 @@ def test_exit_reaps_owned_worktrees(tmp_path, monkeypatch):
             ready.release.set()
 
     headless(monkeypatch, ScriptedProvider([ready, chunk("new")]), resume, resume=path.stem)
+
+
+@needs_git
+@pytest.mark.asyncio
+async def test_slash_destroy_counts_last_release(tmp_path, monkeypatch):
+    from tests.agents.test_integration import write
+
+    child = ScriptedProvider([calls(write("wip"))], [chunk("ready")], [chunk("ok")])
+    env, app = project(tmp_path, monkeypatch, child)
+    _init_repo(env.work)
+    role(env.work / ".ayder/agents", KEPT)
+    role(env.work / ".ayder/agents", name="checker")
+    async with app.run_test() as pilot:
+        key = await dispatch(app, branch_name="agent/x")
+        await wait_for_child(app, pilot, 1)
+        path = env.work / app._agent_registry.read_result(1)["worktree_path"]
+        await dispatch(app, "checker", context_id=key)
+        await wait_for_child(app, pilot, 2)
+        chat = app.query_one(ChatView)
+        for name, expected in (("checker", "remains with a"), ("a", "1 uncommitted")):
+            before = len(chat.messages)
+            await _submit(app, pilot, "/agent destroy " + name)
+            await app.workers.wait_for_complete()
+            assert any(
+                key in m["content"] and expected in m["content"]
+                for m in chat.messages[before:]
+            )
+            assert path.exists() == (name == "checker")

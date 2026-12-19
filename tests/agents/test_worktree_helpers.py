@@ -68,7 +68,7 @@ def test_add_and_remove_worktree(tmp_path):
     listing = subprocess.run(["git", "worktree", "list"], cwd=root,
                              capture_output=True, text=True).stdout
     assert wt in listing
-    assert checkout.remove() is None
+    assert checkout.remove().error is None
     assert not os.path.isdir(wt)
     listing2 = subprocess.run(["git", "worktree", "list"], cwd=root,
                               capture_output=True, text=True).stdout
@@ -82,7 +82,7 @@ def test_add_worktree_reuses_existing_branch(tmp_path):
     wt = os.path.join(root, ".ayder", "worktrees", "exists")
     checkout = add_worktree(root, wt, "agent/exists", None)
     assert os.path.isdir(wt)
-    assert checkout.remove() is None
+    assert checkout.remove().error is None
 
 
 @needs_git

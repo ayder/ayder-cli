@@ -152,6 +152,12 @@ def _common(root: str) -> Path:
 
 
 @dataclass(frozen=True)
+class Removal:
+    error: str | None
+    uncommitted: int | None = None
+
+
+@dataclass(frozen=True)
 class Checkout:
     """A session-owned linked checkout. Never serialized or inferred from a branch."""
 
@@ -194,16 +200,18 @@ class Checkout:
         ):
             raise ValueError(f"{expected}: no matching Git worktree registration")
 
-    def remove(self, *, inspect: bool = False) -> str | None:
-        """Return a diagnostic on failure, leaving the checkout registered."""
+    def remove(self, *, inspect: bool = False) -> Removal:
+        """Count losses at last release, and report them only on success."""
+        count = None
         try:
             self.verify()
             if inspect:
-                changed_files(self)
+                count = len(changed_files(self))
                 self.verify()
         except (ValueError, OSError, RuntimeError, subprocess.SubprocessError) as exc:
-            return f"Cannot remove {self.relative}: {exc}"
-        return remove_worktree(self.root, self.path)
+            return Removal(f"Cannot remove {self.relative}: {exc}")
+        error = remove_worktree(self.root, self.path)
+        return Removal(error, None if error else count)
 
 
 @dataclass(frozen=True)

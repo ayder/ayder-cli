@@ -1362,3 +1362,69 @@ async def test_changed_checkout_refuses_reuse(tmp_path, monkeypatch, change):
         assert _git(path, "branch", "--show-current") == "other"
     else:
         assert not path.exists()
+
+
+@needs_git
+@pytest.mark.asyncio
+@pytest.mark.parametrize("locked_first", [True, False])
+async def test_destroy_counts_current_files_and_keeps_locked_owner(
+    tmp_path, monkeypatch, locked_first
+):
+    import json
+
+    from tests.agents.test_integration import destroy
+
+    repo, registry, provider, request = _branch_session(tmp_path, monkeypatch)
+    order = ["locked", "free"] if locked_first else ["free", "locked"]
+    history = {}
+    for n, branch in enumerate(order, 1):
+        await dispatch(request, n, context="preserved", branch_name="agent/" + branch)
+        result = await result_of(request, n)
+        history[branch] = result["context_id"], repo / result["worktree_path"]
+    locked, path = history["locked"]
+    dropped, free = history["free"]
+    _git(repo, "worktree", "lock", str(path))
+    try:
+        (free / "first").touch()
+        (free / "second").touch()
+        reply = await request("destroy", name="a", raw=True)
+        assert isinstance(reply, ToolError) and reply.category == "execution"
+        assert dropped in reply and locked in reply and path.name in reply
+        assert "uncommitted" in reply
+        data = json.loads(reply)
+        assert data["dropped"] == [dropped] and data["uncommitted"] == {dropped: 2}
+        assert path.is_dir() and not free.exists()
+        assert (tmp_path / "scratch" / locked).is_dir()
+        assert not (tmp_path / "scratch" / dropped).exists()
+        assert locked in await _refusal(
+            registry, provider, request, branch_name="agent/locked"
+        )
+    finally:
+        _git(repo, "worktree", "unlock", str(path))
+    retry = await destroy(request)
+    assert retry["dropped"] == [locked] and retry["uncommitted"] == {locked: 0}
+    assert not path.exists()
+
+
+@needs_git
+@pytest.mark.asyncio
+async def test_destroy_waits_for_last_write(tmp_path, monkeypatch, install_global_plugins):
+    from tests.agents.test_integration import destroy
+
+    control, registry, _, request = await _start_late_writer(
+        tmp_path, monkeypatch, install_global_plugins, True
+    )
+    removing = asyncio.create_task(destroy(request))
+    try:
+        run = registry._runs[1]
+        await run.done_event.wait()
+        result = registry.read_result(1)
+        assert result["status"] == "cancelled" and result["worktree_state"] == "pending"
+        assert not removing.done() and control.marker.parent.is_dir()
+    finally:
+        control.release.set()
+    reply = await removing
+    assert control.written.is_set()
+    assert reply.get("uncommitted") == {result["context_id"]: 1}
+    assert not control.marker.parent.exists()
+    assert str(control.marker.parent) not in _git(tmp_path / "project", "worktree", "list")

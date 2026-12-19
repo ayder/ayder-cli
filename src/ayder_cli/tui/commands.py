@@ -1453,14 +1453,24 @@ def handle_agent(app: "AyderApp", args: str, chat_view: "ChatView") -> None:
         async def destroy() -> None:
             result = await registry.destroy(target)
             if isinstance(result, ToolError):
-                chat_view.add_system_message(str(result))
-                return
+                if not result.startswith("{"):
+                    chat_view.add_system_message(str(result))
+                    return
+                result = json.loads(result)
             dropped = ", ".join(result["dropped"]) or "none"
             detail = result.get("message") or f"Dropped contexts: {dropped}."
             for entry in result.get("shared", []):
                 owners = ", ".join(entry["agents"])
                 detail += f" Context {entry['id']} remains with {owners}."
-            chat_view.add_system_message(f"Destroyed '{target}'. {detail}")
+            for key, count in result.get("uncommitted", {}).items():
+                noun = "file" if count == 1 else "files"
+                detail += f" Removed {key} with {count} uncommitted {noun}."
+            failures = result.get("failures", {})
+            if failures:
+                detail += " " + " ".join(failures.values())
+                chat_view.add_system_message(f"Could not fully destroy '{target}'. {detail}")
+            else:
+                chat_view.add_system_message(f"Destroyed '{target}'. {detail}")
 
         if subcommand == "destroy":
             app.run_worker(destroy(), exclusive=False)
