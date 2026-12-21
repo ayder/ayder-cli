@@ -5,9 +5,14 @@ These interfaces are closed for modification. All new models must implement
 the AIProvider strategy to map their specific behaviors into the NormalizedStreamChunk.
 """
 
+import inspect
+import json
 from abc import ABC, abstractmethod
+from collections.abc import Iterable
 from dataclasses import dataclass, field
 from typing import List, Dict, Any, AsyncGenerator, Optional
+
+from ayder_cli.context.facts import UNKNOWN_LIMITS, Limits, Usage
 
 @dataclass
 class _FunctionCall:
@@ -46,6 +51,27 @@ class NormalizedStreamChunk:
     tool_calls: List[ToolCallDef] = field(default_factory=list)
     raw_chunk: Any = None  # Original raw chunk object for debugging/logging
     usage: Optional[Dict[str, int]] = None
+    # What the server said about the whole request; one record per completed request,
+    # beside the ``usage`` mapping, which keeps its own keys and values.
+    facts: Optional[Usage] = None
+
+
+def rendered_chars(
+    messages: Iterable[Any], tools: Optional[Iterable[Any]] = None, system: Any = None
+) -> int:
+    """Characters of a rendered request: the JSON text of each message and each tool,
+    and of the system text where the API takes it apart from the messages.
+
+    Unicode characters, compact separators, no ASCII escapes. The model name, the
+    sampling options and the HTTP framing are not counted.
+    """
+    parts = [*messages, *(tools or ())]
+    if system:
+        parts.append(system)
+    return sum(
+        len(json.dumps(part, ensure_ascii=False, separators=(",", ":"), default=str))
+        for part in parts
+    )
 
 
 class AIProvider(ABC):
@@ -64,7 +90,21 @@ class AIProvider(ABC):
             support listing; drivers may raise on server errors.
         """
         return []
-    
+
+    async def limits(self, model: str) -> Limits:
+        """What the server says about ``model``'s limits; unknown by default."""
+        return UNKNOWN_LIMITS
+
+    def request_chars(
+        self,
+        model: str,
+        messages: List[Dict[str, Any]],
+        tools: Optional[List[Dict[str, Any]]] = None,
+        options: Optional[Dict[str, Any]] = None,
+    ) -> int:
+        """Characters of the request this driver would send. Sends and changes nothing."""
+        return rendered_chars(messages, tools)
+
     @abstractmethod
     async def chat(
         self,
@@ -100,6 +140,38 @@ class AIProvider(ABC):
             NormalizedStreamChunk objects ready for direct consumption by the chat loop.
         """
         pass
+
+
+def _own_method(provider: Any, name: str) -> Any:
+    """``provider``'s method ``name``, or None when it has none of its own.
+
+    A registered driver need not inherit from AIProvider, so its optional methods may
+    be missing. The static lookup ignores attributes made up on access (a loose mock's).
+    """
+    if inspect.getattr_static(provider, name, None) is None:
+        return None
+    method = getattr(provider, name)
+    return method if callable(method) else None
+
+
+async def provider_limits(provider: Any, model: str) -> Limits:
+    """``provider``'s limits for ``model``, or unknown when the driver has no such method."""
+    method = _own_method(provider, "limits")
+    return UNKNOWN_LIMITS if method is None else await method(model)
+
+
+def provider_request_chars(
+    provider: Any,
+    model: str,
+    messages: List[Dict[str, Any]],
+    tools: Optional[List[Dict[str, Any]]] = None,
+    options: Optional[Dict[str, Any]] = None,
+) -> int:
+    """``provider``'s count for this request, or the plain JSON count without the method."""
+    method = _own_method(provider, "request_chars")
+    if method is None:
+        return rendered_chars(messages, tools)
+    return method(model, messages, tools, options)
 
 
 class ProviderUnavailableError(RuntimeError):

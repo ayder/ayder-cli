@@ -374,9 +374,11 @@ def test_full_tree_census_is_frozen():
     # file set) drops its `tree` subprocess boundary (one fewer).
     # tools/utils.py (2.5.11, the dead prepare_new_content) leaves: one module
     # and one handler fewer.
+    # context/__init__.py and context/facts.py (Context 1, the facts contract)
+    # add two modules and no handler.
     code, out = _run()
     assert "broad=127" in out, out
-    assert "files=126/126" in out, out
+    assert "files=128/128" in out, out
     code, out = _run("--expect-broad", "137")
     assert code == 1
     assert "census: found 127" in out

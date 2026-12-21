@@ -87,6 +87,9 @@ ayder-cli/
 │   │   ├── ollama_context_manager.py   # Cache-aware stable-prefix manager (Ollama)
 │   │   └── cache_monitor.py    # KV-cache hit detection
 │   │
+│   ├── context/                # Context facts (no imports from the rest of ayder)
+│   │   └── facts.py            # Usage, Limits, Stop, ContextOverflow: what a server reports
+│   │
 │   ├── agents/                 # Multi-agent system
 │   │   ├── definition.py       # AgentDefinition (files and session agents)
 │   │   ├── catalog.py          # AgentCatalog (project, user-wide and session agents)
