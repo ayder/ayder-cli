@@ -149,12 +149,16 @@ class HeldBody(httpx.AsyncByteStream, httpx2.AsyncByteStream):
     def __init__(self, first: bytes, rest: bytes) -> None:
         self._first, self._rest = first, rest
         self.entered, self.release = asyncio.Event(), asyncio.Event()
+        self.closed = False
 
     async def __aiter__(self):
         yield self._first
         self.entered.set()
         await self.release.wait()
         yield self._rest
+
+    async def aclose(self) -> None:
+        self.closed = True
 
 
 

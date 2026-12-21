@@ -1,12 +1,13 @@
 """Tests for reactive fallback on classified Ollama tool bugs."""
 
-from unittest.mock import AsyncMock, MagicMock, patch
+from unittest.mock import MagicMock
 
 import pytest
 from ollama import ResponseError
 
 from ayder_cli.providers.impl.ollama import OllamaProvider
 from ayder_cli.providers.impl.ollama_drivers._errors import OllamaServerToolBug
+from tests.providers.ollama_http import OllamaServer, event, show, stream
 
 # Arbitrary server-side tail text appended to a classified signature: the
 # fallback record must carry the exception TYPE and none of this.
@@ -21,29 +22,17 @@ def _config():
     return cfg
 
 
-def _mock_chunk(content="", done=False, tool_calls=None):
-    message = MagicMock()
-    message.content = content
-    message.thinking = ""
-    message.tool_calls = tool_calls or []
-
-    response = MagicMock()
-    response.message = message
-    response.done = done
-    response.prompt_eval_count = 0
-    response.prompt_eval_duration = 0
-    response.eval_count = 0
-    response.eval_duration = 0
-    response.load_duration = 0
-    return response
+def _server(monkeypatch, *replies) -> OllamaServer:
+    return OllamaServer(*replies, show=show("qwen3")).patch(monkeypatch)
 
 
-def _show(family: str = "qwen3"):
-    return MagicMock(
-        modelinfo={f"{family}.context_length": 32768},
-        capabilities=["tools"],
-        details=MagicMock(family=family, quantization_level="Q4"),
-    )
+async def _collect(provider, chunks: list, model: str = "qwen3.6:latest") -> None:
+    async for chunk in provider.stream_with_tools(
+        messages=[{"role": "user", "content": "hi"}],
+        model=model,
+        tools=[{"type": "function", "function": {"name": "x"}}],
+    ):
+        chunks.append(chunk)
 
 
 @pytest.mark.asyncio
@@ -54,47 +43,21 @@ def _show(family: str = "qwen3"):
         "failed to parse JSON: unexpected end of JSON input",
     ],
 )
-async def test_fallback_engages_when_uncommitted_tool_bug(error_message, loguru_caplog):
-    cfg = _config()
-    call_count = {"chat": 0}
+async def test_fallback_engages_when_uncommitted_tool_bug(
+    monkeypatch, error_message, loguru_caplog
+):
     # The classified signature still matches (substring), but the raised text
     # now carries arbitrary upstream tail content that must never be logged.
-    raised_message = f"{error_message} {SERVER_ERROR_SENTINEL}"
+    server = _server(
+        monkeypatch,
+        stream({"error": f"{error_message} {SERVER_ERROR_SENTINEL}"}),
+        stream(event("recovered", done=True)),
+    )
+    chunks: list = []
 
-    async def fail_then_succeed(*args, **kwargs):
-        call_count["chat"] += 1
-        if call_count["chat"] == 1:
-            async def boom():
-                raise ResponseError(raised_message)
-                yield
+    await _collect(OllamaProvider(_config()), chunks)
 
-            return boom()
-
-        async def ok():
-            yield _mock_chunk(content="recovered", done=True)
-
-        return ok()
-
-    with (
-        patch("ayder_cli.providers.impl.ollama.AsyncClient") as mock_client,
-        patch("ayder_cli.providers.impl.ollama_inspector.AsyncClient") as mock_inspector,
-    ):
-        instance = AsyncMock()
-        instance.chat.side_effect = fail_then_succeed
-        instance.show = AsyncMock(return_value=_show())
-        mock_client.return_value = instance
-        mock_inspector.return_value = instance
-
-        provider = OllamaProvider(cfg)
-        chunks = []
-        async for chunk in provider.stream_with_tools(
-            messages=[{"role": "user", "content": "hi"}],
-            model="qwen3.6:latest",
-            tools=[{"type": "function", "function": {"name": "x"}}],
-        ):
-            chunks.append(chunk)
-
-    assert call_count["chat"] == 2
+    assert len(server.chats) == 2
     assert any("recovered" in chunk.content for chunk in chunks)
 
     # The fallback record names the failure TYPE, never the server's text.
@@ -106,94 +69,37 @@ async def test_fallback_engages_when_uncommitted_tool_bug(error_message, loguru_
 
 
 @pytest.mark.asyncio
-async def test_fallback_does_not_engage_after_committed_chunk():
-    cfg = _config()
+async def test_fallback_does_not_engage_after_committed_chunk(monkeypatch):
+    server = _server(
+        monkeypatch,
+        stream(event("committed text"), {"error": "XML syntax error: unexpected EOF"}),
+    )
+    chunks: list = []
 
-    async def stream_then_fail(*args, **kwargs):
-        async def gen():
-            yield _mock_chunk(content="committed text")
-            raise ResponseError("XML syntax error: unexpected EOF")
-
-        return gen()
-
-    with (
-        patch("ayder_cli.providers.impl.ollama.AsyncClient") as mock_client,
-        patch("ayder_cli.providers.impl.ollama_inspector.AsyncClient") as mock_inspector,
-    ):
-        instance = AsyncMock()
-        instance.chat.side_effect = stream_then_fail
-        instance.show = AsyncMock(return_value=_show())
-        mock_client.return_value = instance
-        mock_inspector.return_value = instance
-
-        provider = OllamaProvider(cfg)
-        chunks = []
-        with pytest.raises(Exception):
-            async for chunk in provider.stream_with_tools(
-                messages=[{"role": "user", "content": "hi"}],
-                model="qwen3.6:latest",
-                tools=[{"type": "function", "function": {"name": "x"}}],
-            ):
-                chunks.append(chunk)
+    with pytest.raises(OllamaServerToolBug):
+        await _collect(OllamaProvider(_config()), chunks)
 
     assert any("committed" in chunk.content for chunk in chunks)
+    assert len(server.chats) == 1
 
 
 @pytest.mark.asyncio
-async def test_fallback_does_not_engage_on_non_tool_bug_error():
-    cfg = _config()
+async def test_fallback_does_not_engage_on_non_tool_bug_error(monkeypatch):
+    server = _server(monkeypatch, stream({"error": "internal server error"}))
 
-    async def boom(*args, **kwargs):
-        async def gen():
-            raise ResponseError("internal server error")
-            yield
+    with pytest.raises(ResponseError):
+        await _collect(OllamaProvider(_config()), [])
 
-        return gen()
-
-    with (
-        patch("ayder_cli.providers.impl.ollama.AsyncClient") as mock_client,
-        patch("ayder_cli.providers.impl.ollama_inspector.AsyncClient") as mock_inspector,
-    ):
-        instance = AsyncMock()
-        instance.chat.side_effect = boom
-        instance.show = AsyncMock(return_value=_show())
-        mock_client.return_value = instance
-        mock_inspector.return_value = instance
-
-        provider = OllamaProvider(cfg)
-        with pytest.raises(ResponseError):
-            async for _ in provider.stream_with_tools(
-                messages=[{"role": "user", "content": "hi"}],
-                model="qwen3.6:latest",
-                tools=[{"type": "function", "function": {"name": "x"}}],
-            ):
-                pass
+    assert len(server.chats) == 1
 
 
 @pytest.mark.asyncio
-async def test_leaf_generic_xml_tool_bug_propagates():
+async def test_leaf_generic_xml_tool_bug_propagates(monkeypatch):
     cfg = _config()
     cfg.chat_protocol = "xml"
+    server = _server(monkeypatch, stream({"error": "XML syntax error: unexpected EOF"}))
 
-    async def boom(*args, **kwargs):
-        async def gen():
-            raise ResponseError("XML syntax error: unexpected EOF")
-            yield
+    with pytest.raises(OllamaServerToolBug):
+        await _collect(OllamaProvider(cfg), [], model="llama3.1:8b")
 
-        return gen()
-
-    with patch("ayder_cli.providers.impl.ollama.AsyncClient") as mock_client:
-        instance = AsyncMock()
-        instance.chat.side_effect = boom
-        mock_client.return_value = instance
-
-        provider = OllamaProvider(cfg)
-        with pytest.raises(OllamaServerToolBug):
-            async for _ in provider.stream_with_tools(
-                messages=[{"role": "user", "content": "hi"}],
-                model="llama3.1:8b",
-                tools=[{"type": "function", "function": {"name": "x"}}],
-            ):
-                pass
-
-    assert instance.chat.await_count == 1
+    assert len(server.chats) == 1

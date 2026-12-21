@@ -6,25 +6,10 @@ so done=True chunks with no text dropped usage on the floor. This corrupted
 OllamaContextManager state (stale _real_prompt_tokens → wrong compaction).
 """
 import asyncio
-from unittest.mock import AsyncMock, MagicMock, patch
+from unittest.mock import MagicMock
 
 from ayder_cli.providers.impl.ollama import OllamaProvider
-
-
-def _chunk(content="", thinking="", done=False, pec=0, ped=0, ec=0, ed=0):
-    msg = MagicMock()
-    msg.content = content
-    msg.thinking = thinking
-    msg.tool_calls = []
-    resp = MagicMock()
-    resp.message = msg
-    resp.done = done
-    resp.prompt_eval_count = pec
-    resp.prompt_eval_duration = ped
-    resp.eval_count = ec
-    resp.eval_duration = ed
-    resp.load_duration = 0
-    return resp
+from tests.providers.ollama_http import OllamaServer, event, stream
 
 
 def _make_provider():
@@ -35,36 +20,27 @@ def _make_provider():
     return OllamaProvider(cfg)
 
 
-def test_xml_fallback_emits_usage_on_empty_final_chunk():
+def test_xml_fallback_emits_usage_on_empty_final_chunk(monkeypatch):
     """When the final done chunk has no text, usage must still be yielded."""
+    OllamaServer(stream(
+        # First chunk carries XML content, no done flag
+        event("<tool_call><function=read_file><parameter=p>x</parameter></function></tool_call>"),
+        # Second chunk is done but empty (the bug-triggering case)
+        event("", done=True, prompt_eval_count=123, prompt_eval_duration=456_000, eval_count=10,
+              eval_duration=200_000, load_duration=0),
+    )).patch(monkeypatch)
 
     async def _run():
-        async def mock_stream(*args, **kwargs):
-            # First chunk carries XML content, no done flag
-            yield _chunk(content="<tool_call><function=read_file>"
-                                 "<parameter=p>x</parameter>"
-                                 "</function></tool_call>")
-            # Second chunk is done but empty (the bug-triggering case)
-            yield _chunk(content="", done=True,
-                         pec=123, ped=456_000, ec=10, ed=200_000)
-
-        with patch("ayder_cli.providers.impl.ollama.AsyncClient") as MockClient:
-            instance = AsyncMock()
-            instance.chat.return_value = mock_stream()
-            MockClient.return_value = instance
-
-            provider = _make_provider()
-
-            observed_usages = []
+        provider = _make_provider()
+        return [
+            out.usage
             async for out in provider.stream_with_tools(
                 messages=[{"role": "user", "content": "go"}],
                 model="test-model",
                 tools=[{"type": "function", "function": {"name": "read_file"}}],
-            ):
-                if out.usage is not None:
-                    observed_usages.append(out.usage)
-
-            return observed_usages
+            )
+            if out.usage is not None
+        ]
 
     usages = asyncio.run(_run())
 

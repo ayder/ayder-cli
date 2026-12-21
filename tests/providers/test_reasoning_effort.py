@@ -1,7 +1,6 @@
 """Check reasoning options on actual SDK-serialized HTTP requests."""
 
 import json
-from unittest.mock import AsyncMock, MagicMock
 
 import httpx
 import pytest
@@ -13,6 +12,7 @@ from ayder_cli.core.reasoning import OPENAI_EFFORTS
 from ayder_cli.providers.impl.openai import OpenAIProvider
 from ayder_cli.providers.impl.ollama import OllamaProvider
 from ayder_cli.providers.impl.ollama_drivers.generic_xml import GenericXMLDriver
+from tests.providers.ollama_http import OllamaServer, refused
 
 
 @pytest.mark.asyncio
@@ -125,9 +125,8 @@ async def test_ollama_wire_effort(effort, think, expected, xml):
 async def test_explicit_ollama_effort_not_silently_disabled(xml):
     provider = OllamaProvider.__new__(OllamaProvider)
     provider.config = Config(driver="ollama", reasoning_effort="high")
-    provider._client = MagicMock(
-        chat=AsyncMock(side_effect=ResponseError("thinking unsupported", 400))
-    )
+    server = OllamaServer(refused(400, "thinking unsupported"))
+    provider._client = server.client()
     args = ([], "test", None, None)
     iterator = (
         provider._stream_in_content(GenericXMLDriver(), *args)
@@ -136,4 +135,4 @@ async def test_explicit_ollama_effort_not_silently_disabled(xml):
     )
     with pytest.raises(ResponseError):
         _ = [c async for c in iterator]
-    assert provider._client.chat.await_count == 1
+    assert len(server.chats) == 1

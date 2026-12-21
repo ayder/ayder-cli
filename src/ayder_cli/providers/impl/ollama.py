@@ -1,9 +1,13 @@
 """Ollama provider routed through per-family chat drivers."""
 
 import json
+from contextlib import aclosing
 from typing import Any, AsyncGenerator, Dict, List, Literal, Optional
 
-from ollama import AsyncClient
+import httpx
+from ollama import AsyncClient, ChatResponse, ResponseError
+from ollama._client import _copy_messages, _copy_tools
+from ollama._types import ChatRequest
 
 from ayder_cli.core.reasoning import validate_effort
 from ayder_cli.log import get_logger
@@ -39,8 +43,9 @@ class OllamaProvider(AIProvider):
         super().__init__(config, interaction_sink)
         self.config = config
         host = getattr(config, "base_url", "http://localhost:11434")
-        # Strip /v1 suffix if present (legacy config)
-        if host.rstrip("/").endswith("/v1"):
+        # Strip /v1 suffix if present (legacy config). An explicit None leaves the
+        # host to the SDK, which reads OLLAMA_HOST.
+        if host is not None and host.rstrip("/").endswith("/v1"):
             host = host.rstrip("/")[:-3]
         self._host = host
         self._client = AsyncClient(host=host)
@@ -67,8 +72,8 @@ class OllamaProvider(AIProvider):
         async for chunk in self.stream_with_tools(messages, model, tools, options, verbose):
             final.content += chunk.content
             final.reasoning += chunk.reasoning
-            if chunk.tool_calls:
-                final.tool_calls = chunk.tool_calls
+            # Each native call arrives whole, in an event of its own.
+            final.tool_calls.extend(chunk.tool_calls)
             if chunk.usage:
                 final.usage = chunk.usage
         return final
@@ -103,12 +108,13 @@ class OllamaProvider(AIProvider):
 
         committed = False
         try:
-            async for chunk in self._stream_with_driver(
-                driver, messages, model, tools, options
-            ):
-                if chunk.content or chunk.reasoning or chunk.tool_calls:
-                    committed = True
-                yield chunk
+            async with aclosing(
+                self._stream_with_driver(driver, messages, model, tools, options)
+            ) as chunks:
+                async for chunk in chunks:
+                    if chunk.content or chunk.reasoning or chunk.tool_calls:
+                        committed = True
+                    yield chunk
         except OllamaServerToolBug as exc:
             if committed or not driver.fallback_driver:
                 raise
@@ -119,10 +125,11 @@ class OllamaProvider(AIProvider):
                 driver.name, driver.mode.value, type(exc).__name__,
                 fallback.name, fallback.mode.value,
             )
-            async for chunk in self._stream_with_driver(
-                fallback, messages, model, tools, options
-            ):
-                yield chunk
+            async with aclosing(
+                self._stream_with_driver(fallback, messages, model, tools, options)
+            ) as chunks:
+                async for chunk in chunks:
+                    yield chunk
 
     def _configured_think(self) -> ThinkOption:
         """Return the configured Ollama think option.
@@ -187,14 +194,13 @@ class OllamaProvider(AIProvider):
         tools: list[dict[str, Any]] | None,
         options: dict[str, Any] | None,
     ) -> AsyncGenerator[NormalizedStreamChunk, None]:
+        if driver.mode is DriverMode.NATIVE:
+            attempt = self._stream_native(messages, model, tools, options)
+        else:
+            attempt = self._stream_in_content(driver, messages, model, tools, options)
         try:
-            if driver.mode is DriverMode.NATIVE:
-                async for chunk in self._stream_native(messages, model, tools, options):
-                    yield chunk
-            else:
-                async for chunk in self._stream_in_content(
-                    driver, messages, model, tools, options
-                ):
+            async with aclosing(attempt) as chunks:
+                async for chunk in chunks:
                     yield chunk
         except Exception as exc:
             logger.opt(exception=True).debug("Ollama stream raised; classifying error")
@@ -202,6 +208,59 @@ class OllamaProvider(AIProvider):
             if classified is exc:
                 raise
             raise classified from exc
+
+    @staticmethod
+    def _usage_mapping(chunk: ChatResponse) -> dict[str, int] | None:
+        """The mapping the loop and the context managers read; only the last event has one."""
+        if not chunk.done:
+            return None
+        prompt, completion = chunk.prompt_eval_count or 0, chunk.eval_count or 0
+        return {
+            "total_tokens": prompt + completion,
+            "prompt_tokens": prompt,
+            "completion_tokens": completion,
+            "prompt_eval_ns": chunk.prompt_eval_duration or 0,
+            "eval_ns": chunk.eval_duration or 0,
+            "load_ns": chunk.load_duration or 0,
+        }
+
+    async def _post_chat(
+        self,
+        model: str,
+        messages: list[dict[str, Any]],
+        tools: list[dict[str, Any]] | None,
+        think: ThinkOption,
+    ) -> AsyncGenerator[tuple[dict[str, Any], ChatResponse], None]:
+        """Send one chat request and yield its events: as the server sent them, and parsed.
+
+        The SDK's own chat() can send neither ``truncate`` nor ``shift`` and drops the cached
+        count from the reply. The body is still built by its request type, and the request goes
+        through its HTTP client, so the host, headers, timeouts and redirects stay the SDK's.
+        """
+        body = ChatRequest(
+            model=model,
+            messages=list(_copy_messages(messages)),
+            tools=list(_copy_tools(tools)),
+            stream=True,
+            keep_alive=-1,
+            think=think,
+        ).model_dump(exclude_none=True)
+        # Neither drop the oldest messages of a prompt that is too long nor shift them out
+        # while the reply is written: the server refuses, or stops the reply, instead.
+        body["truncate"] = False
+        body["shift"] = False
+
+        async with self._client._client.stream("POST", "/api/chat", json=body) as response:
+            try:
+                response.raise_for_status()
+            except httpx.HTTPStatusError:
+                await response.aread()
+                raise ResponseError(response.text, response.status_code) from None
+            async for line in response.aiter_lines():
+                event = json.loads(line)
+                if error := event.get("error"):
+                    raise ResponseError(error)
+                yield event, ChatResponse(**event)
 
     async def _stream_native(
         self,
@@ -213,12 +272,13 @@ class OllamaProvider(AIProvider):
         think = self._configured_think()
         committed = False
         try:
-            async for chunk in self._stream_native_once(
-                messages, model, tools, options, think
-            ):
-                if self._chunk_committed(chunk):
-                    committed = True
-                yield chunk
+            async with aclosing(
+                self._stream_native_once(messages, model, tools, options, think)
+            ) as chunks:
+                async for chunk in chunks:
+                    if self._chunk_committed(chunk):
+                        committed = True
+                    yield chunk
         except Exception as exc:
             logger.opt(exception=True).debug("Ollama native stream raised; evaluating fallback")
             if (
@@ -232,10 +292,11 @@ class OllamaProvider(AIProvider):
                 "Ollama model {!r} rejected think={!r}; retrying with think=False",
                 model, think,
             )
-            async for chunk in self._stream_native_once(
-                messages, model, tools, options, False
-            ):
-                yield chunk
+            async with aclosing(
+                self._stream_native_once(messages, model, tools, options, False)
+            ) as chunks:
+                async for chunk in chunks:
+                    yield chunk
 
     async def _stream_native_once(
         self,
@@ -250,15 +311,6 @@ class OllamaProvider(AIProvider):
         ollama_tools = self._convert_tools(tools) if tools else None
         ollama_messages = self._convert_messages(messages)
 
-        stream = await self._client.chat(
-            model=model,
-            messages=ollama_messages,
-            tools=ollama_tools,
-            keep_alive=-1,
-            think=think,
-            stream=True,
-        )
-
         # Tool-call ids must be unique across the WHOLE stream. Ollama sends
         # each parallel tool call complete in its own chunk, and the chat loop
         # falls back to matching by id when a chunk carries no stream index.
@@ -267,41 +319,32 @@ class OllamaProvider(AIProvider):
         # concatenated and the later names discarded.
         call_seq = 0
 
-        async for chunk in stream:
-            msg = chunk.message
-            usage = None
-            if chunk.done:
-                usage = {
-                    "total_tokens": (chunk.prompt_eval_count or 0)
-                    + (chunk.eval_count or 0),
-                    "prompt_tokens": chunk.prompt_eval_count or 0,
-                    "completion_tokens": chunk.eval_count or 0,
-                    "prompt_eval_ns": chunk.prompt_eval_duration or 0,
-                    "eval_ns": chunk.eval_duration or 0,
-                    "load_ns": chunk.load_duration or 0,
-                }
-
-            tool_calls = []
-            if msg.tool_calls:
-                for tc in msg.tool_calls:
-                    raw_args = tc.function.arguments
-                    args = raw_args if isinstance(raw_args, str) else json.dumps(raw_args)
-                    tool_calls.append(
-                        ToolCallDef(
-                            id=f"call_{call_seq}",
-                            name=tc.function.name,
-                            arguments=args,
+        async with aclosing(
+            self._post_chat(model, ollama_messages, ollama_tools, think)
+        ) as events:
+            async for _, chunk in events:
+                msg = chunk.message
+                tool_calls = []
+                if msg.tool_calls:
+                    for tc in msg.tool_calls:
+                        raw_args = tc.function.arguments
+                        args = raw_args if isinstance(raw_args, str) else json.dumps(raw_args)
+                        tool_calls.append(
+                            ToolCallDef(
+                                id=f"call_{call_seq}",
+                                name=tc.function.name,
+                                arguments=args,
+                            )
                         )
-                    )
-                    call_seq += 1
+                        call_seq += 1
 
-            yield NormalizedStreamChunk(
-                content=msg.content or "",
-                reasoning=msg.thinking or "",
-                tool_calls=tool_calls,
-                raw_chunk=chunk,
-                usage=usage,
-            )
+                yield NormalizedStreamChunk(
+                    content=msg.content or "",
+                    reasoning=msg.thinking or "",
+                    tool_calls=tool_calls,
+                    raw_chunk=chunk,
+                    usage=self._usage_mapping(chunk),
+                )
 
     async def _stream_in_content(
         self,
@@ -314,12 +357,13 @@ class OllamaProvider(AIProvider):
         think = self._configured_think()
         committed = False
         try:
-            async for chunk in self._stream_in_content_once(
-                driver, messages, model, tools, options, think
-            ):
-                if self._chunk_committed(chunk):
-                    committed = True
-                yield chunk
+            async with aclosing(
+                self._stream_in_content_once(driver, messages, model, tools, options, think)
+            ) as chunks:
+                async for chunk in chunks:
+                    if self._chunk_committed(chunk):
+                        committed = True
+                    yield chunk
         except Exception as exc:
             logger.opt(exception=True).debug("Ollama in-content stream raised; evaluating fallback")
             if (
@@ -333,10 +377,11 @@ class OllamaProvider(AIProvider):
                 "Ollama model {!r} rejected think={!r}; retrying with think=False",
                 model, think,
             )
-            async for chunk in self._stream_in_content_once(
-                driver, messages, model, tools, options, False
-            ):
-                yield chunk
+            async with aclosing(
+                self._stream_in_content_once(driver, messages, model, tools, options, False)
+            ) as chunks:
+                async for chunk in chunks:
+                    yield chunk
 
     async def _stream_in_content_once(
         self,
@@ -352,54 +397,36 @@ class OllamaProvider(AIProvider):
         formatted_messages = driver.render_tools_into_messages(messages, tools or [])
         ollama_messages = self._convert_messages(formatted_messages)
 
-        stream = await self._client.chat(
-            model=model,
-            messages=ollama_messages,
-            tools=None,
-            keep_alive=-1,
-            think=think,
-            stream=True,
-        )
-
         raw_content = ""
         raw_thinking = ""
         display_filter = driver.display_filter()
 
-        async for chunk in stream:
-            msg = chunk.message
-            content_text = msg.content or ""
-            thinking_text = msg.thinking or ""
-            raw_content += content_text
-            raw_thinking += thinking_text
+        async with aclosing(
+            self._post_chat(model, ollama_messages, None, think)
+        ) as events:
+            async for _, chunk in events:
+                msg = chunk.message
+                content_text = msg.content or ""
+                thinking_text = msg.thinking or ""
+                raw_content += content_text
+                raw_thinking += thinking_text
 
-            usage = None
-            if chunk.done:
-                usage = {
-                    "total_tokens": (chunk.prompt_eval_count or 0)
-                    + (chunk.eval_count or 0),
-                    "prompt_tokens": chunk.prompt_eval_count or 0,
-                    "completion_tokens": chunk.eval_count or 0,
-                    "prompt_eval_ns": chunk.prompt_eval_duration or 0,
-                    "eval_ns": chunk.eval_duration or 0,
-                    "load_ns": chunk.load_duration or 0,
-                }
+                if content_text or thinking_text or chunk.done:
+                    if display_filter is not None:
+                        visible_content, visible_thinking = display_filter.feed(
+                            content_text, thinking_text
+                        )
+                    else:
+                        visible_content = content_text
+                        visible_thinking = thinking_text
 
-            if content_text or thinking_text or chunk.done:
-                if display_filter is not None:
-                    visible_content, visible_thinking = display_filter.feed(
-                        content_text, thinking_text
+                    yield NormalizedStreamChunk(
+                        content=visible_content,
+                        reasoning=visible_thinking,
+                        tool_calls=[],
+                        raw_chunk=chunk,
+                        usage=self._usage_mapping(chunk),
                     )
-                else:
-                    visible_content = content_text
-                    visible_thinking = thinking_text
-
-                yield NormalizedStreamChunk(
-                    content=visible_content,
-                    reasoning=visible_thinking,
-                    tool_calls=[],
-                    raw_chunk=chunk,
-                    usage=usage,
-                )
 
         final_calls = driver.parse_tool_calls(raw_content, raw_thinking)
         if final_calls:

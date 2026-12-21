@@ -59,7 +59,8 @@ class NativeToolProbe:
 class OllamaInspector:
     """Queries Ollama for model metadata and runtime state."""
 
-    def __init__(self, host: str = "http://localhost:11434"):
+    def __init__(self, host: Optional[str] = "http://localhost:11434"):
+        # None leaves the host to the SDK: OLLAMA_HOST, then its own default.
         self._client = AsyncClient(host=host)
 
     async def get_model_info(self, model: str) -> ModelInfo:
