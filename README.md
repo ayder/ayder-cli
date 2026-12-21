@@ -3,7 +3,7 @@
 A multi-provider AI agent chat client for your terminal. ayder supports Ollama, Anthropic Claude, OpenAI, Gemini,
 or any OpenAI-compatible API and provides an autonomous coding assistant with file system tools and shell access.
 
-![ayder](docs/cc.png)
+![ayder](https://raw.githubusercontent.com/ayder/ayder-cli/main/docs/cc.png)
 
 ## What's New in 2.0
 
