@@ -115,6 +115,7 @@ ayder-cli/
 │   │   ├── base.py             # AIProvider protocol, NormalizedStreamChunk
 │   │   ├── orchestrator.py     # Factory: create(config) → provider
 │   │   ├── retry.py            # Retry wrapper (backoff, mid-stream recovery, stall timeout)
+│   │   ├── facts_session.py    # FactsSession (a session's limits lookups and last reply)
 │   │   ├── evren.py            # evren gateway terms-of-use acceptance (/model)
 │   │   └── impl/               # Individual provider drivers
 │   │       ├── openai.py       # OpenAIProvider (base for most drivers)

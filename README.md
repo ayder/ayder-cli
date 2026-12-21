@@ -227,7 +227,7 @@ driver = "google"
 api_key = "AIza..."
 model = "gemini-3-pro"
 num_ctx = 1000000
-request_timeout_seconds = 0   # seconds the stream may stay silent before the attempt is retried; 0 = no timeout (default)
+request_timeout_seconds = 0   # seconds the stream may stay silent before the attempt is retried, and the most a lookup of the model's limits may take; 0 = no timeout (default)
 max_concurrent_requests = 0   # requests this profile may have in flight at once, main chat and agents together; 0 = unlimited (default)
 ```
 

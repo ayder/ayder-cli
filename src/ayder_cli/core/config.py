@@ -295,9 +295,11 @@ class Config(BaseModel):
     # LLM calls per user turn before the loop stops; 0 = unlimited (default).
     max_iterations: int = Field(default=0)
     # Seconds the LLM stream may stay silent (before its first chunk or between
-    # chunks) before the attempt fails and is retried. 0 = no timeout (default):
-    # the cap is the user's choice. Set per [llm.<provider>] profile, or in [app]
-    # as a default for every profile.
+    # chunks) before the attempt fails and is retried. It also bounds one whole
+    # lookup of the model's limits, however many requests that takes; a lookup
+    # that runs out leaves the limits unknown and is not retried. 0 = no timeout
+    # for either (default): the cap is the user's choice. Set per
+    # [llm.<provider>] profile, or in [app] as a default for every profile.
     request_timeout_seconds: float = Field(default=0.0)
     # LLM requests this profile may have in flight at once, shared by the main
     # chat and its agents. 0 = unlimited (default): the number is the user's

@@ -100,14 +100,16 @@ def make_provider(driver: str, **config: Any) -> Any:
     return ProviderOrchestrator().create(Config(provider="p", driver=driver, **settings))
 
 
-def wrap(inner: Any, *, enabled: bool = True, attempts: int = 3) -> RetryingProvider:
+def wrap(
+    inner: Any, *, enabled: bool = True, attempts: int = 3, **settings: Any
+) -> RetryingProvider:
     """``inner`` in the retry wrapper, with every error class it may see named as retryable.
     A reply without text or calls is asked for again, so such a case allows one attempt."""
     retry = RetryConfig(
         enabled=enabled, max_attempts=attempts, initial_delay_seconds=0.0, jitter=False,
         retry_on_names=RETRY_NAMES,
     )
-    return RetryingProvider(inner, retry, sleep=RecordingSleep())
+    return RetryingProvider(inner, retry, sleep=RecordingSleep(), **settings)
 
 
 def _call_key(call: Any, joined: dict) -> Any:

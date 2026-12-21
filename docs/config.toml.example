@@ -66,6 +66,9 @@ max_iterations = 0
 # the cap is your choice. Set it per [llm.<name>] profile; here it is a default for
 # every profile. Thinking models and cold local models can stay silent for minutes,
 # so pick a value above the longest silence you expect.
+# The same value bounds one whole lookup of the model's limits (window, longest
+# reply), however many requests it takes. When it runs out the limits stay unknown;
+# the lookup is not retried and the chat goes on.
 # request_timeout_seconds = 0
 agent_timeout = 1800               # seconds before a background agent is cancelled (30 min; reasoning+coding can be slow)
 # Tools the agents inherit. A coding harness needs file/shell/search (core),
@@ -174,7 +177,7 @@ driver = "ollama"
 base_url = "http://localhost:11434"
 model = "qwen3.6:35b-a3b-coding-nvfp4"
 num_ctx = 32768                     # keep modest: local VRAM is the constraint
-# request_timeout_seconds = 300     # cancel and retry a stream silent for 5 min (default 0 = no timeout)
+# request_timeout_seconds = 300     # cancel and retry a stream silent for 5 min, give up a limits lookup after 5 min (default 0 = no timeout for either)
 # skills = "none"                   # wins over [app].skills; agents on this profile inherit it
 reasoning_effort = "default"
 think = true                        # default; set false if the selected model rejects thinking

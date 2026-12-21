@@ -1,0 +1,161 @@
+"""What one session knows of its model: the limits it looked up and the last reply.
+
+A lookup runs beside the session, so nothing waits for it unless it must. Each one has a tag,
+``(epoch, seq)``: a switch of the profile or model starts a new epoch, a second lookup of the same
+model the next ``seq``. Only the newest tag may publish, so an answer that comes late is dropped,
+whatever it says and whether or not its lookup obeyed the cancellation.
+
+Everything runs on the session's event loop; ``snapshot`` may be read from any thread.
+"""
+
+from __future__ import annotations
+
+import asyncio
+import threading
+from dataclasses import dataclass, replace
+from typing import Any
+
+from ayder_cli.context.facts import UNKNOWN_LIMITS, Limits, Usage
+from ayder_cli.log import get_logger
+from ayder_cli.providers.retry import RetryingProvider, limits_within
+
+logger = get_logger("llm")
+
+_NOTHING_REPORTED = Usage(None, None, None, None, None)
+
+
+@dataclass(frozen=True)
+class FactsSnapshot:
+    """The facts at one moment. The reply has a count of its own: a lookup never touches it."""
+
+    epoch: int = 1
+    seq: int = 0
+    limits: Limits = UNKNOWN_LIMITS
+    pending: bool = False  # a lookup is on its way
+    reply: Usage | None = None  # None until the model has replied
+    reply_revision: int = 0
+
+
+class FactsSession:
+    """The lookups and the last reply of one running session. Building one starts nothing."""
+
+    def __init__(
+        self, provider: Any, model: str, *, driver: object = None, timeout: object = 0.0
+    ) -> None:
+        self._lock = threading.Lock()
+        self._snapshot = FactsSnapshot()
+        self._running = False
+        self._answered = asyncio.Event()  # of the newest lookup
+        self._tasks: set[asyncio.Task[None]] = set()
+        self._waiting: set[asyncio.Task[Any] | None] = set()
+        self._first_request = True  # still to come in this epoch
+        self._use(provider, model, driver, timeout)
+
+    @property
+    def snapshot(self) -> FactsSnapshot:
+        with self._lock:
+            return self._snapshot
+
+    def start(self) -> None:
+        """Look the model's limits up, on the running event loop."""
+        self._running = True
+        self._issue(self._snapshot.epoch, self._snapshot.seq + 1)
+
+    def switch(
+        self, provider: Any, model: str, *, driver: object = None, timeout: object = 0.0
+    ) -> None:
+        """Take over another profile or model: nothing known of the earlier one is kept."""
+        self._use(provider, model, driver, timeout)
+        self._first_request = True
+        self._retire()
+
+    async def aclose(self) -> None:
+        """End the session's lookups. Returns when the last one has ended."""
+        self._running = False
+        self._retire()
+        await asyncio.gather(*self._tasks, return_exceptions=True)
+
+    async def wait(self, epoch: int) -> Limits:
+        """The limits, once the newest lookup of ``epoch`` has answered. Unknown when the session
+        has left that epoch. Cancelling the caller leaves the lookup to everyone else."""
+        task = asyncio.current_task()
+        self._waiting.add(task)
+        try:
+            while self._snapshot.pending and self._snapshot.epoch == epoch:
+                await self._answered.wait()
+        finally:
+            self._waiting.discard(task)
+        return self._snapshot.limits if self._snapshot.epoch == epoch else UNKNOWN_LIMITS
+
+    def is_waiting(self, task: asyncio.Task[Any]) -> bool:
+        """Whether ``task`` is held up by a lookup right now."""
+        return task in self._waiting
+
+    def record_reply(self, epoch: int, facts: Usage | None) -> None:
+        """Keep a complete reply's facts; a driver that reports none still replied."""
+        if epoch == self._snapshot.epoch:
+            self._replace(
+                reply=facts or _NOTHING_REPORTED,
+                reply_revision=self._snapshot.reply_revision + 1,
+            )
+
+    def request_ended(self, epoch: int) -> None:
+        """A request of ``epoch`` got its reply or a refusal for length, and its slot is free.
+
+        An Ollama server loads the model for the first one, with a window that may differ from
+        what it reported before: that figure stops counting and is looked up again, once.
+        """
+        if epoch != self._snapshot.epoch or not self._first_request:
+            return
+        self._first_request = False
+        if self._driver == "ollama":
+            self._issue(epoch, self._snapshot.seq + 1)
+
+    def _use(self, provider: Any, model: str, driver: object, timeout: object) -> None:
+        self._provider, self._model = provider, model
+        self._driver = driver if isinstance(driver, str) else None
+        # The retry wrapper bounds a lookup itself.
+        bounded = isinstance(provider, RetryingProvider) or not isinstance(timeout, (int, float))
+        self._seconds = 0.0 if bounded else float(timeout)  # type: ignore[arg-type]
+
+    def _retire(self) -> None:
+        self._issue(
+            self._snapshot.epoch + 1, 1,
+            reply=None, reply_revision=self._snapshot.reply_revision + 1,
+        )
+
+    def _issue(self, epoch: int, seq: int, **changes: Any) -> None:
+        """Make ``(epoch, seq)`` the only tag that may publish, then start its lookup."""
+        for task in self._tasks:
+            task.cancel()
+        self._replace(
+            epoch=epoch, seq=seq, limits=UNKNOWN_LIMITS, pending=self._running, **changes
+        )
+        # Whoever waits on the earlier lookup looks again, even if that one never ends.
+        self._answered.set()
+        self._answered = asyncio.Event()
+        if self._running:
+            lookup = asyncio.create_task(
+                self._look_up(epoch, seq, self._provider, self._model, self._seconds)
+            )
+            self._tasks.add(lookup)
+            lookup.add_done_callback(self._tasks.discard)
+
+    async def _look_up(
+        self, epoch: int, seq: int, provider: Any, model: str, seconds: float
+    ) -> None:
+        limits = UNKNOWN_LIMITS
+        try:
+            limits = await limits_within(provider, model, seconds)
+        except Exception:
+            # The built-in drivers answer their client's errors with unknown limits; this is a
+            # plugin's own fault, and it must not end the session.
+            logger.exception("Model limits lookup failed")
+        finally:
+            if (epoch, seq) == (self._snapshot.epoch, self._snapshot.seq):
+                self._replace(limits=limits, pending=False)
+                self._answered.set()
+
+    def _replace(self, **changes: Any) -> None:
+        with self._lock:
+            self._snapshot = replace(self._snapshot, **changes)

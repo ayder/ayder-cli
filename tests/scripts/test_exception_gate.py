@@ -320,7 +320,7 @@ def test_plain_marker_draws_no_ruff_noqa_warning(tmp_path):
 
 
 def test_full_tree_census_is_frozen():
-    """127 is the §C10 census. A different number means the gate is reading the
+    """128 is the §C10 census. A different number means the gate is reading the
     wrong tree, or the census moved without the plan being updated.
 
     Step 5-04 moved it from 119/113 in two measured steps. Commit 1 reached
@@ -376,9 +376,11 @@ def test_full_tree_census_is_frozen():
     # and one handler fewer.
     # context/__init__.py and context/facts.py (Context 1, the facts contract)
     # add two modules and no handler.
+    # providers/facts_session.py (Context 1, a session's limits lookups) adds one
+    # module and one handler: a plugin's own fault inside a lookup.
     code, out = _run()
-    assert "broad=127" in out, out
-    assert "files=128/128" in out, out
+    assert "broad=128" in out, out
+    assert "files=129/129" in out, out
     code, out = _run("--expect-broad", "137")
     assert code == 1
-    assert "census: found 127" in out
+    assert "census: found 128" in out

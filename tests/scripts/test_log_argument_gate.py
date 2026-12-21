@@ -183,7 +183,7 @@ def test_live_tree_is_clean_and_fully_reconciled():
     code, out = _run()
     assert code == 0, out
     assert f"scanned {_live_py_count()} file(s)" in out, out
-    assert "235 logging call site(s): 229 level-method + 6 emit_event" in out, out
+    assert "236 logging call site(s): 230 level-method + 6 emit_event" in out, out
     assert "153 call site(s) with >=1 interpolated argument" in out, out
     assert "304 interpolated argument(s) after static splat expansion" in out, out
     assert "(291 raw, 5 splat(s) -> 18 key(s))" in out, out
