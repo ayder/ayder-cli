@@ -9,7 +9,7 @@ import inspect
 import json
 import re
 from abc import ABC, abstractmethod
-from collections.abc import Callable, Iterable, Iterator, Mapping, Sequence
+from collections.abc import Awaitable, Callable, Iterable, Iterator, Mapping, Sequence
 from contextlib import contextmanager
 from dataclasses import dataclass, field
 from typing import List, Dict, Any, AsyncGenerator, Optional
@@ -287,6 +287,16 @@ def _own_method(provider: Any, name: str) -> Any:
         return None
     method = getattr(provider, name)
     return method if callable(method) else None
+
+
+async def prepared_provider(
+    provider: Any, model: str, lookup: Callable[[str], Awaitable[Limits]]
+) -> Any:
+    """What to send one request for ``model`` through: ``provider`` itself, or what its own
+    ``prepare(model, lookup)`` returns, for a driver that must know something first. That may
+    wait, so a caller does it before the request takes a slot or starts a timer."""
+    method = _own_method(provider, "prepare")
+    return provider if method is None else await method(model, lookup)
 
 
 async def provider_limits(provider: Any, model: str) -> Limits:

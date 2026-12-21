@@ -12,6 +12,9 @@ from __future__ import annotations
 
 import asyncio
 import threading
+from collections.abc import Awaitable, Callable, Iterator
+from contextlib import contextmanager
+from contextvars import ContextVar
 from dataclasses import dataclass, replace
 from typing import Any
 
@@ -74,6 +77,22 @@ class FactsSession:
         self._running = False
         self._retire()
         await asyncio.gather(*self._tasks, return_exceptions=True)
+
+    @contextmanager
+    def bound(self) -> Iterator[None]:
+        """Let the requests made inside share this session's lookup, see ``request_limits``."""
+        token = _bound.set((self, self._snapshot.epoch))
+        try:
+            yield
+        finally:
+            _bound.reset(token)
+
+    def looks_up(self, driver: Any, model: str) -> bool:
+        """Whether this session's lookups are about ``driver``'s ``model``."""
+        provider = self._provider
+        while isinstance(provider, RetryingProvider):
+            provider = provider._inner
+        return self._running and provider is driver and self._model == model
 
     async def wait(self, epoch: int) -> Limits:
         """The limits, once the newest lookup of ``epoch`` has answered. Unknown when the session
@@ -159,3 +178,19 @@ class FactsSession:
     def _replace(self, **changes: Any) -> None:
         with self._lock:
             self._snapshot = replace(self._snapshot, **changes)
+
+
+# The session whose request is being made, and its epoch when the request started.
+_bound: ContextVar[tuple[FactsSession, int] | None] = ContextVar("facts_session", default=None)
+
+
+async def request_limits(
+    driver: Any, model: str, lookup: Callable[[str], Awaitable[Limits]]
+) -> Limits:
+    """The limits a driver needs before it can send a request: the bound session's, which may
+    still be on their way, or one ``lookup`` for this request where no session is bound."""
+    if bound := _bound.get():
+        session, epoch = bound
+        if epoch != session.snapshot.epoch or session.looks_up(driver, model):
+            return await session.wait(epoch)
+    return await lookup(model)

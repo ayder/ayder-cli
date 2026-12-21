@@ -33,7 +33,8 @@ def _provider(driver: str, monkeypatch, script: Script):
                      api_key="k", model="m")
         return OpenAIProvider(cfg)
     patch_anthropic(monkeypatch, script)
-    cfg = Config(provider="p", driver="anthropic", api_key="k", model="m")
+    # Without a cap the driver asks for the model's maximum first; these scripts answer chats.
+    cfg = Config(provider="p", driver="anthropic", api_key="k", model="m", max_output_tokens=1024)
     return ClaudeProvider(cfg)
 
 

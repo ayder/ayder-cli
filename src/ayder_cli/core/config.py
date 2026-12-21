@@ -287,6 +287,8 @@ class Config(BaseModel):
     max_background_processes: int = Field(default=5)
     # Local Unix-socket inbox that accepts prompts from peer processes.
     messaging_enabled: bool = Field(default=True)
+    # The anthropic driver ignores this default: without an explicit value it uses
+    # the model's own maximum.
     max_output_tokens: int = Field(default=32768)
     # 0 = unlimited: let the context manager's token budget + compaction be the
     # bound. The old fixed 30 predates large-context models and thrashes a tiny

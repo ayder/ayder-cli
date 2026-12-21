@@ -17,6 +17,7 @@ from ayder_cli.log import get_logger
 from ayder_cli.providers.base import (
     AIProvider,
     NormalizedStreamChunk,
+    prepared_provider,
     provider_limits,
     provider_request_chars,
 )
@@ -334,8 +335,14 @@ class RetryingProvider(AIProvider):
     ) -> int:
         return provider_request_chars(self._inner, model, messages, tools, options)
 
+    async def _prepared(self, model: str) -> Any:
+        """The driver for one request and all its attempts. Outside the slot and the stall
+        guard: the driver may have to wait for the model's limits."""
+        return await prepared_provider(self._inner, model, self.limits)
+
     def _attempt(
         self,
+        driver: Any,
         messages: List[Dict[str, Any]],
         model: str,
         tools: Optional[List[Dict[str, Any]]],
@@ -346,7 +353,7 @@ class RetryingProvider(AIProvider):
         own stream included, so a slot held around the block is free only after that."""
         return aclosing(
             _stall_guarded(
-                self._inner.stream_with_tools(
+                driver.stream_with_tools(
                     messages, model, tools=tools, options=options, verbose=verbose
                 ),
                 self._request_timeout,
@@ -354,8 +361,9 @@ class RetryingProvider(AIProvider):
         )
 
     async def chat(self, *args, **kwargs) -> NormalizedStreamChunk:
+        driver = await self._prepared(args[1] if len(args) > 1 else kwargs["model"])
         async with self._hold():
-            return await self._inner.chat(*args, **kwargs)
+            return await driver.chat(*args, **kwargs)
 
     async def stream_with_tools(
         self,
@@ -365,10 +373,11 @@ class RetryingProvider(AIProvider):
         options: Optional[Dict[str, Any]] = None,
         verbose: bool = False,
     ) -> AsyncGenerator[NormalizedStreamChunk, None]:
+        driver = await self._prepared(model)
         if not self._retry.enabled:
             async with (
                 self._hold(),
-                self._attempt(messages, model, tools, options, verbose) as stream,
+                self._attempt(driver, messages, model, tools, options, verbose) as stream,
             ):
                 async for chunk in stream:
                     yield chunk
@@ -383,7 +392,7 @@ class RetryingProvider(AIProvider):
                 # for a slot is not a stall) and given back before any backoff sleep.
                 async with (
                     self._hold(),
-                    self._attempt(messages, model, tools, options, verbose) as stream,
+                    self._attempt(driver, messages, model, tools, options, verbose) as stream,
                 ):
                     async for chunk in stream:
                         if _is_meaningful(chunk):

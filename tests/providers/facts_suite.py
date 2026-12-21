@@ -206,7 +206,8 @@ class ChatServer:
     """One scripted server over an httpx-style library: chat replies in order, one model listing.
 
     A chat reply is a ``Response``, or a function of the request body that returns one. The last
-    reply repeats. Chat and metadata requests are recorded apart.
+    reply repeats. The listing is a ``Response`` or an async function that returns one. Chat and
+    metadata requests are recorded apart.
     """
 
     def __init__(self, lib: Any, *replies: Any, listing: Any = None) -> None:
@@ -217,7 +218,7 @@ class ChatServer:
     def __call__(self, request: Any) -> Any:
         if request.method == "GET":
             self.lookups.append(request.url.path)
-            return self._listing
+            return self._listing() if callable(self._listing) else self._listing
         body = json.loads(request.content)
         self.chats.append(body)
         reply = self._replies[min(len(self.chats), len(self._replies)) - 1]

@@ -71,6 +71,9 @@ async def test_backoff_without_retry_after(monkeypatch):
 async def test_anthropic_waits_retry_after_seconds(monkeypatch):
     script = Script([status(429, headers={"Retry-After": "7"}), stream_ok("anthropic")])
     patch_anthropic(monkeypatch, script)
-    inner = ClaudeProvider(Config(provider="p", driver="anthropic", api_key="k", model="m"))
+    inner = ClaudeProvider(Config(
+        provider="p", driver="anthropic", api_key="k", model="m",
+        max_output_tokens=1024,  # without a cap the driver asks for the model's maximum first
+    ))
 
     assert await _delays(inner, RecordingSleep()) == [7.0]

@@ -14,6 +14,7 @@ import asyncio
 import json
 from collections.abc import Callable
 from dataclasses import replace
+from types import SimpleNamespace
 from typing import Any
 
 import httpx
@@ -32,9 +33,14 @@ from google.genai import types
 from zhipuai.api_resource.chat.completions import Completions
 
 from ayder_cli.context.facts import ContextOverflow, Limits, Stop, Usage
-from ayder_cli.providers.base import provider_limits, provider_request_chars
+from ayder_cli.providers.base import (
+    NormalizedStreamChunk,
+    provider_limits,
+    provider_request_chars,
+)
 from ayder_cli.providers.impl.ollama_drivers.generic_xml import GenericXMLDriver
 from ayder_cli.providers.impl.qwen import QwenStreamError
+from ayder_cli.providers.orchestrator import ProviderOrchestrator
 from tests.providers import ollama_http
 from tests.providers.facts_suite import (
     MESSAGES,
@@ -51,7 +57,12 @@ from tests.providers.facts_suite import (
     run_between,
     wrap,
 )
-from tests.providers.llm_http_fakes import patch_openai
+from tests.providers.llm_http_fakes import (
+    anthropic_model,
+    anthropic_sse,
+    patch_anthropic,
+    patch_openai,
+)
 from tests.providers.ollama_http import OllamaServer, ndjson
 from tests.providers.ollama_http import event as line
 
@@ -1267,3 +1278,360 @@ async def test_interleaved_qwen_and_glm_requests(monkeypatch, driver, mode):
         Usage(120, 8, None, None, Stop.TOOL_CALLS, chars(*MESSAGES, *TOOLS))
     ]
     assert second.facts == [Usage(120, 8, None, None, Stop.LENGTH, chars(*other))]
+
+
+# -- Anthropic: the real client over SSE, in both modes --------------------------------------------
+
+ANTHROPIC_PARTS = [
+    MESSAGES[1],
+    {"role": "assistant", "content": [
+        {"type": "text", "text": "Bakıyorum."},
+        {"type": "tool_use", "id": "call_1", "name": READ[0], "input": READ[1]}]},
+    {"role": "user", "content": [
+        {"type": "tool_result", "tool_use_id": "call_1", "content": "print('ğ')"}]},
+    *({"name": tool["function"]["name"], "description": tool["function"]["description"],
+       "input_schema": tool["function"]["parameters"]} for tool in TOOLS),
+    MESSAGES[0]["content"],
+]
+
+
+def _started(**usage) -> dict:
+    return {"type": "message_start", "message": {
+        "id": "msg", "type": "message", "role": "assistant", "model": "m", "content": [],
+        "stop_reason": None, "stop_sequence": None, "usage": {"output_tokens": 1, **usage}}}
+
+
+def _block(index: int, block: dict) -> dict:
+    return {"type": "content_block_start", "index": index, "content_block": block}
+
+
+def _delta(index: int, **delta) -> dict:
+    return {"type": "content_block_delta", "index": index, "delta": delta}
+
+
+def _json_part(index: int, text: str) -> dict:
+    return _delta(index, type="input_json_delta", partial_json=text)
+
+
+def _tool_use(index: int, name: str) -> dict:
+    return _block(index, {"type": "tool_use", "id": f"toolu_{index}", "name": name, "input": {}})
+
+
+def _counted(stop: str | None, output: int, **usage) -> dict:
+    return {"type": "message_delta", "delta": {"stop_reason": stop, "stop_sequence": None},
+            "usage": {"output_tokens": output, **usage}}
+
+
+_TEXT = (_block(0, {"type": "text", "text": ""}), _delta(0, type="text_delta", text="ta"),
+         _delta(0, type="text_delta", text="mam"), {"type": "content_block_stop", "index": 0})
+_CACHE = {"cache_read_input_tokens": 9000, "cache_creation_input_tokens": 500}
+_THINKING = {"output_tokens_details": {"thinking_tokens": 30}}
+
+
+def _anthropic_reply(name, usage, body, *counted, old_chat, start=None, **made) -> Reply:
+    """``old_chat`` is the total without the cached parts; a stream names its output alone."""
+    return Reply(
+        name, CONSTRUCTED, usage,
+        stream=[_started(**({"input_tokens": 100} if start is None else start)), *body, *counted,
+                {"type": "message_stop"}],
+        old_stream=tuple({"total_tokens": event["usage"]["output_tokens"]} for event in counted),
+        old_chat={"total_tokens": old_chat}, **made)
+
+
+ANTHROPIC_REPLIES = [
+    _anthropic_reply(
+        "window", Usage(9600, 42, 30, 9000, Stop.WINDOW), _TEXT,
+        _counted("model_context_window_exceeded", 42, **_THINKING),
+        start={"input_tokens": 100, **_CACHE}, old_chat=142, text="tamam"),
+    _anthropic_reply(
+        "output-cap-counts-repeated", Usage(9600, 42, 30, 9000, Stop.OUTPUT_CAP), _TEXT,
+        _counted(None, 20, input_tokens=100, **_CACHE),
+        _counted("max_tokens", 42, input_tokens=100, **_CACHE, **_THINKING),
+        start={"input_tokens": 100, **_CACHE}, old_chat=142, text="tamam"),
+    _anthropic_reply(
+        "end-turn-nothing-cached", Usage(100, 42, None, None, Stop.END), _TEXT,
+        _counted("end_turn", 42), old_chat=142, text="tamam"),
+    _anthropic_reply(
+        "stop-sequence", Usage(100, 42, None, 0, Stop.END), _TEXT,
+        _counted("stop_sequence", 42), start={"input_tokens": 100, "cache_read_input_tokens": 0},
+        old_chat=142, text="tamam"),
+    _anthropic_reply(
+        "refusal", Usage(100, 42, None, None, Stop.OTHER), _TEXT, _counted("refusal", 42),
+        old_chat=142, text="tamam"),
+    _anthropic_reply(
+        "interleaved-tools", Usage(100, 42, None, None, Stop.TOOL_CALLS),
+        [*_TEXT, _tool_use(1, READ[0]), _tool_use(2, LIST[0]), _json_part(1, '{"file_path": '),
+         _json_part(2, '{"path": '), _json_part(1, '"a.py"}'), _json_part(2, '"."}')],
+        _counted("tool_use", 42), old_chat=142, text="tamam", calls=(READ, LIST)),
+    _anthropic_reply(
+        "tool-without-input", Usage(100, 42, None, None, Stop.TOOL_CALLS),
+        [_tool_use(0, LIST[0]), _json_part(0, "")], _counted("tool_use", 42), old_chat=142,
+        calls=((LIST[0], {}),)),
+]
+
+
+def _anthropic_server(monkeypatch, *replies, listing=None) -> ChatServer:
+    server = ChatServer(httpx2, *replies, listing=listing)
+    patch_anthropic(monkeypatch, server)
+    return server
+
+
+def _anthropic_stream(*events: dict) -> httpx2.Response:
+    return _sse_response(anthropic_sse(*events).encode())
+
+
+def _anthropic_sent(server: ChatServer) -> list:
+    return [[*body["messages"], *body["tools"], body["system"]] for body in server.chats]
+
+
+@pytest.mark.asyncio
+@both_modes
+@both_wrappings
+@pytest.mark.parametrize("reply", ANTHROPIC_REPLIES, ids=lambda r: r.id)
+async def test_anthropic_replies(monkeypatch, mode, wrapped, reply):
+    """Baseline regression: a stream says nothing of its prompt or its stop, and the SDK refuses a
+    whole reply of this length before it sends the request."""
+    server = _anthropic_server(monkeypatch, _anthropic_stream(*reply.stream))
+    provider = make_provider("anthropic", max_output_tokens=64000)
+
+    await check_reply(
+        wrap(provider) if wrapped else provider, reply, mode, lambda: _anthropic_sent(server),
+        ANTHROPIC_PARTS,
+    )
+    assert ([body["max_tokens"] for body in server.chats], server.lookups) == ([64000], [])
+
+
+_PROMPT_LONG = "prompt is too long: 250000 tokens > 200000 maximum"
+
+
+def _anthropic_error(message: str) -> dict:
+    return {"type": "error", "error": {"type": "invalid_request_error", "message": message}}
+
+
+@pytest.mark.asyncio
+@both_modes
+@pytest.mark.parametrize("wrapper", ["bare", "retry-on", "retry-off"])
+@pytest.mark.parametrize("arrives", ["http-400", "stream-opened", "after-text"])
+@pytest.mark.parametrize(
+    "message, figures",
+    [(_PROMPT_LONG, {"window": 200000, "request": 250000}), ("prompt is too long", {})],
+    ids=["numbered", "unnumbered"],
+)
+async def test_anthropic_limits_and_refusal(
+    monkeypatch, loguru_caplog, mode, wrapper, arrives, message, figures
+):
+    """Baseline regression: the model's limits go unread, and a prompt that is too long is the
+    SDK's error, logged as a fault."""
+    error = _anthropic_error(message)
+    answer = {
+        "http-400": lambda: httpx2.Response(400, json=error),
+        "stream-opened": lambda: _anthropic_stream(error),
+        "after-text": lambda: _anthropic_stream(_started(input_tokens=1), *_TEXT, error),
+    }[arrives]
+    server = _anthropic_server(
+        monkeypatch,
+        # A request for a whole reply has no stream to refuse it in.
+        lambda body: answer() if body.get("stream") else httpx2.Response(400, json=error),
+        listing=anthropic_model(max_input_tokens=1000000, max_tokens=64000),
+    )
+    provider = make_provider("anthropic", max_output_tokens=1000)
+    if wrapper != "bare":
+        provider = wrap(provider, enabled=wrapper == "retry-on")
+
+    limits = await provider_limits(provider, "m")
+
+    await check_refusal(
+        provider, mode, ANTHROPIC_PARTS, message=message,
+        text="tamam" if (arrives, mode) == ("after-text", "stream") else "", **figures,
+    )
+    assert limits == Limits(
+        1000000, None, 64000, {"window": "max_input_tokens", "max_output": "max_tokens"}
+    )
+    assert (server.lookups, len(server.chats)) == (["/v1/models/m"], 1)
+    assert loguru_caplog.only("ERROR").messages == []
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize(
+    "answer, expected",
+    [
+        pytest.param(lambda: anthropic_model(max_tokens=64000),
+                     Limits(None, None, 64000, {"max_output": "max_tokens"}), id="no-window"),
+        pytest.param(anthropic_model, UNKNOWN, id="neither"),
+        pytest.param(lambda: httpx2.Response(404, json=_anthropic_error("model: m")), UNKNOWN,
+                     id="http-404"),
+        pytest.param(lambda: httpx2.Response(401, json=_anthropic_error("invalid x-api-key")),
+                     UNKNOWN, id="http-401"),
+    ],
+)
+async def test_anthropic_incomplete_limits(monkeypatch, answer, expected):
+    """Baseline regression for the first case, preservation for the others: what the server does
+    not say stays unknown, and the driver raises nothing."""
+    _anthropic_server(monkeypatch, listing=answer())
+
+    assert await provider_limits(make_provider("anthropic"), "m") == expected
+
+
+@pytest.mark.asyncio
+@both_modes
+async def test_anthropic_unrelated_argument_error(monkeypatch, loguru_caplog, mode):
+    """Preservation: another refused request is the SDK's error, logged once by the driver."""
+    _anthropic_server(
+        monkeypatch, httpx2.Response(400, json=_anthropic_error("temperature: too high"))
+    )
+
+    out = await collect(make_provider("anthropic", max_output_tokens=1000), mode)
+
+    assert type(out.error).__name__ == "BadRequestError"
+    assert len(loguru_caplog.only("ERROR").messages) == 1
+
+
+@pytest.mark.asyncio
+@both_modes
+async def test_interleaved_claude_requests(monkeypatch, mode):
+    """Baseline regression: neither request names its prompt or stop. The second one runs whole
+    after the first one's start event, and each keeps its own counts and the model's maximum."""
+    other = [{"role": "user", "content": "kısa"}]
+    long, short = ANTHROPIC_REPLIES[1], ANTHROPIC_REPLIES[3]
+    held = HeldBody(
+        anthropic_sse(long.stream[0]).encode(), anthropic_sse(*long.stream[1:]).encode()
+    )
+    server = _anthropic_server(
+        monkeypatch,
+        lambda body: _sse_response(held) if len(body["messages"]) > 1
+        else _anthropic_stream(*short.stream),
+        listing=anthropic_model(max_tokens=64000),
+    )
+    provider = make_provider("anthropic")
+
+    first, second = await run_between(
+        collect(provider, mode), held, collect(provider, mode, other, None)
+    )
+
+    assert (first.error, second.error) == (None, None)
+    assert first.facts == [replace(long.usage, request_chars=chars(*ANTHROPIC_PARTS))]
+    assert second.facts == [replace(short.usage, request_chars=chars(*other))]
+    assert [body["max_tokens"] for body in server.chats] == [64000, 64000]
+
+
+# -- Every driver, and a driver from before the facts ----------------------------------------------
+
+
+def _serve_openai(monkeypatch, driver, reply, mode):
+    server = _openai_server(monkeypatch, _openai_reply(reply) if reply else _refused(_PROMPT))
+    return make_provider(driver), lambda: _sent(server)
+
+
+def _serve_ollama(monkeypatch, driver, reply, mode):
+    server = OllamaServer(
+        ollama_http.stream(*reply.stream) if reply else ollama_http.refused(400, NUMBERED)
+    ).patch(monkeypatch)
+    return make_provider(driver, chat_protocol="ollama"), lambda: _ollama_sent(server)
+
+
+def _serve_anthropic(monkeypatch, driver, reply, mode):
+    server = _anthropic_server(
+        monkeypatch, _anthropic_stream(*reply.stream) if reply
+        else httpx2.Response(400, json=_anthropic_error(_PROMPT_LONG)),
+    )
+    return make_provider(driver, max_output_tokens=64000), lambda: _anthropic_sent(server)
+
+
+def _serve_google(monkeypatch, driver, reply, mode):
+    server = _google_server(
+        monkeypatch, _google_reply(reply, mode) if reply else _google_error(_GOOGLE_LONG)
+    )
+    return make_provider(driver, base_url=None), lambda: _google_sent(server)
+
+
+def _serve_qwen(monkeypatch, driver, reply, mode):
+    answer = (reply.whole if mode == "chat" else reply.stream) if reply else _qwen(
+        status=400, error=_OVER)
+    server, provider = _native(monkeypatch, driver, answer)
+    return provider, lambda: _sent(server)
+
+
+def _serve_glm(monkeypatch, driver, reply, mode):
+    if reply is None:
+        answer = httpx.Response(400, json=_glm_error("1261"))
+    else:
+        answer = (httpx.Response(200, json=reply.whole) if mode == "chat"
+                  else _glm_stream(*reply.stream))
+    server, provider = _native(monkeypatch, driver, answer)
+    return provider, lambda: _sent(server)
+
+
+_GOOGLE_LONG = ("The input token count (1200000) exceeds the maximum number of tokens allowed "
+                "(1048576).")
+_CHAT_PARTS = [*MESSAGES, *TOOLS]
+# driver: its replies, the parts it sends, its server, and its refusal for length
+FAMILIES = {
+    "openai": (OPENAI_REPLIES, _CHAT_PARTS, _serve_openai,
+               {"message": _PROMPT["message"], "window": 8192, "request": 9000}),
+    "deepseek": (OPENAI_REPLIES, _CHAT_PARTS, _serve_openai,
+                 {"message": _PROMPT["message"], "window": 8192, "request": 9000}),
+    "ollama": ([reply for protocol, reply in OLLAMA_REPLIES if protocol == "ollama"],
+               _ollama_parts("ollama"), _serve_ollama,
+               {"message": NUMBERED, "window": 4096, "request": 8215}),
+    "anthropic": (ANTHROPIC_REPLIES, ANTHROPIC_PARTS, _serve_anthropic,
+                  {"message": _PROMPT_LONG, "window": 200000, "request": 250000}),
+    "google": (GOOGLE_REPLIES, GOOGLE_PARTS, _serve_google,
+               {"message": _GOOGLE_LONG, "window": 1048576, "request": 1200000}),
+    "qwen": (QWEN_REPLIES, _CHAT_PARTS, _serve_qwen,
+             {"message": _OVER, "window": 129024, "request": 250000}),
+    "glm": (GLM_REPLIES, _CHAT_PARTS, _serve_glm, {"message": _GLM_LONG}),
+}
+CANONICAL = ("openai", "ollama", "deepseek", "anthropic", "google", "qwen", "glm")
+
+
+@pytest.mark.asyncio
+@both_modes
+@both_wrappings
+@pytest.mark.parametrize("driver", CANONICAL)
+async def test_canonical_reply_coverage(monkeypatch, driver, mode, wrapped):
+    """Preservation, for Anthropic a baseline regression: every built-in driver answers a text reply, a reply with calls and a refusal
+    for length through this suite, and a new driver has to join it."""
+    assert set(ProviderOrchestrator().available_drivers()) == set(CANONICAL) == set(FAMILIES)
+    replies, parts, serve, refusal = FAMILIES[driver]
+    usable = [reply for reply in replies if (reply.whole or reply.stream) and reply.origin]
+    text = next(reply for reply in usable if reply.text and not reply.calls)
+    calls = next(reply for reply in usable if reply.calls)
+
+    for reply in (text, calls):
+        with monkeypatch.context() as patch:
+            provider, sent = serve(patch, driver, reply, mode)
+            await check_reply(wrap(provider) if wrapped else provider, reply, mode, sent, parts)
+    with monkeypatch.context() as patch:
+        provider, _ = serve(patch, driver, None, mode)
+        await check_refusal(wrap(provider) if wrapped else provider, mode, parts, **refusal)
+
+
+class OldPlugin:
+    """A plugin's driver from before the facts, without AIProvider: the two calls, old fields."""
+
+    def __init__(self, config, interaction_sink=None):
+        pass
+
+    async def chat(self, messages, model, tools=None, options=None, verbose=False):
+        return NormalizedStreamChunk(content="ok", usage={"total_tokens": 7})
+
+    async def stream_with_tools(self, messages, model, tools=None, options=None, verbose=False):
+        yield NormalizedStreamChunk(content="ok", usage={"total_tokens": 7})
+
+
+@pytest.mark.asyncio
+@both_modes
+@both_wrappings
+async def test_legacy_registered_plugin(mode, wrapped):
+    """Preservation: a registered driver without the new methods answers as before, its limits are
+    unknown and its request is counted as plain JSON."""
+    orchestrator = ProviderOrchestrator()
+    orchestrator.register("old", f"{__name__}.OldPlugin")
+    provider = orchestrator.create(SimpleNamespace(driver="old"))
+    provider = wrap(provider) if wrapped else provider
+
+    out = await collect(provider, mode)
+
+    assert (out.text, out.old, out.facts, out.error) == ("ok", [{"total_tokens": 7}], [], None)
+    assert await provider_limits(provider, "m") == UNKNOWN
+    assert provider_request_chars(provider, "m", MESSAGES, TOOLS) == chars(*MESSAGES, *TOOLS)

@@ -172,7 +172,7 @@ editor = "vim"                # Editor for /task-edit command
 verbose = false               # Show file contents after write + LLM debug
 max_background_processes = 5  # Max concurrent background processes (1-20)
 max_iterations = 0            # LLM calls per message before the loop stops (default 0 = unlimited)
-max_output_tokens = 32768     # Max tokens in LLM response
+max_output_tokens = 32768     # Max tokens in LLM response; without it an anthropic profile uses its model's maximum
 max_history_messages = 0      # Messages kept in history (default 0 = unlimited)
 prompt = "STANDARD"           # System prompt tier: MINIMAL, STANDARD, EXTENDED
 tool_tags = ["core", "metadata"]  # Built-in tool tags

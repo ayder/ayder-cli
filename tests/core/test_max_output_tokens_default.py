@@ -81,9 +81,12 @@ class _RecordingStream:
         yield
 
 
-def test_claude_stream_fallback_uses_the_default():
-    """Baseline regression: a config without the attribute sends 4096 today."""
+def test_claude_stream_without_a_cap_uses_the_models_maximum():
+    """Baseline regression: a config without the attribute sends 32768 today."""
     seen: dict = {}
+
+    async def retrieve(model):
+        return SimpleNamespace(id=model, max_tokens=64000)
 
     def stream(**kwargs):
         seen.update(kwargs)
@@ -92,7 +95,9 @@ def test_claude_stream_fallback_uses_the_default():
     provider = ClaudeProvider.__new__(ClaudeProvider)
     provider.config = SimpleNamespace()
     provider.interaction_sink = None
-    provider.client = SimpleNamespace(messages=SimpleNamespace(stream=stream))
+    provider.client = SimpleNamespace(
+        messages=SimpleNamespace(stream=stream), models=SimpleNamespace(retrieve=retrieve)
+    )
 
     async def drain():
         async for _ in provider.stream_with_tools(
@@ -101,7 +106,7 @@ def test_claude_stream_fallback_uses_the_default():
             pass
 
     asyncio.run(drain())
-    assert seen["max_tokens"] == DEFAULT
+    assert seen["max_tokens"] == 64000
 
 
 def test_explicit_values_still_win(tmp_path, monkeypatch):
