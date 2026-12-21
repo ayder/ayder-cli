@@ -7,12 +7,19 @@ the AIProvider strategy to map their specific behaviors into the NormalizedStrea
 
 import inspect
 import json
+import re
 from abc import ABC, abstractmethod
-from collections.abc import Iterable
+from collections.abc import Iterable, Mapping, Sequence
 from dataclasses import dataclass, field
 from typing import List, Dict, Any, AsyncGenerator, Optional
 
-from ayder_cli.context.facts import UNKNOWN_LIMITS, Limits, Usage
+from ayder_cli.context.facts import (
+    UNKNOWN_LIMITS,
+    ContextOverflow,
+    Limits,
+    Stop,
+    Usage,
+)
 
 @dataclass
 class _FunctionCall:
@@ -71,6 +78,97 @@ def rendered_chars(
     return sum(
         len(json.dumps(part, ensure_ascii=False, separators=(",", ":"), default=str))
         for part in parts
+    )
+
+
+# The finish reasons of the chat completions API, which several drivers speak.
+CHAT_COMPLETION_STOPS: Mapping[str, Stop] = {
+    "stop": Stop.END,
+    "tool_calls": Stop.TOOL_CALLS,
+    "length": Stop.LENGTH,
+}
+_LENGTH_STOPS = (Stop.OUTPUT_CAP, Stop.WINDOW, Stop.LENGTH)
+
+
+def reported_int(value: Any) -> Optional[int]:
+    """``value`` where the server sent an integer, else None: "not reported" is never 0."""
+    return value if isinstance(value, int) and not isinstance(value, bool) else None
+
+
+class RequestFacts:
+    """Merges what the events of one request report into its one ``Usage``.
+
+    A later figure replaces an earlier one and an absent one changes nothing. The stop is
+    named at the end: the calls that decide it may come after the provider's reason.
+    One instance belongs to one request; a driver never keeps it on itself.
+    """
+
+    def __init__(self, stops: Mapping[str, Stop], request_chars: int) -> None:
+        self._stops = stops
+        self._request_chars = request_chars
+        self._counts: Dict[tuple[str, int], int] = {}
+        self._reason: Optional[str] = None
+        self._calls = False
+
+    def add(
+        self,
+        *,
+        prompt: Sequence[Any] = (),
+        completion: Sequence[Any] = (),
+        reasoning: Any = None,
+        cached: Any = None,
+        reason: Any = None,
+        calls: Any = None,
+    ) -> None:
+        """Take in one event. ``prompt`` and ``completion`` hold the parts the API counts
+        apart, always in the same order; their sum is the figure. Anything that is not an
+        integer, or not a text for ``reason``, counts as not reported."""
+        parts = {"prompt": prompt, "completion": completion,
+                 "reasoning": (reasoning,), "cached": (cached,)}
+        for name, values in parts.items():
+            for index, value in enumerate(values):
+                if (count := reported_int(value)) is not None:
+                    self._counts[name, index] = count
+        if isinstance(reason, str) and reason:
+            self._reason = reason
+        self._calls = self._calls or bool(calls)
+
+    def _count(self, name: str) -> Optional[int]:
+        reported = [value for (part, _), value in self._counts.items() if part == name]
+        return sum(reported) if reported else None
+
+    def _stop(self) -> Optional[Stop]:
+        stop = None if self._reason is None else self._stops.get(self._reason, Stop.OTHER)
+        return Stop.TOOL_CALLS if self._calls and stop not in _LENGTH_STOPS else stop
+
+    def usage(self) -> Usage:
+        return Usage(
+            prompt_tokens=self._count("prompt"),
+            completion_tokens=self._count("completion"),
+            reasoning_tokens=self._count("reasoning"),
+            cached_tokens=self._count("cached"),
+            stop=self._stop(),
+            request_chars=self._request_chars,
+        )
+
+
+_AVAILABLE_SIZE = "exceeds the available context size"
+_AVAILABLE_FIGURES = re.compile(
+    rf"request \((\d+) tokens\) {_AVAILABLE_SIZE} \((\d+) tokens\)"
+)
+
+
+def available_size_refusal(message: str, request_chars: int) -> Optional[ContextOverflow]:
+    """``message`` as a refusal in llama.cpp's wording, which Ollama passes on, or None.
+    Its request figure is the prompt alone."""
+    if _AVAILABLE_SIZE not in message:
+        return None
+    named = _AVAILABLE_FIGURES.search(message)
+    return ContextOverflow(
+        message,
+        request=int(named[1]) if named else None,
+        window=int(named[2]) if named else None,
+        request_chars=request_chars,
     )
 
 

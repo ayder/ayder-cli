@@ -4,6 +4,7 @@ DeepSeek Provider implementation.
 
 from typing import Any, AsyncGenerator, Dict, List, Optional
 
+from ayder_cli.context.facts import Limits
 from ayder_cli.core.config import Config
 from ayder_cli.providers.base import (
     AIProvider,
@@ -24,6 +25,18 @@ class DeepSeekProvider(AIProvider):
         # DeepSeek uses OpenAI-compatible API with legacy max_tokens
         self.base_provider = OpenAIProvider(config, interaction_sink=interaction_sink)
         self.base_provider.MAX_TOKENS_PARAM = "max_tokens"
+
+    async def limits(self, model: str) -> Limits:
+        return await self.base_provider.limits(model)
+
+    def request_chars(
+        self,
+        model: str,
+        messages: List[Dict[str, Any]],
+        tools: Optional[List[Dict[str, Any]]] = None,
+        options: Optional[Dict[str, Any]] = None,
+    ) -> int:
+        return self.base_provider.request_chars(model, messages, tools, options)
 
     async def chat(
         self,
