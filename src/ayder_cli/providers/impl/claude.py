@@ -16,6 +16,7 @@ from ayder_cli.log import get_logger
 from ayder_cli.providers.base import (
     AIProvider,
     NormalizedStreamChunk,
+    PreparedDriver,
     RequestFacts,
     ToolCallDef,
     field_at,
@@ -72,7 +73,7 @@ def _read_facts(facts: RequestFacts, event: Any, tool_calls: List[ToolCallDef]) 
     )
 
 
-class ClaudeProvider(AIProvider):
+class ClaudeProvider(PreparedDriver, AIProvider):
     """Provider for Anthropic Claude models."""
 
     # The reply cap of the one request a copy of the driver was prepared for.

@@ -1607,10 +1607,14 @@ async def test_canonical_reply_coverage(monkeypatch, driver, mode, wrapped):
 
 
 class OldPlugin:
-    """A plugin's driver from before the facts, without AIProvider: the two calls, old fields."""
+    """A plugin's driver from before the facts, without AIProvider: the two calls, old fields,
+    and a helper that shares its name with a step ayder's own drivers may have."""
 
     def __init__(self, config, interaction_sink=None):
-        pass
+        self.prepared = 0
+
+    def prepare(self):
+        self.prepared += 1
 
     async def chat(self, messages, model, tools=None, options=None, verbose=False):
         return NormalizedStreamChunk(content="ok", usage={"total_tokens": 7})
@@ -1621,17 +1625,19 @@ class OldPlugin:
 
 @pytest.mark.asyncio
 @both_modes
-@both_wrappings
-async def test_legacy_registered_plugin(mode, wrapped):
-    """Preservation: a registered driver without the new methods answers as before, its limits are
-    unknown and its request is counted as plain JSON."""
+@pytest.mark.parametrize("wrapper", ["bare", "retry-on", "retry-off"])
+async def test_legacy_registered_plugin(mode, wrapper):
+    """Preservation, in the wrapper a baseline regression: a registered driver without the new
+    methods answers as before, its limits are unknown, its request is counted as plain JSON and
+    its own ``prepare`` is left alone."""
     orchestrator = ProviderOrchestrator()
     orchestrator.register("old", f"{__name__}.OldPlugin")
-    provider = orchestrator.create(SimpleNamespace(driver="old"))
-    provider = wrap(provider) if wrapped else provider
+    plugin = orchestrator.create(SimpleNamespace(driver="old"))
+    provider = plugin if wrapper == "bare" else wrap(plugin, enabled=wrapper == "retry-on")
 
     out = await collect(provider, mode)
 
     assert (out.text, out.old, out.facts, out.error) == ("ok", [{"total_tokens": 7}], [], None)
+    assert plugin.prepared == 0
     assert await provider_limits(provider, "m") == UNKNOWN
     assert provider_request_chars(provider, "m", MESSAGES, TOOLS) == chars(*MESSAGES, *TOOLS)

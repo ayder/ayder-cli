@@ -289,14 +289,25 @@ def _own_method(provider: Any, name: str) -> Any:
     return method if callable(method) else None
 
 
+class PreparedDriver(ABC):
+    """For a built-in driver that must know something before it can send a request.
+
+    Inheriting from this is what asks for the step: a plugin's own ``prepare`` is no such thing.
+    """
+
+    @abstractmethod
+    async def prepare(self, model: str, lookup: Callable[[str], Awaitable[Limits]]) -> AIProvider:
+        """The driver to send one request for ``model`` through. ``lookup`` asks for its limits."""
+
+
 async def prepared_provider(
     provider: Any, model: str, lookup: Callable[[str], Awaitable[Limits]]
 ) -> Any:
-    """What to send one request for ``model`` through: ``provider`` itself, or what its own
-    ``prepare(model, lookup)`` returns, for a driver that must know something first. That may
-    wait, so a caller does it before the request takes a slot or starts a timer."""
-    method = _own_method(provider, "prepare")
-    return provider if method is None else await method(model, lookup)
+    """``provider``, ready for one request for ``model``. This may wait, so a caller does it
+    before the request takes a slot or starts a timer."""
+    if isinstance(provider, PreparedDriver):
+        return await provider.prepare(model, lookup)
+    return provider
 
 
 async def provider_limits(provider: Any, model: str) -> Limits:

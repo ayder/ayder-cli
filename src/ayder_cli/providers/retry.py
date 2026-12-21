@@ -219,7 +219,8 @@ def _final_records(chunks: List[NormalizedStreamChunk]) -> List[NormalizedStream
     """What an empty reply still reports: the last chunk with the old mapping and the last
     with the facts, in stream order; the very last chunk when none has either."""
     usage = [c for c in chunks if c.usage is not None][-1:]
-    facts = [c for c in chunks if c.facts is not None][-1:]
+    # A plugin's own chunk type may be older than the facts.
+    facts = [c for c in chunks if getattr(c, "facts", None) is not None][-1:]
     kept = usage + facts or chunks[-1:]
     return [c for c in chunks if any(c is k for k in kept)]
 

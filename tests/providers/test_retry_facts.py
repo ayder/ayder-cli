@@ -233,6 +233,30 @@ async def test_empty_exhaustion_keeps_usage_and_facts():
     assert [c.facts for c in chunks if c.facts is not None] == [Usage(2, 0, None, None, Stop.END)]
 
 
+class OldChunk:
+    """A plugin's own chunk type from before the facts: the five old fields, no sixth."""
+
+    content, reasoning, tool_calls, raw_chunk = "", "", (), None
+
+    def __init__(self, usage):
+        self.usage = usage
+
+
+@pytest.mark.asyncio
+async def test_empty_exhaustion_takes_old_chunks():
+    """Baseline regression: an old chunk type ends the last empty attempt with AttributeError."""
+    last = OldChunk({"total_tokens": 7})
+    chunks = []
+    error = None
+    try:
+        async for chunk in _wrap(Scripted([last], [OldChunk(None), last])).stream_with_tools([], "m"):
+            chunks.append(chunk)
+    except Exception as exc:  # the outcome is what the test compares
+        error = exc
+
+    assert (chunks, error) == ([last], None)
+
+
 @pytest.mark.asyncio
 @pytest.mark.parametrize("iterator", [False, True], ids=["generator", "iterator-without-aclose"])
 async def test_abandoned_attempt_has_no_facts(iterator):
