@@ -3,8 +3,7 @@ OpenAI Provider implementation.
 """
 
 import re
-from collections.abc import Iterator
-from contextlib import contextmanager
+from functools import partial
 from typing import Any, AsyncGenerator, Dict, List, Optional
 from openai import APIError, APIStatusError, AsyncOpenAI, BadRequestError
 
@@ -19,6 +18,7 @@ from ayder_cli.providers.base import (
     RequestFacts,
     ToolCallDef,
     available_size_refusal,
+    length_refusals,
     reported_int,
 )
 
@@ -68,17 +68,6 @@ def _length_refusal(exc: APIError, request_chars: int) -> ContextOverflow | None
         request_chars=request_chars,
         request_is_prompt_only=requested is None,
     )
-
-
-@contextmanager
-def _length_refusals(request_chars: int) -> Iterator[None]:
-    """Raise ContextOverflow in place of an SDK error that says the request is too long."""
-    try:
-        yield
-    except APIError as exc:
-        if refusal := _length_refusal(exc, request_chars):
-            raise refusal from exc
-        raise
 
 
 def _read_facts(facts: RequestFacts, reply: Any, tool_calls: List[ToolCallDef]) -> None:
@@ -186,8 +175,9 @@ class OpenAIProvider(AIProvider):
 
         request_chars = self.request_chars(model, messages, tools, options)
         facts = RequestFacts(CHAT_COMPLETION_STOPS, request_chars)
+        refusal = partial(_length_refusal, request_chars=request_chars)
         try:
-            with _length_refusals(request_chars):
+            with length_refusals(APIError, refusal):
                 response = await self.client.chat.completions.create(**kwargs)
             reply = self._normalize_response(response)
             _read_facts(facts, response, reply.tool_calls)
@@ -265,13 +255,14 @@ class OpenAIProvider(AIProvider):
 
         request_chars = self.request_chars(model, messages, tools, options)
         facts = RequestFacts(CHAT_COMPLETION_STOPS, request_chars)
+        refusal = partial(_length_refusal, request_chars=request_chars)
         try:
             logger.trace(
                 "Stream kwargs keys: {}",
                 ', '.join(sorted(k for k in kwargs if k != 'messages')),
             )
             chunk_count = 0
-            with _length_refusals(request_chars):
+            with length_refusals(APIError, refusal):
                 async_stream = await self.client.chat.completions.create(**kwargs)
                 async for chunk in async_stream:
                     chunk_count += 1

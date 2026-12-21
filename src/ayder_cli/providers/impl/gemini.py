@@ -4,18 +4,75 @@ Gemini Provider implementation using google-genai.
 
 import base64
 import json
+import re
+import sys
 import uuid
+from collections.abc import Mapping
+from functools import partial
 from typing import Any, AsyncGenerator, Dict, List, Optional
 
+from ayder_cli.context.facts import UNKNOWN_LIMITS, ContextOverflow, Limits, Stop
 from ayder_cli.core.config import Config
 from ayder_cli.log import get_logger
 from ayder_cli.providers.base import (
     AIProvider,
     NormalizedStreamChunk,
+    RequestFacts,
     ToolCallDef,
+    length_refusals,
+    rendered_chars,
+    reported_int,
 )
 
 logger = get_logger("llm")
+
+_STOPS: Mapping[str, Stop] = {"STOP": Stop.END, "MAX_TOKENS": Stop.LENGTH}
+
+_TOO_LONG = re.compile(
+    r"input token count(?: \((\d+)\))? exceeds the maximum number of tokens allowed"
+    r"(?: \(?(\d+)\)?)?"
+)
+
+
+def _length_refusal(exc: Any, request_chars: int) -> Optional[ContextOverflow]:
+    """An SDK ClientError as a refusal for length, or None when it is any other error."""
+    message = exc.message if isinstance(exc.message, str) else ""
+    named = _TOO_LONG.search(message) if exc.code == 400 else None
+    if named is None:
+        return None
+    return ContextOverflow(
+        message,
+        window=int(named[2]) if named[2] else None,
+        request=int(named[1]) if named[1] else None,
+        request_chars=request_chars,
+    )
+
+
+def _read_facts(facts: RequestFacts, reply: Any, tool_calls: List[ToolCallDef]) -> None:
+    """Take in one stream event or one whole response."""
+    usage = getattr(reply, "usage_metadata", None)
+    candidates = getattr(reply, "candidates", None)
+    reason = getattr(candidates[0], "finish_reason", None) if candidates else None
+    thoughts = getattr(usage, "thoughts_token_count", None)
+    facts.add(
+        prompt=(getattr(usage, "prompt_token_count", None),),
+        # The API counts the answer and the thinking apart.
+        completion=(getattr(usage, "candidates_token_count", None), thoughts),
+        reasoning=thoughts,
+        cached=getattr(usage, "cached_content_token_count", None),
+        reason=getattr(reason, "value", None),
+        calls=tool_calls,
+    )
+
+
+def _lookup_failures() -> tuple[type[Exception], ...]:
+    """What a metadata request may raise: the SDK's errors and those of its transport.
+    The SDK picks that from what is installed, and has imported it by now."""
+    from google.genai.errors import APIError
+
+    transports = {"httpx": "HTTPError", "httpx2": "HTTPError", "aiohttp": "ClientError"}
+    loaded = [(sys.modules.get(module), name) for module, name in transports.items()]
+    return (APIError, *(getattr(module, name) for module, name in loaded if module))
 
 # Keywords a Gemini function declaration's ``parameters`` Schema accepts, in the
 # JSON-Schema spelling ayder's tool definitions use. This is google-genai 3.3.0's
@@ -39,6 +96,35 @@ class GeminiProvider(AIProvider):
         from google import genai
         self.client = genai.Client(api_key=config.api_key)
 
+    async def limits(self, model: str) -> Limits:
+        """The two limits on ``model``'s own entry: one on the prompt, one on the reply."""
+        try:
+            entry = await self.client.aio.models.get(model=model)
+        except _lookup_failures():
+            return UNKNOWN_LIMITS
+        fields = {"max_input": "input_token_limit", "max_output": "output_token_limit"}
+        known = {
+            figure: value
+            for figure, name in fields.items()
+            if (value := reported_int(getattr(entry, name, None)))
+        }
+        return Limits(
+            window=None,
+            max_input=known.get("max_input"),
+            max_output=known.get("max_output"),
+            source={figure: fields[figure] for figure in known},
+        )
+
+    def request_chars(
+        self,
+        model: str,
+        messages: List[Dict[str, Any]],
+        tools: Optional[List[Dict[str, Any]]] = None,
+        options: Optional[Dict[str, Any]] = None,
+    ) -> int:
+        system_prompt, contents = self._convert_messages(messages)
+        return rendered_chars(contents, self._convert_tools(tools or []), system_prompt)
+
     async def chat(
         self,
         messages: List[Dict[str, Any]],
@@ -56,13 +142,25 @@ class GeminiProvider(AIProvider):
         if tools:
             gen_config.tools = self._convert_tools(tools)  # type: ignore[assignment]
 
+        from google.genai.errors import ClientError
+
+        request_chars = self.request_chars(model, messages, tools, options)
+        facts = RequestFacts(_STOPS, request_chars)
         try:
-            response = await self.client.aio.models.generate_content(
-                model=model,
-                contents=gemini_messages,
-                config=gen_config,
-            )
-            return self._normalize_response(response)
+            with length_refusals(
+                ClientError, partial(_length_refusal, request_chars=request_chars)
+            ):
+                response = await self.client.aio.models.generate_content(
+                    model=model,
+                    contents=gemini_messages,
+                    config=gen_config,
+                )
+            reply = self._normalize_response(response)
+            _read_facts(facts, response, reply.tool_calls)
+            reply.facts = facts.usage()
+            return reply
+        except ContextOverflow:
+            raise
         except Exception:
             logger.exception("Gemini chat failed")
             raise
@@ -75,7 +173,9 @@ class GeminiProvider(AIProvider):
         if not response.candidates:
             return NormalizedStreamChunk(raw_chunk=response)
             
-        for part in response.candidates[0].content.parts or []:
+        # A reply cut while the model was still thinking has no content.
+        candidate_content = response.candidates[0].content
+        for part in (candidate_content.parts if candidate_content else None) or []:
             if part.text:
                 content += part.text
             elif part.function_call:
@@ -119,18 +219,31 @@ class GeminiProvider(AIProvider):
             if self.interaction_sink:
                 self.interaction_sink.on_llm_request_debug(messages, model, tools, options)
 
+        from google.genai.errors import ClientError
+
+        request_chars = self.request_chars(model, messages, tools, options)
+        facts = RequestFacts(_STOPS, request_chars)
         try:
-            async_stream = await self.client.aio.models.generate_content_stream(
-                model=model,
-                contents=gemini_messages,
-                config=gen_config,
-            )
-            
-            async for chunk in async_stream:
-                if verbose:
-                    logger.trace("Gemini Chunk Received")
-                yield self._normalize_chunk(chunk)
-                
+            with length_refusals(
+                ClientError, partial(_length_refusal, request_chars=request_chars)
+            ):
+                async_stream = await self.client.aio.models.generate_content_stream(
+                    model=model,
+                    contents=gemini_messages,
+                    config=gen_config,
+                )
+
+                async for chunk in async_stream:
+                    if verbose:
+                        logger.trace("Gemini Chunk Received")
+                    normalized = self._normalize_chunk(chunk)
+                    _read_facts(facts, chunk, normalized.tool_calls)
+                    yield normalized
+            # The usage may come on an event of its own, after the stop.
+            yield NormalizedStreamChunk(facts=facts.usage())
+
+        except ContextOverflow:
+            raise
         except Exception:
             logger.exception("Gemini streaming failed")
             raise

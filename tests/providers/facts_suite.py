@@ -76,6 +76,11 @@ class Reply:
     old_stream: tuple[dict, ...] = ()  # today's mapping, event by event
     old_chat: dict | None = None
 
+    @property
+    def attempts(self) -> int:
+        """How often the wrapper may ask: it takes a reply without text or calls for a failure."""
+        return 3 if self.text or self.reasoning or self.calls else 1
+
 
 @dataclass
 class Outcome:
@@ -94,10 +99,11 @@ def make_provider(driver: str, **config: Any) -> Any:
     return ProviderOrchestrator().create(Config(provider="p", driver=driver, **settings))
 
 
-def wrap(inner: Any, *, enabled: bool = True) -> RetryingProvider:
-    """``inner`` in the retry wrapper, with every error class it may see named as retryable."""
+def wrap(inner: Any, *, enabled: bool = True, attempts: int = 3) -> RetryingProvider:
+    """``inner`` in the retry wrapper, with every error class it may see named as retryable.
+    A reply without text or calls is asked for again, so such a case allows one attempt."""
     retry = RetryConfig(
-        enabled=enabled, max_attempts=3, initial_delay_seconds=0.0, jitter=False,
+        enabled=enabled, max_attempts=attempts, initial_delay_seconds=0.0, jitter=False,
         retry_on_names=RETRY_NAMES,
     )
     return RetryingProvider(inner, retry, sleep=RecordingSleep())

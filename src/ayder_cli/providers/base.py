@@ -9,7 +9,8 @@ import inspect
 import json
 import re
 from abc import ABC, abstractmethod
-from collections.abc import Iterable, Mapping, Sequence
+from collections.abc import Callable, Iterable, Iterator, Mapping, Sequence
+from contextlib import contextmanager
 from dataclasses import dataclass, field
 from typing import List, Dict, Any, AsyncGenerator, Optional
 
@@ -150,6 +151,20 @@ class RequestFacts:
             stop=self._stop(),
             request_chars=self._request_chars,
         )
+
+
+@contextmanager
+def length_refusals(
+    errors: type[Exception], read: Callable[[Any], Optional[ContextOverflow]]
+) -> Iterator[None]:
+    """Raise ContextOverflow in place of an SDK error that says the request is too long.
+    ``read`` turns one of ``errors`` into the refusal, or into None for anything else."""
+    try:
+        yield
+    except errors as exc:
+        if refusal := read(exc):
+            raise refusal from exc
+        raise
 
 
 _AVAILABLE_SIZE = "exceeds the available context size"

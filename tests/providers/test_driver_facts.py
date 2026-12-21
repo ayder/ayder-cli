@@ -20,6 +20,9 @@ import httpx
 import httpx2
 import openai
 import pytest
+from google import genai
+from google.genai import errors as genai_errors
+from google.genai import types
 
 from ayder_cli.context.facts import ContextOverflow, Limits, Stop, Usage
 from ayder_cli.providers.base import provider_limits, provider_request_chars
@@ -232,7 +235,7 @@ async def test_openai_and_deepseek_replies(monkeypatch, driver, mode, wrapped, r
     provider = make_provider(driver)
 
     await check_reply(
-        wrap(provider) if wrapped else provider, reply, mode,
+        wrap(provider, attempts=reply.attempts) if wrapped else provider, reply, mode,
         lambda: [[*body["messages"], *body["tools"]] for body in server.chats],
         [*MESSAGES, *TOOLS],
     )
@@ -497,7 +500,7 @@ async def test_ollama_replies(monkeypatch, mode, wrapped, protocol, reply):
     provider = make_provider("ollama", chat_protocol=protocol)
 
     await check_reply(
-        wrap(provider) if wrapped else provider, reply, mode, lambda: _ollama_sent(server),
+        wrap(provider, attempts=reply.attempts) if wrapped else provider, reply, mode, lambda: _ollama_sent(server),
         _ollama_parts(protocol),
     )
 
@@ -679,3 +682,241 @@ async def test_interleaved_ollama_requests(monkeypatch, protocol):
         Usage(2078, 4, None, 2074, Stop.TOOL_CALLS, chars(*_ollama_parts(protocol)))
     ]
     assert second.facts == [Usage(10, 2, None, 0, Stop.LENGTH, chars(*other))]
+
+
+# -- Google: generateContent over SSE, through the SDK's httpx2 client ------------------------------
+
+SIGNATURE = "c2lnbmF0dXJl"  # base64, as the API sends it
+
+# MESSAGES and TOOLS as the driver converts them. A tool result goes out twice, as on 2.6.0.
+GOOGLE_CONTENTS = [
+    {"role": "user", "parts": [{"text": "a.py ne yapıyor?"}]},
+    {"role": "model", "parts": [
+        {"text": "Bakıyorum."},
+        {"function_call": {"name": "read_file", "args": {"file_path": "a.py"}}}]},
+    {"role": "user", "parts": [
+        {"text": "print('ğ')"},
+        {"function_response": {"name": "read_file", "response": {"result": "print('ğ')"}}}]},
+]
+GOOGLE_TOOLS = [{"function_declarations": [tool["function"]]} for tool in TOOLS]
+GOOGLE_PARTS = [*GOOGLE_CONTENTS, *GOOGLE_TOOLS, MESSAGES[0]["content"]]
+
+
+def _candidate(*parts: dict, finish: str | None = None, usage: dict | None = None) -> dict:
+    candidate = {"content": {"role": "model", "parts": list(parts)}} if parts else {}
+    if finish:
+        candidate["finishReason"] = finish
+    return {"candidates": [candidate]} | ({"usageMetadata": usage} if usage else {})
+
+
+def _google_tokens(prompt, total, candidates=None, thoughts=None, cached=None) -> dict:
+    counts = {"promptTokenCount": prompt, "candidatesTokenCount": candidates,
+              "thoughtsTokenCount": thoughts, "cachedContentTokenCount": cached,
+              "totalTokenCount": total}
+    return {name: value for name, value in counts.items() if value is not None}
+
+
+def _google_call(name: str, arguments: dict) -> dict:
+    return {"functionCall": {"name": name, "args": arguments}, "thoughtSignature": SIGNATURE}
+
+
+_TRAILER = _google_tokens(1000, 1070, 50, 20, 800)
+_CUMULATIVE = [_google_tokens(100, 103, 3), _google_tokens(100, 113, 9, 4, 0)]
+_BLOCKED = {"promptFeedback": {"blockReason": "SAFETY"}, "usageMetadata": _google_tokens(100, 100)}
+
+GOOGLE_REPLIES = [
+    Reply("cap-then-usage", CONSTRUCTED, Usage(1000, 70, 20, 800, Stop.LENGTH), text="yarım",
+          stream=[_candidate({"text": "yarım"}, finish="MAX_TOKENS"), {"usageMetadata": _TRAILER}],
+          whole=_candidate({"text": "yarım"}, finish="MAX_TOKENS", usage=_TRAILER),
+          old_chat={"total_tokens": 1070}),
+    Reply("stop-with-calls", CONSTRUCTED, Usage(120, 8, None, None, Stop.TOOL_CALLS),
+          calls=(READ, LIST),
+          stream=[_candidate(_google_call(*READ)),
+                  _candidate(_google_call(*LIST), finish="STOP", usage=_google_tokens(120, 128, 8))],
+          whole=_candidate(_google_call(*READ), _google_call(*LIST), finish="STOP",
+                           usage=_google_tokens(120, 128, 8)),
+          old_stream=({"total_tokens": 128},), old_chat={"total_tokens": 128}),
+    Reply("cumulative-counts", CONSTRUCTED, Usage(100, 13, 4, 0, Stop.END), text="tamam",
+          stream=[_candidate({"text": "ta"}, usage=_CUMULATIVE[0]),
+                  _candidate({"text": "mam"}, finish="STOP", usage=_CUMULATIVE[1])],
+          whole=_candidate({"text": "tamam"}, finish="STOP", usage=_CUMULATIVE[1]),
+          old_stream=({"total_tokens": 103}, {"total_tokens": 113}),
+          old_chat={"total_tokens": 113}),
+    Reply("all-thought", CONSTRUCTED, Usage(100, 64, 64, None, Stop.LENGTH),
+          stream=[_candidate(finish="MAX_TOKENS", usage=_google_tokens(100, 164, thoughts=64))],
+          whole=_candidate(finish="MAX_TOKENS", usage=_google_tokens(100, 164, thoughts=64)),
+          old_stream=({"total_tokens": 164},), old_chat={"total_tokens": 164}),
+    Reply("filtered", CONSTRUCTED, Usage(100, None, None, None, Stop.OTHER), text="ya",
+          stream=[_candidate({"text": "ya"}),
+                  _candidate(finish="SAFETY", usage=_google_tokens(100, 100))],
+          whole=_candidate({"text": "ya"}, finish="SAFETY", usage=_google_tokens(100, 100)),
+          old_stream=({"total_tokens": 100},), old_chat={"total_tokens": 100}),
+    Reply("prompt-blocked", CONSTRUCTED, Usage(100, None, None, None, None),
+          stream=[_BLOCKED], whole=_BLOCKED),
+    Reply("nothing-reported", CONSTRUCTED, Usage(None, None, None, None, None), text="ok",
+          stream=[_candidate({"text": "ok"})], whole=_candidate({"text": "ok"}),
+          old_chat={"total_tokens": 0}),
+]
+
+
+def _google_server(monkeypatch, *replies, listing=None) -> ChatServer:
+    """The SDK's real client over a scripted transport, built where the driver builds its own."""
+    server = ChatServer(httpx2, *replies, listing=listing)
+    real = genai.Client
+
+    def factory(**kwargs):
+        options = types.HttpOptions(
+            base_url="https://llm.test", httpx_async_client=server.http_client()
+        )
+        return real(**kwargs, http_options=options)
+
+    monkeypatch.setattr(genai, "Client", factory)
+    return server
+
+
+def _google_reply(reply: Reply, mode: str) -> httpx2.Response:
+    if mode == "chat":
+        return httpx2.Response(200, json=reply.whole)
+    return _sse_response(_sse(*reply.stream, done=False))
+
+
+def _google_sent(server: ChatServer) -> list:
+    """The parts of each request, read back from the SDK's own spelling: camel-case names, capital
+    type names, all declarations in one tool, the system text as content."""
+    names = {"functionCall": "function_call", "functionResponse": "function_response",
+             '"OBJECT"': '"object"', '"STRING"': '"string"'}
+    sent = []
+    for body in server.chats:
+        text = json.dumps(body)
+        for theirs, ours in names.items():
+            text = text.replace(theirs, ours)
+        body = json.loads(text)
+        declared = [d for tool in body.get("tools", []) for d in tool["functionDeclarations"]]
+        sent.append([*body["contents"], *({"function_declarations": [d]} for d in declared),
+                     *(part["text"] for part in body["systemInstruction"]["parts"])])
+    return sent
+
+
+@pytest.mark.asyncio
+@both_modes
+@both_wrappings
+@pytest.mark.parametrize("reply", GOOGLE_REPLIES, ids=lambda r: r.id)
+async def test_google_replies(monkeypatch, mode, wrapped, reply):
+    """Baseline regression: the usage event without a candidate is dropped, no reply says why it
+    stopped, and a whole reply without content is an AttributeError."""
+    server = _google_server(monkeypatch, _google_reply(reply, mode))
+    provider = make_provider("google", base_url=None)
+
+    await check_reply(
+        wrap(provider, attempts=reply.attempts) if wrapped else provider, reply, mode,
+        lambda: _google_sent(server), GOOGLE_PARTS,
+    )
+
+
+def _google_error(message: str) -> httpx2.Response:
+    return httpx2.Response(
+        400, json={"error": {"code": 400, "message": message, "status": "INVALID_ARGUMENT"}}
+    )
+
+
+@pytest.mark.asyncio
+@both_modes
+@pytest.mark.parametrize("wrapper", ["bare", "retry-on", "retry-off"])
+@pytest.mark.parametrize(
+    "message, figures",
+    [
+        pytest.param("The input token count (1200000) exceeds the maximum number of tokens allowed "
+                     "(1048576).", {"window": 1048576, "request": 1200000}, id="both-figures"),
+        pytest.param("The input token count exceeds the maximum number of tokens allowed 1048576.",
+                     {"window": 1048576}, id="limit-only"),
+    ],
+)
+async def test_google_limits_and_errors(
+    monkeypatch, loguru_caplog, mode, wrapper, message, figures
+):
+    """Baseline regression: the model's two limits go unread, and an input above the first one
+    is the SDK's error, logged as a fault."""
+    model = {"name": "models/m", "inputTokenLimit": 1048576, "outputTokenLimit": 65536}
+    server = _google_server(
+        monkeypatch, _google_error(message), listing=httpx2.Response(200, json=model)
+    )
+    provider = make_provider("google", base_url=None)
+    if wrapper != "bare":
+        provider = wrap(provider, enabled=wrapper == "retry-on")
+
+    limits = await provider_limits(provider, "m")
+
+    assert limits == Limits(None, 1048576, 65536, {
+        "max_input": "input_token_limit", "max_output": "output_token_limit"})
+    assert (len(server.lookups), len(server.chats)) == (1, 0)
+    await check_refusal(provider, mode, GOOGLE_PARTS, message=message, **figures)
+    assert len(server.chats) == 1
+    assert [r["message"] for r in loguru_caplog.records if r["exception"]] == []
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize(
+    "answer",
+    [
+        pytest.param(lambda _: httpx2.Response(404, json={"error": {"code": 404}}), id="http-404"),
+        pytest.param(lambda _: httpx2.Response(500, json={"error": {"code": 500}}), id="http-500"),
+        pytest.param(lambda _: httpx2.Response(200, json={"name": "models/m"}), id="no-figures"),
+        pytest.param(None, id="no-server"),
+    ],
+)
+async def test_google_unknown_limits(monkeypatch, answer):
+    """Baseline regression: nobody asks. A lookup that fails or names no figure is unknown."""
+    server = _google_server(monkeypatch)
+
+    def respond(request):
+        server.lookups.append(request.url.path)
+        if answer is None:
+            raise httpx2.ConnectError("refused")
+        return answer(request)
+
+    server.http_client = lambda: httpx2.AsyncClient(transport=httpx2.MockTransport(respond))
+
+    limits = await provider_limits(make_provider("google", base_url=None), "m")
+
+    assert [path.split("/")[-2:] for path in server.lookups] == [["models", "m"]]
+    assert limits == UNKNOWN
+
+
+@pytest.mark.asyncio
+@both_modes
+async def test_google_unrelated_argument_error(monkeypatch, loguru_caplog, mode):
+    """Preservation: another INVALID_ARGUMENT stays the SDK's error, with its traceback logged."""
+    _google_server(monkeypatch, _google_error('Unknown name "additional_properties" at tools[0]'))
+
+    out = await collect(make_provider("google", base_url=None), mode)
+
+    assert type(out.error) is genai_errors.ClientError
+    assert (out.error.code, out.error.status) == (400, "INVALID_ARGUMENT")
+    assert [r["message"] for r in loguru_caplog.records if r["exception"]] == [
+        "Gemini chat failed" if mode == "chat" else "Gemini streaming failed"
+    ]
+
+
+@pytest.mark.asyncio
+async def test_interleaved_google_requests(monkeypatch):
+    """Baseline regression: no facts. A signed call on a second request, run whole between the
+    first one's stop and its usage, changes neither."""
+    held = HeldBody(_sse(GOOGLE_REPLIES[0].stream[0], done=False),
+                    _sse(GOOGLE_REPLIES[0].stream[1], done=False))
+    quick = _sse(_candidate(_google_call(*READ), finish="STOP", usage=_google_tokens(10, 12, 2)),
+                 done=False)
+    _google_server(
+        monkeypatch, lambda body: _sse_response(quick if len(body["contents"]) == 1 else held)
+    )
+    provider = make_provider("google", base_url=None)
+
+    first, second = await run_between(
+        collect(provider, "stream"), held,
+        collect(provider, "stream", [{"role": "user", "content": "kısa"}], None),
+    )
+
+    assert (first.error, second.error) == (None, None)
+    assert (first.text, second.calls) == ("yarım", [READ])
+    assert first.facts == [Usage(1000, 70, 20, 800, Stop.LENGTH, chars(*GOOGLE_PARTS))]
+    assert second.facts == [Usage(10, 2, None, None, Stop.TOOL_CALLS, chars(
+        {"role": "user", "parts": [{"text": "kısa"}]}))]
