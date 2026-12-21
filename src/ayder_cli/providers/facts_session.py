@@ -50,8 +50,8 @@ class FactsSession:
         self._running = False
         self._answered = asyncio.Event()  # of the newest lookup
         self._tasks: set[asyncio.Task[None]] = set()
-        # The drivers' own calls. One that ignores its cancellation outlives its task.
-        self._lookups: set[asyncio.Task[Limits]] = set()
+        # The drivers' calls that outlive their task: cancelled, and not ended yet.
+        self._left: set[asyncio.Task[Limits]] = set()
         self._waiting: set[asyncio.Task[Any] | None] = set()
         self._first_request = True  # still to come in this epoch
         self._use(provider, model, driver, timeout)
@@ -79,7 +79,7 @@ class FactsSession:
         self._running = False
         self._retire()
         await asyncio.gather(*self._tasks, return_exceptions=True)
-        await asyncio.gather(*self._lookups, return_exceptions=True)
+        await asyncio.gather(*self._left, return_exceptions=True)
 
     @contextmanager
     def bound(self) -> Iterator[None]:
@@ -147,7 +147,7 @@ class FactsSession:
 
     def _issue(self, epoch: int, seq: int, **changes: Any) -> None:
         """Make ``(epoch, seq)`` the only tag that may publish, then start its lookup."""
-        for task in self._tasks:
+        for task in (*self._tasks, *self._left):
             task.cancel()
         self._replace(
             epoch=epoch, seq=seq, limits=UNKNOWN_LIMITS, pending=self._running, **changes
@@ -167,7 +167,7 @@ class FactsSession:
     ) -> None:
         limits = UNKNOWN_LIMITS
         try:
-            limits = await limits_within(provider, model, seconds, self._lookups)
+            limits = await limits_within(provider, model, seconds, self._left)
         except Exception:
             # The built-in drivers answer their client's errors with unknown limits; this is a
             # plugin's own fault, and it must not end the session.

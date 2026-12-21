@@ -10,6 +10,7 @@ Environment: local-faked. Layer: unit.
 from __future__ import annotations
 
 import asyncio
+import gc
 
 import httpx
 import pytest
@@ -120,10 +121,15 @@ async def test_wrapper_forwards_driver_facts():
 
 
 @pytest.mark.asyncio
-async def test_lookup_timer_does_not_wait_for_the_driver():
+@pytest.mark.parametrize("fails", [False, True], ids=["late-answer", "late-error"])
+async def test_lookup_timer_does_not_wait_for_the_driver(fails):
     """Baseline regression: a driver that goes on after its cancellation holds the caller up, who
-    then gets its late answer."""
+    then gets what it comes to. Nobody hears of that now, asyncio's own report included."""
     cancelled, release = asyncio.Event(), asyncio.Event()
+    reported = []
+    asyncio.get_running_loop().set_exception_handler(
+        lambda _, context: reported.append(context["message"])
+    )
 
     class Stubborn(Scripted):
         async def limits(self, model):
@@ -132,14 +138,19 @@ async def test_lookup_timer_does_not_wait_for_the_driver():
                     await release.wait()
                 except asyncio.CancelledError:
                     cancelled.set()
+            if fails:
+                raise ValueError("too late")
             return SERVED
 
     asked = asyncio.create_task(provider_limits(_wrap(Stubborn(), timeout=0.01), "m"))
     await cancelled.wait()
     answered = asked.done()
     release.set()
+    await asyncio.wait(asyncio.all_tasks() - {asyncio.current_task()})
+    gc.collect()  # asyncio reports an error nobody took when its task is freed
 
-    assert (answered, await asked) == (True, UNKNOWN)
+    assert (answered, await asyncio.gather(asked, return_exceptions=True)) == (True, [UNKNOWN])
+    assert reported == []
 
 
 @pytest.mark.asyncio

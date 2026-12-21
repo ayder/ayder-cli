@@ -40,6 +40,7 @@ class Lookup:
     def __init__(self, model: str) -> None:
         self.model = model
         self.cancelled = asyncio.Event()  # it was told to stop, whether it does or not
+        self.cancellations = 0
         self.finished = asyncio.Event()
         self._answer = asyncio.get_running_loop().create_future()
 
@@ -50,6 +51,7 @@ class Lookup:
                     return await asyncio.shield(self._answer)
                 except asyncio.CancelledError:
                     self.cancelled.set()
+                    self.cancellations += 1
                     if not stubborn:
                         raise
         finally:
@@ -280,6 +282,30 @@ async def test_close_ends_an_expired_lookup(wrapped):
     await closing
 
     assert order == ["answered", "closed"]
+
+
+@pytest.mark.asyncio
+@both_wrappings
+async def test_an_expired_lookup_is_told_again(wrapped):
+    """Preservation: a lookup that outlived its deadline is cancelled again when the session moves
+    on, and one that still runs is cancelled once."""
+    driver, session = _expiring(wrapped)
+    session.start()
+    expired = await driver.entered.get()
+    await expired.cancelled.wait()
+
+    held, other = [expired], HeldDriver()
+    try:
+        session.switch(other, "b")
+        held.append(await other.entered.get())  # started after the cancellation was delivered
+        assert expired.cancellations == 2
+        session.switch(other, "c")
+        held.append(await other.entered.get())
+        assert held[1].cancellations == 1
+    finally:
+        for lookup in held:
+            await lookup.release(UNKNOWN_LIMITS)
+        await session.aclose()
 
 
 class Failing:
