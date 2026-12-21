@@ -10,17 +10,21 @@ Environment: local-faked. Layer: unit.
 
 from __future__ import annotations
 
+import asyncio
 import json
 from collections.abc import Callable
 from dataclasses import replace
 from typing import Any
 
+import httpx
 import httpx2
 import openai
 import pytest
 
 from ayder_cli.context.facts import ContextOverflow, Limits, Stop, Usage
 from ayder_cli.providers.base import provider_limits, provider_request_chars
+from ayder_cli.providers.impl.ollama_drivers.generic_xml import GenericXMLDriver
+from tests.providers import ollama_http
 from tests.providers.facts_suite import (
     MESSAGES,
     MODEL,
@@ -36,6 +40,8 @@ from tests.providers.facts_suite import (
     wrap,
 )
 from tests.providers.llm_http_fakes import patch_openai
+from tests.providers.ollama_http import OllamaServer, ndjson
+from tests.providers.ollama_http import event as line
 
 CONSTRUCTED = "SDK-constructed"
 READ = ("read_file", {"file_path": "a.py"})
@@ -381,3 +387,295 @@ async def test_interleaved_openai_and_deepseek_requests(monkeypatch, driver):
         Usage(29179, 1, None, 29175, Stop.TOOL_CALLS, chars(*MESSAGES, *TOOLS))
     ]
     assert second.facts == [Usage(120, 8, 0, 0, Stop.LENGTH, chars(*other))]
+
+
+# -- Ollama: NDJSON over the driver's own POST -----------------------------------------------------
+
+both_protocols = pytest.mark.parametrize("protocol", ["ollama", "xml"], ids=["native", "xml"])
+
+# MESSAGES as the API takes it: no reasoning, no call ids, arguments decoded, tool_name.
+OLLAMA_MESSAGES = [
+    MESSAGES[0],
+    MESSAGES[1],
+    {"role": "assistant", "content": "Bakıyorum.", "tool_calls": [ollama_http.call(*READ)]},
+    {"role": "tool", "content": "print('ğ')", "tool_name": "read_file"},
+]
+READ_XML = (
+    "<tool_call><function=read_file><parameter=file_path>a.py</parameter></function></tool_call>"
+)
+NUMBERED = "request (8215 tokens) exceeds the available context size (4096 tokens), try increasing it"
+UNNUMBERED = (
+    "the prompt is longer than the context length currently available to the model; shorten the "
+    "prompt, adjust the context length in settings, or use a model with a longer context length"
+)
+
+
+def _ollama_parts(protocol: str) -> list:
+    """The parts one attempt sends; on the XML path the tools travel in the system message."""
+    if protocol == "ollama":
+        return [*OLLAMA_MESSAGES, *TOOLS]
+    system = GenericXMLDriver().render_tools_into_messages(MESSAGES, TOOLS)[0]
+    return [system, *OLLAMA_MESSAGES[1:]]
+
+
+def _ollama_sent(server: OllamaServer) -> list:
+    return [[*body["messages"], *body["tools"]] for body in server.chats]
+
+
+def _done(prompt=None, completion=None, cached=None, reason="stop", content="") -> dict:
+    """The last line, with a different figure in each timing field."""
+    counts = {"prompt_eval_count": prompt, "eval_count": completion,
+              "prompt_eval_cached_count": cached, "done_reason": reason}
+    return line(content, done=True, prompt_eval_duration=11, eval_duration=22, load_duration=33,
+                **{name: value for name, value in counts.items() if value is not None})
+
+
+def _old(prompt, completion) -> dict:
+    return {"total_tokens": prompt + completion, "prompt_tokens": prompt,
+            "completion_tokens": completion, "prompt_eval_ns": 11, "eval_ns": 22, "load_ns": 33}
+
+
+def _ollama_reply(name, usage, *events, old=None, origin=CONSTRUCTED, **made) -> Reply:
+    """``chat()`` collects the stream, so both modes read the same lines."""
+    return Reply(name, origin, usage, stream=events, whole=events, old_chat=old,
+                 old_stream=(old,) if old else (), **made)
+
+
+OLLAMA_REPLIES = [
+    ("ollama", _ollama_reply(
+        "cached-prompt", Usage(2078, 4, None, 2074, Stop.END), line("ok"), _done(2078, 4, 2074),
+        origin=f"{CONSTRUCTED}, figures measured on Ollama", old=_old(2078, 4), text="ok")),
+    ("ollama", _ollama_reply(
+        "no-prompt-count", Usage(None, 4, None, None, Stop.END), line("ok"), _done(None, 4),
+        old=_old(0, 4), text="ok")),
+    ("ollama", _ollama_reply(
+        "nothing-cached", Usage(120, 8, None, 0, Stop.END), line(thinking="hm"),
+        _done(120, 8, 0, content="ok"), old=_old(120, 8), text="ok", reasoning="hm")),
+    ("ollama", _ollama_reply(
+        "calls-in-separate-events", Usage(120, 8, None, 64, Stop.TOOL_CALLS),
+        line(calls=[ollama_http.call(*READ)]), line(calls=[ollama_http.call(*LIST)]),
+        _done(120, 8, 64), old=_old(120, 8), calls=(READ, LIST))),
+    ("ollama", _ollama_reply(
+        "length", Usage(120, 8, None, None, Stop.LENGTH), line("yarım"),
+        _done(120, 8, reason="length"), old=_old(120, 8), text="yarım")),
+    ("ollama", _ollama_reply(
+        "length-after-a-call", Usage(120, 8, None, None, Stop.LENGTH),
+        line(calls=[ollama_http.call(*READ)]), _done(120, 8, reason="length"),
+        old=_old(120, 8), calls=(READ,))),
+    ("ollama", _ollama_reply(
+        "unknown-stop", Usage(120, 8, None, None, Stop.OTHER), line("ok"),
+        _done(120, 8, reason="unload"), old=_old(120, 8), text="ok")),
+    ("ollama", _ollama_reply(
+        "no-last-event", Usage(None, None, None, None, None), line("ok"), text="ok")),
+    ("xml", _ollama_reply(
+        "xml-text", Usage(2078, 4, None, 2074, Stop.END), line("ok"), _done(2078, 4, 2074),
+        old=_old(2078, 4), text="ok")),
+    ("xml", _ollama_reply(
+        "xml-call-in-text", Usage(120, 8, None, 64, Stop.TOOL_CALLS), line(READ_XML),
+        _done(120, 8, 64), old=_old(120, 8), text=READ_XML, calls=(READ,))),
+    ("xml", _ollama_reply(
+        "xml-call-in-thinking", Usage(120, 8, None, None, Stop.TOOL_CALLS),
+        line(thinking=READ_XML), _done(120, 8), old=_old(120, 8), reasoning=READ_XML,
+        calls=(READ,))),
+    ("xml", _ollama_reply(
+        "xml-length-after-a-call", Usage(120, 8, None, None, Stop.LENGTH), line(READ_XML),
+        _done(120, 8, reason="length"), old=_old(120, 8), text=READ_XML, calls=(READ,))),
+    ("xml", _ollama_reply(
+        "xml-no-last-event", Usage(None, None, None, None, None), line("ok"), text="ok")),
+]
+
+
+@pytest.mark.asyncio
+@both_modes
+@both_wrappings
+@pytest.mark.parametrize(
+    "protocol, reply", OLLAMA_REPLIES, ids=[reply.id for _, reply in OLLAMA_REPLIES]
+)
+async def test_ollama_replies(monkeypatch, mode, wrapped, protocol, reply):
+    """Baseline regression: the cached count and the stop are read by nobody."""
+    server = OllamaServer(ollama_http.stream(*reply.stream)).patch(monkeypatch)
+    provider = make_provider("ollama", chat_protocol=protocol)
+
+    await check_reply(
+        wrap(provider) if wrapped else provider, reply, mode, lambda: _ollama_sent(server),
+        _ollama_parts(protocol),
+    )
+
+
+@pytest.mark.asyncio
+@both_protocols
+@pytest.mark.parametrize("wrapper", ["bare", "retry-on", "retry-off"])
+@pytest.mark.parametrize("mode", MODES)
+@pytest.mark.parametrize("arrives", ["http-400", "first-line", "after-text"])
+@pytest.mark.parametrize(
+    "message, figures",
+    [(NUMBERED, {"window": 4096, "request": 8215}), (UNNUMBERED, {})],
+    ids=["numbered", "unnumbered"],
+)
+async def test_ollama_refusals(
+    monkeypatch, loguru_caplog, protocol, wrapper, mode, arrives, message, figures
+):
+    """Baseline regression: a refusal for length is a ResponseError, which the retry layer sends
+    again and every layer logs with a traceback."""
+    answer = {
+        "http-400": lambda: ollama_http.refused(400, message),
+        "first-line": lambda: ollama_http.stream({"error": message}),
+        "after-text": lambda: ollama_http.stream(line("yarım"), {"error": message}),
+    }[arrives]
+    server = OllamaServer(lambda body: answer()).patch(monkeypatch)
+    provider = make_provider("ollama", chat_protocol=protocol)
+    if wrapper != "bare":
+        provider = wrap(provider, enabled=wrapper == "retry-on")
+
+    await check_refusal(
+        provider, mode, _ollama_parts(protocol), message=message,
+        text="yarım" if (arrives, mode) == ("after-text", "stream") else "", **figures,
+    )
+    assert len(server.chats) == 1
+    assert [r["message"] for r in loguru_caplog.records if r["exception"]] == []
+
+
+def _running(*rows: tuple[str, int | None]) -> dict:
+    """``/api/ps``: the loaded models, each with the context it was loaded with."""
+    return {"models": [
+        {"name": name, "model": name} | ({} if context is None else {"context_length": context})
+        for name, context in rows
+    ]}
+
+
+LOADED = {"window": "loaded by the server"}
+MAXIMUM = {"window": "model maximum"}
+
+
+@pytest.mark.asyncio
+@both_wrappings
+@pytest.mark.parametrize(
+    "model, metadata, asked, expected",
+    [
+        pytest.param("qwen3-coder", {"ps": _running(), "show": ollama_http.show("qwen3", 262144)},
+                     ["ps", "show"], Limits(262144, None, None, MAXIMUM), id="not-loaded"),
+        pytest.param("qwen3-coder",
+                     {"ps": _running(("llama3:8b", 8192), ("qwen3-coder:30b", 2048),
+                                     ("qwen3-coder:latest", 4096))},
+                     ["ps"], Limits(4096, None, None, LOADED), id="implicit-latest"),
+        pytest.param("hf.co/user/model",
+                     {"ps": _running(("model:latest", 8192), ("hf.co/user/model:latest", 4096))},
+                     ["ps"], Limits(4096, None, None, LOADED), id="path"),
+        pytest.param("qwen3-coder:30b", {"ps": _running(("qwen3-coder:latest", 4096))},
+                     ["ps", "show"], Limits(32768, None, None, MAXIMUM), id="other-tag-loaded"),
+        pytest.param("m", {"ps": _running(("m:latest", None))}, ["ps", "show"],
+                     Limits(32768, None, None, MAXIMUM), id="loaded-without-figure"),
+        pytest.param("m", {"ps": _running(), "show": {"model_info": {}, "details": {}}},
+                     ["ps", "show"], UNKNOWN, id="no-maximum"),
+        pytest.param("m", {"ps": ollama_http.refused(500, "busy")}, ["ps"], UNKNOWN, id="ps-500"),
+        pytest.param("m", {"ps": httpx.ConnectError("refused")}, ["ps"], UNKNOWN, id="no-server"),
+        pytest.param("m", {"ps": _running(), "show": ollama_http.refused(404, "not found")},
+                     ["ps", "show"], UNKNOWN, id="show-404"),
+    ],
+)
+async def test_ollama_served_limit(monkeypatch, wrapped, model, metadata, asked, expected):
+    """Baseline regression: neither the loaded context nor the model's maximum is reported."""
+    server = OllamaServer(**metadata).patch(monkeypatch)
+    provider = make_provider("ollama")
+
+    limits = await provider_limits(wrap(provider) if wrapped else provider, model)
+
+    assert (server.lookups, server.chats) == (asked, [])
+    assert limits == expected
+
+
+@pytest.mark.asyncio
+@both_protocols
+async def test_ollama_attempt_rendering(monkeypatch, loguru_caplog, protocol):
+    """Baseline regression: the count is of the raw history. A prediction is made without a
+    request, before and after the model's driver is known, and equals what is then sent."""
+    broken = [*MESSAGES, {"role": "assistant", "content": "", "tool_calls": [
+        {"id": "c", "type": "function", "function": {"name": "bash", "arguments": "{broken"}}]}]
+    parts = _ollama_parts(protocol)
+    parts.insert(4, {"role": "assistant", "tool_calls": [ollama_http.call("bash", {})]})
+    server = OllamaServer(ollama_http.stream(line("ok"), _done(1, 1))).patch(monkeypatch)
+    provider = make_provider("ollama", chat_protocol=protocol)
+
+    before = provider_request_chars(provider, "m", broken, TOOLS)
+    assert (server.requests, loguru_caplog.only("WARNING").messages) == ([], [])
+    out = await collect(provider, "stream", broken)
+    asked = len(server.requests)
+    after = provider_request_chars(provider, "m", broken, TOOLS)
+
+    assert _ollama_sent(server) == [parts]
+    assert (before, after) == (chars(*parts), chars(*parts))
+    assert [u.request_chars for u in out.facts] == [chars(*parts)]
+    assert len(server.requests) == asked
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("second", ["reply", "refusal"])
+async def test_ollama_fallback_rendering(monkeypatch, second):
+    """Baseline regression: after the native parser fails, the figures are the XML attempt's.
+    The request is the one that was asked for, though the history grows while the model is
+    looked up; and the next request starts on the native path again."""
+    entered, release = asyncio.Event(), asyncio.Event()
+
+    async def held_show(body):
+        entered.set()
+        await release.wait()
+        return httpx.Response(200, json=ollama_http.show("qwen3"))
+
+    server = OllamaServer(
+        ollama_http.stream({"error": "XML syntax error on line 1: unexpected EOF"}),
+        ollama_http.stream(line("ok"), _done(500, 3)) if second == "reply"
+        else ollama_http.refused(400, NUMBERED),
+        show=held_show,
+    ).patch(monkeypatch)
+    provider = make_provider("ollama")
+    history = list(MESSAGES)
+
+    request = asyncio.create_task(collect(provider, "stream", history))
+    await asyncio.wait({request, asyncio.create_task(entered.wait())},
+                       return_when=asyncio.FIRST_COMPLETED)
+    history.append({"role": "user", "content": "sonradan"})
+    release.set()
+    out = await request
+
+    native, xml = _ollama_parts("ollama"), _ollama_parts("xml")
+    assert _ollama_sent(server) == [native, xml]
+    assert chars(*native) != chars(*xml)
+    if second == "reply":
+        assert out.facts == [Usage(500, 3, None, None, Stop.END, chars(*xml))]
+    else:
+        assert type(out.error) is ContextOverflow
+        assert (out.error.window, out.error.request) == (4096, 8215)
+        assert out.error.request_chars == chars(*xml)
+    assert provider_request_chars(provider, "m", MESSAGES, TOOLS) == chars(*native)
+
+
+@pytest.mark.asyncio
+@both_protocols
+async def test_interleaved_ollama_requests(monkeypatch, protocol):
+    """Baseline regression: no facts. The second request runs whole between the first one's tool
+    call and its last event, and neither takes the other's figures, timings or stop."""
+    first_call = line(calls=[ollama_http.call(*READ)]) if protocol == "ollama" else line(READ_XML)
+    held = HeldBody(ndjson(first_call), ndjson(_done(2078, 4, 2074)))
+    other = [{"role": "user", "content": "kısa"}]
+    quick = line("yarım", done=True, done_reason="length", prompt_eval_count=10, eval_count=2,
+                 prompt_eval_cached_count=0, prompt_eval_duration=1, eval_duration=2,
+                 load_duration=3)
+    OllamaServer(
+        lambda body: ollama_http.stream(quick) if body["messages"] == other
+        else httpx.Response(200, stream=held)
+    ).patch(monkeypatch)
+    provider = make_provider("ollama", chat_protocol=protocol)
+
+    first, second = await run_between(
+        collect(provider, "stream"), held, collect(provider, "stream", other, None)
+    )
+
+    assert (first.error, second.error) == (None, None)
+    assert (first.calls, second.text) == ([READ], "yarım")
+    assert first.old == [_old(2078, 4)]
+    assert second.old == [{"total_tokens": 12, "prompt_tokens": 10, "completion_tokens": 2,
+                           "prompt_eval_ns": 1, "eval_ns": 2, "load_ns": 3}]
+    assert first.facts == [
+        Usage(2078, 4, None, 2074, Stop.TOOL_CALLS, chars(*_ollama_parts(protocol)))
+    ]
+    assert second.facts == [Usage(10, 2, None, 0, Stop.LENGTH, chars(*other))]

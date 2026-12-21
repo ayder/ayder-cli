@@ -1,6 +1,8 @@
 """Ollama provider routed through per-family chat drivers."""
 
+import copy
 import json
+from collections.abc import Mapping
 from contextlib import aclosing
 from typing import Any, AsyncGenerator, Dict, List, Literal, Optional
 
@@ -9,24 +11,64 @@ from ollama import AsyncClient, ChatResponse, ResponseError
 from ollama._client import _copy_messages, _copy_tools
 from ollama._types import ChatRequest
 
+from ayder_cli.context.facts import UNKNOWN_LIMITS, ContextOverflow, Limits, Stop
 from ayder_cli.core.reasoning import validate_effort
 from ayder_cli.log import get_logger
 from ayder_cli.providers.base import (
     AIProvider,
     NormalizedStreamChunk,
+    RequestFacts,
     ToolCallDef,
+    available_size_refusal,
+    rendered_chars,
+    reported_int,
 )
 from ayder_cli.providers.impl.ollama_drivers._errors import (
     OllamaServerToolBug,
     classify_ollama_error,
 )
 from ayder_cli.providers.impl.ollama_drivers.base import ChatDriver, DriverMode
+from ayder_cli.providers.impl.ollama_drivers.generic_xml import GenericXMLDriver
 from ayder_cli.providers.impl.ollama_drivers.registry import DriverRegistry
 from ayder_cli.providers.impl.ollama_inspector import OllamaInspector
 
 logger = get_logger("llm")
 
 ThinkOption = bool | Literal["low", "medium", "high"] | None
+
+_STOPS: Mapping[str, Stop] = {"stop": Stop.END, "length": Stop.LENGTH}
+
+# What the server says with ``shift`` off when the prompt leaves no room for a reply
+# (Ollama v0.40.25, llm/llama_server.go:2805). It names no figures.
+_NO_ROOM = "the prompt is longer than the context length currently available to the model"
+
+
+def _request_error(error: str, status: int, request_chars: int) -> Exception:
+    """The exception for an error the server sent, as an HTTP status or inside the stream (-1)."""
+    failure = ResponseError(error, status)
+    message = failure.error  # the SDK takes it out of a JSON body, whatever its type
+    if status not in (400, -1) or not isinstance(message, str):
+        return failure
+    if _NO_ROOM in message:
+        return ContextOverflow(message, request_chars=request_chars)
+    return available_size_refusal(message, request_chars) or failure
+
+
+def _tagged(name: str | None) -> str:
+    """``name`` with the tag the server fills in where none is given."""
+    name = name or ""
+    return name if ":" in name.rsplit("/", 1)[-1] else f"{name}:latest"
+
+
+def _read_facts(facts: RequestFacts, event: dict[str, Any], tool_calls: list) -> None:
+    """Take in one event as the server sent it: the SDK's type has no cached count."""
+    facts.add(
+        prompt=(event.get("prompt_eval_count"),),
+        completion=(event.get("eval_count"),),
+        cached=event.get("prompt_eval_cached_count"),
+        reason=event.get("done_reason"),
+        calls=tool_calls,
+    )
 
 
 class OllamaProvider(AIProvider):
@@ -59,6 +101,41 @@ class OllamaProvider(AIProvider):
             logger.opt(exception=True).warning("Failed to list Ollama models")
             return []
 
+    async def limits(self, model: str) -> Limits:
+        """The context ``model`` is loaded with, or its own maximum while it is not loaded."""
+        try:
+            for row in (await self._client.ps()).models:
+                names = [_tagged(name) for name in (row.model, row.name) if name]
+                if _tagged(model) in names and (window := reported_int(row.context_length)):
+                    return Limits(window, None, None, {"window": "loaded by the server"})
+            details = (await self._client.show(model)).modelinfo or {}
+        except (ResponseError, ConnectionError, httpx.HTTPError, ValueError):
+            return UNKNOWN_LIMITS
+        for key, value in details.items():
+            if key.endswith(".context_length") and (window := reported_int(value)):
+                return Limits(window, None, None, {"window": "model maximum"})
+        return UNKNOWN_LIMITS
+
+    def request_chars(
+        self,
+        model: str,
+        messages: List[Dict[str, Any]],
+        tools: Optional[List[Dict[str, Any]]] = None,
+        options: Optional[Dict[str, Any]] = None,
+    ) -> int:
+        """Characters of the first attempt at this request, as far as it is known now: a
+        model's driver is found by its first request, and until then counts as native."""
+        driver: ChatDriver | None = None
+        if self.config.chat_protocol != "ollama":
+            driver = GenericXMLDriver()
+        elif self._registry is not None:
+            driver = self._registry.peek(model)
+        if driver is not None and driver.mode is not DriverMode.NATIVE:
+            messages, tools = driver.render_tools_into_messages(messages, tools or []), None
+        return self._body_chars(
+            self._chat_body(model, self._convert_messages(messages, warn=False), tools, None)
+        )
+
     async def chat(
         self,
         messages: List[Dict[str, Any]],
@@ -76,6 +153,8 @@ class OllamaProvider(AIProvider):
             final.tool_calls.extend(chunk.tool_calls)
             if chunk.usage:
                 final.usage = chunk.usage
+            if chunk.facts:
+                final.facts = chunk.facts
         return final
 
     async def stream_with_tools(
@@ -103,6 +182,8 @@ class OllamaProvider(AIProvider):
                 self.config.chat_protocol,
             )
 
+        # The caller's lists may change while the model is looked up or an attempt fails.
+        messages, tools = copy.deepcopy(messages), copy.deepcopy(tools)
         driver = await self._registry.resolve(model, override=driver_override_name)
         logger.info("Ollama driver={} mode={} for {!r}", driver.name, driver.mode.value, model)
 
@@ -202,6 +283,8 @@ class OllamaProvider(AIProvider):
             async with aclosing(attempt) as chunks:
                 async for chunk in chunks:
                     yield chunk
+        except ContextOverflow:
+            raise
         except Exception as exc:
             logger.opt(exception=True).debug("Ollama stream raised; classifying error")
             classified = classify_ollama_error(exc)
@@ -224,18 +307,16 @@ class OllamaProvider(AIProvider):
             "load_ns": chunk.load_duration or 0,
         }
 
-    async def _post_chat(
-        self,
+    @staticmethod
+    def _chat_body(
         model: str,
         messages: list[dict[str, Any]],
         tools: list[dict[str, Any]] | None,
         think: ThinkOption,
-    ) -> AsyncGenerator[tuple[dict[str, Any], ChatResponse], None]:
-        """Send one chat request and yield its events: as the server sent them, and parsed.
+    ) -> dict[str, Any]:
+        """One attempt's request body, built by the SDK's request type.
 
-        The SDK's own chat() can send neither ``truncate`` nor ``shift`` and drops the cached
-        count from the reply. The body is still built by its request type, and the request goes
-        through its HTTP client, so the host, headers, timeouts and redirects stay the SDK's.
+        The SDK's own chat() can send neither ``truncate`` nor ``shift``.
         """
         body = ChatRequest(
             model=model,
@@ -249,17 +330,32 @@ class OllamaProvider(AIProvider):
         # while the reply is written: the server refuses, or stops the reply, instead.
         body["truncate"] = False
         body["shift"] = False
+        return body
 
+    @staticmethod
+    def _body_chars(body: dict[str, Any]) -> int:
+        return rendered_chars(body["messages"], body["tools"])
+
+    async def _post_chat(
+        self, body: dict[str, Any]
+    ) -> AsyncGenerator[tuple[dict[str, Any], ChatResponse], None]:
+        """Send one chat request and yield its events: as the server sent them, and parsed.
+
+        The request goes through the SDK's HTTP client, so the host, headers, timeouts and
+        redirects are the SDK's.
+        """
         async with self._client._client.stream("POST", "/api/chat", json=body) as response:
             try:
                 response.raise_for_status()
             except httpx.HTTPStatusError:
                 await response.aread()
-                raise ResponseError(response.text, response.status_code) from None
+                raise _request_error(
+                    response.text, response.status_code, self._body_chars(body)
+                ) from None
             async for line in response.aiter_lines():
                 event = json.loads(line)
                 if error := event.get("error"):
-                    raise ResponseError(error)
+                    raise _request_error(error, -1, self._body_chars(body))
                 yield event, ChatResponse(**event)
 
     async def _stream_native(
@@ -279,6 +375,8 @@ class OllamaProvider(AIProvider):
                     if self._chunk_committed(chunk):
                         committed = True
                     yield chunk
+        except ContextOverflow:
+            raise
         except Exception as exc:
             logger.opt(exception=True).debug("Ollama native stream raised; evaluating fallback")
             if (
@@ -308,8 +406,14 @@ class OllamaProvider(AIProvider):
     ) -> AsyncGenerator[NormalizedStreamChunk, None]:
         # Let Ollama size the context window from the model itself (recent
         # versions do this automatically); do not force num_ctx.
-        ollama_tools = self._convert_tools(tools) if tools else None
-        ollama_messages = self._convert_messages(messages)
+        body = self._chat_body(
+            model,
+            self._convert_messages(messages),
+            self._convert_tools(tools) if tools else None,
+            think,
+        )
+        facts = RequestFacts(_STOPS, self._body_chars(body))
+        reported = False
 
         # Tool-call ids must be unique across the WHOLE stream. Ollama sends
         # each parallel tool call complete in its own chunk, and the chat loop
@@ -319,10 +423,8 @@ class OllamaProvider(AIProvider):
         # concatenated and the later names discarded.
         call_seq = 0
 
-        async with aclosing(
-            self._post_chat(model, ollama_messages, ollama_tools, think)
-        ) as events:
-            async for _, chunk in events:
+        async with aclosing(self._post_chat(body)) as events:
+            async for event, chunk in events:
                 msg = chunk.message
                 tool_calls = []
                 if msg.tool_calls:
@@ -338,13 +440,19 @@ class OllamaProvider(AIProvider):
                         )
                         call_seq += 1
 
+                _read_facts(facts, event, tool_calls)
+                last = bool(chunk.done) and not reported
+                reported = reported or last
                 yield NormalizedStreamChunk(
                     content=msg.content or "",
                     reasoning=msg.thinking or "",
                     tool_calls=tool_calls,
                     raw_chunk=chunk,
                     usage=self._usage_mapping(chunk),
+                    facts=facts.usage() if last else None,
                 )
+        if not reported:  # the stream ended without its last event
+            yield NormalizedStreamChunk(facts=facts.usage())
 
     async def _stream_in_content(
         self,
@@ -364,6 +472,8 @@ class OllamaProvider(AIProvider):
                     if self._chunk_committed(chunk):
                         committed = True
                     yield chunk
+        except ContextOverflow:
+            raise
         except Exception as exc:
             logger.opt(exception=True).debug("Ollama in-content stream raised; evaluating fallback")
             if (
@@ -395,16 +505,16 @@ class OllamaProvider(AIProvider):
         # Let Ollama size the context window from the model itself; do not
         # force num_ctx.
         formatted_messages = driver.render_tools_into_messages(messages, tools or [])
-        ollama_messages = self._convert_messages(formatted_messages)
+        body = self._chat_body(model, self._convert_messages(formatted_messages), None, think)
+        facts = RequestFacts(_STOPS, self._body_chars(body))
 
         raw_content = ""
         raw_thinking = ""
         display_filter = driver.display_filter()
 
-        async with aclosing(
-            self._post_chat(model, ollama_messages, None, think)
-        ) as events:
-            async for _, chunk in events:
+        async with aclosing(self._post_chat(body)) as events:
+            async for event, chunk in events:
+                _read_facts(facts, event, [])
                 msg = chunk.message
                 content_text = msg.content or ""
                 thinking_text = msg.thinking or ""
@@ -428,11 +538,12 @@ class OllamaProvider(AIProvider):
                         usage=self._usage_mapping(chunk),
                     )
 
+        # Only the whole text says whether it holds calls, so the stop is named after it.
         final_calls = driver.parse_tool_calls(raw_content, raw_thinking)
-        if final_calls:
-            yield NormalizedStreamChunk(tool_calls=final_calls)
+        facts.add(calls=final_calls)
+        yield NormalizedStreamChunk(tool_calls=final_calls, facts=facts.usage())
 
-    def _convert_messages(self, messages: List[Dict[str, Any]]) -> list:
+    def _convert_messages(self, messages: List[Dict[str, Any]], *, warn: bool = True) -> list:
         """Convert OpenAI-format messages to ollama SDK-compatible format.
 
         The ollama SDK's _copy_messages() runs each dict through:
@@ -471,11 +582,12 @@ class OllamaProvider(AIProvider):
                         try:
                             args = json.loads(args)
                         except (json.JSONDecodeError, ValueError):
-                            logger.warning(
-                                "Malformed tool arguments for '{}': "
-                                "{} chars — replacing with empty dict",
-                                name, len(args),
-                            )
+                            if warn:  # a request, not a count of one
+                                logger.warning(
+                                    "Malformed tool arguments for '{}': "
+                                    "{} chars — replacing with empty dict",
+                                    name, len(args),
+                                )
                             args = {}
                     if not isinstance(args, dict):
                         args = {}
