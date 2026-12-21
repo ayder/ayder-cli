@@ -20,13 +20,21 @@ import httpx
 import httpx2
 import openai
 import pytest
+import zhipuai
+from dashscope import Generation
+from dashscope.legacy_1x.api_entities.dashscope_response import (
+    DashScopeAPIResponse,
+    GenerationResponse,
+)
 from google import genai
 from google.genai import errors as genai_errors
 from google.genai import types
+from zhipuai.api_resource.chat.completions import Completions
 
 from ayder_cli.context.facts import ContextOverflow, Limits, Stop, Usage
 from ayder_cli.providers.base import provider_limits, provider_request_chars
 from ayder_cli.providers.impl.ollama_drivers.generic_xml import GenericXMLDriver
+from ayder_cli.providers.impl.qwen import QwenStreamError
 from tests.providers import ollama_http
 from tests.providers.facts_suite import (
     MESSAGES,
@@ -35,6 +43,7 @@ from tests.providers.facts_suite import (
     TOOLS,
     ChatServer,
     HeldBody,
+    HeldEntry,
     Reply,
     chars,
     collect,
@@ -920,3 +929,341 @@ async def test_interleaved_google_requests(monkeypatch):
     assert first.facts == [Usage(1000, 70, 20, 800, Stop.LENGTH, chars(*GOOGLE_PARTS))]
     assert second.facts == [Usage(10, 2, None, None, Stop.TOOL_CALLS, chars(
         {"role": "user", "parts": [{"text": "kısa"}]}))]
+
+
+# -- Qwen: DashScope's own response types, scripted at Generation.call -----------------------------
+
+
+def _qwen(message=None, finish=None, usage=None, *, status=200, error="") -> GenerationResponse:
+    """One response the way the SDK builds it from the server's answer."""
+    choice = {"message": {"role": "assistant", "content": "", **(message or {})}}
+    if finish is not None:
+        choice["finish_reason"] = finish
+    return GenerationResponse.from_api_response(DashScopeAPIResponse(
+        status_code=status, request_id="r", code="InvalidParameter" if error else "",
+        message=error, output={"choices": [choice]} if status == 200 else None, usage=usage,
+        headers={},
+    ))
+
+
+def _fragment(arguments, call_id="", name=None, index=0) -> dict:
+    """A tool call, whole or in part: DashScope and GLM name it in the first part only."""
+    function = {"arguments": arguments} | ({"name": name} if name else {})
+    return {"tool_calls": [
+        {"index": index, "id": call_id, "type": "function", "function": function}]}
+
+
+def _whole_calls(*calls: tuple[str, dict]) -> dict:
+    return {"tool_calls": [
+        {"index": n, "id": f"call_{n}", "type": "function",
+         "function": {"name": name, "arguments": json.dumps(arguments)}}
+        for n, (name, arguments) in enumerate(calls)
+    ]}
+
+
+_QWEN_USAGE = {"input_tokens": 120, "output_tokens": 8}
+_QWEN_CALL_PARTS = [
+    _fragment('{"file_path": ', "call_0", "read_file"), _fragment('"a.py"}'),
+    _fragment('{"path": ', "call_1", "file_explorer", 1), _fragment('"."}', index=1),
+]
+
+
+def _qwen_reply(name, usage, *, finish="stop", reported=_QWEN_USAGE) -> Reply:
+    return Reply(
+        name, CONSTRUCTED, usage, text="tamam",
+        stream=[_qwen({"content": "ta"}, "null"), _qwen({"content": "mam"}, finish, reported)],
+        whole=_qwen({"content": "tamam"}, finish, reported),
+    )
+
+
+QWEN_REPLIES = [
+    _qwen_reply("stop", Usage(120, 8, None, None, Stop.END)),
+    _qwen_reply("no-usage", Usage(None, None, None, None, Stop.END), reported=None),
+    _qwen_reply("no-input-count", Usage(None, 8, None, None, Stop.END),
+                reported={"output_tokens": 8}),
+    _qwen_reply("no-output-count", Usage(120, None, None, None, Stop.END),
+                reported={"input_tokens": 120, "output_tokens": 0}),
+    _qwen_reply("length", Usage(120, 8, None, None, Stop.LENGTH), finish="length"),
+    _qwen_reply("unknown-stop", Usage(120, 8, None, None, Stop.OTHER), finish="content_filter"),
+    _qwen_reply("no-stop", Usage(120, 8, None, None, None), finish=None),
+    Reply("incremental-calls", CONSTRUCTED, Usage(120, 8, None, None, Stop.TOOL_CALLS),
+          calls=(READ, LIST),
+          stream=[*(_qwen(part, "null") for part in _QWEN_CALL_PARTS),
+                  _qwen(None, "tool_calls", _QWEN_USAGE)],
+          whole=_qwen(_whole_calls(READ, LIST), "tool_calls", _QWEN_USAGE)),
+]
+
+
+class QwenServer:
+    """Stands in at ``Generation.call``, the SDK's one entry, and answers with its own types."""
+
+    def __init__(self, *replies: Any) -> None:
+        self._replies, self.chats = replies, []
+
+    def __call__(self, **kwargs: Any) -> Any:
+        self.chats.append(kwargs)
+        reply = self._replies[min(len(self.chats), len(self._replies)) - 1]
+        reply = reply(kwargs) if callable(reply) else reply
+        return iter(reply) if isinstance(reply, list) else reply
+
+    def patch(self, monkeypatch) -> QwenServer:
+        monkeypatch.setattr(Generation, "call", self)
+        return self
+
+
+def _sent(server: Any) -> list:
+    return [[*chat["messages"], *chat["tools"]] for chat in server.chats]
+
+
+@pytest.mark.asyncio
+@both_modes
+@both_wrappings
+@pytest.mark.parametrize("reply", QWEN_REPLIES, ids=lambda r: r.id)
+async def test_qwen_replies(monkeypatch, mode, wrapped, reply):
+    """Baseline regression: the driver reports nothing about a request. The SDK fills a missing
+    count with 0, so on this driver a 0 is not a figure."""
+    server = QwenServer(reply.whole if mode == "chat" else reply.stream).patch(monkeypatch)
+    provider = make_provider("qwen", base_url=None)
+
+    await check_reply(
+        wrap(provider) if wrapped else provider, reply, mode, lambda: _sent(server),
+        [*MESSAGES, *TOOLS],
+    )
+
+
+# -- GLM: chat completions through ZhipuAI's client over httpx --------------------------------------
+
+
+def _glm_whole(message: dict, finish: str | None, usage: dict | None) -> dict:
+    return {"id": "c", "model": "m", "created": 0, "usage": usage, "choices": [
+        {"index": 0, "finish_reason": finish, "message": {"role": "assistant", **message}}]}
+
+
+def _glm_reply(name, usage, *, finish="stop", reported=_PLAIN) -> Reply:
+    return Reply(
+        name, CONSTRUCTED, usage, text="tamam",
+        stream=[_event({"content": "tamam"}), _event({}, finish),
+                *([_event(usage=reported)] if reported else [])],
+        whole=_glm_whole({"content": "tamam"}, finish, reported),
+        old_chat={"total_tokens": reported["total_tokens"]} if reported else None,
+    )
+
+
+GLM_REPLIES = [
+    _glm_reply("stop-then-usage", Usage(120, 8, 3, 64, Stop.END),
+               reported=_tokens(120, 8, cached=64, reasoning=3)),
+    _glm_reply("no-details", Usage(120, 8, None, None, Stop.END)),
+    _glm_reply("no-usage", Usage(None, None, None, None, Stop.END), reported=None),
+    _glm_reply("length", Usage(120, 8, None, None, Stop.LENGTH), finish="length"),
+    _glm_reply("filtered", Usage(120, 8, None, None, Stop.OTHER), finish="sensitive"),
+    _glm_reply("no-stop", Usage(120, 8, None, None, None), finish=None),
+    Reply("parallel-calls", CONSTRUCTED, Usage(120, 8, None, None, Stop.TOOL_CALLS),
+          calls=(READ, LIST),
+          stream=[*(_event(part) for part in _QWEN_CALL_PARTS), _event({}, "tool_calls"),
+                  _event(usage=_PLAIN)],
+          whole=_glm_whole({"content": None, **_whole_calls(READ, LIST)}, "tool_calls", _PLAIN),
+          old_chat={"total_tokens": 128}),
+]
+
+
+def _glm_server(monkeypatch, *replies) -> ChatServer:
+    server = ChatServer(httpx, *replies)
+    real = zhipuai.ZhipuAI
+    monkeypatch.setattr(
+        zhipuai, "ZhipuAI", lambda **kwargs: real(**kwargs, http_client=server.blocking_client())
+    )
+    return server
+
+
+def _glm_stream(*events: dict, done: bool = True) -> httpx.Response:
+    return httpx.Response(200, headers={"content-type": "text/event-stream"},
+                          content=_sse(*events, done=done))
+
+
+def _glm_provider():
+    return make_provider("glm", api_key="id.secret")  # the SDK signs a token with the secret
+
+
+@pytest.mark.asyncio
+@both_modes
+@both_wrappings
+@pytest.mark.parametrize("reply", GLM_REPLIES, ids=lambda r: r.id)
+async def test_glm_replies(monkeypatch, mode, wrapped, reply):
+    """Baseline regression: the usage event without choices is dropped and the stop is not read."""
+    server = _glm_server(monkeypatch, httpx.Response(200, json=reply.whole) if mode == "chat"
+                         else _glm_stream(*reply.stream))
+    provider = _glm_provider()
+
+    await check_reply(
+        wrap(provider) if wrapped else provider, reply, mode, lambda: _sent(server),
+        [*MESSAGES, *TOOLS],
+    )
+
+
+# -- Qwen and GLM: errors, copies and threads -------------------------------------------------------
+
+_RANGE = "Range of input length should be [1, 129024]"
+_OVER = f"{_RANGE}, but got 250000"
+_GLM_LONG = "Prompt exceeds max length"
+
+
+def _glm_error(code, message=_GLM_LONG) -> dict:
+    return {"error": {"code": code, "message": message}}
+
+
+NATIVE_REFUSALS = [
+    # id, driver, modes, reply, message, expected figures
+    ("qwen", "qwen", MODES, lambda mode: _qwen(status=400, error=_OVER), _OVER,
+     {"window": 129024, "request": 250000}),
+    ("qwen-after-text", "qwen", ("stream",),
+     lambda mode: [_qwen({"content": "yarım"}, "null"), _qwen(status=400, error=_OVER)], _OVER,
+     {"window": 129024, "request": 250000, "text": "yarım"}),
+    ("glm-text-code", "glm", MODES, lambda mode: httpx.Response(400, json=_glm_error("1261")),
+     _GLM_LONG, {}),
+    ("glm-number-code", "glm", MODES, lambda mode: httpx.Response(400, json=_glm_error(1261)),
+     _GLM_LONG, {}),
+    ("glm-stream-text-code", "glm", ("stream",),
+     lambda mode: _glm_stream(_glm_error("1261"), done=False), _GLM_LONG, {}),
+    ("glm-stream-number-code", "glm", ("stream",),
+     lambda mode: _glm_stream(_event({"content": "yarım"}), _glm_error(1261), done=False),
+     _GLM_LONG, {"text": "yarım"}),
+    ("glm-stream-nested", "glm", ("stream",),
+     lambda mode: _glm_stream({"error": _glm_error("1261")}, done=False), _GLM_LONG, {}),
+]
+
+
+def _native(monkeypatch, driver: str, reply: Any) -> tuple[Any, Any]:
+    """A scripted server and a fresh provider; a single Qwen response also ends a stream."""
+    if driver == "glm":
+        return _glm_server(monkeypatch, reply), _glm_provider()
+
+    def answer(kwargs):
+        return [reply] if kwargs.get("stream") and not isinstance(reply, list) else reply
+
+    return QwenServer(answer).patch(monkeypatch), make_provider("qwen", base_url=None)
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("wrapper", ["bare", "retry-on", "retry-off"])
+@pytest.mark.parametrize(
+    "driver, mode, reply, message, expected",
+    [pytest.param(driver, mode, *rest, id=f"{name}-{mode}")
+     for name, driver, modes, *rest in NATIVE_REFUSALS for mode in modes],
+)
+async def test_native_sdk_refusals(
+    monkeypatch, loguru_caplog, wrapper, driver, mode, reply, message, expected
+):
+    """Baseline regression: a refusal for length is the SDK's error or the driver's own, and the
+    Qwen driver logs it as a fault."""
+    server, provider = _native(monkeypatch, driver, reply(mode))
+    if wrapper != "bare":
+        provider = wrap(provider, enabled=wrapper == "retry-on")
+
+    await check_refusal(provider, mode, [*MESSAGES, *TOOLS], message=message, **expected)
+    assert len(server.chats) == 1
+    assert loguru_caplog.only("ERROR").messages == []
+
+
+@pytest.mark.asyncio
+@both_modes
+@pytest.mark.parametrize(
+    "driver, reply, errors",
+    [
+        pytest.param("qwen", lambda: _qwen(status=400, error=f"{_RANGE}, but got 0"),
+                     {"chat": RuntimeError, "stream": QwenStreamError}, id="qwen-below-range"),
+        pytest.param("qwen", lambda: _qwen(status=400, error=_RANGE),
+                     {"chat": RuntimeError, "stream": QwenStreamError}, id="qwen-range-alone"),
+        pytest.param("glm", lambda: httpx.Response(400, json=_glm_error("1210", "bad argument")),
+                     dict.fromkeys(MODES, zhipuai.APIRequestFailedError), id="glm-other-code"),
+        pytest.param("glm", lambda: httpx.Response(400, text="1261"),
+                     dict.fromkeys(MODES, zhipuai.APIRequestFailedError), id="glm-no-json"),
+    ],
+)
+async def test_native_sdk_non_length_errors(
+    monkeypatch, loguru_caplog, mode, driver, reply, errors
+):
+    """Preservation: an error that does not show the input was too long stays as it is."""
+    _, provider = _native(monkeypatch, driver, reply())
+
+    out = await collect(provider, mode)
+
+    assert type(out.error) is errors[mode]
+    logged = [m.split(":")[0] for m in loguru_caplog.only("ERROR").messages]
+    assert logged == (["Qwen streaming error"] if (driver, mode) == ("qwen", "stream") else [])
+
+
+def _hold_entry(monkeypatch, driver: str) -> HeldEntry:
+    """Hold the first request at the SDK's blocking entry, before the SDK reads its arguments."""
+    if driver == "qwen":
+        held = HeldEntry(Generation.call)
+        monkeypatch.setattr(Generation, "call", held)
+    else:
+        held = HeldEntry(Completions.create)
+        monkeypatch.setattr(
+            Completions, "create", lambda self, **kwargs: held(self, **kwargs)
+        )
+    return held
+
+
+def _native_replies(driver: str, mode: str) -> tuple[Any, Any]:
+    """A reply with two calls and a text reply cut for length, by the request's length."""
+    replies = {"qwen": (QWEN_REPLIES[-1], QWEN_REPLIES[4]), "glm": (GLM_REPLIES[-1], GLM_REPLIES[3])}
+    forms = [r.whole if mode == "chat" else r.stream for r in replies[driver]]
+    if driver == "glm":
+        forms = [httpx.Response(200, json=f) if mode == "chat" else _glm_stream(*f) for f in forms]
+    return forms[0], forms[1]
+
+
+def _scripted(monkeypatch, driver: str, mode: str) -> tuple[Any, Any]:
+    long, short = _native_replies(driver, mode)
+
+    def answer(chat):
+        return long if len(chat["messages"]) > 1 else short
+
+    if driver == "glm":
+        return _glm_server(monkeypatch, answer), _glm_provider()
+    return QwenServer(answer).patch(monkeypatch), make_provider("qwen", base_url=None)
+
+
+@pytest.mark.asyncio
+@both_modes
+@pytest.mark.parametrize("driver", ["qwen", "glm"])
+async def test_worker_attempt_snapshot(monkeypatch, driver, mode):
+    """Baseline regression: the worker thread reads the caller's own lists, which may have changed
+    by the time the SDK gets to them."""
+    server, provider = _scripted(monkeypatch, driver, mode)
+    held = _hold_entry(monkeypatch, driver)
+    history, offered = json.loads(json.dumps(MESSAGES)), list(TOOLS)
+
+    async def change():
+        history[1]["content"] = "başka"
+        history.append({"role": "user", "content": "sonradan"})
+        offered.clear()
+
+    out, _ = await run_between(collect(provider, mode, history, offered), held, change())
+
+    assert out.error is None
+    assert _sent(server) == [[*MESSAGES, *TOOLS]]
+    assert [u.request_chars for u in out.facts] == [chars(*MESSAGES, *TOOLS)]
+
+
+@pytest.mark.asyncio
+@both_modes
+@pytest.mark.parametrize("driver", ["qwen", "glm"])
+async def test_interleaved_qwen_and_glm_requests(monkeypatch, driver, mode):
+    """Baseline regression: no facts. The second request runs whole while the first one waits in
+    its worker, and neither takes the other's calls, figures or stop."""
+    _, provider = _scripted(monkeypatch, driver, mode)
+    held = _hold_entry(monkeypatch, driver)
+    other = [{"role": "user", "content": "kısa"}]
+
+    first, second = await run_between(
+        collect(provider, mode), held, collect(provider, mode, other, None)
+    )
+
+    assert (first.error, second.error) == (None, None)
+    assert (first.calls, second.text) == ([READ, LIST], "tamam")
+    assert first.facts == [
+        Usage(120, 8, None, None, Stop.TOOL_CALLS, chars(*MESSAGES, *TOOLS))
+    ]
+    assert second.facts == [Usage(120, 8, None, None, Stop.LENGTH, chars(*other))]

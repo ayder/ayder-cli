@@ -19,6 +19,7 @@ from ayder_cli.providers.base import (
     ToolCallDef,
     available_size_refusal,
     length_refusals,
+    read_chat_completion,
     reported_int,
 )
 
@@ -67,23 +68,6 @@ def _length_refusal(exc: APIError, request_chars: int) -> ContextOverflow | None
         request=_figure(_PROMPT, message) if requested is None else requested,
         request_chars=request_chars,
         request_is_prompt_only=requested is None,
-    )
-
-
-def _read_facts(facts: RequestFacts, reply: Any, tool_calls: List[ToolCallDef]) -> None:
-    """Take in one stream event or one whole response."""
-    usage = getattr(reply, "usage", None)
-    choices = getattr(reply, "choices", None)
-    facts.add(
-        prompt=(getattr(usage, "prompt_tokens", None),),
-        completion=(getattr(usage, "completion_tokens", None),),
-        reasoning=getattr(
-            getattr(usage, "completion_tokens_details", None), "reasoning_tokens", None
-        ),
-        # Part of prompt_tokens already.
-        cached=getattr(getattr(usage, "prompt_tokens_details", None), "cached_tokens", None),
-        reason=getattr(choices[0], "finish_reason", None) if choices else None,
-        calls=tool_calls,
     )
 
 
@@ -180,7 +164,7 @@ class OpenAIProvider(AIProvider):
             with length_refusals(APIError, refusal):
                 response = await self.client.chat.completions.create(**kwargs)
             reply = self._normalize_response(response)
-            _read_facts(facts, response, reply.tool_calls)
+            read_chat_completion(facts, response, reply.tool_calls)
             reply.facts = facts.usage()
             return reply
         except ContextOverflow:
@@ -268,7 +252,7 @@ class OpenAIProvider(AIProvider):
                     chunk_count += 1
 
                     normalized = self._normalize_chunk(chunk)
-                    _read_facts(facts, chunk, normalized.tool_calls)
+                    read_chat_completion(facts, chunk, normalized.tool_calls)
                     yield normalized
 
             if chunk_count == 0:

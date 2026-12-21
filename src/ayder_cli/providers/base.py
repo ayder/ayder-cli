@@ -96,6 +96,13 @@ def reported_int(value: Any) -> Optional[int]:
     return value if isinstance(value, int) and not isinstance(value, bool) else None
 
 
+def field_at(source: Any, *path: str) -> Any:
+    """The field at ``path`` of an SDK object or a plain mapping; None where a part is missing."""
+    for name in path:
+        source = source.get(name) if isinstance(source, Mapping) else getattr(source, name, None)
+    return source
+
+
 class RequestFacts:
     """Merges what the events of one request report into its one ``Usage``.
 
@@ -151,6 +158,21 @@ class RequestFacts:
             stop=self._stop(),
             request_chars=self._request_chars,
         )
+
+
+def read_chat_completion(facts: RequestFacts, reply: Any, tool_calls: List[ToolCallDef]) -> None:
+    """Take in one stream event or one whole response of the chat completions API."""
+    usage = getattr(reply, "usage", None)
+    choices = getattr(reply, "choices", None)
+    facts.add(
+        prompt=(field_at(usage, "prompt_tokens"),),
+        completion=(field_at(usage, "completion_tokens"),),
+        reasoning=field_at(usage, "completion_tokens_details", "reasoning_tokens"),
+        # Part of prompt_tokens already.
+        cached=field_at(usage, "prompt_tokens_details", "cached_tokens"),
+        reason=getattr(choices[0], "finish_reason", None) if choices else None,
+        calls=tool_calls,
+    )
 
 
 @contextmanager

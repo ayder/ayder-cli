@@ -9,6 +9,7 @@ from __future__ import annotations
 
 import asyncio
 import json
+import threading
 from collections.abc import Coroutine
 from dataclasses import dataclass, field
 from typing import Any
@@ -109,9 +110,11 @@ def wrap(inner: Any, *, enabled: bool = True, attempts: int = 3) -> RetryingProv
     return RetryingProvider(inner, retry, sleep=RecordingSleep())
 
 
-def _call_key(call: Any) -> Any:
+def _call_key(call: Any, joined: dict) -> Any:
+    """The driver's stream index, else its id; a fragment without either continues the last call."""
     index = getattr(call, "_stream_index", None)
-    return call.id if index is None else index
+    key = call.id if index is None else index
+    return next(reversed(joined), key) if key == "" else key
 
 
 async def collect(
@@ -144,7 +147,7 @@ def _gather(out: Outcome, joined: dict, chunk: Any) -> None:
     if chunk.facts is not None:
         out.facts.append(chunk.facts)
     for call in chunk.tool_calls:
-        entry = joined.setdefault(_call_key(call), {"id": call.id, "name": "", "arguments": ""})
+        entry = joined.setdefault(_call_key(call, joined), {"id": call.id, "name": "", "arguments": ""})
         entry["name"] = entry["name"] or call.name
         entry["arguments"] += call.arguments
 
@@ -168,9 +171,24 @@ class HeldBody(httpx.AsyncByteStream, httpx2.AsyncByteStream):
 
 
 
+class HeldEntry:
+    """Holds the first call of a blocking SDK entry in its worker thread, before the SDK runs."""
+
+    def __init__(self, entry: Any) -> None:
+        self._entry, self._loop, self._calls = entry, asyncio.get_running_loop(), 0
+        self.entered, self.release = asyncio.Event(), threading.Event()
+
+    def __call__(self, *args: Any, **kwargs: Any) -> Any:
+        self._calls += 1
+        if self._calls == 1:
+            self._loop.call_soon_threadsafe(self.entered.set)
+            self.release.wait()
+        return self._entry(*args, **kwargs)
+
+
 async def run_between(
-    first: Coroutine[Any, Any, Outcome], held: Any, second: Coroutine[Any, Any, Outcome]
-) -> tuple[Outcome, Outcome]:
+    first: Coroutine[Any, Any, Outcome], held: Any, second: Coroutine[Any, Any, Any]
+) -> tuple[Outcome, Any]:
     """Run ``second`` whole while ``first`` waits at ``held``, then let ``first`` finish."""
     task = asyncio.create_task(first)
     entered = asyncio.create_task(held.entered.wait())
@@ -205,3 +223,6 @@ class ChatServer:
 
     def http_client(self) -> Any:
         return self._lib.AsyncClient(transport=self._lib.MockTransport(self))
+
+    def blocking_client(self) -> Any:
+        return self._lib.Client(transport=self._lib.MockTransport(self))

@@ -19,6 +19,7 @@ from ayder_cli.providers.base import (
     NormalizedStreamChunk,
     RequestFacts,
     ToolCallDef,
+    field_at,
     length_refusals,
     rendered_chars,
     reported_int,
@@ -52,15 +53,14 @@ def _read_facts(facts: RequestFacts, reply: Any, tool_calls: List[ToolCallDef]) 
     """Take in one stream event or one whole response."""
     usage = getattr(reply, "usage_metadata", None)
     candidates = getattr(reply, "candidates", None)
-    reason = getattr(candidates[0], "finish_reason", None) if candidates else None
-    thoughts = getattr(usage, "thoughts_token_count", None)
+    thoughts = field_at(usage, "thoughts_token_count")
     facts.add(
-        prompt=(getattr(usage, "prompt_token_count", None),),
+        prompt=(field_at(usage, "prompt_token_count"),),
         # The API counts the answer and the thinking apart.
-        completion=(getattr(usage, "candidates_token_count", None), thoughts),
+        completion=(field_at(usage, "candidates_token_count"), thoughts),
         reasoning=thoughts,
-        cached=getattr(usage, "cached_content_token_count", None),
-        reason=getattr(reason, "value", None),
+        cached=field_at(usage, "cached_content_token_count"),
+        reason=field_at(candidates[0], "finish_reason", "value") if candidates else None,
         calls=tool_calls,
     )
 
