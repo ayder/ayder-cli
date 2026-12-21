@@ -120,10 +120,33 @@ async def test_wrapper_forwards_driver_facts():
 
 
 @pytest.mark.asyncio
+async def test_lookup_timer_does_not_wait_for_the_driver():
+    """Baseline regression: a driver that goes on after its cancellation holds the caller up, who
+    then gets its late answer."""
+    cancelled, release = asyncio.Event(), asyncio.Event()
+
+    class Stubborn(Scripted):
+        async def limits(self, model):
+            while not release.is_set():
+                try:
+                    await release.wait()
+                except asyncio.CancelledError:
+                    cancelled.set()
+            return SERVED
+
+    asked = asyncio.create_task(provider_limits(_wrap(Stubborn(), timeout=0.01), "m"))
+    await cancelled.wait()
+    answered = asked.done()
+    release.set()
+
+    assert (answered, await asked) == (True, UNKNOWN)
+
+
+@pytest.mark.asyncio
 async def test_lookup_timer_yields_unknown():
     """Baseline regression: the configured timeout bounds one whole lookup, and its expiry is
     "unknown", not an error."""
-    entered, ended = [], []
+    entered, ended = [], asyncio.Event()
 
     class Held(Scripted):
         async def limits(self, model):
@@ -131,12 +154,12 @@ async def test_lookup_timer_yields_unknown():
             try:
                 await asyncio.Event().wait()
             finally:
-                ended.append(model)
+                ended.set()
 
     limits = await provider_limits(_wrap(Held(), timeout=0.01), "m")
 
-    assert (entered, ended) == (["m"], ["m"])
-    assert limits == UNKNOWN
+    assert (entered, limits) == (["m"], UNKNOWN)
+    await ended.wait()  # the driver was told to stop
 
 
 @pytest.mark.asyncio

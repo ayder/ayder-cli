@@ -225,18 +225,28 @@ def _final_records(chunks: List[NormalizedStreamChunk]) -> List[NormalizedStream
     return [c for c in chunks if any(c is k for k in kept)]
 
 
-async def limits_within(provider: Any, model: str, seconds: float) -> Limits:
+async def limits_within(
+    provider: Any, model: str, seconds: float, lookups: set[asyncio.Task[Limits]]
+) -> Limits:
     """`provider`'s limits for `model`; unknown when the whole lookup takes longer than
     `seconds`. 0 = no limit. Only this timer's expiry is unknown: a TimeoutError the
-    driver raised itself is not ours to relabel."""
+    driver raised itself is not ours to relabel.
+
+    The lookup is a task of its own, so one that ignores its cancellation holds nobody
+    up: its answer goes nowhere, and `lookups` keeps it until it ends."""
+    lookup = asyncio.create_task(provider_limits(provider, model))
+    lookups.add(lookup)
+    lookup.add_done_callback(lookups.discard)
     guard = asyncio.timeout(seconds if seconds > 0 else None)
     try:
         async with guard:
-            return await provider_limits(provider, model)
+            return await asyncio.shield(lookup)
     except TimeoutError:
         if guard.expired():
             return UNKNOWN_LIMITS
         raise
+    finally:
+        lookup.cancel()  # does nothing to one that has ended
 
 
 async def _stall_guarded(
@@ -290,6 +300,7 @@ class RetryingProvider(AIProvider):
         self._slots = slots
         self._limit_from = limit_from
         self._request_timeout = request_timeout_seconds
+        self._lookups: set[asyncio.Task[Limits]] = set()
         self._retry = retry_config
         self._on_reconnect = on_reconnect
         self._sleep = sleep
@@ -325,7 +336,9 @@ class RetryingProvider(AIProvider):
 
     async def limits(self, model: str) -> Limits:
         """The driver's limits, once: no request slot and no retry, one timer for it all."""
-        return await limits_within(self._inner, model, self._request_timeout)
+        return await limits_within(
+            self._inner, model, self._request_timeout, self._lookups
+        )
 
     def request_chars(
         self,

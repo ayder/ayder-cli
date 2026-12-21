@@ -70,7 +70,9 @@ max_iterations = 0
 # so pick a value above the longest silence you expect.
 # The same value bounds one whole lookup of the model's limits (window, longest
 # reply), however many requests it takes. When it runs out the limits stay unknown;
-# the lookup is not retried and the chat goes on.
+# the lookup is not retried and the chat goes on. The exception is an anthropic
+# profile without max_output_tokens: it needs the longest reply from that lookup, so
+# its request is not sent. Set max_output_tokens to go on without the lookup.
 # request_timeout_seconds = 0
 agent_timeout = 1800               # seconds before a background agent is cancelled (30 min; reasoning+coding can be slow)
 # Tools the agents inherit. A coding harness needs file/shell/search (core),

@@ -39,6 +39,7 @@ class Lookup:
 
     def __init__(self, model: str) -> None:
         self.model = model
+        self.cancelled = asyncio.Event()  # it was told to stop, whether it does or not
         self.finished = asyncio.Event()
         self._answer = asyncio.get_running_loop().create_future()
 
@@ -48,14 +49,16 @@ class Lookup:
                 try:
                     return await asyncio.shield(self._answer)
                 except asyncio.CancelledError:
+                    self.cancelled.set()
                     if not stubborn:
                         raise
         finally:
             self.finished.set()
 
     async def release(self, limits: Limits) -> None:
-        """Answer, and return once the call has handed the answer over."""
-        self._answer.set_result(limits)
+        """Answer, and return once the driver's call has ended."""
+        if not self._answer.done():
+            self._answer.set_result(limits)
         await self.finished.wait()
 
 
@@ -72,6 +75,12 @@ class HeldDriver:
         lookup = Lookup(model)
         self.entered.put_nowait(lookup)
         return await lookup.result(self._stubborn)
+
+
+async def _all_answered() -> None:
+    """Return when no lookup runs any more, so an answer that could be published has been."""
+    if others := asyncio.all_tasks() - {asyncio.current_task()}:
+        await asyncio.wait(others)
 
 
 async def _parked(session) -> asyncio.Task:
@@ -116,6 +125,7 @@ async def test_switch_epoch_rejects_late_results(late):
     await third.release(_served(8192))
     await second.release(late)
     await first.release(late)
+    await _all_answered()
     session.record_reply(epoch, REPLY)  # a reply of the first A
 
     assert [first.model, second.model, third.model] == ["a", "b", "a"]
@@ -146,6 +156,7 @@ async def test_new_sequence_wakes_waiters(old_first, new):
     assert await waiter == new  # the first lookup may still be open here
     if not old_first:
         await initial.release(_served(32768))
+    await _all_answered()
 
     assert session.snapshot.limits == new
     assert not session.snapshot.pending
@@ -165,6 +176,7 @@ async def test_first_request_asks_again_once(name, lookups):
     session.start()
     await (await driver.entered.get()).release(_served(32768))
     epoch = session.snapshot.epoch
+    assert await session.wait(epoch) == _served(32768)
     session.record_reply(epoch, REPLY)
 
     session.request_ended(epoch)
@@ -172,6 +184,7 @@ async def test_first_request_asks_again_once(name, lookups):
         assert (session.snapshot.limits, session.snapshot.pending) == (UNKNOWN_LIMITS, True)
         await (await driver.entered.get()).release(_served(8192))
     session.request_ended(epoch)
+    await _all_answered()
 
     assert session.snapshot.limits == _served(8192 if lookups == 2 else 32768)
     assert (session.snapshot.pending, session.snapshot.reply) == (False, REPLY)
@@ -214,6 +227,61 @@ async def test_cancel_one_waiter_and_close():
     assert not {task for task in before if not task.done()} - {asyncio.current_task()}
 
 
+def _expiring(wrapped: bool) -> tuple:
+    """A lookup that ignores its cancellation, and a session with a deadline for it."""
+    driver = HeldDriver()
+    provider = wrap(driver, request_timeout_seconds=0.01) if wrapped else driver
+    return driver, _session(provider, timeout=0.01)
+
+
+both_wrappings = pytest.mark.parametrize("wrapped", [False, True], ids=["bare", "wrapped"])
+
+
+@pytest.mark.asyncio
+@both_wrappings
+async def test_an_expired_lookup_holds_nobody_up(wrapped):
+    """Baseline regression: a lookup that goes on after its deadline keeps its waiter, and its late
+    answer is published."""
+    driver, session = _expiring(wrapped)
+    session.start()
+    epoch = session.snapshot.epoch
+    waiter = asyncio.create_task(session.wait(epoch))
+    lookup = await driver.entered.get()
+    try:
+        await lookup.cancelled.wait()  # the deadline has passed, and the lookup goes on
+        assert (session.snapshot.limits, session.snapshot.pending) == (UNKNOWN_LIMITS, False)
+        assert await waiter == UNKNOWN_LIMITS
+
+        await lookup.release(_served(100))
+        assert await session.wait(epoch) == UNKNOWN_LIMITS
+        assert driver.calls == 1
+    finally:
+        await lookup.release(_served(100))
+        await session.aclose()
+
+
+@pytest.mark.asyncio
+@both_wrappings
+async def test_close_ends_an_expired_lookup(wrapped):
+    """Preservation: closing returns when the lookup that outlived its deadline has ended too."""
+    driver, session = _expiring(wrapped)
+    session.start()
+    lookup = await driver.entered.get()
+    await lookup.cancelled.wait()
+    order = []
+
+    async def close():
+        await session.aclose()
+        order.append("closed")
+
+    closing = asyncio.create_task(close())
+    await lookup.release(_served(100))
+    order.append("answered")
+    await closing
+
+    assert order == ["answered", "closed"]
+
+
 class Failing:
     calls = 0
 
@@ -229,7 +297,7 @@ class CancellingItself(Failing):
 
 
 @pytest.mark.asyncio
-@pytest.mark.parametrize("wrapped", [False, True], ids=["bare", "wrapped"])
+@both_wrappings
 @pytest.mark.parametrize(
     "case", ["sdk-401", "plugin-error", "plugin-cancel", "old-plugin", "timeout", "no-timeout"]
 )

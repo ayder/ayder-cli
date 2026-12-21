@@ -50,6 +50,8 @@ class FactsSession:
         self._running = False
         self._answered = asyncio.Event()  # of the newest lookup
         self._tasks: set[asyncio.Task[None]] = set()
+        # The drivers' own calls. One that ignores its cancellation outlives its task.
+        self._lookups: set[asyncio.Task[Limits]] = set()
         self._waiting: set[asyncio.Task[Any] | None] = set()
         self._first_request = True  # still to come in this epoch
         self._use(provider, model, driver, timeout)
@@ -77,6 +79,7 @@ class FactsSession:
         self._running = False
         self._retire()
         await asyncio.gather(*self._tasks, return_exceptions=True)
+        await asyncio.gather(*self._lookups, return_exceptions=True)
 
     @contextmanager
     def bound(self) -> Iterator[None]:
@@ -89,10 +92,7 @@ class FactsSession:
 
     def looks_up(self, driver: Any, model: str) -> bool:
         """Whether this session's lookups are about ``driver``'s ``model``."""
-        provider = self._provider
-        while isinstance(provider, RetryingProvider):
-            provider = provider._inner
-        return self._running and provider is driver and self._model == model
+        return self._running and self._provider is driver and self._model == model
 
     async def wait(self, epoch: int) -> Limits:
         """The limits, once the newest lookup of ``epoch`` has answered. Unknown when the session
@@ -131,11 +131,13 @@ class FactsSession:
             self._issue(epoch, self._snapshot.seq + 1)
 
     def _use(self, provider: Any, model: str, driver: object, timeout: object) -> None:
+        # A wrapper brings its own timeout; the session asks the driver inside it, with that
+        # one timer, and so keeps hold of the call.
+        while isinstance(provider, RetryingProvider):
+            timeout, provider = provider._request_timeout, provider._inner
         self._provider, self._model = provider, model
         self._driver = driver if isinstance(driver, str) else None
-        # The retry wrapper bounds a lookup itself.
-        bounded = isinstance(provider, RetryingProvider) or not isinstance(timeout, (int, float))
-        self._seconds = 0.0 if bounded else float(timeout)  # type: ignore[arg-type]
+        self._seconds = float(timeout) if isinstance(timeout, (int, float)) else 0.0
 
     def _retire(self) -> None:
         self._issue(
@@ -165,7 +167,7 @@ class FactsSession:
     ) -> None:
         limits = UNKNOWN_LIMITS
         try:
-            limits = await limits_within(provider, model, seconds)
+            limits = await limits_within(provider, model, seconds, self._lookups)
         except Exception:
             # The built-in drivers answer their client's errors with unknown limits; this is a
             # plugin's own fault, and it must not end the session.
