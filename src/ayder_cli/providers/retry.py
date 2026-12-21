@@ -5,15 +5,21 @@ import asyncio
 import enum
 import math
 import random
-from contextlib import AbstractAsyncContextManager, nullcontext
+from contextlib import AbstractAsyncContextManager, aclosing, nullcontext
 from contextvars import ContextVar
 from dataclasses import dataclass, field
 from datetime import datetime, timezone
 from email.utils import parsedate_to_datetime
 from typing import Any, AsyncGenerator, Callable, Dict, Iterable, List, Optional
 
+from ayder_cli.context.facts import UNKNOWN_LIMITS, ContextOverflow, Limits
 from ayder_cli.log import get_logger
-from ayder_cli.providers.base import AIProvider, NormalizedStreamChunk
+from ayder_cli.providers.base import (
+    AIProvider,
+    NormalizedStreamChunk,
+    provider_limits,
+    provider_request_chars,
+)
 from ayder_cli.providers.request_slots import LimitFrom, RequestSlots
 
 logger = get_logger("llm")
@@ -122,6 +128,9 @@ def classify_error(
     retry_on_names: Iterable[str] = (),
 ) -> RetryVerdict:
     """Return RETRYABLE if `exc` matches a known transient failure."""
+    # A request refused for its length is refused again, whatever the settings name.
+    if isinstance(exc, ContextOverflow):
+        return RetryVerdict.FATAL
     # An absent Ollama model cannot recover by retrying, even by configured name.
     if getattr(exc, "status_code", None) == 404 and any(
         cls.__name__ == "ResponseError" and cls.__module__.split(".", 1)[0] == "ollama"
@@ -205,19 +214,39 @@ def _is_meaningful(chunk: NormalizedStreamChunk) -> bool:
     return bool(chunk.content) or bool(chunk.reasoning) or bool(chunk.tool_calls)
 
 
+def _final_records(chunks: List[NormalizedStreamChunk]) -> List[NormalizedStreamChunk]:
+    """What an empty reply still reports: the last chunk with the old mapping and the last
+    with the facts, in stream order; the very last chunk when none has either."""
+    usage = [c for c in chunks if c.usage is not None][-1:]
+    facts = [c for c in chunks if c.facts is not None][-1:]
+    kept = usage + facts or chunks[-1:]
+    return [c for c in chunks if any(c is k for k in kept)]
+
+
+async def limits_within(provider: Any, model: str, seconds: float) -> Limits:
+    """`provider`'s limits for `model`; unknown when the whole lookup takes longer than
+    `seconds`. 0 = no limit. Only this timer's expiry is unknown: a TimeoutError the
+    driver raised itself is not ours to relabel."""
+    guard = asyncio.timeout(seconds if seconds > 0 else None)
+    try:
+        async with guard:
+            return await provider_limits(provider, model)
+    except TimeoutError:
+        if guard.expired():
+            return UNKNOWN_LIMITS
+        raise
+
+
 async def _stall_guarded(
     stream: AsyncGenerator[NormalizedStreamChunk, None], seconds: float
 ) -> AsyncGenerator[NormalizedStreamChunk, None]:
     """Yield from `stream`; raise ProviderStallTimeout when no chunk arrives
-    within `seconds` (time to the first chunk, then between chunks). 0 = off."""
-    if seconds <= 0:
-        async for chunk in stream:
-            yield chunk
-        return
+    within `seconds` (time to the first chunk, then between chunks). 0 = off.
+    Closes `stream` on every exit; a plugin's iterator may have nothing to close."""
     iterator = stream.__aiter__()
     try:
         while True:
-            guard = asyncio.timeout(seconds)
+            guard = asyncio.timeout(seconds if seconds > 0 else None)
             try:
                 async with guard:
                     chunk = await anext(iterator)
@@ -236,7 +265,7 @@ async def _stall_guarded(
 
 class RetryingProvider(AIProvider):
     """Decorator that wraps an inner AIProvider with retry + empty-response
-    recovery. Transparent w.r.t. chat / list_models.
+    recovery. Transparent w.r.t. chat / list_models / limits / request_chars.
 
     Retry invariant: we only retry while no meaningful chunk has been emitted
     to the outer consumer. Once a meaningful chunk passes through, the stream
@@ -292,6 +321,38 @@ class RetryingProvider(AIProvider):
     async def list_models(self) -> List[str]:
         return await self._inner.list_models()
 
+    async def limits(self, model: str) -> Limits:
+        """The driver's limits, once: no request slot and no retry, one timer for it all."""
+        return await limits_within(self._inner, model, self._request_timeout)
+
+    def request_chars(
+        self,
+        model: str,
+        messages: List[Dict[str, Any]],
+        tools: Optional[List[Dict[str, Any]]] = None,
+        options: Optional[Dict[str, Any]] = None,
+    ) -> int:
+        return provider_request_chars(self._inner, model, messages, tools, options)
+
+    def _attempt(
+        self,
+        messages: List[Dict[str, Any]],
+        model: str,
+        tools: Optional[List[Dict[str, Any]]],
+        options: Optional[Dict[str, Any]],
+        verbose: bool,
+    ) -> AbstractAsyncContextManager[AsyncGenerator[NormalizedStreamChunk, None]]:
+        """One request's guarded stream. Leaving the block closes it at once, the driver's
+        own stream included, so a slot held around the block is free only after that."""
+        return aclosing(
+            _stall_guarded(
+                self._inner.stream_with_tools(
+                    messages, model, tools=tools, options=options, verbose=verbose
+                ),
+                self._request_timeout,
+            )
+        )
+
     async def chat(self, *args, **kwargs) -> NormalizedStreamChunk:
         async with self._hold():
             return await self._inner.chat(*args, **kwargs)
@@ -305,13 +366,11 @@ class RetryingProvider(AIProvider):
         verbose: bool = False,
     ) -> AsyncGenerator[NormalizedStreamChunk, None]:
         if not self._retry.enabled:
-            async with self._hold():
-                async for chunk in _stall_guarded(
-                    self._inner.stream_with_tools(
-                        messages, model, tools=tools, options=options, verbose=verbose
-                    ),
-                    self._request_timeout,
-                ):
+            async with (
+                self._hold(),
+                self._attempt(messages, model, tools, options, verbose) as stream,
+            ):
+                async for chunk in stream:
                     yield chunk
             return
 
@@ -322,13 +381,11 @@ class RetryingProvider(AIProvider):
             try:
                 # One slot per attempt, taken before the stall guard starts (waiting
                 # for a slot is not a stall) and given back before any backoff sleep.
-                async with self._hold():
-                    async for chunk in _stall_guarded(
-                        self._inner.stream_with_tools(
-                            messages, model, tools=tools, options=options, verbose=verbose
-                        ),
-                        self._request_timeout,
-                    ):
+                async with (
+                    self._hold(),
+                    self._attempt(messages, model, tools, options, verbose) as stream,
+                ):
+                    async for chunk in stream:
                         if _is_meaningful(chunk):
                             committed = True
                             # Flush any usage-only prelude from this attempt first,
@@ -354,9 +411,9 @@ class RetryingProvider(AIProvider):
                         "{} attempts; yielding final usage-only chunk",
                         attempt + 1,
                     )
-                    # Yield the final usage-only chunk so token accounting survives.
-                    if usage_only_this_attempt:
-                        yield usage_only_this_attempt[-1]
+                    # Yield the final usage-only chunks so token accounting survives.
+                    for pending in _final_records(usage_only_this_attempt):
+                        yield pending
                     return
                 delay = compute_delay(self._retry, attempt)
                 logger.info(
@@ -373,6 +430,8 @@ class RetryingProvider(AIProvider):
                         logger.opt(exception=True).warning("on_reconnect hook raised")
                 continue
 
+            except ContextOverflow:
+                raise  # an expected outcome: never sent again, and not logged here
             except Exception as exc:  # noqa: BLE001 — we re-classify below
                 logger.opt(exception=True).debug("Provider stream raised; evaluating retry")
                 if committed:
