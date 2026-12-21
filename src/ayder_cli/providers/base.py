@@ -309,7 +309,8 @@ def _own_method(provider: Any, name: str) -> Any:
 
 
 class PreparedDriver(ABC):
-    """For a built-in driver that must know something before it can send a request.
+    """For a built-in driver that must know something before it can send a request, and for
+    the retry wrapper, which may have such a driver inside.
 
     Inheriting from this is what asks for the step: a plugin's own ``prepare`` is no such thing.
     """

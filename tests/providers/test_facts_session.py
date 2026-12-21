@@ -308,6 +308,62 @@ async def test_an_expired_lookup_is_told_again(wrapped):
         await session.aclose()
 
 
+async def _a_later_deadline() -> None:
+    """Return when a lookup that starts now has met the deadline of 0.01 s that others have too.
+    It ends the wait for those that were given none, which would otherwise last for ever."""
+    held = HeldDriver(stubborn=False)
+    assert await wrap(held, request_timeout_seconds=0.01).limits("m") == UNKNOWN_LIMITS
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize(
+    "outer, inner",
+    [
+        pytest.param(0.01, 0, id="inner-unlimited"),
+        pytest.param(0, 0.01, id="outer-unlimited"),
+        pytest.param(0.01, 60, id="outer-shorter"),
+    ],
+)
+async def test_nested_wrappers_keep_the_shortest_deadline(outer, inner):
+    """Baseline regression: the innermost wrapper's timeout counts, so its 0 or its longer one
+    takes the deadline of the profile away, and the late answer is published."""
+    driver = HeldDriver()
+    provider = wrap(wrap(driver, request_timeout_seconds=inner), request_timeout_seconds=outer)
+    session = _session(provider)
+    session.start()
+    epoch, waiter = session.snapshot.epoch, await _parked(session)
+    lookup = await driver.entered.get()
+    try:
+        await _a_later_deadline()
+        assert (session.snapshot.limits, session.snapshot.pending) == (UNKNOWN_LIMITS, False)
+        assert await waiter == UNKNOWN_LIMITS
+
+        await lookup.release(_served(57))
+        assert await session.wait(epoch) == UNKNOWN_LIMITS
+        assert driver.calls == 1
+    finally:
+        await lookup.release(_served(57))
+        await session.aclose()
+
+
+@pytest.mark.asyncio
+async def test_nested_wrappers_without_a_deadline():
+    """Preservation: 0 in every wrapper is no deadline, however long the lookup takes."""
+    driver = HeldDriver()
+    session = _session(wrap(wrap(driver)))
+    session.start()
+    waiter = await _parked(session)
+    lookup = await driver.entered.get()
+
+    await _a_later_deadline()
+    waited = session.is_waiting(waiter)
+    await lookup.release(_served(57))
+
+    assert waited
+    assert await waiter == _served(57)
+    await session.aclose()
+
+
 class Failing:
     calls = 0
 

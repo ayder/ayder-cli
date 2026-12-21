@@ -652,6 +652,9 @@ async def test_xml_prediction_logs_nothing(monkeypatch, loguru_caplog, wrapped):
     provider = make_provider("ollama", chat_protocol="xml")
     provider = wrap(provider) if wrapped else provider
 
+    # asyncio logs the start of the test's own event loop when an earlier test left the
+    # bridge from the standard library's logging installed.
+    loguru_caplog.records.clear()
     predicted = provider_request_chars(provider, "m", MESSAGES, tools)
     assert loguru_caplog.messages == []
     out = await collect(provider, "stream", tools=tools)
@@ -1666,7 +1669,7 @@ class OldPlugin:
 
 @pytest.mark.asyncio
 @both_modes
-@pytest.mark.parametrize("wrapper", ["bare", "retry-on", "retry-off"])
+@pytest.mark.parametrize("wrapper", ["bare", "retry-on", "retry-off", "nested"])
 async def test_legacy_registered_plugin(mode, wrapper):
     """Preservation, in the wrapper a baseline regression: a registered driver without the new
     methods answers as before, its limits are unknown, its request is counted as plain JSON and
@@ -1674,7 +1677,9 @@ async def test_legacy_registered_plugin(mode, wrapper):
     orchestrator = ProviderOrchestrator()
     orchestrator.register("old", f"{__name__}.OldPlugin")
     plugin = orchestrator.create(SimpleNamespace(driver="old"))
-    provider = plugin if wrapper == "bare" else wrap(plugin, enabled=wrapper == "retry-on")
+    provider = plugin if wrapper == "bare" else wrap(plugin, enabled=wrapper != "retry-off")
+    if wrapper == "nested":
+        provider = wrap(provider)
 
     out = await collect(provider, mode)
 

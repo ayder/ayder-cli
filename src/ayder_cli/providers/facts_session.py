@@ -20,7 +20,7 @@ from typing import Any
 
 from ayder_cli.context.facts import UNKNOWN_LIMITS, Limits, Usage
 from ayder_cli.log import get_logger
-from ayder_cli.providers.retry import RetryingProvider, limits_within
+from ayder_cli.providers.retry import RetryingProvider, limits_within, unwrapped
 
 logger = get_logger("llm")
 
@@ -133,8 +133,8 @@ class FactsSession:
     def _use(self, provider: Any, model: str, driver: object, timeout: object) -> None:
         # A wrapper brings its own timeout; the session asks the driver inside it, with that
         # one timer, and so keeps hold of the call.
-        while isinstance(provider, RetryingProvider):
-            timeout, provider = provider._request_timeout, provider._inner
+        if isinstance(provider, RetryingProvider):
+            provider, timeout = unwrapped(provider)
         self._provider, self._model = provider, model
         self._driver = driver if isinstance(driver, str) else None
         self._seconds = float(timeout) if isinstance(timeout, (int, float)) else 0.0

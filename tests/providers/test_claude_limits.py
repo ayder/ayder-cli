@@ -17,6 +17,7 @@ import pytest
 
 from ayder_cli.agents.definition import AgentDefinition
 from ayder_cli.application import runtime_factory
+from ayder_cli.context.facts import UNKNOWN_LIMITS
 from ayder_cli.core import config as config_module
 from ayder_cli.core.config import load_config_for_provider
 from ayder_cli.core.context import ProjectContext
@@ -82,7 +83,7 @@ def _caps(server: ChatServer) -> list[int]:
 
 @pytest.mark.asyncio
 @both_modes
-@pytest.mark.parametrize("wiring", ["direct", "retry-on", "retry-off"])
+@pytest.mark.parametrize("wiring", ["direct", "retry-on", "retry-off", "nested"])
 async def test_omitted_cap_waits_outside_slot(monkeypatch, mode, wiring):
     """Baseline regression: a request without a configured cap is sent with ayder's own 32768, and
     in a whole reply not sent at all."""
@@ -95,9 +96,11 @@ async def test_omitted_cap_waits_outside_slot(monkeypatch, mode, wiring):
 
     server, provider = _claude(models, answer)
     slots = RecordingSlots(trace)
+    if wiring == "nested":  # a registered driver may bring a wrapper of its own
+        provider = wrap(provider)
     if wiring != "direct":
         provider = wrap(
-            provider, enabled=wiring == "retry-on", request_timeout_seconds=60, slots=slots
+            provider, enabled=wiring != "retry-off", request_timeout_seconds=60, slots=slots
         )
     real = asyncio.timeout
 
@@ -160,6 +163,39 @@ async def test_unknown_cap_prevents_send(loguru_caplog, mode, answer, wrapped):
     assert "Set max_output_tokens" in str(out.error)
     assert (len(server.lookups), server.chats) == (1, [])
     assert loguru_caplog.only("ERROR").messages == []
+
+
+@pytest.mark.asyncio
+@both_modes
+async def test_nested_wrappers_end_the_wait_for_a_cap(mode):
+    """Baseline regression: a session drops the outer wrapper's deadline for the inner wrapper's 0.
+    Its request waits on, holds the only slot, and is sent when the late answer arrives."""
+    models = HeldModels(anthropic_model(max_tokens=64000))
+    server, driver = _claude(models)
+    slots = RequestSlots(1)
+    provider = wrap(wrap(driver), request_timeout_seconds=0.01, slots=slots)
+    session = FactsSession(provider, "m", driver="anthropic")
+
+    async def ask():
+        with session.bound():
+            return await collect(provider, mode)
+
+    session.start()
+    await models.entered.wait()
+    request = asyncio.create_task(ask())
+    # A lookup that starts later, with the same deadline, says when the session's has passed.
+    _, control = _claude(HeldModels(anthropic_model(max_tokens=1)))
+    assert await wrap(control, request_timeout_seconds=0.01).limits("m") == UNKNOWN_LIMITS
+    try:
+        assert (session.snapshot.pending, slots.in_use) == (False, 0)
+        assert "Set max_output_tokens" in str((await request).error)
+
+        models.release.set()
+        assert "Set max_output_tokens" in str((await ask()).error)
+        assert (server.chats, len(server.lookups)) == ([], 1)
+    finally:
+        models.release.set()
+        await session.aclose()
 
 
 _CONFIG = """config_version = "2.0"

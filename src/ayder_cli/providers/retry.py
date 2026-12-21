@@ -2,6 +2,7 @@
 from __future__ import annotations
 
 import asyncio
+import copy
 import enum
 import math
 import random
@@ -10,13 +11,14 @@ from contextvars import ContextVar
 from dataclasses import dataclass, field
 from datetime import datetime, timezone
 from email.utils import parsedate_to_datetime
-from typing import Any, AsyncGenerator, Callable, Dict, Iterable, List, Optional
+from typing import Any, AsyncGenerator, Awaitable, Callable, Dict, Iterable, List, Optional
 
 from ayder_cli.context.facts import UNKNOWN_LIMITS, ContextOverflow, Limits
 from ayder_cli.log import get_logger
 from ayder_cli.providers.base import (
     AIProvider,
     NormalizedStreamChunk,
+    PreparedDriver,
     prepared_provider,
     provider_limits,
     provider_request_chars,
@@ -288,7 +290,17 @@ async def _stall_guarded(
             await aclose()
 
 
-class RetryingProvider(AIProvider):
+def unwrapped(provider: Any) -> tuple[Any, float]:
+    """The driver inside every retry wrapper around it, and the shortest of the wrappers'
+    timeouts; 0 when none of them has one. A registered driver may bring its own wrapper."""
+    timeouts = []
+    while isinstance(provider, RetryingProvider):
+        timeouts.append(provider._request_timeout)
+        provider = provider._inner
+    return provider, min((seconds for seconds in timeouts if seconds > 0), default=0.0)
+
+
+class RetryingProvider(PreparedDriver, AIProvider):
     """Decorator that wraps an inner AIProvider with retry + empty-response
     recovery. Transparent w.r.t. chat / list_models / limits / request_chars.
 
@@ -349,9 +361,8 @@ class RetryingProvider(AIProvider):
 
     async def limits(self, model: str) -> Limits:
         """The driver's limits, once: no request slot and no retry, one timer for it all."""
-        return await limits_within(
-            self._inner, model, self._request_timeout, self._left_lookups
-        )
+        driver, seconds = unwrapped(self)
+        return await limits_within(driver, model, seconds, self._left_lookups)
 
     def request_chars(
         self,
@@ -361,6 +372,18 @@ class RetryingProvider(AIProvider):
         options: Optional[Dict[str, Any]] = None,
     ) -> int:
         return provider_request_chars(self._inner, model, messages, tools, options)
+
+    async def prepare(
+        self, model: str, lookup: Callable[[str], Awaitable[Limits]]
+    ) -> RetryingProvider:
+        """This wrapper with its driver prepared, for a wrapper around it that is about to
+        take a slot and start a timer of its own."""
+        driver = await prepared_provider(self._inner, model, lookup)
+        if driver is self._inner:
+            return self
+        ready = copy.copy(self)
+        ready._inner = driver
+        return ready
 
     async def _prepared(self, model: str) -> Any:
         """The driver for one request and all its attempts. Outside the slot and the stall
