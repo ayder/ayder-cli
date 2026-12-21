@@ -280,6 +280,12 @@ async def test_openai_and_deepseek_replies(monkeypatch, driver, mode, wrapped, r
                      Limits(1, None, None, {"window": "max_model_len"}), id="all-three"),
         pytest.param({"context_length": 3, "context_window": 2, "max_model_len": None},
                      Limits(2, None, None, {"window": "context_window"}), id="first-is-null"),
+        pytest.param({"max_model_len": 0, "context_window": 500, "max_output_tokens": 0},
+                     Limits(0, None, 0, {"window": "max_model_len",
+                                         "max_output": "max_output_tokens"}), id="zero"),
+        pytest.param({"max_model_len": -1, "context_window": True, "context_length": 500,
+                      "max_output_tokens": -1},
+                     Limits(500, None, None, {"window": "context_length"}), id="no-figures"),
         pytest.param(None, UNKNOWN, id="not-listed"),
         pytest.param(401, UNKNOWN, id="http-401"),
         pytest.param(404, UNKNOWN, id="http-404"),
@@ -586,8 +592,12 @@ MAXIMUM = {"window": "model maximum"}
                      ["ps"], Limits(4096, None, None, LOADED), id="path"),
         pytest.param("qwen3-coder:30b", {"ps": _running(("qwen3-coder:latest", 4096))},
                      ["ps", "show"], Limits(32768, None, None, MAXIMUM), id="other-tag-loaded"),
-        pytest.param("m", {"ps": _running(("m:latest", None))}, ["ps", "show"],
-                     Limits(32768, None, None, MAXIMUM), id="loaded-without-figure"),
+        pytest.param("m", {"ps": _running(("m:latest", None))}, ["ps"], UNKNOWN,
+                     id="loaded-without-figure"),
+        pytest.param("m", {"ps": _running(("m:latest", None), ("m:latest", 4096))}, ["ps"],
+                     Limits(4096, None, None, LOADED), id="second-row-has-the-figure"),
+        pytest.param("m", {"ps": _running(("m:latest", 0))}, ["ps"],
+                     Limits(0, None, None, LOADED), id="loaded-with-zero"),
         pytest.param("m", {"ps": _running(), "show": {"model_info": {}, "details": {}}},
                      ["ps", "show"], UNKNOWN, id="no-maximum"),
         pytest.param("m", {"ps": ollama_http.refused(500, "busy")}, ["ps"], UNKNOWN, id="ps-500"),
@@ -629,6 +639,28 @@ async def test_ollama_attempt_rendering(monkeypatch, loguru_caplog, protocol):
     assert (before, after) == (chars(*parts), chars(*parts))
     assert [u.request_chars for u in out.facts] == [chars(*parts)]
     assert len(server.requests) == asked
+
+
+@pytest.mark.asyncio
+@both_wrappings
+async def test_xml_prediction_logs_nothing(monkeypatch, loguru_caplog, wrapped):
+    """Baseline regression: counting a request whose schemas are not JSON logs the fault that its
+    sending reports. Both render the same text."""
+    tools = [{"type": "function", "function": {"name": "pick", "parameters": {
+        "type": "object", "properties": {"side": {"type": "string", "enum": {"left"}}}}}}]
+    server = OllamaServer(ollama_http.stream(line("ok"), _done(1, 1))).patch(monkeypatch)
+    provider = make_provider("ollama", chat_protocol="xml")
+    provider = wrap(provider) if wrapped else provider
+
+    predicted = provider_request_chars(provider, "m", MESSAGES, tools)
+    assert loguru_caplog.messages == []
+    out = await collect(provider, "stream", tools=tools)
+
+    assert "{'left'}" in server.chats[0]["messages"][0]["content"]
+    assert [u.request_chars for u in out.facts] == [predicted]
+    assert loguru_caplog.only("WARNING").messages == [
+        "Failed to serialize tool schemas; using str()"
+    ]
 
 
 @pytest.mark.asyncio
@@ -876,16 +908,22 @@ async def test_google_limits_and_errors(
 
 @pytest.mark.asyncio
 @pytest.mark.parametrize(
-    "answer",
+    "answer, expected",
     [
-        pytest.param(lambda _: httpx2.Response(404, json={"error": {"code": 404}}), id="http-404"),
-        pytest.param(lambda _: httpx2.Response(500, json={"error": {"code": 500}}), id="http-500"),
-        pytest.param(lambda _: httpx2.Response(200, json={"name": "models/m"}), id="no-figures"),
-        pytest.param(None, id="no-server"),
+        pytest.param(lambda _: httpx2.Response(404, json={"error": {"code": 404}}), UNKNOWN,
+                     id="http-404"),
+        pytest.param(lambda _: httpx2.Response(500, json={"error": {"code": 500}}), UNKNOWN,
+                     id="http-500"),
+        pytest.param(lambda _: httpx2.Response(200, json={"name": "models/m"}), UNKNOWN,
+                     id="no-figures"),
+        pytest.param(lambda _: httpx2.Response(200, json={"name": "models/m", "inputTokenLimit": 0}),
+                     Limits(None, 0, None, {"max_input": "input_token_limit"}), id="zero"),
+        pytest.param(None, UNKNOWN, id="no-server"),
     ],
 )
-async def test_google_unknown_limits(monkeypatch, answer):
-    """Baseline regression: nobody asks. A lookup that fails or names no figure is unknown."""
+async def test_google_unknown_limits(monkeypatch, answer, expected):
+    """Baseline regression: nobody asks. A lookup that fails or names no figure is unknown, and a
+    0 it names is a figure."""
     server = _google_server(monkeypatch)
 
     def respond(request):
@@ -899,7 +937,7 @@ async def test_google_unknown_limits(monkeypatch, answer):
     limits = await provider_limits(make_provider("google", base_url=None), "m")
 
     assert [path.split("/")[-2:] for path in server.lookups] == [["models", "m"]]
-    assert limits == UNKNOWN
+    assert limits == expected
 
 
 @pytest.mark.asyncio
@@ -1458,6 +1496,9 @@ async def test_anthropic_limits_and_refusal(
         pytest.param(lambda: anthropic_model(max_tokens=64000),
                      Limits(None, None, 64000, {"max_output": "max_tokens"}), id="no-window"),
         pytest.param(anthropic_model, UNKNOWN, id="neither"),
+        pytest.param(lambda: anthropic_model(max_input_tokens=0, max_tokens=0),
+                     Limits(0, None, 0, {"window": "max_input_tokens",
+                                         "max_output": "max_tokens"}), id="zero"),
         pytest.param(lambda: httpx2.Response(404, json=_anthropic_error("model: m")), UNKNOWN,
                      id="http-404"),
         pytest.param(lambda: httpx2.Response(401, json=_anthropic_error("invalid x-api-key")),
@@ -1465,8 +1506,8 @@ async def test_anthropic_limits_and_refusal(
     ],
 )
 async def test_anthropic_incomplete_limits(monkeypatch, answer, expected):
-    """Baseline regression for the first case, preservation for the others: what the server does
-    not say stays unknown, and the driver raises nothing."""
+    """Baseline regression for the cases with a figure, preservation for the others: what the
+    server does not say stays unknown, a 0 it says stays 0, and the driver raises nothing."""
     _anthropic_server(monkeypatch, listing=answer())
 
     assert await provider_limits(make_provider("anthropic"), "m") == expected

@@ -20,7 +20,7 @@ from ayder_cli.providers.base import (
     available_size_refusal,
     length_refusals,
     read_chat_completion,
-    reported_int,
+    served_limits,
 )
 
 logger = get_logger("llm")
@@ -109,21 +109,7 @@ class OpenAIProvider(AIProvider):
         except APIError:
             return UNKNOWN_LIMITS
         entry = next((m for m in listed or () if getattr(m, "id", None) == model), None)
-        source: Dict[str, str] = {}
-
-        def known(figure: str, fields: tuple[str, ...]) -> int | None:
-            for name in fields:
-                if value := reported_int(getattr(entry, name, None)):
-                    source[figure] = name
-                    return value
-            return None
-
-        return Limits(
-            window=known("window", _WINDOW_FIELDS),
-            max_input=None,
-            max_output=known("max_output", _OUTPUT_FIELDS),
-            source=source,
-        )
+        return served_limits(entry, window=_WINDOW_FIELDS, max_output=_OUTPUT_FIELDS)
 
     async def chat(
         self,

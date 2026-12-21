@@ -22,7 +22,7 @@ from ayder_cli.providers.base import (
     field_at,
     length_refusals,
     rendered_chars,
-    reported_int,
+    served_limits,
 )
 
 logger = get_logger("llm")
@@ -102,17 +102,8 @@ class GeminiProvider(AIProvider):
             entry = await self.client.aio.models.get(model=model)
         except _lookup_failures():
             return UNKNOWN_LIMITS
-        fields = {"max_input": "input_token_limit", "max_output": "output_token_limit"}
-        known = {
-            figure: value
-            for figure, name in fields.items()
-            if (value := reported_int(getattr(entry, name, None)))
-        }
-        return Limits(
-            window=None,
-            max_input=known.get("max_input"),
-            max_output=known.get("max_output"),
-            source={figure: fields[figure] for figure in known},
+        return served_limits(
+            entry, max_input=("input_token_limit",), max_output=("output_token_limit",)
         )
 
     def request_chars(

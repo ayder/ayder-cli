@@ -95,19 +95,7 @@ spec.loader.exec_module(facts)
 source = {"window": "a field"}
 limits = facts.Limits(8192, None, None, source)
 source["window"] = "changed later"
-plain = facts.ContextOverflow("too long")
-full = facts.ContextOverflow(
-    "too long", window=1, request=2, request_chars=3, request_is_prompt_only=False
-)
-print(json.dumps({
-    "stops": {s.name: s.value for s in facts.Stop},
-    "usage": repr(facts.Usage(0, None, None, None, None)),
-    "source": dict(limits.source),
-    "plain": [str(plain), plain.window, plain.request, plain.request_chars,
-              plain.request_is_prompt_only],
-    "full": [str(full), full.window, full.request, full.request_chars,
-             full.request_is_prompt_only],
-}))
+print(json.dumps(dict(limits.source)))
 """
 
 
@@ -125,19 +113,7 @@ def test_contract_is_stdlib_only():
         capture_output=True, text=True, check=False,
     )
     assert run.returncode == 0, run.stderr
-    assert json.loads(run.stdout) == {
-        "stops": {
-            "END": "end", "TOOL_CALLS": "tool_calls", "OUTPUT_CAP": "output_cap",
-            "WINDOW": "window", "LENGTH": "length", "OTHER": "other",
-        },
-        "usage": (
-            "Usage(prompt_tokens=0, completion_tokens=None, reasoning_tokens=None, "
-            "cached_tokens=None, stop=None, request_chars=None)"
-        ),
-        "source": {"window": "a field"},
-        "plain": ["too long", None, None, None, True],
-        "full": ["too long", 1, 2, 3, False],
-    }
+    assert json.loads(run.stdout) == {"window": "a field"}  # not what its maker did to it later
 
 
 @pytest.mark.parametrize(

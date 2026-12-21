@@ -23,6 +23,8 @@ from ayder_cli.providers.base import (
     length_refusals,
     rendered_chars,
     reported_int,
+    reported_limit,
+    served_limits,
 )
 from ayder_cli.providers.facts_session import request_limits
 
@@ -95,18 +97,7 @@ class ClaudeProvider(PreparedDriver, AIProvider):
             entry = await self.client.models.retrieve(model)
         except AnthropicError:
             return UNKNOWN_LIMITS
-        fields = {"window": "max_input_tokens", "max_output": "max_tokens"}
-        known = {
-            figure: value
-            for figure, name in fields.items()
-            if (value := reported_int(getattr(entry, name, None)))
-        }
-        return Limits(
-            window=known.get("window"),
-            max_input=None,
-            max_output=known.get("max_output"),
-            source={figure: fields[figure] for figure in known},
-        )
+        return served_limits(entry, window=("max_input_tokens",), max_output=("max_tokens",))
 
     def request_chars(
         self,
@@ -125,7 +116,7 @@ class ClaudeProvider(PreparedDriver, AIProvider):
         name = "max_output_tokens"
         if isinstance(self.config, Config) and name not in self.config.model_fields_set:
             return None
-        return reported_int(getattr(self.config, name, None)) or None
+        return reported_limit(getattr(self.config, name, None)) or None
 
     async def prepare(
         self, model: str, lookup: Callable[[str], Awaitable[Limits]]
@@ -137,11 +128,11 @@ class ClaudeProvider(PreparedDriver, AIProvider):
         cap = self._configured_cap()
         if cap is None:
             cap = (await request_limits(self, model, lookup)).max_output
-        if cap is None:
+        if cap is None or cap <= 0:  # a reported 0 is a figure, but no request can use it
             raise RuntimeError(
-                f"The longest reply of {model} is unknown: the server did not say, or could not "
-                "be asked. Set max_output_tokens in the [llm.<provider>] profile, or check its "
-                "API key and model."
+                f"The server gave no usable maximum length for a reply of {model}. "
+                "Set max_output_tokens to a positive number in the [llm.<provider>] profile, "
+                "or check its API key and model."
             )
         ready = copy.copy(self)
         ready._reply_cap = cap

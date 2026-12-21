@@ -41,6 +41,17 @@ class GenericXMLDriver(ChatDriver):
     fallback_driver = None
     supports_families = ()
 
+    def predict_messages(
+        self, messages: list[dict[str, Any]], tools: list[dict[str, Any]]
+    ) -> list[dict[str, Any]]:
+        if not tools:
+            return messages
+        try:
+            tool_schemas = json.dumps(tools, indent=2)
+        except (TypeError, ValueError, RecursionError):  # what json raises; the send reports it
+            tool_schemas = str(tools)
+        return self._with_instruction(messages, tool_schemas)
+
     def render_tools_into_messages(
         self, messages: list[dict[str, Any]], tools: list[dict[str, Any]]
     ) -> list[dict[str, Any]]:
@@ -52,7 +63,12 @@ class GenericXMLDriver(ChatDriver):
         except Exception:  # noqa: BLE001 - serialization safety net: arbitrary tool schemas fall back to str() on any dump failure
             logger.opt(exception=True).warning("Failed to serialize tool schemas; using str()")
             tool_schemas = str(tools)
+        return self._with_instruction(messages, tool_schemas)
 
+    @staticmethod
+    def _with_instruction(
+        messages: list[dict[str, Any]], tool_schemas: str
+    ) -> list[dict[str, Any]]:
         instruction = _XML_INSTRUCTION.format(tool_schemas=tool_schemas)
         output = list(messages)
         system_index = next(

@@ -21,7 +21,7 @@ from ayder_cli.providers.base import (
     ToolCallDef,
     available_size_refusal,
     rendered_chars,
-    reported_int,
+    reported_limit,
 )
 from ayder_cli.providers.impl.ollama_drivers._errors import (
     OllamaServerToolBug,
@@ -102,17 +102,26 @@ class OllamaProvider(AIProvider):
             return []
 
     async def limits(self, model: str) -> Limits:
-        """The context ``model`` is loaded with, or its own maximum while it is not loaded."""
+        """The context ``model`` is loaded with, or its own maximum while it is not loaded. A
+        server that does not say what it loaded the model with leaves that unknown: the maximum
+        can be far above it."""
         try:
-            for row in (await self._client.ps()).models:
-                names = [_tagged(name) for name in (row.model, row.name) if name]
-                if _tagged(model) in names and (window := reported_int(row.context_length)):
+            loaded = [
+                row for row in (await self._client.ps()).models
+                if _tagged(model) in [_tagged(name) for name in (row.model, row.name) if name]
+            ]
+            for row in loaded:
+                if (window := reported_limit(row.context_length)) is not None:
                     return Limits(window, None, None, {"window": "loaded by the server"})
+            if loaded:
+                return UNKNOWN_LIMITS
             details = (await self._client.show(model)).modelinfo or {}
         except (ResponseError, ConnectionError, httpx.HTTPError, ValueError):
             return UNKNOWN_LIMITS
         for key, value in details.items():
-            if key.endswith(".context_length") and (window := reported_int(value)):
+            if not key.endswith(".context_length"):
+                continue
+            if (window := reported_limit(value)) is not None:
                 return Limits(window, None, None, {"window": "model maximum"})
         return UNKNOWN_LIMITS
 
@@ -131,7 +140,7 @@ class OllamaProvider(AIProvider):
         elif self._registry is not None:
             driver = self._registry.peek(model)
         if driver is not None and driver.mode is not DriverMode.NATIVE:
-            messages, tools = driver.render_tools_into_messages(messages, tools or []), None
+            messages, tools = driver.predict_messages(messages, tools or []), None
         return self._body_chars(
             self._chat_body(model, self._convert_messages(messages, warn=False), tools, None)
         )

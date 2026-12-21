@@ -143,13 +143,14 @@ async def test_retries_keep_the_cap():
     "answer, wrapped",
     [
         pytest.param(lambda: anthropic_model(max_input_tokens=1000000), False, id="no-maximum"),
+        pytest.param(lambda: anthropic_model(max_tokens=0), True, id="maximum-of-zero"),
         pytest.param(lambda: status(401), False, id="http-401"),
         pytest.param(lambda: status(404), True, id="http-404-wrapped"),
         pytest.param(lambda: HeldModels(anthropic_model(max_tokens=64000)), True, id="too-late"),
     ],
 )
 async def test_unknown_cap_prevents_send(loguru_caplog, mode, answer, wrapped):
-    """Baseline regression: a request whose cap nobody knows is sent with 32768."""
+    """Baseline regression: a request without a usable cap is sent with 32768."""
     server, provider = _claude(answer())
     if wrapped:
         provider = wrap(provider, request_timeout_seconds=0.01)

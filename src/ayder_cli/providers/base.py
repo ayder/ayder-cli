@@ -96,6 +96,25 @@ def reported_int(value: Any) -> Optional[int]:
     return value if isinstance(value, int) and not isinstance(value, bool) else None
 
 
+def reported_limit(value: Any) -> Optional[int]:
+    """``value`` where it can be a limit, a reported 0 included, else None."""
+    limit = reported_int(value)
+    return limit if limit is not None and limit >= 0 else None
+
+
+def served_limits(entry: Any, **fields: Sequence[str]) -> Limits:
+    """The limits on ``entry``, a model's own record: for each figure of ``Limits``, the first
+    of its ``fields`` that reports one, which is then named as its source."""
+    figures: Dict[str, Optional[int]] = dict.fromkeys(("window", "max_input", "max_output"))
+    source: Dict[str, str] = {}
+    for figure, names in fields.items():
+        for name in names:
+            if (value := reported_limit(getattr(entry, name, None))) is not None:
+                figures[figure], source[figure] = value, name
+                break
+    return Limits(**figures, source=source)
+
+
 def field_at(source: Any, *path: str) -> Any:
     """The field at ``path`` of an SDK object or a plain mapping; None where a part is missing."""
     for name in path:

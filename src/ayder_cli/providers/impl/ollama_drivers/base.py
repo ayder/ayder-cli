@@ -42,6 +42,13 @@ class ChatDriver(ABC):
         """Inject tool schemas into messages for in-content drivers."""
         return messages
 
+    def predict_messages(
+        self, messages: list[dict[str, Any]], tools: list[dict[str, Any]]
+    ) -> list[dict[str, Any]]:
+        """What ``render_tools_into_messages`` returns, for a request that is only counted:
+        a driver that logs while it renders does not log here."""
+        return self.render_tools_into_messages(messages, tools)
+
     def parse_tool_calls(self, content: str, reasoning: str) -> list[ToolCallDef]:
         """Extract tool calls from model output for in-content drivers."""
         return []
