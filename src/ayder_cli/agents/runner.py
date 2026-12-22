@@ -18,7 +18,7 @@ from ayder_cli.agents.definition import AgentDefinition
 from ayder_cli.application.runtime_factory import SessionTags, create_agent_runtime
 from ayder_cli.log import get_logger
 from ayder_cli.providers import ProviderUnavailableError
-from ayder_cli.loops.chat_loop import ChatLoop, ChatLoopConfig
+from ayder_cli.loops.chat_loop import CONTEXT_OVERFLOW, ChatLoop, ChatLoopConfig
 
 logger = get_logger("agent")
 
@@ -295,10 +295,11 @@ class AgentRunner:
             if turn_status == "failed":
                 self.status = "error"
                 err = outcome.message or ""
-                logger.error(
-                    "run failed (turn outcome): agent='{}' run_id={} error_chars={}",
-                    self.agent_name, self.run_id, len(err),
-                )
+                if outcome.stage != CONTEXT_OVERFLOW:  # the loop has logged that one
+                    logger.error(
+                        "run failed (turn outcome): agent='{}' run_id={} error_chars={}",
+                        self.agent_name, self.run_id, len(err),
+                    )
                 content = self._final_message(messages[turn_start:])
                 return AgentRunOutcome(
                     "error", content, err, self._persist_note(task, "error", content, err),

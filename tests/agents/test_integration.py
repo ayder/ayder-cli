@@ -11,6 +11,7 @@ import pytest
 from ayder_cli.agents.catalog import AgentCatalog
 from ayder_cli.agents.registry import AgentRegistry
 from ayder_cli.agents.tool import create_agent_handler
+from ayder_cli.context.facts import ContextOverflow
 from ayder_cli.core import config
 from ayder_cli.core.config import load_config, load_config_for_provider
 from ayder_cli.core.result import ToolError
@@ -262,6 +263,7 @@ async def test_preserved_defaults_start_independent_histories(tmp_path, monkeypa
 
 
 ECHO = "task_id: TASK-1\ntask_preview: inspect"
+TOO_LONG = "this prompt does not fit into what the server has room for"
 
 
 def calls(*tools, text=""):
@@ -535,6 +537,45 @@ async def test_report_survives_blank_or_failed_final(
             "limit": "max_iterations",
         }
         assert expected[case] in result["error"]
+    await dispatch(request, 2)
+    await collect(request, 2, "fixed")
+
+
+@pytest.mark.asyncio
+async def test_overflow_is_run_local(tmp_path, monkeypatch, loguru_caplog):
+    """Baseline regression: a request too long for the model counts as a failed provider, which
+    refuses the agent's next task."""
+    folder, _, provider, request = session(
+        tmp_path, monkeypatch, [ContextOverflow(TOO_LONG)], [chunk("fixed")]
+    )
+    role(folder)
+    await dispatch(request)
+    payload = await result_of(request)
+
+    assert (payload["status"], payload["error_kind"]) == ("error", "run")
+    assert TOO_LONG in payload["error"]
+    problems = loguru_caplog.at_level("WARNING")
+    assert (len(problems), problems.channels) == (1, {"llm"})
+    await dispatch(request, 2)
+    await collect(request, 2, "fixed")
+    assert provider.calls == 2
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("status", ["refused", "error"])
+async def test_report_precedes_overflow(tmp_path, monkeypatch, status):
+    """Preservation (R5): the agent's own report decides the run; the refusal is added to it."""
+    folder, _, _, request = session(
+        tmp_path, monkeypatch,
+        [calls(report(status), text="working")], [ContextOverflow(TOO_LONG)], [chunk("fixed")],
+    )
+    role(folder)
+    await dispatch(request)
+    payload = await result_of(request)
+
+    assert (payload["status"], payload["error_kind"]) == (status, "run")
+    assert payload["error"].startswith("needs edits\n")
+    assert TOO_LONG in payload["error"]
     await dispatch(request, 2)
     await collect(request, 2, "fixed")
 

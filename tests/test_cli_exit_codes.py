@@ -21,9 +21,11 @@ import pytest
 
 from tests.cli_harness import session_factory
 from ayder_cli.cli_runner import _run_loop, run_command
+from ayder_cli.context.facts import ContextOverflow
 from ayder_cli.providers.base import NormalizedStreamChunk
 from tests.loops.test_chat_loop_errors import _Raising
 from tests.loops.test_chat_loop_guards import _Context, _Provider, _Registry
+from tests.loops.turn_fakes import ScriptedProvider, chunk
 
 
 @pytest.fixture(autouse=True)
@@ -65,6 +67,20 @@ def test_a_stream_error_exits_1(capsys):
     """Baseline regression: exit 0 today."""
     assert _exit_code(_Raising(RuntimeError("boom"))) == 1
     assert "Error: boom" in capsys.readouterr().err
+
+
+def test_overflow_exit_and_single_line(capsys):
+    """Baseline regression: the refusal's line breaks and the notice print several lines."""
+    refusal = ContextOverflow("the prompt is too long\nshorten it")
+
+    assert _exit_code(ScriptedProvider([chunk(content="half"), refusal])) == 1
+
+    printed = capsys.readouterr()
+    assert printed.err.splitlines() == [
+        "Error: the request is too long for the model: the prompt is too long shorten it. "
+        "The partial reply above was not saved."
+    ]
+    assert printed.out == "half\n"
 
 
 def test_the_max_iterations_stop_exits_1():

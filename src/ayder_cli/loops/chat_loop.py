@@ -28,6 +28,7 @@ from ayder_cli.application.execution_policy import (
     PermissionDeniedError,
     ToolRequest,
 )
+from ayder_cli.context.facts import ContextOverflow
 from ayder_cli.core.context_manager import ContextManager, truncate_tool_result
 from ayder_cli.core.result import ToolResultText, ToolSuccess
 from ayder_cli.log import emit_event, get_logger
@@ -87,8 +88,11 @@ class TurnOutcome:
 _UNREPORTED = object()  # the report's default: the receiver did not return
 _UNDESCRIBABLE_TEXT = "Error: the turn failed, and its error could not be described."
 _NO_OUTCOME_TEXT = "Error: internal error in the chat loop: the turn ended without an outcome."
+# The server refused the request for its length. It is a stage of its own, because the provider works.
+CONTEXT_OVERFLOW = "context_overflow"
 _STAGE_PREFIX = {
     "llm": "Error: ",
+    CONTEXT_OVERFLOW: "Error: the request is too long for the model: ",
     "context": "Error: the context manager failed: ",
     "hook": "Error: the pre-iteration hook failed: ",
     "tools": "Error: preparing the tool calls failed: ",
@@ -129,13 +133,28 @@ class _TurnEnd:
         return decided
 
 
+def _describe_overflow(exc: ContextOverflow) -> str:
+    """One line and one sentence: the server's figures, or its own words where one is missing."""
+    if exc.request is not None and exc.window is not None:
+        what = (
+            f"the prompt has {exc.request} tokens" if exc.request_is_prompt_only
+            else f"the prompt and the requested reply come to {exc.request} tokens"
+        )
+        return f"{what}, and the limit is {exc.window}."
+    words = " ".join(str(exc).split())
+    return words if not words or words.endswith((".", "!", "?")) else f"{words}."
+
+
 def _failure_message(stage: str, exc: BaseException) -> str:
     """The text a failed turn shows for ``exc`` raised at ``stage`` (R7a).
 
     An empty description reads as the exception's class name, so a bare
     ``CancelledError`` is not shown as ``Error: ``.
     """
-    description = _describe_llm_error(exc) if stage == "llm" else str(exc)
+    if isinstance(exc, ContextOverflow):
+        description = _describe_overflow(exc)
+    else:
+        description = _describe_llm_error(exc) if stage == "llm" else str(exc)
     return _STAGE_PREFIX[stage] + (description or type(exc).__name__)
 
 
@@ -503,15 +522,17 @@ class ChatLoop:
     def _announce_lost_partial_reply(self, end: "_TurnEnd") -> None:
         """Tell the user the partial reply they saw was not saved (D2), once.
 
-        A failure's message gets the notice as its second line, and the turn's end
-        reports it. A cancellation sends it as its own system message, guarded.
+        A failure's message gets the notice as its second line, or on its one line where the
+        request was too long, and the turn's end reports it. A cancellation sends it as its own
+        system message, guarded.
         """
         decided = end.decided
         if decided is None:
             return
         if decided.status == "failed":
+            gap = " " if decided.stage == CONTEXT_OVERFLOW else "\n"
             end.decided = TurnOutcome(
-                "failed", decided.stage, f"{decided.message}\n{_PARTIAL_REPLY_NOTICE}"
+                "failed", decided.stage, f"{decided.message}{gap}{_PARTIAL_REPLY_NOTICE}"
             )
         elif decided.status == "cancelled":
             self._guarded("partial reply notice", self.cb.on_system_message, _PARTIAL_REPLY_NOTICE)
@@ -1015,6 +1036,10 @@ class ChatLoop:
                     "Chat turn raised a stray cancellation (stage={})", failed_stage
                 )
                 end.decided = self._failed_by(failed_stage, exc)
+            except ContextOverflow as exc:
+                # An expected end, and the server's text stays out of the log.
+                llm_log.warning("Chat turn refused: the request is too long for the model")
+                end.decided = self._failed_by(CONTEXT_OVERFLOW, exc)
             except Exception as exc:  # noqa: BLE001 - the turn's boundary: any failure becomes the turn's failed outcome, never an escape
                 failed_stage = self._failure_stage(stage)
                 llm_log.opt(exception=True).error("Chat turn raised (stage={})", failed_stage)
