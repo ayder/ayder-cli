@@ -20,11 +20,13 @@ import pytest
 
 from ayder_cli.agents.catalog import AgentCatalog
 from ayder_cli.agents.contexts import load_contexts
+from ayder_cli.agents.definition import AgentDefinition
 from ayder_cli.agents.registry import AgentRegistry
 from ayder_cli.agents.tool import create_agent_handler, register_agent_tool
 from ayder_cli.core.config import load_config
 from ayder_cli.core.result import ToolError
 from ayder_cli.providers import provider_orchestrator
+from ayder_cli.providers.base import rendered_chars
 from ayder_cli.tools.registry import create_default_registry
 from tests.agents.test_integration import (
     KEPT,
@@ -371,16 +373,58 @@ async def test_first_list_after_a_resume(tmp_path, monkeypatch):
 
 
 class Uncountable(LimitedProvider):
-    """A plugin's driver whose own count of a request fails."""
+    """A plugin's driver whose own count of a request fails once it is ``closed``."""
+
+    closed = False
 
     def request_chars(self, model, messages, tools=None, options=None) -> int:
-        raise RuntimeError("no such model")
+        if self.closed:
+            raise RuntimeError("renderer closed")
+        return rendered_chars(messages, tools)
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("last", ["run", "compact"])
+async def test_a_driver_that_is_gone_at_the_end(tmp_path, monkeypatch, last):
+    """Baseline regression (R10): a driver that counted every request cannot any more when the
+    session closes. All that was kept is saved, also what has another driver, and after a resume
+    the size has the agent's tools, as that of its sibling with the same messages."""
+    local, remote = Uncountable([chunk("an answer")]), LimitedProvider([chunk("an answer")])
+    folder, registry, request = staffed(tmp_path, monkeypatch, local, remote)
+    role(folder, KEPT + '\nprovider="remote"', name="b")
+    keys = {}
+    for number, name in enumerate("ab", 1):
+        keys[name] = await kept_call(request, LONG, name=name)
+        await collect(request, number, "an answer")
+        if last == "compact":
+            assert set(await compact(registry, name)) == {"contexts"}
+    registry.catalog.create(AgentDefinition(name="c", description="Reviewer", system_prompt="ROLE_C"))
+    before = await sizes(request)
+    texts = [snapshot(registry, key).messages() for key in keys.values()]
+
+    local.closed = True
+    assert await sizes(request) == before
+    contexts, agents = await registry.finish_session()
+    saved = {"schema_version": 2, "agent_contexts": [one.to_record() for one in contexts]}
+    kept = load_contexts(json.loads(json.dumps(saved)))
+    assert [one.conversation.snapshot.messages() for one in kept] == texts
+    assert [one.name for one in agents] == ["c"]
+    _, request = resumed(registry, (kept, agents))
+    after = await sizes(request)
+    assert after["a", keys["a"]] == after["b", keys["b"]]
+    if last == "compact":
+        assert after == before
+    else:  # as long as what the server counted, and the reply
+        assert int(after["a", keys["a"]].strip("~").replace(",", "")) > local.sizes[0]
 
 
 @pytest.mark.asyncio
 async def test_a_failing_count_keeps_the_session(tmp_path, monkeypatch):
-    """Preservation: the conversations are there when the session closes."""
-    _, registry, request = staffed(tmp_path, monkeypatch, Uncountable([chunk("an answer")]))
+    """Preservation: a driver that never could count a request does not stop the session from
+    being saved either."""
+    local = Uncountable([chunk("an answer")])
+    local.closed = True
+    _, registry, request = staffed(tmp_path, monkeypatch, local)
     key = await kept_call(request, LONG)
     await registry._runs[1].finalized.wait()
     [kept], _ = await registry.finish_session()

@@ -194,9 +194,14 @@ class AgentRunner:
             ),
             callbacks=callbacks,
         )
-        if self._context:
-            self._context.render = loop.context.target().chars
+        # Asked as the work starts, and after each compaction.
+        loop.context.changed = lambda: self._count(loop)
         return rt, loop
+
+    def _count(self, loop: ChatLoop) -> None:
+        """Have the driver say how long the kept conversation is, while there is one."""
+        if self._context:
+            self._context.count(loop.request_chars())
 
     def compact(
         self, stopped: Callable[[], bool], recheck: Callable[[], Awaitable[None]]
@@ -298,6 +303,7 @@ class AgentRunner:
                 woken = True
             finally:
                 self._turn_task = None
+                self._count(chat_loop)
 
             outcome: Any = getattr(chat_loop, "outcome", None)
             turn_status = getattr(outcome, "status", None)

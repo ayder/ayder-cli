@@ -10,7 +10,7 @@ from pathlib import Path
 
 from ayder_cli.agents.definition import AGENT_NAME, AgentDefinition
 from ayder_cli.agents.worktree import Checkout
-from ayder_cli.context.budget import Budget, Render
+from ayder_cli.context.budget import Budget
 from ayder_cli.context.conversation import Conversation, Message
 from ayder_cli.core.context import _owned_private_dir, new_scratch_dir
 from ayder_cli.core.skills import conversation_of
@@ -25,8 +25,8 @@ class AgentContext:
     scratch_dir: Path | None
     conversation: Conversation = field(default_factory=Conversation)
     last_agent: str | None = None
-    # What a request of the agent has beside the text of the messages, such as its tools. It is
-    # counted when the session is saved, for the sizes shown after a resume.
+    # What a request of the agent has beside the text of the messages, such as its tools: less
+    # than nothing where its driver needs fewer characters than their JSON.
     added_chars: int = 0
 
     def copy(self) -> "AgentContext":
@@ -108,29 +108,22 @@ class LiveContext:
     setting_up: str | None = None
     restored_branch: bool = False
     checkout: Checkout | None = None
-    # How the last agent's driver counts a request, once one has worked on it in this session.
-    render: Render | None = None
 
-    def chars(self, view: list[Message]) -> int:
-        """The length of a request with ``view``. After a resume, with what an agent's tools came
-        to when the session was saved."""
-        if self.render:
-            return self.render(view)
-        return rendered_chars(view) + self.history.added_chars
-
-    def kept(self) -> AgentContext:
-        """What there is now, for the session file."""
-        now = self.history.conversation.snapshot
-        view = now.view()
-        # Without a count there is no size to show, and the driver may never have rendered one.
-        added = self.chars(view) - rendered_chars(view) if now.measured else 0
-        return replace(self.history.copy(), added_chars=added)
+    def count(self, chars: int | None) -> None:
+        """Take in how long the driver at work says a request is now. The sizes shown later and
+        the session file go by it, so they need no driver. None: it could not say."""
+        plain = rendered_chars(self.history.conversation.snapshot.view())
+        self.history.added_chars = 0 if chars is None else chars - plain
 
     @property
     def tokens(self) -> str:
         """The size of the conversation for the model it was last used with, as the status bar
         shows it: ``~`` before an estimate, and a dash before the first count."""
-        used, estimated = Budget(self.history.conversation, self.chars).used()
+
+        def chars(view: list[Message]) -> int:
+            return rendered_chars(view) + self.history.added_chars
+
+        used, estimated = Budget(self.history.conversation, chars).used()
         return "—" if used is None else f"{'~' if estimated else ''}{used:,}"
 
 

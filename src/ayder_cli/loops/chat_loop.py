@@ -724,6 +724,13 @@ class ChatLoop:
         """
         return _cancel_count() > cancels or not wanted()
 
+    def request_chars(self) -> int | None:
+        """How long a request with the conversation as it is now is. None if the driver fails to
+        count it."""
+        return self._guarded(
+            "Request size", lambda: self.context.target().chars(self.conversation.snapshot.view())
+        )
+
     async def compact(self) -> Compaction:
         """Fold the conversation, between two turns. Provider retries are announced as in one."""
         notice_token = retry_notice.set(self.cb.on_system_message)
