@@ -361,7 +361,7 @@ class ChatLoop:
         self.context = ContextRuntime(
             conversation, self.facts, self._target,
             tell=lambda line: self._display(self.cb.on_system_message, line),
-            stopped=lambda: self.cb.is_cancelled(),
+            stopped=self._is_cancelled,
             session_id=config.session_id, run_id=config.run_id,
         )
         # For the context tool.
@@ -701,20 +701,24 @@ class ChatLoop:
         limits it can go on with another model."""
         return self._unsent and not self.context.summarizing
 
-    def _outdated(self, revision: int, epoch: int, cancels: int) -> bool:
-        """Whether nobody wants the request of then any more: the turn was cancelled, by the flag
-        or its task, or its conversation cleared or given another model.
+    def _is_cancelled(self) -> bool:
+        """What the receiver says. As in ``_display``, a raise belongs to the UI wherever it is
+        asked."""
+        resting = self._batch_stage
+        self._batch_stage = "ui"
+        cancelled = self.cb.is_cancelled()
+        self._batch_stage = resting
+        return cancelled
+
+    @staticmethod
+    def _outdated(wanted: Callable[[], bool], cancels: int) -> bool:
+        """Whether a request is not ``wanted`` any more, or the turn's task was cancelled since.
 
         ``cancels`` is the task's count of then. A count alone proves nothing, since a recovered
         ``TaskGroup`` leaves one behind. During a request nothing of that kind runs in this task:
         the driver has its own.
         """
-        return (
-            self.cb.is_cancelled()
-            or _cancel_count() > cancels
-            or self.conversation.revision != revision
-            or self.facts.snapshot.epoch != epoch
-        )
+        return _cancel_count() > cancels or not wanted()
 
     async def compact(self) -> None:
         """Fold the conversation, between two turns. Provider retries are announced as in one."""
@@ -845,27 +849,23 @@ class ChatLoop:
 
                         stage = "llm"
                         admitted, reply_facts = self.facts.snapshot, None
-                        outdated = functools.partial(
-                            self._outdated, revision, admitted.epoch, _cancel_count()
-                        )
+                        wanted = self.context.wanted()
+                        outdated = functools.partial(self._outdated, wanted, _cancel_count())
 
                         try:
                             # Bound in this coroutine: the driver may wait for the session's lookup.
                             with self.facts.bound():
                                 target = await target.ready()
                                 sent_chars = target.chars(llm_messages)
-                                stage = "ui"
                                 if outdated():
                                     end.decided = TurnOutcome("cancelled")
                                     return
-                                stage = "llm"
                                 async_stream = target.stream(
-                                    llm_messages, verbose=self.config.verbose,
-                                    out=self.context.goes_out(revision),
+                                    llm_messages, wanted=wanted, sent=self.context.sent,
+                                    verbose=self.config.verbose,
                                 )
                                 async with closing(async_stream):
                                     async for chunk in async_stream:
-                                        stage = "ui"
                                         if outdated():
                                             break
                                         if chunk.usage is not None:
@@ -899,9 +899,9 @@ class ChatLoop:
                                             for tc in chunk.tool_calls:
                                                 started = assembler.add(tc)
                                                 if started is not None:
-                                                    stage = "ui"
                                                     if outdated():
                                                         break
+                                                    stage = "ui"
                                                     self._item_started(started[0], started[1], {})
                                                     stage = "internal"
 
@@ -919,7 +919,6 @@ class ChatLoop:
                             self.context.changed()
                             continue
 
-                        stage = "ui"
                         self._unsent = False
                         if outdated():
                             # A server may answer after all. Nothing keeps what came.

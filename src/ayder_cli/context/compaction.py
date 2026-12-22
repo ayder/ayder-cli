@@ -59,7 +59,7 @@ class Summary:
 
 # Sends the request with the model, tools and options in use. Raises ``ContextOverflow`` when the
 # server refuses it for its length, and the provider's own failure for anything else.
-Summarize = Callable[[list[Message]], Awaitable[Summary]]
+Summarize = Callable[[list[Message]], Awaitable[Summary | None]]
 
 
 class Status(Enum):
@@ -327,7 +327,7 @@ class Compactor:
                 return Status.INTERRUPTED, ""
             conversation.refused(refused, run.revision)
             return refused
-        if self._too_late(run):
+        if reply is None or self._too_late(run):
             return Status.INTERRUPTED, ""
         if reply.usage:
             conversation.measure(reply.usage, chars, run.revision, summary=True)

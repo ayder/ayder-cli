@@ -7,12 +7,15 @@ Environment: local-faked. Layer: unit.
 from __future__ import annotations
 
 import asyncio
+import gc
 
 import pytest
 
 from ayder_cli.context.conversation import SkillText
 from ayder_cli.loops.chat_loop import TurnOutcome
 from ayder_cli.providers.base import rendered_chars
+from ayder_cli.providers.request_slots import RequestSlots
+from ayder_cli.providers.retry import RetryConfig, RetryingProvider
 from tests.conversations import history
 from tests.loops.turn_fakes import (
     Late,
@@ -31,6 +34,7 @@ REPLIES = {
     "reasoning": chunk(reasoning="STALE"),
     "call": chunk(calls=[delta("c1", "read_file", '{"file_path": "STALE"}')]),
 }
+FAILURE = RuntimeError("STALE")
 ENDS = ("its task", "cancelled", "about to be cleared", "cleared")
 
 
@@ -73,16 +77,32 @@ class Turn:
             assert now.open_request is None
 
 
-@pytest.mark.parametrize("reply", REPLIES)
+def _unseen(run) -> list[dict]:
+    """What asyncio reports of errors that nobody looked at, once ``run()`` and its tasks are
+    gone."""
+    reports: list[dict] = []
+
+    async def watched() -> None:
+        asyncio.get_running_loop().set_exception_handler(lambda _, report: reports.append(report))
+        await run()
+
+    asyncio.run(watched())
+    FAILURE.__traceback__ = None  # or it keeps the task that it ended
+    gc.collect()
+    return reports
+
+
+@pytest.mark.parametrize("reply", [*REPLIES, "failure"])
 @pytest.mark.parametrize("how", ENDS)
 def test_a_late_reply_goes_nowhere(how, reply):
     """Baseline regression: a server that does not heed the cancellation answers. The reply is
     shown, stored and counted, after /clear in the new conversation, whose question it closes.
     Where only the task is cancelled, the call runs too, a second request follows, and whoever
-    cancelled the turn sees it end as if nobody had."""
+    cancelled the turn sees it end as if nobody had. A late failure is reported as a crash."""
     held = Stall()
     held.release = Late()
-    turn = Turn(LimitedProvider([held, REPLIES[reply]], [chunk("STALE, too")]))
+    late = REPLIES.get(reply, FAILURE)
+    turn = Turn(LimitedProvider([held, late], [chunk("STALE, too")]))
 
     async def run() -> None:
         task = asyncio.create_task(turn.loop.run())
@@ -94,7 +114,7 @@ def test_a_late_reply_goes_nowhere(how, reply):
         turn.check(how)
         assert turn.loop.llm.calls == 1 and task.cancelled()
 
-    asyncio.run(run())
+    assert _unseen(run) == []
 
 
 @pytest.mark.parametrize("fails", [False, True], ids=["answers", "fails"])
@@ -103,7 +123,7 @@ def test_a_late_summary_goes_nowhere(fails):
     place. A server that fails instead of answering hides the cancellation in the same way."""
     held = Stall()
     held.release = Late()
-    late = RuntimeError("reset") if fails else chunk("STALE")
+    late = FAILURE if fails else chunk("STALE")
     loop = make_loop(LimitedProvider([chunk("Fine.")], summaries=([held, late],)))
     loop.conversation.append({"role": "assistant", "content": "z" * 4000})
     before = loop.conversation.snapshot
@@ -117,7 +137,7 @@ def test_a_late_summary_goes_nowhere(fails):
         assert (loop.conversation.snapshot, loop.llm.kinds) == (before, ["summary"])
         assert loop.cb.system == ["The compaction was interrupted."] and task.cancelled()
 
-    asyncio.run(run())
+    assert _unseen(run) == []
 
 
 @pytest.mark.parametrize("reply", ["text", "call"])
@@ -150,6 +170,146 @@ def test_a_receiver_that_ends_the_turn_between_two_calls():
     turn.check("cleared")
     assert list(turn.loop.cb.starts_by_key()) == list(turn.loop.cb.completes_by_key())
     assert len(turn.loop.cb.of("on_tool_start")) == 1
+
+
+# ---- a retry that nobody waits for ---------------------------------------------------------------
+
+
+class Pause:
+    """The wait before a retry. ``then`` happens in it, and without one it does not end."""
+
+    def __init__(self, then=None) -> None:
+        self.entered, self.then = asyncio.Event(), then
+
+    async def __call__(self, seconds: float) -> None:
+        self.entered.set()
+        if self.then is None:
+            await asyncio.Event().wait()
+        self.then()
+
+
+class Counted(RequestSlots):
+    """Any number of slots. ``then`` happens as the ``nth`` is asked for."""
+
+    def __init__(self, nth: int = 0, then=lambda: None) -> None:
+        super().__init__()
+        self.nth, self.then, self.asked = nth, then, 0
+
+    def hold(self, limit_from=None):
+        self.asked += 1
+        if self.asked == self.nth:
+            self.then()
+        return super().hold(limit_from)
+
+
+def _retried(server: LimitedProvider, pause: Pause, slots: RequestSlots) -> RetryingProvider:
+    config = RetryConfig(jitter=False, retry_on_names=("ConnectionError",))
+    return RetryingProvider(server, config, sleep=pause, slots=slots)
+
+
+@pytest.mark.parametrize("late", ["failure", "nothing"])
+@pytest.mark.parametrize("kind", ["request", "summary"])
+def test_a_cancelled_request_is_not_tried_again(kind, late):
+    """Baseline regression: after the cancellation the server's answer is one that is asked for
+    again. The user reads that, and the turn waits for as long as the server names."""
+    held, pause, slots = Stall(), Pause(), Counted()
+    held.release = Late()
+    items = [held, *([ConnectionError("reset")] if late == "failure" else [])]
+    server = LimitedProvider(items, summaries=(items,))
+    loop = make_loop(_retried(server, pause, slots))
+    loop.conversation.append({"role": "assistant", "content": "z" * 4000})
+
+    async def run() -> None:
+        task = asyncio.create_task(loop.run() if kind == "request" else loop.compact())
+        await held.entered.wait()
+        task.cancel()
+        held.release.set()
+        asleep = asyncio.create_task(pause.entered.wait())
+        await asyncio.wait({task, asleep}, return_when=asyncio.FIRST_COMPLETED)
+        assert not pause.entered.is_set() and task.cancelled()
+        asleep.cancel()
+
+    asyncio.run(run())
+    assert loop.cb.system == ([] if kind == "request" else ["The compaction was interrupted."])
+    assert (server.kinds, slots.asked) == ([kind], 1)
+
+
+@pytest.mark.parametrize("when", ["notice", "pause"])
+def test_a_turn_that_ends_between_two_attempts_makes_no_other(when):
+    """Baseline regression: the receiver of the notice ends the turn, which waits all the same, or
+    the turn ends in the wait and still asks for a slot."""
+    server, slots = LimitedProvider([ConnectionError("reset")]), Counted()
+    pause = Pause(lambda: when == "notice" or turn.ends("cleared"))
+    turn = Turn(server)
+    turn.loop.llm = _retried(server, pause, slots)
+    if when == "notice":
+        turn.loop.cb.raises["on_system_message"] = lambda text: turn.ends("cleared")
+
+    run_turn(turn.loop)
+
+    assert pause.entered.is_set() == (when == "pause")
+    assert (server.calls, slots.asked) == (1, 1)
+    turn.check("cleared")
+
+
+# ---- a request that waited for its slot ----------------------------------------------------------
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("kind", ["request", "summary"])
+@pytest.mark.parametrize("signal", ["flag", "model", "conversation", "task"])
+async def test_each_signal_keeps_a_queued_request_here(signal, kind):
+    """Baseline regression (M:48, R4), but for the request with its conversation or its task gone:
+    once there is a slot the request goes out and counts, though nobody wants its answer. A
+    summary counts before it has a slot."""
+    server = LimitedProvider([chunk("STALE")], summaries=("STALE",))
+    slots = RequestSlots(1)
+    loop = make_loop(RetryingProvider(server, RetryConfig(), slots=slots))
+    loop.conversation.append({"role": "assistant", "content": "z" * 4000})
+    before, waiting = loop.conversation.snapshot.checkpoint, len(slots._waiters)
+
+    async with slots.hold():
+        task = asyncio.create_task(loop.run() if kind == "request" else loop.compact())
+        while len(slots._waiters) == waiting:
+            await asyncio.sleep(0)
+        if signal == "flag":
+            loop.cb.cancelled = True
+        elif signal == "model":
+            loop.facts.switch(loop.llm, "other")
+        elif signal == "conversation":
+            loop.conversation.invalidate()
+        else:
+            task.cancel()
+    await asyncio.wait({task})
+
+    progress = loop.conversation.snapshot.progress
+    assert (server.calls, progress.requests_since_compaction, loop.context.allowance.made) == (0, 0, 0)
+    assert task.cancelled() == (signal == "task") and slots.in_use == 0
+    assert loop.conversation.snapshot.checkpoint == before and "STALE" not in str(loop.cb.calls)
+    if kind == "request":
+        assert loop.outcome == TurnOutcome("cancelled")
+    else:
+        assert loop.cb.system == ["The compaction was interrupted."]
+
+
+@pytest.mark.parametrize("kind", ["request", "summary"])
+def test_a_receiver_that_fails_after_the_wait_is_not_the_provider(kind):
+    """Baseline regression: ``is_cancelled`` fails once there is a slot. The request goes out, and
+    for a summary the provider gets the blame."""
+    server = LimitedProvider([chunk("Fine.")], holds=1500)
+    slots = Counted(1 if kind == "request" else 2)
+    earlier = [{"role": "user", "content": "Hi"}, {"role": "assistant", "content": "z" * 3200}]
+    loop = make_loop(
+        RetryingProvider(server, RetryConfig(), slots=slots),
+        # The request with those is refused, so that a summary comes next.
+        messages=[*earlier * 2 * (kind == "summary"), {"role": "user", "content": "go"}],
+    )
+    slots.then = lambda: loop.cb.raises.update(is_cancelled=RuntimeError("no such widget"))
+
+    run_turn(loop)
+
+    assert server.kinds == ([] if kind == "request" else ["refused request"])
+    assert (loop.outcome.status, loop.outcome.stage) == ("failed", "ui")
 
 
 class Measuring(LimitedProvider):

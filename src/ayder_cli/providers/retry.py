@@ -35,11 +35,18 @@ retry_notice: ContextVar[Optional[Callable[[str], None]]] = ContextVar(
 )
 
 
-# Called right before a driver gets a request, at each attempt, once there is a slot for it.
-# What it raises keeps the request here.
-request_out: ContextVar[Optional[Callable[[], None]]] = ContextVar(
-    "ayder_request_out", default=None
+# Called wherever a request may have lost whoever waits for it: before and after a retry is told
+# and waited for, and with True right before a driver gets the request, once there is a slot for
+# it. What it raises ends the request here.
+request_check: ContextVar[Optional[Callable[[bool], None]]] = ContextVar(
+    "ayder_request_check", default=None
 )
+
+
+def _check(going: bool = False) -> None:
+    check = request_check.get()
+    if check is not None:
+        check(going)
 
 
 class RetryVerdict(enum.Enum):
@@ -361,6 +368,12 @@ class RetryingProvider(PreparedDriver, AIProvider):
         except Exception:  # noqa: BLE001 - notice boundary: a chat that cannot show the notice must not abort the retry
             logger.opt(exception=True).warning("Retry notice callback raised")
 
+    async def _back_off(self, reason: str, delay: float, attempt: int) -> None:
+        self._announce(reason, delay, attempt)
+        _check()  # the notice may have ended the turn
+        await self._sleep(delay)
+        _check()
+
     def _reason(self, exc: BaseException) -> str:
         limit = self._limit_from(exc) if self._limit_from is not None else None
         if limit:
@@ -416,9 +429,7 @@ class RetryingProvider(PreparedDriver, AIProvider):
     ) -> AbstractAsyncContextManager[AsyncGenerator[NormalizedStreamChunk, None]]:
         """One request's guarded stream. Leaving the block closes it at once, the driver's
         own stream included, so a slot held around the block is free only after that."""
-        out = request_out.get()
-        if out is not None and not isinstance(driver, RetryingProvider):  # that one says so itself
-            out()
+        _check(going=not isinstance(driver, RetryingProvider))  # that one says so itself
         return aclosing(
             _stall_guarded(
                 driver.stream_with_tools(
@@ -496,14 +507,14 @@ class RetryingProvider(PreparedDriver, AIProvider):
                     for pending in _final_records(usage_only_this_attempt):
                         yield pending
                     return
+                _check()
                 delay = compute_delay(self._retry, attempt)
                 logger.info(
                     "Empty response from provider; retrying in {:.2f}s "
                     "({} attempts left)",
                     delay, remaining,
                 )
-                self._announce("Empty response", delay, attempt)
-                await self._sleep(delay)
+                await self._back_off("Empty response", delay, attempt)
                 continue
 
             except ContextOverflow:
@@ -524,6 +535,7 @@ class RetryingProvider(PreparedDriver, AIProvider):
                         attempt + 1, type(exc).__name__,
                     )
                     raise
+                _check()
                 # The server's Retry-After wins over ayder's own backoff.
                 server_delay = retry_after_seconds(exc)
                 delay = (
@@ -535,8 +547,7 @@ class RetryingProvider(PreparedDriver, AIProvider):
                     "retrying in {:.2f}s ({} attempts left)",
                     type(exc).__name__, delay, remaining,
                 )
-                self._announce(self._reason(exc), delay, attempt)
-                await self._sleep(delay)
+                await self._back_off(self._reason(exc), delay, attempt)
                 continue
 
         if last_error is not None:

@@ -30,7 +30,7 @@ from ayder_cli.providers.base import (
     provider_request_chars,
 )
 from ayder_cli.providers.facts_session import FactsSession
-from ayder_cli.providers.retry import RetryingProvider, request_out
+from ayder_cli.providers.retry import RetryingProvider, request_check
 
 
 def _started[T](work: Coroutine[Any, Any, T], context: Context | None = None) -> asyncio.Task[T]:
@@ -42,7 +42,7 @@ def _started[T](work: Coroutine[Any, Any, T], context: Context | None = None) ->
 
 async def _ended(task: asyncio.Task[Any]) -> None:
     """Return when ``task`` has ended. A caller that is cancelled meanwhile passes that on, and is
-    cancelled only then, whatever the task made of it."""
+    cancelled only then, whatever the task made of it. An error of the task counts as seen."""
     asked = None
     while not task.done():
         try:
@@ -50,12 +50,12 @@ async def _ended(task: asyncio.Task[Any]) -> None:
         except asyncio.CancelledError as cancelled:
             asked = cancelled
             task.cancel()
+    if not task.cancelled():
+        # Taken, or asyncio reports an error that nobody asks for any more. Bound first, as in
+        # ChatLoop._reap_task: the logging gate cannot tell this from a logger's call.
+        retrieve_outcome = task.exception
+        retrieve_outcome()
     if asked:
-        if not task.cancelled():
-            # Taken, or asyncio reports an error that nobody waits for now. Bound first, as in
-            # ChatLoop._reap_task: the logging gate cannot tell this from a logger's call.
-            retrieve_outcome = task.exception
-            retrieve_outcome()
         raise asked
 
 
@@ -87,29 +87,38 @@ class Target:
         return replace(self, provider=preparing.result())
 
     async def stream(
-        self, view: list[Message], *, verbose: bool = False, out: Callable[[], bool] = lambda: True
+        self,
+        view: list[Message],
+        *,
+        wanted: Callable[[], bool] = lambda: True,
+        sent: Callable[[], None] = lambda: None,
+        verbose: bool = False,
     ) -> AsyncGenerator[NormalizedStreamChunk, None]:
-        """The reply to ``view``. ``out`` is asked right before the driver gets the request, at
-        each attempt. If it says no, there is no request and the stream is empty. A plugin's own
-        wrapper counts as the driver."""
+        """The reply to ``view``. ``wanted`` is asked before each attempt, and again right before
+        the driver gets the request: if it says no, nothing goes out and the stream is empty.
+        ``sent`` is called once, as the driver first gets it. A plugin's own wrapper counts as
+        the driver."""
         caller = asyncio.current_task()
         if caller and caller.cancelling():
             await asyncio.sleep(0)  # one that came while the request was made arrives here
         cancels = caller.cancelling() if caller else 0
         given: asyncio.Queue[NormalizedStreamChunk | None] = asyncio.Queue()
-        wanted: asyncio.Queue[None] = asyncio.Queue()
-        kept = left = False
+        more: asyncio.Queue[None] = asyncio.Queue()
+        kept = left = out = False
 
-        def goes_out() -> None:
-            nonlocal kept
-            if (caller and caller.cancelling() > cancels) or not out():
+        def check(going: bool) -> None:
+            nonlocal kept, out
+            if left or (caller and caller.cancelling() > cancels) or not wanted():
                 kept = True
                 raise asyncio.CancelledError
+            if going and not out:
+                out = True
+                sent()
 
         async def read() -> None:
             try:
                 if not isinstance(self.provider, RetryingProvider):  # that one says so itself
-                    goes_out()
+                    check(True)
                 stream = self.provider.stream_with_tools(
                     view, self.model, tools=self.tools, options=self.options, verbose=verbose
                 )
@@ -118,18 +127,18 @@ class Target:
                         if left:
                             break
                         given.put_nowait(chunk)
-                        await wanted.get()  # the driver goes on when the caller does
+                        await more.get()  # the driver goes on when the caller does
             finally:
                 given.put_nowait(None)
 
         context = copy_context()
-        context.run(request_out.set, goes_out)
+        context.run(request_check.set, check)
         reading = _started(read(), context)
         cancelled = False
         try:
             while (chunk := await given.get()) is not None:
                 yield chunk
-                wanted.put_nowait(None)
+                more.put_nowait(None)
         except asyncio.CancelledError:
             cancelled = True
             raise
@@ -183,6 +192,7 @@ class ContextRuntime:
         self.facts = facts
         self.target = target
         self.tell = tell
+        self.stopped = stopped
         self.session_id = session_id
         self.run_id = run_id  # of an agent's run
         # Held where the facts and the conversation change together, so that a reading has both.
@@ -223,43 +233,40 @@ class ContextRuntime:
             await self.facts.wait(self.facts.snapshot.epoch)
         self.sync()
 
-    def goes_out(self, revision: int) -> Callable[[], bool]:
-        """For ``Target.stream``: an ordinary request of the conversation at ``revision``. It
-        counts when the driver first gets it, and stays here if the conversation was cleared
-        before that."""
-        sent = False
+    def wanted(self) -> Callable[[], bool]:
+        """Whether a request made now still has somebody to answer, whenever that is asked: not
+        after a cancellation, nor once the conversation was cleared or given another model."""
+        revision, epoch = self.conversation.revision, self.facts.snapshot.epoch
+        return lambda: (
+            not self.stopped()
+            and self.conversation.revision == revision
+            and self.facts.snapshot.epoch == epoch
+        )
 
-        def out() -> bool:
-            nonlocal sent
-            if self.conversation.revision != revision:
-                return False
-            if not sent:
-                sent = True
-                self.allowance.charge()
-                self.conversation.sent()
-            return True
-
-        return out
+    def sent(self) -> None:
+        """An ordinary request goes out."""
+        self.allowance.charge()
+        self.conversation.sent()
 
     async def compact(self) -> Compaction:
         """Fold between two turns. It is no part of either, and as many calls as it takes."""
         self.allowance = Allowance()
         return await self.requests.compact()
 
-    async def summarize(self, request: list[Message]) -> Summary:
+    async def summarize(self, request: list[Message]) -> Summary | None:
         """Ask the model in use, with the tools and options of any other request. Its calls are
-        not run."""
-        self.allowance.charge()
+        not run. None if nobody wants the answer by the time it could be asked for."""
+        self.allowance.check()
         self.summarizing = True
         try:
             return await self._summary(request)
         finally:
             self.summarizing = False
 
-    async def _summary(self, request: list[Message]) -> Summary:
-        target, epoch = self.target(), self.facts.snapshot.epoch
+    async def _summary(self, request: list[Message]) -> Summary | None:
+        target, epoch, wanted = self.target(), self.facts.snapshot.epoch, self.wanted()
         text, usage, answered = "", None, False
-        stream = target.stream(request)
+        stream = target.stream(request, wanted=wanted, sent=self.allowance.charge)
         try:
             with self.facts.bound():
                 async with closing(stream):
@@ -276,6 +283,8 @@ class ContextRuntime:
             raise
         if answered:
             self.facts.request_ended(epoch)
+        elif not wanted():
+            return None
         await self.known(counted=usage is not None and usage.prompt_tokens is not None)
         return Summary(content_processor.strip_for_display(text), usage)
 
