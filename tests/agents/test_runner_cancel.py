@@ -10,7 +10,7 @@ settles ``cancelled`` unless another request is pending, which is the parent's a
 cancelled run is not nudged, and the registry's no-commit relabel applies to ``done`` only.
 
 Kind: baseline regression unless a docstring says preservation. Environment: local-faked (no
-network; the provider, tool registry and context manager are the fakes in ``turn_fakes``, and the
+network; the provider and tool registry are the fakes in ``turn_fakes``, and the
 agent runtime is replaced by one that uses them; the real ``ChatLoop``, runner and registry run).
 Layer: unit.
 """
@@ -33,8 +33,8 @@ from ayder_cli.agents.definition import AgentDefinition
 from ayder_cli.agents.registry import AgentRegistry
 from ayder_cli.agents.runner import AgentRunner
 from ayder_cli.core.context import ProjectContext
+from tests.conversations import conversation
 from tests.loops.turn_fakes import (
-    FakeContext,
     RecordingRegistry,
     ScriptedProvider,
     Stall,
@@ -58,12 +58,12 @@ def _runtime(provider, registry=None):
     rt = MagicMock()
     rt.system_prompt = "sys"
     rt.config = MagicMock(
-        model="m", provider="p", max_context_tokens=1, max_output_tokens=1,
-        stop_sequences=[], tool_tags=None, max_history_messages=30,
+        model="m", provider="p", max_context_tokens=None, max_output_tokens=1,
+        stop_sequences=[], tool_tags=None,
     )
     rt.llm_provider = provider
     rt.tool_registry = registry or RecordingRegistry()
-    rt.context_manager = FakeContext()
+    rt.conversation = conversation([{"role": "system", "content": rt.system_prompt}])
     return rt
 
 
@@ -253,60 +253,6 @@ async def test_a_run_cancelled_before_its_first_request_never_asks_the_provider(
     provider, _ = await _run_cancelled_before_it_started(tmp_path)
 
     assert provider.calls == 0
-
-
-# -- cancel() before run(), then a stall before the loop's first cancel check ---------------------------
-
-
-class _ContextThatStallsDetectingItsWindow(FakeContext):
-    """A context manager whose ``detect_context_length`` waits on an event that is never set.
-
-    ``ChatLoop.run`` awaits it before its first ``is_cancelled()`` check. The Ollama context manager
-    makes a network call there, so it can stall; this stands in for that collaborator at its
-    interface, and nothing touches the network.
-    """
-
-    async def detect_context_length(self) -> None:
-        await asyncio.Event().wait()
-
-
-async def _cancelled_before_run_then_the_loop_stalls(tmp_path):
-    """``cancel()`` is called before ``run()``, so no wake is made (there is no turn task yet).
-    The loop then stalls before its first cancel check, and the 0.3 s deadline fires."""
-    rt = _runtime(ScriptedProvider([chunk(content="a reply the run never asks for")]))
-    rt.context_manager = _ContextThatStallsDetectingItsWindow()
-    runner = _runner(tmp_path, timeout=0.3)
-    runner.cancel()
-    with patch.object(runner_module, "create_agent_runtime", return_value=rt):
-        outcome = await runner.run("do it")
-    return runner, outcome
-
-
-@pytest.mark.anyio
-async def test_cancel_beats_a_deadline_that_fires_before_the_loops_first_cancel_check(tmp_path):
-    """Baseline regression: the deadline's timeout result wins today, as ``error``.
-
-    After: the run was cancelled before the deadline, so it settles ``cancelled``.
-    """
-    _, outcome = await _cancelled_before_run_then_the_loop_stalls(tmp_path)
-
-    assert outcome.status == "cancelled"
-
-
-@pytest.mark.anyio
-async def test_a_run_cancelled_before_the_deadline_is_not_labelled_a_timeout(tmp_path):
-    """Baseline regression: the runner's status ends as ``timeout`` today."""
-    runner, _ = await _cancelled_before_run_then_the_loop_stalls(tmp_path)
-
-    assert runner.status != "timeout"
-
-
-@pytest.mark.anyio
-async def test_a_run_cancelled_before_the_deadline_reports_the_cancelled_content_and_error(tmp_path):
-    """Baseline regression: the content and error are the timeout's today."""
-    _, outcome = await _cancelled_before_run_then_the_loop_stalls(tmp_path)
-
-    assert (outcome.content, outcome.error) == (_CANCELLED_CONTENT, _CANCELLED_ERROR)
 
 
 # -- A stale cancel count on the task that runs the turn (Codex #4) ---------------------------------------

@@ -1,8 +1,8 @@
 """Shared fakes for the chat-loop turn tests (environment: local-faked).
 
-A scripted provider, recording callbacks, a recording registry and a context
-manager stand in for everything ``ChatLoop`` talks to, so a whole turn runs
-without a network, a UI or a real tool. The turn-integrity plan reuses these
+A scripted provider, recording callbacks and a recording registry stand in for
+everything ``ChatLoop`` talks to, so a whole turn runs without a network, a UI
+or a real tool. The turn-integrity plan reuses these
 in every step, so they stay general: tests choose what each piece does.
 
 The provider replays one scripted list per LLM call. A script item is a stream
@@ -21,6 +21,7 @@ from typing import Any, Awaitable, Callable
 
 from ayder_cli.loops.chat_loop import ChatLoop, ChatLoopConfig
 from ayder_cli.providers.base import NormalizedStreamChunk, ToolCallDef
+from tests.conversations import conversation, history
 
 DEFAULT_PERMISSIONS = frozenset({"r", "w", "x", "http"})
 TURN_TIMEOUT = 5.0
@@ -77,8 +78,8 @@ class ScriptedProvider:
     """Replays one scripted item list per LLM call; the last list repeats.
 
     ``iterations`` are lists of ``NormalizedStreamChunk``, exceptions and
-    ``Stall`` objects. ``calls`` counts the LLM calls made and ``requests``
-    keeps a copy of the messages each call was given.
+    ``Stall`` objects. ``calls`` counts the LLM calls made, ``requests``
+    keeps a copy of the messages each call was given and ``options`` its options.
     """
 
     def __init__(self, *iterations: list[Any]) -> None:
@@ -89,6 +90,7 @@ class ScriptedProvider:
         self.requests: list[list[dict]] = []
         self.schemas: list[list[dict]] = []
         self.models: list[str | None] = []
+        self.options: list[dict] = []
 
     async def stream_with_tools(self, messages, model=None, tools=None, options=None, verbose=False):
         index = min(self.calls, len(self.iterations) - 1)
@@ -96,6 +98,7 @@ class ScriptedProvider:
         self.requests.append(copy.deepcopy(list(messages)))
         self.schemas.append(copy.deepcopy(tools or []))
         self.models.append(model)
+        self.options.append(copy.deepcopy(options or {}))
         # Yield to the event loop, so a loop that never ends still lets the
         # test's wait_for time out instead of hanging the suite.
         await asyncio.sleep(0)
@@ -246,57 +249,27 @@ class RecordingRegistry:
         return []
 
 
-class FakeContext:
-    """A context manager that trims nothing and records the usage it is given.
-
-    ``raises`` maps ``prepare_messages`` or ``update_from_response`` to an
-    exception raised when that method is called.
-    """
-
-    session_id = None
-    run_id = None
-
-    def __init__(self, *, raises: dict[str, BaseException] | None = None) -> None:
-        self.raises = dict(raises or {})
-        self.usage: list[Any] = []
-
-    def prepare_messages(self, messages, max_history=0):
-        if "prepare_messages" in self.raises:
-            raise self.raises["prepare_messages"]
-        return list(messages)
-
-    def update_from_response(self, usage) -> None:
-        self.usage.append(usage)
-        if "update_from_response" in self.raises:
-            raise self.raises["update_from_response"]
-
-
-# -- Building and running a turn -----------------------------------------------
-
-
 def make_loop(
     provider: Any,
     *,
     registry: RecordingRegistry | None = None,
     callbacks: RecordingCallbacks | None = None,
-    context: FakeContext | None = None,
     messages: list[dict] | None = None,
     permissions: set[str] | frozenset[str] = DEFAULT_PERMISSIONS,
     **config: Any,
 ) -> ChatLoop:
-    """A ``ChatLoop`` over the fakes. Read them back as ``loop.registry``,
-    ``loop.cb`` and ``loop.context_manager``; ``config`` goes to ``ChatLoopConfig``."""
+    """A ``ChatLoop`` over the fakes. Read them back as ``loop.registry`` and
+    ``loop.cb``; ``config`` goes to ``ChatLoopConfig``."""
     return ChatLoop(
         llm=provider,
         registry=registry or RecordingRegistry(),
-        messages=(
+        conversation=conversation(
             messages
             if messages is not None
             else [{"role": "system", "content": "sys"}, {"role": "user", "content": "go"}]
         ),
         config=ChatLoopConfig(permissions=set(permissions), **config),
         callbacks=callbacks or RecordingCallbacks(),
-        context_manager=context or FakeContext(),
     )
 
 
@@ -307,12 +280,12 @@ def run_turn(loop: ChatLoop, *, timeout: float = TURN_TIMEOUT, **kwargs: Any) ->
 
 def tool_messages(loop: ChatLoop) -> list[dict]:
     """The ``tool`` messages in the loop's history, in order."""
-    return [m for m in loop.messages if m["role"] == "tool"]
+    return [m for m in history(loop) if m["role"] == "tool"]
 
 
 def assistant_calls(loop: ChatLoop) -> list[dict]:
     """Every tool call recorded on an assistant message, in history order."""
-    return [call for m in loop.messages if m["role"] == "assistant" for call in m.get("tool_calls", [])]
+    return [call for m in history(loop) if m["role"] == "assistant" for call in m.get("tool_calls", [])]
 
 
 # -- Parking a turn, and what leaves a call ------------------------------------

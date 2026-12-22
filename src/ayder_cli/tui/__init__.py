@@ -177,7 +177,7 @@ def run_tui(
         # Auto-save the conversation so it can be resumed later.
         try:
             persist_and_announce(
-                app.messages,
+                app.conversation.snapshot.messages(),
                 agent_contexts=app.settled_contexts,
                 session_agents=app.settled_agents,
                 added_directories=(

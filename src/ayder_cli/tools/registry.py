@@ -30,16 +30,16 @@ class ToolRegistry:
         self,
         project_ctx: ProjectContext,
         process_manager: Any = None,
-        context_manager: Any = None,
         app: Any = None,
     ) -> None:
         self.project_ctx = project_ctx
         self.process_manager = process_manager
-        self.context_manager = context_manager
         self.app = app
         self.skill_scope: Any = None  # SkillScope; the runtime factory sets it
-        # Returns the session's FactsSnapshot, from any thread; the chat loop sets it.
+        # Return the session's FactsSnapshot and its conversation's Snapshot, from any thread; the
+        # chat loop sets them.
         self.read_facts: Callable[[], Any] | None = None
+        self.read_conversation: Callable[[], Any] | None = None
         # Imported here: loading curl_cffi with the module would slow every import of it.
         from ayder_cli.tools.builtins.web import WebState
 
@@ -131,11 +131,11 @@ class ToolRegistry:
             hook_manager=self.hooks,
             project_ctx=self.project_ctx,
             process_manager=self.process_manager,
-            context_manager=self.context_manager,
             app=self.app,
             skill_scope=self.skill_scope,
             web_state=self.web_state,
             read_facts=self.read_facts,
+            read_conversation=self.read_conversation,
         )
 
     def get_system_prompts(self, tags: frozenset | None = None) -> str:
@@ -201,7 +201,6 @@ def _resolve_func_ref(func_ref: str) -> Callable:
 def create_default_registry(
     project_ctx: ProjectContext,
     process_manager: Any = None,
-    context_manager: Any = None,
     app: Any = None,
     *,
     include_project: bool = True,
@@ -212,7 +211,6 @@ def create_default_registry(
     reg = ToolRegistry(
         project_ctx,
         process_manager=process_manager,
-        context_manager=context_manager,
         app=app,
     )
     for td in TOOL_DEFINITIONS:

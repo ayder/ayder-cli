@@ -181,24 +181,28 @@ class AgentRunner:
                 on_progress=self._on_progress,
             )
 
-            messages = self._context.history.messages if self._context else []
-            system = {"role": "system", "content": rt.system_prompt}
-            if messages:
-                messages[0] = system
-            else:
-                messages.append(system)
-            turn_start = len(messages)
-            user_turn = task
+            conversation = rt.conversation
+            turn_start = len(conversation.snapshot)
+            author = ""
             if self._context:
                 previous = self._context.history.last_agent
                 if previous and previous != self.agent_name:
-                    user_turn = (
+                    author = (
                         f"You are {self.agent_name}. The preceding assistant turns "
-                        f"were written by {previous}.\n{task}"
+                        f"were written by {previous}.\n"
                     )
-            messages.append({"role": "user", "content": user_turn})
-            if self._context:
                 self._context.history.last_agent = self.agent_name
+            conversation.append(
+                {"role": "user", "content": author + task},
+                request=(len(author), len(author) + len(task)),
+            )
+
+            def answers(start: int = turn_start) -> str:
+                """The deliverable among the messages from ``start`` on."""
+                return self._final_message([m for _, m in conversation.snapshot.read(start)])
+
+            def last_answer() -> str:
+                return answers(len(conversation.snapshot) - 1)
 
             loop_config = ChatLoopConfig(
                 model=rt.config.model,
@@ -211,7 +215,6 @@ class AgentRunner:
                 agent_permissions=self._read_permissions,
                 record_denial=self._record_denial,
                 track_tool=self._track_tool,
-                max_history=rt.config.max_history_messages,
                 max_iterations=self._agent_config.max_iterations or 0,
                 session_id=self._session_id,
                 run_id=self.run_id,
@@ -220,10 +223,9 @@ class AgentRunner:
             chat_loop = ChatLoop(
                 llm=rt.llm_provider,
                 registry=rt.tool_registry,
-                messages=messages,
+                conversation=conversation,
                 config=loop_config,
                 callbacks=callbacks,
-                context_manager=rt.context_manager,
             )
 
             woken = False  # the turn was cancelled by cancel(), or cancel() beat the deadline
@@ -241,7 +243,7 @@ class AgentRunner:
                 if not self._cancelled:
                     self._cancel_event.set()
                     self.status = "timeout"
-                    content = self._final_message(messages[turn_start:]) or "Agent timed out before producing output."
+                    content = answers() or "Agent timed out before producing output."
                     err = (
                         f"Agent FAILED because it exceeded its {self._timeout}s timeout before "
                         f"finishing (not an error in the work, and any partial output above is "
@@ -273,7 +275,7 @@ class AgentRunner:
                 logger.info(
                     "run cancelled: agent='{}' run_id={}", self.agent_name, self.run_id,
                 )
-                content = self._final_message(messages[turn_start:]) or "Agent cancelled before finishing."
+                content = answers() or "Agent cancelled before finishing."
                 err = "Agent cancelled by request."
                 return AgentRunOutcome(
                     "cancelled", content, err, self._persist_note(task, "cancelled", content, err)
@@ -284,9 +286,7 @@ class AgentRunner:
                 err = report.reason
                 if turn_status == "failed" and outcome.message:
                     err += "\n" + outcome.message
-                content = (
-                    "" if turn_status == "failed" else self._final_message(messages[-1:])
-                )
+                content = "" if turn_status == "failed" else last_answer()
                 return AgentRunOutcome(
                     report.status, content, err,
                     self._persist_note(task, report.status, content, err),
@@ -301,14 +301,14 @@ class AgentRunner:
                         "run failed (turn outcome): agent='{}' run_id={} error_chars={}",
                         self.agent_name, self.run_id, len(err),
                     )
-                content = self._final_message(messages[turn_start:])
+                content = answers()
                 return AgentRunOutcome(
                     "error", content, err, self._persist_note(task, "error", content, err),
                     "provider" if outcome.stage == "llm" else "run",
                 )
 
             # A blank final must not resurrect prose from an earlier tool call.
-            content = self._final_message(messages[-1:])
+            content = last_answer()
             if self._is_vacuous(content):
                 self.status = "error"
                 err = "Agent produced no deliverable (empty or echo-only response)."

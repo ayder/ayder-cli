@@ -247,9 +247,10 @@ def test_agent_only_save_round_trip(tmp_path, history, definition):
     from ayder_cli.agents.contexts import AgentContext
     from ayder_cli.agents.definition import AgentDefinition
     from ayder_cli.core.session import persist_and_announce
+    from ayder_cli.core.skills import conversation_of
 
     contexts = [
-        AgentContext("1234-abcd", {"b", "a"}, "agent/x", tmp_path, AGENT_RECORD["messages"]),
+        AgentContext("1234-abcd", {"b", "a"}, "agent/x", tmp_path, conversation_of(AGENT_RECORD["messages"])),
         AgentContext("2345-bcde", {"a"}, None, None),
     ] if history else []
     agents = [AgentDefinition(**DEFINITION)] if definition else []
@@ -266,9 +267,9 @@ def test_agent_only_save_round_trip(tmp_path, history, definition):
     assert raw.get("agent_contexts", []) == expected
     assert raw.get("session_agents", []) == ([DEFINITION] if definition else [])
     assert data.session_agents == agents
-    if history:
-        contexts[0].scratch_dir = None
-    assert data.agent_contexts == contexts
+    assert [(c.to_record(), c.scratch_dir) for c in data.agent_contexts] == [
+        (record, None) for record in expected
+    ]
 
 
 @pytest.mark.parametrize("field,bad", [

@@ -15,6 +15,7 @@ import ayder_cli.tui as tui
 from ayder_cli.core.context import new_scratch_dir
 from ayder_cli.core.session import load_session
 from ayder_cli.tui.app import AyderApp
+from tests.conversations import conversation
 
 
 def _fake_app(scratch: Path | None) -> MagicMock:
@@ -22,7 +23,9 @@ def _fake_app(scratch: Path | None) -> MagicMock:
     app.settled_contexts = []
     app.settled_agents = []
     app.return_code = 0  # a bare MagicMock is truthy
-    app.messages = [{"role": "system", "content": "SYS"}, {"role": "user", "content": "hi"}]
+    app.conversation = conversation(
+        [{"role": "system", "content": "SYS"}, {"role": "user", "content": "hi"}]
+    )
     app.resume_session_id = None
     app._transcript_id = "aaaa-bbbb"
     app.model = "m"

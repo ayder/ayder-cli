@@ -114,16 +114,7 @@ def test_list_and_stats_omit_outward_slot_without_reading_it(layout, monkeypatch
     listed = json.loads(context(ctx, action="list"))
     assert [e["name"] for e in listed] == ["mine"]
 
-    class _Stats:
-        total_tokens = available_tokens = message_count = 0
-        utilization_percent = 0.0
-        compaction_count = messages_compacted = 0
-
-    class _Manager:
-        def get_stats(self):
-            return _Stats()
-
-    stats = json.loads(context(ctx, action="stats", context_manager=_Manager()))
+    stats = json.loads(context(ctx, action="stats"))
     assert stats["saved_contexts_count"] == 1
 
 

@@ -214,7 +214,7 @@ def test_error_is_cleared_when_the_loop_runs_again():
     assert loop.error == "Error: boom"
 
     loop.llm = _Provider({"content": "recovered"})
-    loop.messages.append({"role": "user", "content": "again"})
+    loop.conversation.ask("again")
     _run(loop)
 
     assert loop.error is None

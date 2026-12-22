@@ -18,6 +18,7 @@ from ayder_cli.agents.definition import AgentDefinition
 from ayder_cli.core.config import Config
 from ayder_cli.loops.chat_loop import ChatLoop, ChatLoopConfig
 from ayder_cli.providers.base import NormalizedStreamChunk, ToolCallDef
+from tests.conversations import conversation, history
 
 
 class _Provider:
@@ -78,30 +79,18 @@ class _Callbacks:
         return False
 
 
-class _Context:
-    session_id = None
-    run_id = None
-
-    def prepare_messages(self, messages, max_history=0):
-        return list(messages)
-
-    def update_from_response(self, usage):
-        pass
-
-
 def _loop(provider, registry=None, **config):
     return ChatLoop(
         llm=provider,
         registry=registry or _Registry(),
-        messages=[{"role": "system", "content": "sys"}, {"role": "user", "content": "go"}],
+        conversation=conversation([{"role": "system", "content": "sys"}, {"role": "user", "content": "go"}]),
         config=ChatLoopConfig(permissions={"r", "w", "x", "http"}, **config),
         callbacks=_Callbacks(),
-        context_manager=_Context(),
     )
 
 
 def _tool_messages(loop):
-    return [m["content"] for m in loop.messages if m["role"] == "tool"]
+    return [m["content"] for m in history(loop) if m["role"] == "tool"]
 
 
 # --- P1-6: iteration cap -----------------------------------------------------
@@ -131,7 +120,7 @@ def test_reasoning_only_stops_after_two_retries():
     asyncio.run(asyncio.wait_for(loop.run(), timeout=5))
     assert provider.calls == 3
     assert any("only reasoning" in s for s in loop.cb.system)
-    assert loop.messages[-1]["role"] == "assistant"
+    assert history(loop)[-1]["role"] == "assistant"
 
 
 def test_reasoning_then_text_completes():
@@ -140,7 +129,7 @@ def test_reasoning_then_text_completes():
     loop = _loop(provider)
     asyncio.run(asyncio.wait_for(loop.run(), timeout=5))
     assert provider.calls == 2 and loop.cb.system == []
-    assert loop.messages[-1] == {"role": "assistant", "content": "answer"}
+    assert history(loop)[-1] == {"role": "assistant", "content": "answer"}
 
 
 def test_config_max_iterations():
@@ -196,7 +185,7 @@ def _call(name, arguments, call_id):
 
 def _batch(loop, *calls):
     asyncio.run(loop._execute_tool_calls(list(calls)))
-    return {m["tool_call_id"]: m["content"] for m in loop.messages if m["role"] == "tool"}
+    return {m["tool_call_id"]: m["content"] for m in history(loop) if m["role"] == "tool"}
 
 
 def test_third_identical_call_gets_note_in_one_batch():

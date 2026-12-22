@@ -476,7 +476,17 @@ class TestFeature:
 
 ### Runtime Factory
 
-`application/runtime_factory.py` provides `create_runtime()` — the single composition root used by both CLI and TUI. It assembles a `RuntimeComponents` dataclass containing: `config`, `llm_provider`, `process_manager`, `project_ctx`, `tool_registry`, `system_prompt`, `context_manager`, `environment_prompt`.
+`application/runtime_factory.py` provides `create_runtime()` — the single composition root used by both CLI and TUI. It assembles a `RuntimeComponents` dataclass containing: `config`, `llm_provider`, `process_manager`, `project_ctx`, `tool_registry`, `system_prompt`, `conversation`, `environment_prompt`.
+
+### Conversation
+
+A session, a one-shot run and an agent context each have one `Conversation` (`context/conversation.py`), and everything that adds a message does it there, on the event loop. `ask()` appends what the user asked for, `note()` what the harness writes in the user's name, `append()` the rest. Messages are never rewritten or removed one by one:
+
+- `snapshot.messages()` is the whole conversation; the session file holds it.
+- `snapshot.view()` is what the model is sent. After a compaction one message with the summary stands for the messages before it.
+- The `context` and `skill` tools run on worker threads and read a snapshot, which never changes.
+
+`/compact` asks the model in use for the summary. It waits in the queue like a turn and can be cancelled like one. With `context(action="clear")` the model hands in its own summary, which takes effect once every call of the batch has its result. Neither touches the agents or their results. `/clear` starts the conversation over and drops the kept agent contexts.
 
 ### Context and Reply Caps
 

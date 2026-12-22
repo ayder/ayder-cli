@@ -19,22 +19,26 @@ import sys
 import threading
 import time
 from collections.abc import AsyncIterator, Mapping
-from dataclasses import dataclass, field
+from dataclasses import dataclass, field, replace
 from typing import TYPE_CHECKING, Any, Callable, List, Protocol, runtime_checkable
 
+from ayder_cli.application.context_runtime import ContextRuntime, Target
 from ayder_cli.application.execution_policy import (
     ExecutionPolicy,
     ExecutionResult,
     PermissionDeniedError,
     ToolRequest,
 )
+from ayder_cli.context.conversation import Conversation
 from ayder_cli.context.facts import ContextOverflow
-from ayder_cli.core.context_manager import ContextManager, truncate_tool_result
-from ayder_cli.core.result import ToolResultText, ToolSuccess
+from ayder_cli.core.context_manager import truncate_tool_result
+from ayder_cli.core.result import SuppliedSummary, ToolResultText, ToolSuccess
+from ayder_cli.core.skills import loaded_text, unloaded_names
 from ayder_cli.log import emit_event, get_logger
 from ayder_cli.providers.base import _FunctionCall, _ToolCall, closing
 from ayder_cli.providers.facts_session import FactsSession
 from ayder_cli.providers.retry import retry_notice
+from ayder_cli.tools.builtins.context import snapshot_conversation_for_clear
 from ayder_cli.tools.definition import is_parallel_safe
 from ayder_cli.tools.normalization import canonicalize_arguments
 from ayder_cli.tools.schemas import TOOL_PERMISSIONS
@@ -60,10 +64,9 @@ class ChatLoopConfig:
     tool_tags: frozenset | None = field(
         default_factory=lambda: frozenset({"core", "metadata"})
     )
-    max_history: int = 0
     max_iterations: int = 0  # LLM calls per run(); 0 = unlimited
     verbose: bool = False
-    pre_iteration_hook: Any | None = None  # async callable(messages) -> None
+    pre_iteration_hook: Any | None = None  # async callable(conversation) -> None
     session_id: str | None = None
     run_id: int | None = None  # set only for agent loops; None for parent loops
     agent_permissions: Callable[[], set[str]] | None = field(default=None, kw_only=True)
@@ -94,7 +97,6 @@ CONTEXT_OVERFLOW = "context_overflow"
 _STAGE_PREFIX = {
     "llm": "Error: ",
     CONTEXT_OVERFLOW: "Error: the request is too long for the model: ",
-    "context": "Error: the context manager failed: ",
     "hook": "Error: the pre-iteration hook failed: ",
     "tools": "Error: preparing the tool calls failed: ",
     "confirmation": "Error: the confirmation prompt failed: ",
@@ -331,20 +333,19 @@ class ChatLoop:
         self,
         llm: AIProvider,
         registry: ToolRegistry,
-        messages: list[dict],
+        conversation: Conversation,
         config: ChatLoopConfig,
         callbacks: ChatCallbacks,
-        context_manager=None,  # Optional — backward compat for tests
     ) -> None:
         self.llm = llm
         self.registry = registry
-        self.messages = messages
-        # The skill tool derives the active skills from the history it sends,
-        # and offers plugin skills by the tags this loop enables.
+        self.conversation = conversation
         self.config = config
+        # The skill tool reads the active skills from the conversation, and
+        # offers plugin skills by the tags this loop enables.
         scope = getattr(registry, "skill_scope", None)
         if scope is not None:
-            scope.messages = messages
+            scope.loaded = lambda: conversation.snapshot.skills()
             scope.tool_tags = self._enabled_tags
         self.cb = callbacks
         self._total_tokens = 0
@@ -356,19 +357,20 @@ class ChatLoop:
         # The stage the tool batch is in (R7c), read by the turn's boundary when a
         # failure crosses the batch; run() clears it on entry and after a batch.
         self._batch_stage: str | None = None
-        if context_manager is not None:
-            self.context_manager = context_manager
-        else:
-            # Backward compat: create one from ChatLoopConfig (legacy path)
-            self.context_manager = ContextManager(config=config, model=config.model)
-        # Correlation ids reach the manager by assignment: the factory that
-        # builds it knows nothing about sessions (C11b).
-        self.context_manager.session_id = self.config.session_id
-        self.context_manager.run_id = self.config.run_id
+        # The running turn offers no tools (until it has run one after all).
+        self._no_tools = False
 
         # The model's limits and the last reply. It looks nothing up until its owner starts it.
         self.facts = FactsSession(llm, config.model)
-        registry.read_facts = lambda: self.facts.snapshot  # for the context tool
+        # For the context tool.
+        registry.read_facts = lambda: self.facts.snapshot
+        registry.read_conversation = lambda: conversation.snapshot
+        self.context = ContextRuntime(
+            conversation, self.facts, self._target,
+            tell=lambda line: self._display(self.cb.on_system_message, line),
+            stopped=lambda: self.cb.is_cancelled(),
+            session_id=config.session_id, run_id=config.run_id,
+        )
 
         # Parallel worker tasks of every batch, held until they finish. A
         # cancelled batch does not await them (no shield), so Ctrl+C never
@@ -397,6 +399,7 @@ class ChatLoop:
     def switch_facts(self, active: Any) -> None:
         """The loop's provider or model was replaced: drop what is known of the earlier one, and
         look the new one up if the lookups have been started."""
+        self.conversation.retarget((active.provider, self.config.model))
         self.facts.switch(
             self.llm, self.config.model,
             driver=active.driver, timeout=active.request_timeout_seconds,
@@ -448,6 +451,11 @@ class ChatLoop:
             "stop_sequences": list(self.config.stop_sequences or ()),
         }
         return {name: value for name, value in named.items() if value}
+
+    def _target(self) -> Target:
+        """The model in use, with the tools and options of a request sent now."""
+        tools = [] if self._no_tools else self.registry.get_schemas(tags=self.config.tool_tags)
+        return Target(self.llm, self.config.model, tools, self._request_options())
 
     def _correlation(self) -> dict[str, Any]:
         """The correlation envelope every event from this loop carries.
@@ -591,9 +599,7 @@ class ChatLoop:
         cancelled = end.decided is not None and end.decided.status == "cancelled"
         text = _CANCELLED_BEFORE_RUN if cancelled else _NOT_RUN_TURN_FAILED
         for tc in end.unsettled:
-            self.messages.append(
-                {"role": "tool", "tool_call_id": tc.id, "name": tc.function.name, "content": text}
-            )
+            self._append_result(tc.id, tc.function.name, text)
         end.unsettled = []
 
     def _item_started(self, key: str, name: str, arguments: dict) -> None:
@@ -686,6 +692,14 @@ class ChatLoop:
                 on_error(exc)
             return default
 
+    async def compact(self) -> None:
+        """Fold the conversation, between two turns. Provider retries are announced as in one."""
+        notice_token = retry_notice.set(self.cb.on_system_message)
+        try:
+            await self.context.compact()
+        finally:
+            retry_notice.reset(notice_token)
+
     async def run(self, *, no_tools: bool = False) -> None:
         """Main loop: call LLM, handle tools, repeat until text-only or cancel.
 
@@ -695,9 +709,10 @@ class ChatLoop:
         self.error = None  # the TUI reuses one loop across turns
         self.outcome = None
         self._batch_stage = None
+        self._no_tools = no_tools
         self._items = _ToolItems()
         end = _TurnEnd(cancels_at_entry=_cancel_count())
-        stage = "context"  # the collaborator now active (R7c); see _failure_stage
+        stage = "internal"  # the collaborator now active (R7c); see _failure_stage
         thinking_open = False  # a thinking phase is open until its one stop (R5a)
         propagating = False  # an exception is leaving the boundary: nothing more to deliver
         # This iteration showed content, and its reply was appended (D2): content shown whose
@@ -706,10 +721,6 @@ class ChatLoop:
         reply_saved = False
         try:
             try:
-                # Lazy init: detect real context length for Ollama models
-                if hasattr(self.context_manager, "detect_context_length"):
-                    await self.context_manager.detect_context_length()
-
                 iteration_n = 0
                 reasoning_only = 0
                 self._last_call_sig, self._repeat_count = None, 0
@@ -749,26 +760,16 @@ class ChatLoop:
                     content_delivered = False
                     reply_saved = False
                     try:
-                        # Pre-iteration hook (used for agent summary injection)
                         stage = "hook"
                         if self.config.pre_iteration_hook is not None:
-                            await self.config.pre_iteration_hook(self.messages)
+                            await self.config.pre_iteration_hook(self.conversation)
 
-                        # 1. Prepare schemas and messages
+                        # 1. The request: what the model is sent, and what goes with it
                         stage = "tools"
-                        tool_schemas = (
-                            []
-                            if no_tools
-                            else self.registry.get_schemas(tags=self.config.tool_tags)
-                        )
-
-                        # Use ContextManager to trim history based on token budget
-                        stage = "context"
-                        llm_messages = self.context_manager.prepare_messages(
-                            self.messages,
-                            max_history=self.config.max_history,
-                        )
+                        target = self.context.target()
                         stage = "internal"
+                        llm_messages: list[Any] = self.conversation.snapshot.view()
+                        revision = self.conversation.revision
 
                         # Log history preview
                         history_summary = []
@@ -807,13 +808,8 @@ class ChatLoop:
 
                         stage = "llm"
                         admitted, reply_facts = self.facts.snapshot, None
-                        async_stream = self.llm.stream_with_tools(
-                            llm_messages,
-                            self.config.model,
-                            tools=tool_schemas,
-                            options=self._request_options(),
-                            verbose=self.config.verbose,
-                        )
+                        sent_chars = target.chars(llm_messages)
+                        async_stream = target.stream(llm_messages, verbose=self.config.verbose)
 
                         try:
                             # Bound in this coroutine: the driver may wait for the session's lookup.
@@ -869,6 +865,7 @@ class ChatLoop:
                         if final_content or final_reasoning or raw_tool_calls_for_history:
                             # The stream is closed and its request slot free.
                             self.facts.request_ended(admitted.epoch)
+                            self.conversation.accept_request()
                         # Identity is settled after the split and before anything is
                         # recorded or run (R9a).
                         assembler.settle_ids(raw_tool_calls_for_history)
@@ -931,7 +928,7 @@ class ChatLoop:
                             if final_reasoning:
                                 msg_dict["reasoning_content"] = final_reasoning
 
-                            self.messages.append(msg_dict)
+                            self.conversation.append(msg_dict)
                             # Hold its calls until the batch takes them: the turn's end
                             # settles any that are left (R3b).
                             end.unsettled = list(normalized_tool_calls)
@@ -944,6 +941,8 @@ class ChatLoop:
                             self.facts.record_reply(
                                 admitted.epoch, reply_facts, admitted.reply_revision
                             )
+                            if reply_facts is not None:
+                                self.conversation.measure(reply_facts, sent_chars, revision)
 
                         # The loop's own telemetry is fallible (a sink can raise), so it comes after
                         # the complete reply is in history and its calls are held for settlement
@@ -979,23 +978,12 @@ class ChatLoop:
                             )
                             return
 
-                        # 3. Process final response metadata and token counting (D4)
-                        if usage_obj is None:
-                            # No usage data from provider — estimate total tokens
-                            self._total_tokens += _estimate_tokens(final_content, final_reasoning)
-                        elif not _usage_is_usable(usage_obj):
-                            # Malformed usage counts as missing.
-                            llm_log.warning(
-                                "Provider usage is malformed ({}); using the estimate",
-                                type(usage_obj).__name__,
-                            )
-                            self._total_tokens += _estimate_tokens(final_content, final_reasoning)
-                        else:
-                            # Use the provider-reported count; a mapping without
-                            # total_tokens adds 0. A failing manager is skipped.
+                        # 3. Count the tokens the provider reported (D4)
+                        if usage_obj is not None and _usage_is_usable(usage_obj):
                             self._total_tokens += usage_obj.get("total_tokens", 0)
-                            self._guarded(
-                                "token accounting", self.context_manager.update_from_response, usage_obj
+                        elif usage_obj is not None:
+                            llm_log.warning(
+                                "Provider usage is malformed ({})", type(usage_obj).__name__
                             )
                         stage = "ui"
                         self.cb.on_token_usage(self._total_tokens)
@@ -1009,7 +997,7 @@ class ChatLoop:
                             llm_log.debug(
                                 "Model thought but provided no content or tools. Prompting for final response."
                             )
-                            self.messages.append(
+                            self.conversation.append(
                                 {"role": "assistant", "content": f"<think>\n{final_reasoning}\n</think>"}
                             )
                             reasoning_only += 1
@@ -1025,11 +1013,8 @@ class ChatLoop:
                                     "llm",
                                 )
                                 return
-                            self.messages.append(
-                                {
-                                    "role": "user",
-                                    "content": "Please provide your final response or tool call based on your reasoning above.",
-                                }
+                            self.conversation.note(
+                                "Please provide your final response or tool call based on your reasoning above."
                             )
                             continue
 
@@ -1049,7 +1034,7 @@ class ChatLoop:
                                 )
                                 end.decided = TurnOutcome("escalated")
                                 return
-                            no_tools = False
+                            self._no_tools = False
                             continue
 
                         # Text-only response — loop finished
@@ -1127,6 +1112,8 @@ class ChatLoop:
             # Publish once, whatever happened; nothing assigns the outcome earlier.
             self.outcome = end.final()
             self.error = self.outcome.message
+            self.conversation.close_request()
+            self._no_tools = False
             retry_notice.reset(notice_token)
 
     # -- Tool execution ------------------------------------------------------
@@ -1152,6 +1139,8 @@ class ChatLoop:
         recorded results, then the exception propagates unchanged.
         """
         batch = _ToolBatch()
+        revision = self.conversation.revision
+        supplied: SuppliedSummary | None = None
         tool_results_map: dict[str, Any] = {}
 
         def _key(call_id: str) -> str:
@@ -1373,15 +1362,11 @@ class ChatLoop:
                     tool_log.trace("Appending Tool Result [{}] to history: {} chars", name, len(result))
 
                     escalated = escalated or _is_escalation_result(result)
-                    if tc.id in repaired_ids:
-                        result = _REPAIRED_PREFIX + result
-                    self.messages.append(
-                        {
-                            "role": "tool",
-                            "tool_call_id": tid,
-                            "name": name,
-                            "content": result + self._repeat_note(tc, parsed_by_call[id(tc)]),
-                        }
+                    supplied = rd_result.get("supplied") or supplied
+                    self._append_result(
+                        tid, name, result,
+                        before=_REPAIRED_PREFIX if tc.id in repaired_ids else "",
+                        after=self._repeat_note(tc, parsed_by_call[id(tc)]),
                     )
                     batch.appended.add(tc.id)
                 else:
@@ -1393,18 +1378,14 @@ class ChatLoop:
                     tool_log.trace(
                         "Appending Tool Error [{}] to history: {} chars", err_name, len(error_msg)
                     )
-                    self.messages.append(
-                        {
-                            "role": "tool",
-                            "tool_call_id": err_id,
-                            "name": err_name,
-                            "content": error_msg,
-                        }
-                    )
+                    self._append_result(err_id, err_name, error_msg)
                     batch.appended.add(tc.id)
 
+            if supplied is not None:
+                self._supply(supplied, revision)
             if custom_instructions:
-                self.messages.append({"role": "user", "content": custom_instructions})
+                # The turn goes on for the same request.
+                self.conversation.note(custom_instructions)
 
             self._display(self._cleanup)
             return escalated
@@ -1537,6 +1518,8 @@ class ChatLoop:
                 "result": result,
                 "status": _result_status(exec_result),
             }
+            if isinstance(given := getattr(exec_result, "result", None), SuppliedSummary):
+                rd["supplied"] = given
             with state.lock:
                 state.results[tc.id] = rd
             self._emit_tool_call(name, args, started, exec_result)
@@ -1580,11 +1563,36 @@ class ChatLoop:
                 name, content, status = tc.function.name, _INTERRUPTED_WHILE_RUNNING, "interrupted"
             else:
                 name, content, status = tc.function.name, _CANCELLED_BEFORE_RUN, "not_run"
-            self.messages.append(
-                {"role": "tool", "tool_call_id": tc.id, "name": name, "content": content}
-            )
+            self._append_result(tc.id, name, content)
             batch.appended.add(tc.id)
             self._items.published[key_of(tc.id)] = (content, status)
+
+    def _append_result(
+        self, call_id: str, name: str, result: str, *, before: str = "", after: str = ""
+    ) -> None:
+        """Add a call's result, with what the harness says ``before`` and ``after`` it."""
+        load = loaded_text(result) if name == "skill" else None
+        if load is not None:
+            load = replace(load, start=len(before), end=len(before) + load.end)
+        self.conversation.append(
+            {
+                "role": "tool", "tool_call_id": call_id, "name": name,
+                "content": before + result + after,
+            },
+            load=load,
+            unloads=unloaded_names(result) if name == "skill" else (),
+        )
+
+    def _supply(self, given: SuppliedSummary, revision: int) -> None:
+        """Put the summary the model handed in in place, now that every call of its batch has its
+        result, unless the turn was cancelled or the conversation cleared since."""
+        if self.cb.is_cancelled() or self.conversation.revision != revision:
+            return
+        snapshot_conversation_for_clear(
+            self.registry.project_ctx, self.conversation.snapshot.messages()
+        )
+        self.context.sync()
+        self.context.compactor.supply(given.summary, given.keep)
 
     # -- Helpers -------------------------------------------------------------
 
@@ -1722,11 +1730,6 @@ def _truncate_for_tool(tool_name: str, content: str) -> str:
     if override is None:
         return truncate_tool_result(content)
     return truncate_tool_result(content, max_chars=override)
-
-
-def _estimate_tokens(content: str, reasoning: str) -> int:
-    """The loop's own token estimate for a reply the provider reported no usable usage for."""
-    return len(str(content)) // 4 + len(str(reasoning)) // 4
 
 
 def _usage_is_usable(usage: object) -> bool:

@@ -5,15 +5,18 @@ Kind: new interface (the parent has no SkillScope and no injection).
 
 from __future__ import annotations
 
+import json
 from pathlib import Path
 from unittest.mock import MagicMock
 
 from ayder_cli.core.config import Config
 from ayder_cli.core.context import ProjectContext
 from ayder_cli.core.result import ToolError
-from ayder_cli.core.skills import SkillScope
+from ayder_cli.core.skills import SkillScope, loaded_text
 from ayder_cli.loops.chat_loop import ChatLoop, ChatLoopConfig
 from ayder_cli.tools.registry import create_default_registry
+
+from tests.conversations import conversation
 
 
 def _skill(tmp_path, name="alpha"):
@@ -32,19 +35,26 @@ def test_registry_injects_its_scope(tmp_path):
     assert result.startswith("Unknown or disabled skill: 'alpha'."), result
 
 
-def test_chat_loop_binds_the_history(tmp_path):
+def test_the_loops_conversation_is_what_the_tools_read(tmp_path):
+    _skill(tmp_path)
     registry = create_default_registry(ProjectContext(str(tmp_path)))
     registry.skill_scope = SkillScope(project_root=Path(tmp_path))
-    messages = [{"role": "system", "content": "s"}]
+    owner = conversation([{"role": "system", "content": "s"}])
     ChatLoop(
         llm=MagicMock(),
         registry=registry,
-        messages=messages,
+        conversation=owner,
         config=ChatLoopConfig(),
         callbacks=MagicMock(),
-        context_manager=MagicMock(),
     )
-    assert registry.skill_scope.messages is messages
+    block = registry.execute("skill", {"action": "load", "name": "alpha"})
+    assert registry.skill_scope.active() == []
+
+    owner.append({"role": "user", "content": str(block)}, load=loaded_text(str(block)))
+
+    assert [skill.name for skill in registry.skill_scope.active()] == ["alpha"]
+    assert registry.execute("skill", {"action": "list"}) == "Available skills:\n- alpha (project): Body [active]"
+    assert json.loads(registry.execute("context", {"action": "stats"}))["message_count"] == 1
 
 
 def test_runtime_gives_the_registry_a_scope(tmp_path, monkeypatch):

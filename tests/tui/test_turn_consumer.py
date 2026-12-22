@@ -5,7 +5,9 @@ import contextlib
 from unittest.mock import AsyncMock, MagicMock
 import pytest
 
+from ayder_cli.providers.facts_session import FactsSession
 from ayder_cli.tui.types import ConfirmResult
+from tests.conversations import conversation, history
 
 
 @pytest.fixture
@@ -19,7 +21,7 @@ def _app(monkeypatch):
     app._requests = asyncio.Queue()
     app._run_task = None
     app._agent_registry = None
-    app.messages = []
+    app.conversation = conversation([])
     monkeypatch.setattr(app, "_after_turn_finished", lambda: None, raising=False)
     monkeypatch.setattr(app, "_report_turn_error", lambda e: None, raising=False)
     return app
@@ -47,7 +49,7 @@ def _shell_app(monkeypatch, *, permissions=None):
     app._requests = asyncio.Queue()
     app._run_task = None
     app._agent_registry = None
-    app.messages = []
+    app.conversation = conversation([])
     app._callbacks = _FakeCallbacks()
     app.registry = MagicMock()
     app.registry.execute.return_value = "Exit Code: 0\nSTDOUT:\nhi\n"
@@ -161,6 +163,8 @@ async def test_ctrl_c_cancels_active_turn_but_preserves_queue(monkeypatch):
     a_in = asyncio.Event()
 
     class FakeLoop:
+        facts = FactsSession(MagicMock(), "m")  # nothing waits for its limits
+
         async def run(self, *, no_tools=False):
             started.append("turn")
             if len(started) == 1:
@@ -190,7 +194,7 @@ async def test_shell_shortcut_executes_bash_and_appends_before_llm(monkeypatch):
 
     class FakeLoop:
         async def run(self, *, no_tools=False):
-            events.append(("run", list(app.messages)))
+            events.append(("run", list(history(app))))
 
     app.chat_loop.run = FakeLoop().run
     engine = asyncio.create_task(app._turn_consumer())
@@ -208,13 +212,13 @@ async def test_shell_shortcut_executes_bash_and_appends_before_llm(monkeypatch):
     app._test_chat.add_system_message.assert_called_once_with(
         "Shell command output:\n$ echo hi\n\nExit Code: 0\nSTDOUT:\nhi\n"
     )
-    assert app.messages == [
+    assert history(app) == [
         {
             "role": "user",
             "content": "Shell command executed:\n$ echo hi\n\nResult:\nExit Code: 0\nSTDOUT:\nhi\n",
         }
     ]
-    assert events == [("run", list(app.messages))]
+    assert events == [("run", list(history(app)))]
     engine.cancel()
     with contextlib.suppress(asyncio.CancelledError):
         await engine
@@ -241,7 +245,7 @@ async def test_shell_shortcut_confirmation_denied_does_not_execute_or_run(monkey
 
     app.registry.execute.assert_not_called()
     assert ran == []
-    assert app.messages == []
+    assert history(app) == []
     app._test_chat.add_system_message.assert_called_with("Shell command skipped.")
     engine.cancel()
     with contextlib.suppress(asyncio.CancelledError):

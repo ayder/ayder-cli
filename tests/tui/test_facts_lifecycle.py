@@ -29,6 +29,7 @@ from ayder_cli.tui.app import AyderApp
 from ayder_cli.tui.screens import CLIHelpScreen, CLISelectScreen
 from ayder_cli.tui.types import MessageType
 from ayder_cli.tui.widgets import ChatView, _SubmitTextArea
+from tests.conversations import history
 from tests.loops.turn_fakes import ScriptedProvider, Stall, chunk
 from tests.providers.facts_suite import ChatServer, HeldBody
 from tests.providers.llm_http_fakes import anthropic_model, patch_anthropic, stream_ok
@@ -142,7 +143,7 @@ async def test_ctrl_c_closes_ollama_response(monkeypatch):
         assert body.closed
         assert [chat["messages"][-1]["content"] for chat in server.chats] == ["first", "second"]
         assert "first" in [message["content"] for message in server.chats[1]["messages"]]  # sent
-        assert app.messages[-1]["content"] == "the next reply"
+        assert history(app)[-1]["content"] == "the next reply"
 
 
 # -- Switches (step 13) --------------------------------------------------------------------------
@@ -271,7 +272,7 @@ async def test_switch_queued_behind_reply(monkeypatch):
         await _until(pilot, lambda: app.config.provider == "other")
         await _idle(app, pilot)
 
-        assert app.messages[-1]["content"] == "half a reply"
+        assert history(app)[-1]["content"] == "half a reply"
         facts = app.chat_loop.facts.snapshot
         assert (facts.reply, facts.limits, facts.pending) == (None, UNKNOWN_LIMITS, True)
         # The second one follows an Ollama server's first reply; the switch comes after it.
@@ -404,10 +405,10 @@ async def test_failed_switch_keeps_active_provider(monkeypatch):
         assert app.chat_loop.facts.snapshot == before
         held.release.set()
         await _idle(app, pilot)
-        assert app.messages[-1]["content"] == "first reply"
+        assert history(app)[-1]["content"] == "first reply"
 
         await _type(pilot, "two")
-        await _until(pilot, lambda: app.messages[-1]["content"] == "second reply")
+        await _until(pilot, lambda: history(app)[-1]["content"] == "second reply")
 
         assert (app.config.provider, models.built[0].calls) == ("local", 2)
         assert models.asked == [("local", "m")] * 2  # at the mount, and after the first reply
@@ -446,25 +447,21 @@ async def test_clear_resets_reply_only(monkeypatch):
 
 
 @pytest.mark.asyncio
-@pytest.mark.parametrize("command", ["/clear", "/compact"])
-async def test_a_finished_request_keeps_no_history(monkeypatch, command):
-    """Baseline regression: what has left the history stays in memory until the next request, which
-    may be hours away."""
-    class Message(dict):
-        """A dict that can be watched."""
-
+async def test_a_finished_request_keeps_no_history(monkeypatch):
+    """Preservation: what /clear took out of the conversation does not stay in memory until the
+    next request, which may be hours away."""
     models = Models(monkeypatch)
     async with models.mounted() as (app, pilot):
         await _type(pilot, "hi")
-        await _until(pilot, lambda: app.messages[-1]["content"] == "ok")
-        app.messages.append(Message(role="user", content="an earlier request"))
-        gone = weakref.ref(app.messages[-1])
-        await _type(pilot, command)
-        await _until(pilot, lambda: gone() not in app.messages)
+        await _until(pilot, lambda: history(app)[-1]["content"] == "ok")
+        await _idle(app, pilot)
+        gone = weakref.ref(app.conversation.snapshot)
+        await _type(pilot, "/clear")
+        await _until(pilot, lambda: len(history(app)) == 1)
         await _idle(app, pilot)
 
         gc.collect()
-        assert (gone(), app._turn_prompt) == (None, None)
+        assert gone() is None
 
 
 # -- A turn that waits for the limits is cancelled (step 13) -------------------------------------
@@ -532,7 +529,7 @@ async def test_escape_cancels_wait_only(claude, queued, key):
 
 @pytest.mark.asyncio
 @pytest.mark.parametrize("command, stays, goes", [
-    ("/compact", ["an earlier request"], "I am compacting our conversation"),
+    ("/compact", ["an earlier request"], "summary"),
     ("/skill tidy sweep the floor", ["an earlier request", "Keep things tidy."], "sweep the floor"),
     ("!echo done", ["an earlier request", "$ echo done"], None),
 ], ids=["compact", "skill", "shell"])
@@ -544,7 +541,8 @@ async def test_escape_takes_back_only_the_request(claude, tmp_path, command, sta
     (skill / "SKILL.md").write_text("---\nname: tidy\ndescription: d\n---\nKeep things tidy.\n")
     _, server, entry = claude
     app = AyderApp(permissions={"r", "x"})
-    app.messages.append({"role": "user", "content": "an earlier request"})
+    app.conversation.ask("an earlier request")
+    app.conversation.close_request()
     async with app.run_test() as pilot:
         await _waits(app, pilot, command)
         await pilot.press("escape")

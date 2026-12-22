@@ -3,7 +3,7 @@ tools that paginate their own output (``max_result_chars=0``) pass through
 unmodified.
 
 Opus47 finding #1 (the original regression this file guards): full
-untruncated tool output was landing in ``self.messages``, defeating
+untruncated tool output was landing in the conversation, defeating
 KV-cache reuse and violating the Ollama immutability contract. That guard
 is preserved here for non-exempt tools.
 """
@@ -12,6 +12,8 @@ from unittest.mock import MagicMock
 
 from ayder_cli.core.context_manager import truncate_tool_result
 from ayder_cli.loops.chat_loop import ChatLoop, ChatLoopConfig
+
+from tests.conversations import conversation, history
 
 
 class _Chunk:
@@ -82,7 +84,7 @@ class FakeCallbacks:
 def _run_loop(
     tool_name: str, fake_result: str, arguments: str = '{}', *, verbose: bool = False,
     messages: list[dict] | None = None,
-) -> tuple[list[dict], ChatLoop]:
+) -> ChatLoop:
     registry = MagicMock()
     registry.get_schemas.return_value = [
         {"type": "function", "function": {"name": tool_name, "parameters": {}}}
@@ -94,11 +96,11 @@ def _run_loop(
     loop = ChatLoop(
         llm=_make_provider(tool_name, arguments=arguments),
         registry=registry,
-        messages=messages,
+        conversation=conversation(messages),
         config=ChatLoopConfig(permissions={"r", "w", "x"}, verbose=verbose),
         callbacks=FakeCallbacks(),
     )
-    return messages, loop
+    return loop
 
 
 @pytest.mark.anyio
@@ -107,12 +109,12 @@ async def test_generic_tool_result_truncated_in_message_history():
     truncation once they exceed the cap. Guards against Opus47 finding #1."""
     huge = "x" * 100_000  # exceeds the 65535-char default cap
 
-    messages, loop = _run_loop(
+    loop = _run_loop(
         "search_codebase", huge, arguments='{"pattern": "x"}'
     )
     await loop.run()
 
-    tool_msgs = [m for m in messages if m.get("role") == "tool"]
+    tool_msgs = [m for m in history(loop) if m.get("role") == "tool"]
     assert tool_msgs, "expected at least one tool message in history"
 
     stored = tool_msgs[0]["content"]
@@ -131,12 +133,12 @@ async def test_generic_tool_result_under_new_cap_passes_through():
     untruncated (the bump from the old 8192 cap)."""
     payload = "x" * 50_000  # > old 8192 cap, < new 65535 cap
 
-    messages, loop = _run_loop(
+    loop = _run_loop(
         "search_codebase", payload, arguments='{"pattern": "x"}'
     )
     await loop.run()
 
-    tool_msgs = [m for m in messages if m.get("role") == "tool"]
+    tool_msgs = [m for m in history(loop) if m.get("role") == "tool"]
     assert tool_msgs, "expected at least one tool message in history"
 
     stored = tool_msgs[0]["content"]
@@ -160,7 +162,7 @@ async def test_malformed_tool_arguments_do_not_leak_raw_content(loguru_caplog):
     secret = "sk-proj-SENTINEL-DO-NOT-LOG-1234567890"
     malformed = '{"value": "' + secret + '"'  # unterminated -> invalid JSON
 
-    _messages, loop = _run_loop("manage_environment_vars", "ok", arguments=malformed)
+    loop = _run_loop("manage_environment_vars", "ok", arguments=malformed)
     await loop.run()
 
     warnings = loguru_caplog.only("WARNING")
@@ -189,25 +191,25 @@ async def test_tool_result_and_exception_history_trace_do_not_leak_raw_content(l
     # Success path: the mocked registry "result" itself carries the secret,
     # simulating a tool result (or an echoed-argument error string) that
     # contains caller-supplied content.
-    messages, loop = _run_loop(
+    loop = _run_loop(
         "manage_environment_vars", f"leaked result containing {secret}",
         arguments='{"mode": "set", "variable_name": "OPENAI_API_KEY", "value": "x"}',
     )
     await loop.run()
-    tool_msgs = [m for m in messages if m.get("role") == "tool"]
+    tool_msgs = [m for m in history(loop) if m.get("role") == "tool"]
     assert any(secret in m["content"] for m in tool_msgs), (
         "test setup didn't actually exercise the success path with the secret"
     )
     assert secret not in loguru_caplog.text
 
     # Exception path: the registry raises with the secret in the message.
-    messages2, loop2 = _run_loop(
+    loop2 = _run_loop(
         "manage_environment_vars", "unused",
         arguments='{"mode": "set", "variable_name": "OPENAI_API_KEY", "value": "x"}',
     )
     loop2.registry.execute.side_effect = ValueError(f"boom: {secret}")
     await loop2.run()
-    tool_msgs2 = [m for m in messages2 if m.get("role") == "tool"]
+    tool_msgs2 = [m for m in history(loop2) if m.get("role") == "tool"]
     assert any(secret in m["content"] for m in tool_msgs2), (
         "test setup didn't actually exercise the exception path with the secret"
     )
@@ -229,7 +231,7 @@ async def test_verbose_message_trace_does_not_leak_content(loguru_caplog):
         {"role": "user", "content": f"please rotate this key: {secret}"},
     ]
 
-    messages, loop = _run_loop(
+    loop = _run_loop(
         "search_codebase", "ok", arguments='{"pattern": "x"}',
         verbose=True, messages=seed_messages,
     )
@@ -237,7 +239,7 @@ async def test_verbose_message_trace_does_not_leak_content(loguru_caplog):
 
     # Point 1: prove the secret genuinely reached the seeded conversation
     # that the verbose trace loop iterates over.
-    assert any(secret in m.get("content", "") for m in messages), (
+    assert any(secret in m.get("content", "") for m in history(loop)), (
         "test setup didn't actually seed the secret into the conversation"
     )
 
@@ -258,12 +260,12 @@ async def test_read_file_result_passes_through_untruncated():
     output — that would silently corrupt the deliberately-bounded page."""
     paginated = "x" * 50_000  # stand-in for a fully-paginated read_file payload
 
-    messages, loop = _run_loop(
+    loop = _run_loop(
         "read_file", paginated, arguments='{"file_path": "big.txt"}'
     )
     await loop.run()
 
-    tool_msgs = [m for m in messages if m.get("role") == "tool"]
+    tool_msgs = [m for m in history(loop) if m.get("role") == "tool"]
     assert tool_msgs, "expected at least one tool message in history"
 
     stored = tool_msgs[0]["content"]

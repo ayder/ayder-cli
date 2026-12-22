@@ -8,11 +8,10 @@ failure was reported before the outcome existed. Now no ``Exception`` leaves
 active, is reported once at the turn's end, and is published once.
 
 Kind: baseline regression unless a docstring says preservation. Environment:
-local-faked (no network; the provider, callbacks, registry and context are the
-fakes in ``turn_fakes``). Layer: unit.
+local-faked (no network; the provider, callbacks and registry are the fakes in
+``turn_fakes``). Layer: unit.
 
-Every case is driven by a real input: a collaborator that raises (the context
-manager, the hook, the registry, a callback, the provider), a tool result the
+Every case is driven by a real input: a collaborator that raises (the hook, the registry, a callback, the provider), a tool result the
 loop's own code cannot process, or a delta whose shape the loop does not
 expect. The one third-party seam is loguru: the ``emit_event`` case adds a sink
 with ``catch=False`` and removes it afterwards; ``emit_event`` is not patched.
@@ -29,8 +28,8 @@ import pytest
 from loguru import logger
 
 from ayder_cli.loops.chat_loop import TurnOutcome
+from tests.conversations import history
 from tests.loops.turn_fakes import (
-    FakeContext,
     RecordingCallbacks,
     RecordingRegistry,
     ScriptedProvider,
@@ -71,11 +70,6 @@ def _assert_failed(loop, stage: str, message: str) -> None:
     assert loop.cb.system == [message]
 
 
-class _ProbeContext(FakeContext):
-    async def detect_context_length(self):
-        raise RuntimeError("probe exploded")
-
-
 class _BrokenSchemas(RecordingRegistry):
     def get_schemas(self, tags=None):
         raise RuntimeError("schemas exploded")
@@ -94,10 +88,8 @@ class _Unprintable(RuntimeError):
 @pytest.mark.parametrize(
     ("collaborator", "stage", "prefix"),
     [
-        ("detect_context_length", "context", "the context manager failed"),
         ("pre_iteration_hook", "hook", "the pre-iteration hook failed"),
         ("get_schemas", "tools", "preparing the tool calls failed"),
-        ("prepare_messages", "context", "the context manager failed"),
     ],
 )
 def test_a_collaborator_that_raises_before_the_request_fails_the_turn_at_its_stage(
@@ -105,25 +97,20 @@ def test_a_collaborator_that_raises_before_the_request_fails_the_turn_at_its_sta
 ):
     """Baseline regression: each of these escapes ``run()`` today (E11).
 
-    Driven by the real collaborator raising: the context manager, the iteration hook, the
-    registry's ``get_schemas``. After: ``failed`` at the collaborator's stage, with its message.
+    Driven by the real collaborator raising: the iteration hook, the registry's
+    ``get_schemas``. After: ``failed`` at the collaborator's stage, with its message.
     """
     registry = _BrokenSchemas() if collaborator == "get_schemas" else RecordingRegistry()
-    context = FakeContext()
     config: dict[str, Any] = {}
-    if collaborator == "detect_context_length":
-        context = _ProbeContext()
-    elif collaborator == "prepare_messages":
-        context = FakeContext(raises={"prepare_messages": RuntimeError("probe exploded")})
-    elif collaborator == "pre_iteration_hook":
+    if collaborator == "pre_iteration_hook":
 
-        async def hook(messages):
+        async def hook(conversation):
             raise RuntimeError("probe exploded")
 
         config["pre_iteration_hook"] = hook
     detail = "schemas exploded" if collaborator == "get_schemas" else "probe exploded"
     provider = ScriptedProvider([chunk(content="never asked")])
-    loop = make_loop(provider, registry=registry, context=context, **config)
+    loop = make_loop(provider, registry=registry, **config)
 
     escaped = escape(run_turn, loop)
 
@@ -500,7 +487,7 @@ def test_a_qwen_error_after_content_records_no_reply():
     """Baseline regression, E23: the cut-off text is in history as the assistant's reply today."""
     loop = _qwen_error_after_content()
 
-    assert loop.messages == [
+    assert history(loop) == [
         {"role": "system", "content": "sys"},
         {"role": "user", "content": "go"},
     ]

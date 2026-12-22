@@ -5,6 +5,7 @@ from unittest.mock import MagicMock
 import pytest
 
 from ayder_cli.tui.app import AyderApp
+from tests.conversations import conversation, history
 
 
 def _restored():
@@ -23,9 +24,9 @@ def test_init_restores_history_and_rebuilds_system():
     )
     assert app._resuming is True
     assert app.resume_session_id == "a1b2-c3d4"
-    assert app.messages[1:] == _restored()[1:]
-    assert app.messages[0]["role"] == "system"
-    assert app.messages[0]["content"] != "RESTORED SYS"
+    assert history(app)[1:] == _restored()[1:]
+    assert history(app)[0]["role"] == "system"
+    assert history(app)[0]["content"] != "RESTORED SYS"
 
 
 def test_resume_rebuilds_environment():
@@ -38,10 +39,10 @@ def test_resume_rebuilds_environment():
         *_restored()[1:],
     ]
     app = AyderApp(model="test", initial_messages=old, resume_session_id="a1b2-c3d4")
-    system = app.messages[0]["content"]
+    system = history(app)[0]["content"]
     assert app._environment_prompt and app._environment_prompt in system
     assert "/tmp/ayder-x/old" not in system
-    assert app.messages[1:] == _restored()[1:]
+    assert history(app)[1:] == _restored()[1:]
 
 
 @pytest.mark.asyncio
@@ -52,11 +53,11 @@ async def test_model_switch_keeps_capability_prompts(
 
     from ayder_cli.providers import provider_orchestrator
     from tests.loops.turn_fakes import ScriptedProvider, chunk
-    from tests.tui.test_agent_visibility import setup_case, check_pair
+    from tests.tui.test_agent_visibility import app_pair, check_pair, setup_case
     from tests.tui.test_plugin_toggle_skills import DEMO, _command
 
     install_global_plugins(DEMO)
-    _, frozen = setup_case(tmp_path, monkeypatch, "tag")
+    setup_case(tmp_path, monkeypatch, "tag")
     provider = ScriptedProvider([chunk("ok")])
     with patch.object(provider_orchestrator, "create", return_value=provider):
         app = AyderApp(initial_messages=_restored(), resume_session_id="a1b2-c3d4")
@@ -64,12 +65,9 @@ async def test_model_switch_keeps_capability_prompts(
         async with app.run_test() as pilot:
             for command in ("", "/model updated", "/plugin demo"):
                 if command:
-                    count = len(frozen)
                     await _command(app, pilot, command)
-                    assert len(frozen) > count
-                assert app.messages[1:] == _restored()[1:]
-                assert app.messages[0]["content"] == frozen[-1][0]
-                check_pair(*frozen[-1], True)
+                assert history(app)[1:] == _restored()[1:]
+                check_pair(*app_pair(app), True)
             assert app.model == "updated"
             assert "demo" not in app.chat_loop.config.tool_tags
 
@@ -78,7 +76,7 @@ def test_init_without_resume_builds_system_prompt():
     app = AyderApp(model="test")
     assert app._resuming is False
     assert app.resume_session_id is None
-    assert app.messages and app.messages[0]["role"] == "system"
+    assert history(app) and history(app)[0]["role"] == "system"
 
 
 def test_replay_history_dispatches_to_chat_view():
@@ -98,10 +96,10 @@ class _FakeApp:
         self.kwargs = kwargs
         self.settled_contexts = []
         self.settled_agents = []
-        self.messages = kwargs.get("initial_messages") or [
+        self.conversation = conversation(kwargs.get("initial_messages") or [
             {"role": "system", "content": "s"},
             {"role": "user", "content": "hi"},
-        ]
+        ])
         self.resume_session_id = kwargs.get("resume_session_id")
         self.model = kwargs.get("model", "test")
         self.safe_mode = kwargs.get("safe_mode", False)
@@ -159,7 +157,7 @@ def test_resumed_custom_prompt_survives_rebuild():
         resume_session_id="a1b2-c3d4",
         system_prompt_override="CUSTOM PERSONA",
     )
-    assert app.messages[0]["content"].startswith("CUSTOM PERSONA")
+    assert history(app)[0]["content"].startswith("CUSTOM PERSONA")
 
 
 def test_run_tui_saves_active_provider(tmp_path, monkeypatch):

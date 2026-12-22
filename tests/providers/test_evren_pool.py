@@ -53,7 +53,7 @@ class Server:
 
 
 async def _request(cfg: Config) -> None:
-    provider = _maybe_wrap_with_retry(OpenAIProvider(cfg), cfg, None)
+    provider = _maybe_wrap_with_retry(OpenAIProvider(cfg), cfg)
     assert await drain(provider.stream_with_tools(MESSAGES, "m")) == "ok"
 
 

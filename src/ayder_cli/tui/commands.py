@@ -12,18 +12,18 @@ import re
 from pathlib import Path
 from typing import TYPE_CHECKING, Any, Callable
 
+from ayder_cli.context.conversation import SkillText
 from ayder_cli.core.config import list_provider_profiles, load_config_for_provider
 from ayder_cli.core.context import ProjectContext
 from ayder_cli.core.reasoning import get_effort_label
 from ayder_cli.log import LOG_LEVELS, get_logger
 from ayder_cli.logging_config import setup_logging
-from ayder_cli.prompts import AGENT_RESULTS_GONE, AGENT_RESULTS_UNREAD
 import openai
 
 from ayder_cli.providers import evren, provider_orchestrator, ProviderUnavailableError
 from ayder_cli.application.runtime_factory import _maybe_wrap_with_retry, apply_skill_setting
 from ayder_cli.core.result import ToolError
-from ayder_cli.core.skills import SkillInfo, active_skills, render_skill_block, unload_notice
+from ayder_cli.core.skills import SkillInfo, render_skill_block, unload_notice
 from ayder_cli.tools.builtins.skill import _after_change
 from ayder_cli.tui.config_wizard import ConfigWizardScreen
 from ayder_cli.tui.screens import (
@@ -115,11 +115,7 @@ def _apply_provider_switch(
     try:
         # Wrap like the startup path, so the new provider keeps retry and the
         # stall timeout.
-        new_llm = _maybe_wrap_with_retry(
-            provider_orchestrator.create(new_config),
-            new_config,
-            getattr(app, "context_manager", None),
-        )
+        new_llm = _maybe_wrap_with_retry(provider_orchestrator.create(new_config), new_config)
     except ProviderUnavailableError as e:
         chat_view.add_system_message(str(e))   # already actionable; keep current provider
         return
@@ -133,9 +129,7 @@ def _apply_provider_switch(
         app.chat_loop.llm = app.llm
         # The new profile's skills setting: scope, tool exclusion and catalog
         # (the prompt rebuild below reads the registry).
-        apply_skill_setting(
-            app.registry, app.registry.project_ctx, new_config.session_skills(), app.messages
-        )
+        apply_skill_setting(app.registry, app.registry.project_ctx, new_config.session_skills())
 
         # Update model and UI
         app.model = new_config.model
@@ -611,88 +605,15 @@ def handle_logging(app: AyderApp, args: str, chat_view: ChatView) -> None:
     )
 
 
-def _withdraw_result_notices(messages: list[dict]) -> list[dict]:
-    """``messages`` where no notice asks for agent results any more. Each keeps its place, because
-    the model has answered it."""
-    asks = AGENT_RESULTS_UNREAD.partition("{n}")[2]
-    return [
-        {**message, "content": AGENT_RESULTS_GONE}
-        if message.get("role") == "user" and str(message.get("content")).endswith(asks)
-        else message
-        for message in messages
-    ]
-
-
 def handle_compact(app: AyderApp, args: str, chat_view: ChatView) -> None:
-    """Handle /compact command."""
-    from ayder_cli.prompts import COMPACT_COMMAND_PROMPT_TEMPLATE
+    """/compact: put a summary in place of the conversation the model is sent."""
 
-    registry = getattr(app, "_agent_registry", None)
+    async def _compact() -> None:
+        app.query_one("#activity-bar", ActivityBar).set_thinking(True)
+        app._start_activity_timer()
+        await app.chat_loop.compact()
 
-    def blocked() -> bool:
-        if registry is None:
-            return False
-        _, names = registry.compaction_check()
-        if names:
-            chat_view.add_system_message(f"Cannot compact. Busy agents: {', '.join(names)}.")
-        return bool(names)
-
-    if blocked():
-        return
-    if len(app.messages) <= 1:
-        chat_view.add_system_message("No conversation to compact.")
-        return
-
-    chat_view.add_system_message("Compacting: summarize → save → clear → load")
-    prepared = False
-    earlier: list[dict] = []
-    revoke: Callable[[], bool] | None = None
-    clears = 0
-
-    def _prepare() -> None:
-        nonlocal prepared, revoke, clears
-        if blocked():
-            return
-        earlier.extend(app.messages)
-        # Read post-turn state (not a stale snapshot taken at dispatch).
-        from ayder_cli.application.message_contract import (
-            get_message_role,
-            get_message_content,
-        )
-
-        conversation_text = ""
-        for msg in app.messages:
-            role = get_message_role(msg)
-            if role in ("user", "assistant"):
-                content = get_message_content(msg)
-                conversation_text += f"[{role}] {content}\n\n"
-
-        system_msg = None
-        if app.messages and get_message_role(app.messages[0]) == "system":
-            system_msg = app.messages[0]
-        app.messages.clear()
-        if system_msg:
-            app.messages.append(system_msg)
-
-        compact_prompt = COMPACT_COMMAND_PROMPT_TEMPLATE.format(
-            conversation_text=conversation_text
-        )
-        app.messages.append({"role": "user", "content": compact_prompt})
-        if registry is not None:
-            clears = registry.clear_epoch
-            revoke = registry.revocable_generation()
-        prepared = True
-
-    def _undo() -> None:
-        """The conversation goes on uncompacted, with its agent results within reach. If a skill
-        change has put them out of reach meanwhile, their notices go. A session that was cleared
-        meanwhile gets nothing back."""
-        if registry is None or revoke is None or revoke():
-            app.messages[:] = earlier
-        elif registry.clear_epoch == clears:
-            app.messages[:] = _withdraw_result_notices(earlier)
-
-    app.request_turn(prepare=_prepare, run_loop=lambda: prepared, prompt=True, undo=_undo)
+    app.request_turn(work=_compact)
 
 
 def handle_plan(app: AyderApp, args: str, chat_view: ChatView) -> None:
@@ -709,7 +630,7 @@ def handle_plan(app: AyderApp, args: str, chat_view: ChatView) -> None:
     chat_view.add_system_message(f"Planning: {args.strip()[:50]}...")
 
     def _prepare() -> None:
-        app.messages.append({"role": "user", "content": planning_prompt})
+        app.conversation.ask(planning_prompt)
 
     app.request_turn(prepare=_prepare, prompt=True)
 
@@ -726,7 +647,7 @@ def handle_ask(app: AyderApp, args: str, chat_view: ChatView) -> None:
     chat_view.add_user_message(q)
 
     def _prepare() -> None:
-        app.messages.append({"role": "user", "content": q})
+        app.conversation.ask(q)
 
     app.request_turn(prepare=_prepare, no_tools=True, prompt=True)
 
@@ -762,7 +683,7 @@ def handle_implement(app: AyderApp, args: str, chat_view: ChatView) -> None:
         chat_view.add_system_message(f"Running TASK-{task_id:03d}: {title}")
 
         def _prepare() -> None:
-            app.messages.append({"role": "user", "content": command})
+            app.conversation.ask(command)
 
         app.request_turn(prepare=_prepare, prompt=True)
         return
@@ -821,7 +742,7 @@ def handle_implement(app: AyderApp, args: str, chat_view: ChatView) -> None:
                     )
 
                     def _prepare(command=cmd) -> None:
-                        app.messages.append({"role": "user", "content": command})
+                        app.conversation.ask(command)
 
                     app.request_turn(prepare=_prepare, prompt=True)
 
@@ -1063,12 +984,11 @@ def _load_skill_for_user(
     Returns True when a user message was appended, so a command can run. With
     the skill already active, the command alone is appended.
     """
-    active = [load.name for load in active_skills(app.messages)]
-    if info.name in active:
+    if info.name in [skill.name for skill in app.conversation.snapshot.skills()]:
         chat_view.add_system_message(f"Skill '{info.name}' is already active.")
         if not command:
             return False
-        app.messages.append({"role": "user", "content": command})
+        app.conversation.ask(command)
         chat_view.add_user_message(command)
         return True
     block = render_skill_block(info)
@@ -1076,7 +996,11 @@ def _load_skill_for_user(
         chat_view.add_system_message(str(block))
         return False
     content = f"{block}\n\n{command}" if command else block
-    app.messages.append({"role": "user", "content": content})
+    app.conversation.append(
+        {"role": "user", "content": content},
+        load=SkillText(info.name, 0, len(block)),
+        request=(len(content) - len(command), len(content)) if command else None,
+    )
     chat_view.add_system_message(f"Activated skill: {info.name}")
     if command:
         chat_view.add_user_message(command)
@@ -1112,11 +1036,11 @@ def handle_skill(app: "AyderApp", args: str, chat_view: ChatView) -> None:
             loaded = _load_skill_for_user(app, match, command, chat_view)
 
         app.request_turn(
-            prepare=_prepare, run_loop=lambda: loaded and bool(command), prompt=command
+            prepare=_prepare, run_loop=lambda: loaded and bool(command), prompt=bool(command)
         )
         return
 
-    current = ", ".join(load.name for load in active_skills(app.messages))
+    current = ", ".join(skill.name for skill in app.conversation.snapshot.skills())
     items = [(info.name, f"{info.name} ({info.layer})") for info in skills]
 
     def on_skill_selected(selected: str | None) -> None:
@@ -1140,7 +1064,7 @@ def handle_skill(app: "AyderApp", args: str, chat_view: ChatView) -> None:
 
 
 def do_clear(app: AyderApp, chat_view: ChatView) -> None:
-    """Clear conversation history and reset context-manager counters.
+    """Clear the conversation and everything counted for it.
 
     Called by both ``/clear`` and Ctrl+L (``action_clear``). The wipe (and the
     pre-wipe recovery snapshot, which READS the conversation) is deferred into
@@ -1153,14 +1077,11 @@ def do_clear(app: AyderApp, chat_view: ChatView) -> None:
     """
 
     async def _prepare() -> None:
-        from ayder_cli.application.message_contract import get_message_role
         from ayder_cli.tools.builtins.context import snapshot_conversation_for_clear
 
-        registry = getattr(app, "registry", None)
-        project_ctx = getattr(registry, "project_ctx", None) if registry else None
-        recovery_slot = None
-        if project_ctx is not None:
-            recovery_slot = snapshot_conversation_for_clear(project_ctx, app)
+        recovery_slot = snapshot_conversation_for_clear(
+            app.registry.project_ctx, app.conversation.snapshot.messages()
+        )
 
         agents = getattr(app, "_agent_registry", None)
         if agents is not None:
@@ -1173,23 +1094,9 @@ def do_clear(app: AyderApp, chat_view: ChatView) -> None:
             agents.new_generation()
             app.query_one("#activity-bar", ActivityBar).set_agents_running(0)
             app._maybe_stop_activity_timer()
-        app._pending_compact = None
-
-        if app.messages:
-            if get_message_role(app.messages[0]) == "system":
-                system_msg = app.messages[0]
-                app.messages.clear()
-                app.messages.append(system_msg)
-            else:
-                app.messages.clear()
-
-        context_manager = getattr(app, "context_manager", None)
-        if context_manager is not None and hasattr(context_manager, "clear"):
-            context_manager.clear()
-        chat_loop = getattr(app, "chat_loop", None)
-        if chat_loop is not None:
-            chat_loop.facts.forget_reply()
-            app.query_one("#status-bar", StatusBar).reset_context_usage()
+        app.conversation.clear(app.conversation.snapshot.system)
+        app.chat_loop.facts.forget_reply()
+        app.query_one("#status-bar", StatusBar).reset_context_usage()
 
         chat_view.clear_messages()
         if recovery_slot is not None:
@@ -1212,16 +1119,16 @@ def handle_save_context(app: AyderApp, args: str, chat_view: ChatView) -> None:
     from ayder_cli.prompts import SAVE_CONTEXT_COMMAND_PROMPT_TEMPLATE
 
     name = args.strip() or "session"
-    if len(app.messages) <= 1:
+    if not len(app.conversation.snapshot):
         chat_view.add_system_message("No conversation to save.")
         return
 
     chat_view.add_system_message(f"Saving context to slot '{name}'...")
 
     def _prepare() -> None:
-        # Read post-turn state (not a stale snapshot taken at dispatch).
+        # What the model is sent now, not at dispatch.
         conversation_text = ""
-        for message in app.messages:
+        for message in app.conversation.snapshot.view():
             role = get_message_role(message)
             if role in ("user", "assistant"):
                 content = get_message_content(message)
@@ -1231,7 +1138,7 @@ def handle_save_context(app: AyderApp, args: str, chat_view: ChatView) -> None:
             name=name,
             conversation_text=conversation_text,
         )
-        app.messages.append({"role": "user", "content": prompt})
+        app.conversation.ask(prompt)
 
     app.request_turn(prepare=_prepare, prompt=True)
 
@@ -1252,7 +1159,7 @@ def handle_load_context(app: AyderApp, args: str, chat_view: ChatView) -> None:
     chat_view.add_system_message(f"Loaded context from slot '{name}'.")
 
     def _prepare() -> None:
-        app.messages.append({"role": "user", "content": content})
+        app.conversation.note(content)
 
     app.request_turn(prepare=_prepare, run_loop=False)
 
@@ -1323,20 +1230,12 @@ def _limit_line(label: str, limits: dict, field: str) -> str:
 
 
 def format_context_stats(stats: dict) -> str:
-    """The context tool's stats as Markdown lists: ayder's own estimate, what the server counted
-    for the last reply, and the limits it serves."""
-    total, available = stats["total_tokens"], stats["available_tokens"]
-    cache = str(stats.get("cache_state") or "n/a")
-    ratio = stats.get("cache_hit_ratio")
-    if isinstance(ratio, (int, float)):
-        cache += f", {ratio:.0%} hits"
+    """The context tool's stats as Markdown lists: the conversation, what the server counted for
+    the last reply, and the limits it serves."""
     return "\n".join([
         "**Context**",
         "",
-        f"- Tokens: {total:,} of {total + available:,} ({stats['utilization_percent']:.1f}%)",
-        f"- Messages: {stats['message_count']} · compactions: {stats['compaction_count']}"
-        f" ({stats['messages_compacted']} messages compacted)",
-        f"- Cache: {cache}",
+        f"- Messages: {stats['message_count']}",
         f"- Saved contexts: {stats['saved_contexts_count']}",
         "",
         "**Last reply, as the server counted it**",
@@ -1428,11 +1327,11 @@ def _unload_unavailable_skills(app: "AyderApp", chat_view: ChatView) -> None:
         return
     offered = {info.name for info in scope.plugin_skills(app.chat_loop.config.tool_tags)}
     from_plugins = {info.name for info in scope.plugin_skills(None)}
-    active = [load.name for load in active_skills(app.messages)]
+    active = [skill.name for skill in app.conversation.snapshot.skills()]
     gone = [name for name in active if name in from_plugins and name not in offered]
     if not gone:
         return
-    app.messages.append({"role": "user", "content": unload_notice(gone)})
+    app.conversation.note(unload_notice(gone), unloads=gone)
     _after_change(app)
     chat_view.add_system_message(f"Unloaded skills of disabled plugins: {', '.join(gone)}")
 
@@ -1715,8 +1614,8 @@ COMMAND_HELP: dict[str, tuple[str, str]] = {
     "/tools": ("/tools", "List the enabled tools and their descriptions"),
     "/verbose": ("/verbose", "Toggle verbose mode"),
     "/logging": ("/logging [level]", "Set the log level for this session, or pick one"),
-    "/compact": ("/compact", "Summarize the conversation, save a context snapshot, "
-                 "clear and reload"),
+    "/compact": ("/compact", "Replace what the model is sent of the conversation "
+                 "with a summary"),
     "/context": ("/context [stats | list | save <name> | load <name>]",
                  "Show context usage, or list, save or load context slots"),
     "/quota": ("/quota", "evren profile: show concurrent requests and the token quota"),

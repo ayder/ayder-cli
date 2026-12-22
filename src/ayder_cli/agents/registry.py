@@ -12,7 +12,6 @@ from __future__ import annotations
 import asyncio
 import atexit
 import copy
-import itertools
 import json
 import threading
 import time
@@ -197,9 +196,7 @@ class AgentRegistry:
         self._run_counter: int = 0
         self._runs: dict[int, AgentRun] = {}
         self._current_generation: int = 0
-        # No number is given twice, also after one was taken back. The lock is for the skill tool,
-        # which starts a generation from its worker thread.
-        self._generations = itertools.count(1)
+        # The lock is for the skill tool, which starts a generation from its worker thread.
         self._generation_lock = threading.RLock()
         self._settled: dict[str, str] = {}
         self._provider_failures: dict[str, str] = {}
@@ -232,48 +229,16 @@ class AgentRegistry:
         """Update defaults for future runs without mutating active agents."""
         self._parent_config = config
 
-    def compaction_check(self, since: int | None = None) -> tuple[int, list[str]]:
-        """Atomically read the dispatch number and blockers across generations."""
-        names = {
-            run.agent_name for run in self._runs.values()
-            if run.status in ("queued", "working")
-            or (since is not None and run.run_id > since)
-        }
-        return self._run_counter, sorted(names)
-
     def new_generation(self) -> int:
         """Bump the conversation generation and reset display status.
         Does NOT drop _runs: active agents keep running and are simply filtered
         out of delivery (snapshot/read/nudge) for the new conversation."""
         with self._generation_lock:
-            generation = self._current_generation = next(self._generations)
+            generation = self._current_generation = self._current_generation + 1
             self._settled = {}
         logger.debug("agent generation -> {} (settled reset; {} run(s) retained)",
                      self._current_generation, len(self._runs))
         return generation
-
-    def revocable_generation(self) -> Callable[[], bool]:
-        """Start a new generation, and return the function that takes this back: the earlier
-        conversation goes on, with its runs and with those dispatched since.
-
-        That function changes nothing and returns False once the generation is no longer the
-        current one, because another followed or it was taken back, or the session was cleared."""
-        with self._generation_lock:
-            earlier, settled, epoch = self._current_generation, self._settled, self.clear_epoch
-            provisional = self.new_generation()
-
-        def revoke() -> bool:
-            with self._generation_lock:
-                if (self._current_generation, self.clear_epoch) != (provisional, epoch):
-                    return False
-                for run in self._runs.values():
-                    if run.generation == provisional:
-                        run.generation = earlier
-                self._current_generation = earlier
-                self._settled = {**settled, **self._settled}
-                return True
-
-        return revoke
 
     async def _on_loop_coro(self, fn):
         return fn()
@@ -1088,7 +1053,7 @@ class AgentRegistry:
                 if removal.error:
                     self._exit_failures[checkout.path] = removal.error
         return (
-            [copy.deepcopy(live.history) for live in self._contexts.values()],
+            [live.history.copy() for live in self._contexts.values()],
             copy.deepcopy(self.catalog.session_definitions()),
         )
 

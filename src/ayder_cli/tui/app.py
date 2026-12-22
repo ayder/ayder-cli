@@ -13,10 +13,10 @@ from textual.css.query import NoMatches
 from textual.widgets import Static
 from textual.timer import Timer
 from textual import on
-from collections.abc import Awaitable, Callable
+from collections.abc import Awaitable, Callable, Coroutine
 from dataclasses import dataclass
 from pathlib import Path
-from typing import cast
+from typing import Any, cast
 import asyncio
 import inspect
 import uuid
@@ -78,20 +78,16 @@ class TurnRequest:
     """A single queued unit of work for the serial turn consumer.
 
     ``prepare`` runs while no turn is active (quiescent); if ``run_loop`` is
-    True the consumer then starts one ``ChatLoop.run()`` and awaits its full
-    teardown before pulling the next request.
-
-    ``prompt`` says that the message ``prepare`` ends the history with is what the
-    user asks for in this turn: all of it (True), or the text it ends with. A cancel
-    takes that back while it is unsent. Without it the message stays, as a record
-    of something that happened. ``undo`` then takes back what else ``prepare`` did.
+    True the consumer then starts one ``ChatLoop.run()``, or ``work`` instead of
+    it, and awaits its full teardown before pulling the next request. ``prompt``
+    says that the turn is for a prompt of the user.
     """
 
     prepare: Callable[[], None | Awaitable[None]] | None = None
     run_loop: bool | Callable[[], bool] = True
     no_tools: bool = False
-    prompt: bool | str = False
-    undo: Callable[[], None] | None = None
+    prompt: bool = False
+    work: Callable[[], Coroutine[Any, Any, None]] | None = None
 
 
 class AppCallbacks:
@@ -128,30 +124,19 @@ class AppCallbacks:
         self._app.call_later(self._show_context_usage)
 
     def _show_context_usage(self) -> None:
-        """Paint the last reply's prompt, as the server counted it, over the running manager's
-        budget; its estimate where the server gave no count.
+        """Paint the last reply's prompt over the window, both as the server counts them.
 
         Everything is read here, when the call is delivered: a switch, /clear or a newer reply may
         have come since it was made.
         """
         bar = self._app.query_one("#status-bar", StatusBar)
-        reply = self._app.chat_loop.facts.snapshot.reply
-        if reply is None:
+        loop = self._app.chat_loop
+        loop.context.sync()
+        reply, window = loop.facts.snapshot.reply, loop.context.budget.window
+        if reply is None or reply.prompt_tokens is None or window is None:
             bar.reset_context_usage()
-            return
-        measured = reply.prompt_tokens
-        cm = getattr(self._app, "context_manager", None)
-        if cm is None or not hasattr(cm, "budget_tokens"):
-            return
-        try:
-            used = int(cm.estimated_prompt_tokens) if measured is None else measured
-            total = int(cm.budget_tokens)
-        except Exception:  # noqa: BLE001 - status-bar guard: context-manager stats are optional, so any failure skips the update
-            logger.opt(exception=True).debug(
-                "Context stats unavailable; skipping status-bar usage update"
-            )
-            return
-        bar.update_context_usage(used, total, estimated=measured is None)
+        else:
+            bar.update_context_usage(reply.prompt_tokens, window)
 
     def on_tool_start(self, call_id: str, name: str, arguments: dict) -> None:
         self._app.query_one("#chat-view", ChatView).tool_started(call_id, name, arguments)
@@ -325,14 +310,10 @@ class AyderApp(App):
         self._session_name: str = session_name
         self._log_settings = log_settings
         self._first_run = first_run
-        self._resuming = bool(
-            initial_messages and initial_messages[0].get("role") == "system"
-        )
+        self._resuming = bool(initial_messages)
 
         self._requests: asyncio.Queue[TurnRequest] = asyncio.Queue()
         self._run_task: asyncio.Task | None = None
-        # The running turn's request and the prompt it added, see _take_back_prompt.
-        self._turn_prompt: tuple[TurnRequest, dict] | None = None
         # The prompt a confirmation waits on: its dialog and a resolver that answers the wait with
         # no result. Set only while the wait lasts (R14).
         self._pending_confirmation: tuple[CLIConfirmScreen, Callable[[], None]] | None = None
@@ -451,6 +432,7 @@ class AyderApp(App):
             config=load_config_for_provider(provider) if provider else None,
             model_name=None if model == "default" else model,
             system_prompt_override=system_prompt_override,
+            resume_messages=initial_messages,
             resume_scratch_dir=resume_scratch_dir,
             prepare_session=prepare_session,
         )
@@ -478,8 +460,7 @@ class AyderApp(App):
         self._process_manager = rt.process_manager
         self.registry = rt.tool_registry
         self.registry.app = self
-        self.context_manager = rt.context_manager
-        self._pending_compact: dict | None = None
+        self.conversation = rt.conversation
 
         # Wire up debug logging for verbose mode
         from ayder_cli.tui.adapter import TUIInteractionSink
@@ -500,14 +481,6 @@ class AyderApp(App):
         self._setup_registry_callbacks()
         self._setup_registry_middleware()
 
-        self.messages: list[dict] = list(initial_messages) if initial_messages else []
-        # Replace the saved session's stale environment, preserving the conversation.
-        system = {"role": "system", "content": rt.system_prompt}
-        if self._resuming:
-            self.messages[0] = system
-        else:
-            self.messages.insert(0, system)
-
         # Initialize command list from tui.commands
         self.commands = sorted(name for name in COMMAND_MAP if command_offered(self, name))
         # Add TUI-only commands to autocomplete
@@ -521,7 +494,7 @@ class AyderApp(App):
         self.chat_loop = ChatLoop(
             llm=self.llm,
             registry=self.registry,
-            messages=self.messages,
+            conversation=self.conversation,
             config=ChatLoopConfig(
                 model=self.model,
                 provider=self.config.provider,
@@ -530,25 +503,11 @@ class AyderApp(App):
                 stop_sequences=list(self.config.stop_sequences),
                 permissions=self.permissions,
                 tool_tags=rt.tool_tags,
-                max_history=self.config.max_history_messages,
                 max_iterations=self.config.max_iterations,
                 session_id=self._session_id,
             ),
             callbacks=self._callbacks,
-            context_manager=self.context_manager,
         )
-
-        existing_hook = self.chat_loop.config.pre_iteration_hook
-
-        async def _composed_pre_iteration(messages):
-            await apply_pending_compact(self, messages)
-
-            if existing_hook is not None:
-                result = existing_hook(messages)
-                if hasattr(result, "__await__"):
-                    await result
-
-        self.chat_loop.config.pre_iteration_hook = _composed_pre_iteration
 
         # /skill <name> completions: every skill the session's scope knows,
         # read once the ChatLoop has bound the scope.
@@ -562,7 +521,7 @@ class AyderApp(App):
         """Render restored user/assistant turns into the chat view on resume."""
         from ayder_cli.core.session import messages_to_replay_items
 
-        for role, content in messages_to_replay_items(self.messages):
+        for role, content in messages_to_replay_items(self.conversation.snapshot.messages()):
             if role == "user":
                 chat_view.add_user_message(content)
             else:
@@ -597,19 +556,11 @@ class AyderApp(App):
         self.update_system_prompt_model()
 
     def update_system_prompt_model(self) -> None:
-        """Rebuild the system prompt (after /model, /provider, /plugin, and on resume).
-
-        The context manager's frozen copy is replaced too, so a manager that
-        sends its frozen prompt (Ollama) sends the new one.
-        """
-        if self.messages and self.messages[0].get("role") == "system":
-            tags = self.chat_loop.config.tool_tags
-            prompt = session_prompt(
-                self.config, self._system_prompt_override, self._environment_prompt,
-                self.registry, tags,
-            )
-            self.messages[0]["content"] = prompt
-            self.context_manager.freeze_system_prompt(prompt, self.registry.get_schemas(tags=tags))
+        """Rebuild the system prompt (after /model, /provider and /plugin)."""
+        self.conversation.set_system(session_prompt(
+            self.config, self._system_prompt_override, self._environment_prompt,
+            self.registry, self.chat_loop.config.tool_tags,
+        ))
 
     def _animate_activity(self) -> None:
         """Animate spinners in the activity bar and refresh the running chat items.
@@ -887,14 +838,12 @@ class AyderApp(App):
         """Serial owner of the turn lifecycle.
 
         Pulls one TurnRequest at a time. Runs ``prepare`` while quiescent (no
-        turn active), then optionally starts a single ``ChatLoop.run()`` and
-        awaits its full teardown (including cancellation) before pulling the
+        turn active), then optionally starts a single ``ChatLoop.run()``, or the
+        request's own work, and awaits its full teardown (including cancellation) before pulling the
         next request. This is the single point of serialization that replaces
         Textual's non-awaiting ``exclusive=True`` worker.
         """
-        req: TurnRequest | None
         while True:
-            req = None  # it may hold a whole conversation, and the next one may be long in coming
             req = await self._requests.get()
             try:
                 if req.prepare is not None:
@@ -913,8 +862,9 @@ class AyderApp(App):
             if callbacks is not None:
                 callbacks._cancel_event = self._cancel_event
             self._set_inbox_status("busy")
-            self._turn_prompt = (req, self.messages[-1]) if req.prompt else None
-            self._run_task = asyncio.create_task(self.chat_loop.run(no_tools=req.no_tools))
+            self._run_task = asyncio.create_task(
+                req.work() if req.work is not None else self.chat_loop.run(no_tools=req.no_tools)
+            )
             try:
                 await self._run_task
             except asyncio.CancelledError:
@@ -930,8 +880,8 @@ class AyderApp(App):
             else:
                 # The task returned normally, so run() reset and published this
                 # turn's outcome. After a cancellation the loop may still hold the
-                # previous turn's (R1), so it is not read there.
-                outcome = getattr(self.chat_loop, "outcome", None)
+                # previous turn's (R1), so it is not read there. Other work has none.
+                outcome = getattr(self.chat_loop, "outcome", None) if req.work is None else None
                 if (
                     outcome is not None
                     and outcome.status == "failed"
@@ -941,7 +891,7 @@ class AyderApp(App):
                     # The callbacks could not show the failure: show it once.
                     self._report_turn_message(outcome.message)
             finally:
-                self._run_task = self._turn_prompt = None
+                self._run_task = None
                 self._after_turn_finished()
 
     def request_turn(
@@ -951,15 +901,15 @@ class AyderApp(App):
                      run_loop: bool | Callable[[], bool] = True,
                      no_tools: bool = False,
                      interrupt: bool = False,
-                     prompt: bool | str = False,
-                     undo: Callable[[], None] | None = None) -> None:
+                     prompt: bool = False,
+                     work: Callable[[], Coroutine[Any, Any, None]] | None = None) -> None:
         """Enqueue a unit of work for the serial turn consumer.
 
         ``prepare`` runs when quiescent (no turn active). With ``interrupt`` the
         active turn is cancelled so this request runs sooner; queued requests
-        are never discarded. For ``prompt`` and ``undo`` see ``TurnRequest``.
+        are never discarded. For ``prompt`` and ``work`` see ``TurnRequest``.
         """
-        self._requests.put_nowait(TurnRequest(prepare, run_loop, no_tools, prompt, undo))
+        self._requests.put_nowait(TurnRequest(prepare, run_loop, no_tools, prompt, work))
         if interrupt and self._run_task is not None:
             cancel_event = getattr(self, "_cancel_event", None)
             if cancel_event is not None:
@@ -1071,12 +1021,7 @@ class AyderApp(App):
             chat_view.add_system_message(error)
             self._callbacks.on_tool_complete(call_id, error)
             self._callbacks.on_tools_cleanup()
-            self.messages.append(
-                {
-                    "role": "user",
-                    "content": self._format_shell_context_message(command, error),
-                }
-            )
+            self.conversation.note(self._format_shell_context_message(command, error))
             return False
 
         result = str(exec_result.result or "")
@@ -1086,12 +1031,7 @@ class AyderApp(App):
 
         if self._agent_registry:
             self._agent_registry.reset_settled()
-        self.messages.append(
-            {
-                "role": "user",
-                "content": self._format_shell_context_message(command, result),
-            }
-        )
+        self.conversation.note(self._format_shell_context_message(command, result))
         return True
 
     def _handle_shell_shortcut(self, text: str) -> None:
@@ -1119,8 +1059,8 @@ class AyderApp(App):
     def handle_input_submitted(self, event: CLIInputBar.Submitted) -> None:
         """Handle user input submission.
 
-        Plain messages are echoed immediately but only appended to
-        ``self.messages`` inside ``prepare`` (when the consumer is quiescent),
+        Plain messages are echoed immediately but only added to the
+        conversation inside ``prepare`` (when the consumer is quiescent),
         so message order across messages and commands is unambiguous.
         """
         user_input = event.value
@@ -1143,7 +1083,7 @@ class AyderApp(App):
             if self._agent_registry:
                 self._agent_registry.clear_provider_blocks()
                 self._agent_registry.reset_settled()   # finding 5: at turn-prep, not submit
-            self.messages.append({"role": "user", "content": text})
+            self.conversation.ask(text)
 
         self.request_turn(prepare=_prepare, prompt=True)
 
@@ -1193,7 +1133,7 @@ class AyderApp(App):
             logger.opt(exception=True).debug("Could not echo a peer message")
 
         def _prepare(msg=text):
-            self.messages.append({"role": "user", "content": msg})
+            self.conversation.ask(msg)
 
         logger.info("Peer message accepted; enqueued as a user turn")
         self.request_turn(prepare=_prepare, prompt=True)
@@ -1262,7 +1202,7 @@ class AyderApp(App):
         n = len(pending)
         text = AGENT_RESULTS_UNREAD.format(n=n)
 
-        # Defer the append into the request's prepare so ALL self.messages writes
+        # Defer the append into the request's prepare so ALL conversation writes
         # are uniformly deferred — a user message submitted just before this nudge
         # (whose append is also deferred) keeps its submission order.
         epoch = self._agent_registry.clear_epoch
@@ -1273,7 +1213,7 @@ class AyderApp(App):
 
         def _prepare(msg=text):
             if current():
-                self.messages.append({"role": "user", "content": msg})
+                self.conversation.note(msg)
 
         logger.debug("agent nudge: {} unread result(s) -> waking LLM", n)
         self.request_turn(prepare=_prepare, run_loop=current)
@@ -1287,8 +1227,8 @@ class AyderApp(App):
         answered is already off the screen stack while its answer waits for delivery, so its answer
         stands.
 
-        A turn that still waits for the model's limits has sent nothing: its prompt leaves the
-        history with it.
+        A turn that still waits for the model's limits has sent nothing: the model is not sent
+        its prompt later either. The conversation and the chat keep it.
         """
         pending = getattr(self, "_pending_confirmation", None)
         if self._run_task is None and pending is not None:
@@ -1305,7 +1245,8 @@ class AyderApp(App):
         if cancel_event is not None:
             cancel_event.set()
         if self._run_task is not None:
-            self._take_back_prompt()
+            if self._waits_for_limits():
+                self.conversation.abandon_request()
             self._run_task.cancel()          # active turn only — do NOT drain self._requests
 
         activity = self.query_one("#activity-bar", ActivityBar)
@@ -1336,23 +1277,6 @@ class AyderApp(App):
     def action_cancel_wait(self) -> None:
         """Esc: the turn ends as with Ctrl+C. The lookup goes on, for the next request."""
         self.action_cancel()
-
-    def _take_back_prompt(self) -> None:
-        """Take the prompt of a turn that waits for the model's limits out of the history, or the
-        next request sends it. The chat still shows it. A prompt that the model has replied to in
-        this turn stays."""
-        if self._turn_prompt is None or not self._waits_for_limits():
-            return
-        request, message = self._turn_prompt
-        at = next((i for i, m in enumerate(self.messages) if m is message), None)
-        if at is None or any(m.get("role") == "assistant" for m in self.messages[at:]):
-            return
-        rest = ""
-        if isinstance(request.prompt, str):
-            rest = message["content"].removesuffix(request.prompt).rstrip()
-        self.messages[at:at + 1] = [{**message, "content": rest}] if rest else []
-        if request.undo is not None:
-            request.undo()
 
     def action_toggle_tools(self) -> None:
         """Ctrl+O: expand (or collapse) every tool and agent item in the chat."""
@@ -1395,73 +1319,3 @@ class AyderApp(App):
             logger.opt(exception=True).debug(
                 "Could not restore input focus on app focus"
             )
-
-
-def _split_into_exchanges(messages: list[dict]) -> list[list[dict]]:
-    """Group messages into user-led exchanges."""
-    exchanges: list[list[dict]] = []
-    current: list[dict] = []
-    for message in messages:
-        role = message.get("role")
-        if role == "user":
-            if current:
-                exchanges.append(current)
-            current = [message]
-        elif current:
-            current.append(message)
-    if current:
-        exchanges.append(current)
-    return exchanges
-
-
-async def apply_pending_compact(app, messages: list[dict]) -> None:
-    """Consume pending context compaction at the chat-loop boundary."""
-    pending = getattr(app, "_pending_compact", None)
-    if not pending:
-        return
-
-    registry = getattr(app, "_agent_registry", None)
-    if registry is not None:
-        _, names = registry.compaction_check(pending.get("dispatch_checkpoint"))
-        if names:
-            app._pending_compact = None
-            notice = (
-                "Summary saved, but compaction cancelled due to activity by "
-                f"agents: {', '.join(names)}. Conversation retained."
-            )
-            app._report_turn_message(notice)
-            messages.append({"role": "user", "content": f"[system] {notice}"})
-            return
-
-    summary_content = pending.get("summary_content", "")
-    keep_last_n = max(0, int(pending.get("keep_last_n", 0)))
-
-    system_msg = None
-    if messages and messages[0].get("role") == "system":
-        system_msg = messages[0]
-
-    tail_messages: list[dict] = []
-    if keep_last_n > 0:
-        exchanges = _split_into_exchanges(messages)
-        for exchange in exchanges[-keep_last_n:]:
-            tail_messages.extend(exchange)
-
-    messages.clear()
-    if system_msg is not None:
-        messages.append(system_msg)
-    messages.append(
-        {
-            "role": "user",
-            "content": f"[Previous session summary]\n\n{summary_content}",
-        }
-    )
-    messages.extend(tail_messages)
-
-    context_manager = getattr(app, "context_manager", None)
-    if context_manager is not None and hasattr(context_manager, "clear"):
-        context_manager.clear()
-
-    if registry is not None:
-        registry.new_generation()
-
-    app._pending_compact = None

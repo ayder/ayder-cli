@@ -26,6 +26,8 @@ from ayder_cli.core.result import ToolError
 from ayder_cli.loops.chat_loop import ChatLoop, ChatLoopConfig
 from ayder_cli.providers.base import _FunctionCall, _ToolCall
 
+from tests.conversations import conversation, history
+
 WAIT = 5.0
 
 
@@ -93,17 +95,6 @@ class _Callbacks:
         return self.cancel_event.is_set()
 
 
-class _Context:
-    session_id = None
-    run_id = None
-
-    def prepare_messages(self, messages, max_history=0):
-        return list(messages)
-
-    def update_from_response(self, usage):
-        pass
-
-
 def _call(key, call_id=None, name="read_file"):
     args = '{"file_path": "%s"}' % key
     if name == "file_editor":
@@ -114,14 +105,14 @@ def _call(key, call_id=None, name="read_file"):
 
 def _chat(registry, callbacks, permissions=frozenset({"r"})):
     return ChatLoop(
-        llm=None, registry=registry, messages=[],
+        llm=None, registry=registry, conversation=conversation([]),
         config=ChatLoopConfig(permissions=set(permissions)),
-        callbacks=callbacks, context_manager=_Context(),
+        callbacks=callbacks,
     )
 
 
 def _tool_messages(chat):
-    return [m for m in chat.messages if m["role"] == "tool"]
+    return [m for m in history(chat) if m["role"] == "tool"]
 
 
 def _by_id(chat):
@@ -290,11 +281,11 @@ def test_cancel_during_confirmed_running_call_reports_interrupted_and_emits_comp
         await _until(registry._ev(registry.entered, "w"))
         await _cancel(chat, cb, task)
         assert "interrupted" in _by_id(chat)["id_w"]
-        history_len, ui_len = len(chat.messages), len(cb.completed)
+        history_len, ui_len = len(history(chat)), len(cb.completed)
         registry.release["w"].set()
         await asyncio.sleep(0.3)
         assert emitted == ["file_editor"]
-        assert len(chat.messages) == history_len
+        assert len(history(chat)) == history_len
         assert len(cb.completed) == ui_len
 
     _scenario(body)
@@ -404,7 +395,7 @@ def test_normal_batch_history_unchanged():
         await chat._execute_tool_calls([_call("a"), _call("b")])
 
     _scenario(body)
-    assert chat.messages == [
+    assert history(chat) == [
         {"role": "tool", "tool_call_id": "id_a", "name": "read_file",
          "content": "result:a"},
         {"role": "tool", "tool_call_id": "id_b", "name": "read_file",
@@ -475,9 +466,9 @@ def test_raised_worker_outcome_is_kept_when_cancelled_before_collection(tmp_path
         result = _by_id(chat)["id_a"]
         assert "blocked by policy middleware" in result
         assert "interrupted" not in result
-        history_len, ui_len = len(chat.messages), len(cb.completed)
+        history_len, ui_len = len(history(chat)), len(cb.completed)
         await asyncio.sleep(0.2)
-        assert len(chat.messages) == history_len and len(cb.completed) == ui_len
+        assert len(history(chat)) == history_len and len(cb.completed) == ui_len
 
     _scenario(body)
     assert emitted == [(call.function.name, False)]
@@ -497,10 +488,10 @@ def test_late_raise_after_settlement_emits_once_and_writes_nothing(tmp_path):
         await _until(mw.entered)
         await _cancel(chat, cb, task)
         assert "interrupted" in _by_id(chat)["id_a"]
-        history_len, ui_len = len(chat.messages), len(cb.completed)
+        history_len, ui_len = len(history(chat)), len(cb.completed)
         mw.release.set()
         await asyncio.sleep(0.3)
-        assert len(chat.messages) == history_len and len(cb.completed) == ui_len
+        assert len(history(chat)) == history_len and len(cb.completed) == ui_len
 
     _scenario(body)
     assert emitted == [("file_editor", False)]

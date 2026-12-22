@@ -13,6 +13,7 @@ import asyncio
 from types import SimpleNamespace
 
 from ayder_cli.providers.base import NormalizedStreamChunk, ToolCallDef
+from tests.conversations import history
 from tests.loops.test_chat_loop_guards import _loop
 
 
@@ -37,7 +38,7 @@ class _OneCallThenText:
 def _stored_tool_call(tool_call) -> dict:
     loop = _loop(_OneCallThenText(tool_call))
     asyncio.run(asyncio.wait_for(loop.run(), timeout=5))
-    (assistant,) = [m for m in loop.messages if m.get("tool_calls")]
+    (assistant,) = [m for m in history(loop) if m.get("tool_calls")]
     (stored,) = assistant["tool_calls"]
     return stored
 

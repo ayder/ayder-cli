@@ -28,6 +28,8 @@ from anthropic.types import (
 from ayder_cli.loops.chat_loop import ChatLoop, ChatLoopConfig
 from ayder_cli.providers.impl.claude import ClaudeProvider
 
+from tests.conversations import conversation, history
+
 
 # --- fakes -------------------------------------------------------------------
 
@@ -164,32 +166,19 @@ class _Callbacks:
         return False
 
 
-class _PassThroughContext:
-    session_id = None
-    run_id = None
-
-    def prepare_messages(self, messages, max_history=0):
-        return list(messages)
-
-    def update_from_response(self, usage):
-        pass
-
-
 def _run_loop(provider):
     registry = MagicMock()
     registry.get_schemas.return_value = []
     registry.execute.return_value = "ok"
-    messages = [{"role": "user", "content": "go"}]
     loop = ChatLoop(
         llm=provider,
         registry=registry,
-        messages=messages,
+        conversation=conversation([{"role": "user", "content": "go"}]),
         config=ChatLoopConfig(model="claude-test", provider="anthropic", max_output_tokens=1024),
         callbacks=_Callbacks(),
-        context_manager=_PassThroughContext(),
     )
     _run(loop.run())
-    return messages, registry
+    return history(loop), registry
 
 
 def test_chat_loop_assembles_one_named_call_from_claude_stream():

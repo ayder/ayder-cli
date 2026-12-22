@@ -5,12 +5,14 @@ import json
 import re
 import shutil
 import uuid
-from dataclasses import dataclass, field
+from dataclasses import dataclass, field, replace
 from pathlib import Path
 
 from ayder_cli.agents.definition import AGENT_NAME, AgentDefinition
 from ayder_cli.agents.worktree import Checkout
+from ayder_cli.context.conversation import Conversation
 from ayder_cli.core.context import _owned_private_dir, new_scratch_dir
+from ayder_cli.core.skills import conversation_of
 
 
 @dataclass
@@ -19,8 +21,12 @@ class AgentContext:
     names: set[str]
     branch: str | None
     scratch_dir: Path | None
-    messages: list[dict] = field(default_factory=list)
+    conversation: Conversation = field(default_factory=Conversation)
     last_agent: str | None = None
+
+    def copy(self) -> "AgentContext":
+        """What there is now, for the session file."""
+        return replace(self, names=set(self.names), conversation=self.conversation.copy())
 
     def to_record(self) -> dict:
         """Keep the session schema independent of filesystem and runner state."""
@@ -28,7 +34,7 @@ class AgentContext:
             "id": self.id,
             "names": sorted(self.names),
             "branch": self.branch,
-            "messages": self.messages,
+            "messages": self.conversation.snapshot.messages(),
             **({"last_agent": self.last_agent} if self.last_agent else {}),
         }
 
@@ -72,12 +78,13 @@ class AgentContext:
             pass  # A tool may already have removed the directory.
 
     def summary(self, run_id: int | None) -> dict:
-        """Measure the full history before any provider-specific trimming."""
-        encoded = json.dumps(self.messages, ensure_ascii=False, separators=(",", ":"))
+        """Measure the full history, folded or not."""
+        messages = self.conversation.snapshot.messages()
+        encoded = json.dumps(messages, ensure_ascii=False, separators=(",", ":"))
         return {
             "id": self.id,
             "branch": self.branch,
-            "message_count": len(self.messages),
+            "message_count": len(messages),
             "characters": len(encoded),
             "run_id": run_id,
         }
@@ -167,7 +174,9 @@ def load_contexts(data: dict) -> list[AgentContext]:
         last_agent = record.get("last_agent")
         if "last_agent" in record and not _valid_name(last_agent):
             raise ValueError(f"{label}.last_agent is invalid")
-        contexts[key] = AgentContext(key, set(names), branch, None, messages, last_agent)
+        contexts[key] = AgentContext(
+            key, set(names), branch, None, conversation_of(messages), last_agent
+        )
     return list(contexts.values())
 
 

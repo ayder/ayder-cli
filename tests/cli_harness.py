@@ -20,6 +20,8 @@ from collections.abc import Iterator
 from dataclasses import dataclass
 from pathlib import Path
 
+from ayder_cli.context.conversation import Conversation
+
 MAIN = (
     "import sys; sys.argv = ['ayder', *sys.argv[1:]]\n"
     "from ayder_cli.cli import main\n"
@@ -126,12 +128,13 @@ def process_hook_isolation() -> Iterator[None]:
 
 
 def session_factory(rt):
-    """Give runtime doubles the same session registration step as the factory."""
+    """Give runtime doubles the same session registration step as the factory, and its owner."""
     def create(*, prepare_session, **kwargs):
         tags = frozenset(rt.config.tool_tags) if rt.config.tool_tags else None
         rt.tool_tags = prepare_session(
             rt.config, rt.project_ctx, rt.process_manager, rt.tool_registry, tags
         )
+        rt.conversation = Conversation(rt.system_prompt)
         return rt
 
     return create

@@ -92,10 +92,7 @@ def _run_loop(
     )
     _warn_missing_plugin_dependencies(rt.tool_registry)
 
-    messages: list[dict] = [
-        {"role": "system", "content": rt.system_prompt},
-        {"role": "user", "content": prompt},
-    ]
+    rt.conversation.ask(prompt)
 
     config = ChatLoopConfig(
         model=rt.config.model,
@@ -105,7 +102,6 @@ def _run_loop(
         stop_sequences=list(rt.config.stop_sequences),
         permissions=set(permissions or {"r"}),
         tool_tags=rt.tool_tags,
-        max_history=rt.config.max_history_messages,
         max_iterations=rt.config.max_iterations,
         session_id=session_id,
     )
@@ -114,10 +110,9 @@ def _run_loop(
     loop = ChatLoop(
         llm=rt.llm_provider,
         registry=rt.tool_registry,
-        messages=messages,
+        conversation=rt.conversation,
         config=config,
         callbacks=cb,
-        context_manager=rt.context_manager,
     )
 
     async def _drive() -> None:

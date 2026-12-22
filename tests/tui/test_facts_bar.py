@@ -1,8 +1,8 @@
 """The status bar shows the prompt the server counted (Context 1, step 15).
 
-The used figure is the last reply's prompt, or the running manager's estimate, marked ``~``, where
-the server gave no count. The total is that manager's whole budget. Before the first reply, and
-after a switch, ``/clear`` or a resume, there is a dash.
+The used figure is the last reply's prompt, the total the model's window or the user's cap, the
+smaller. Without a count, before the first reply, and after a switch, ``/clear`` or a resume, there
+is a dash.
 
 The real ``AyderApp`` runs over a real temporary profile; the label is read from the painted
 screen. Environment: local-faked. Layer: tui.
@@ -22,7 +22,7 @@ from ayder_cli.core.session import load_session, save_session
 from ayder_cli.providers import provider_orchestrator
 from ayder_cli.providers.orchestrator import DriverCapability
 from ayder_cli.tui.app import AyderApp
-from ayder_cli.tui.widgets import StatusBar
+from tests.conversations import history
 from tests.loops.turn_fakes import chunk
 from tests.tui.test_facts_lifecycle import _PROFILE, Models, _idle, _until
 from tests.tui.test_facts_lifecycle import _type as _enter
@@ -32,7 +32,7 @@ WIDE = (140, 40)
 
 @pytest.fixture
 def profile(tmp_path, monkeypatch):
-    """Writes the config; ``provider`` is the profile the app starts with."""
+    """Writes the config, with a cap; ``provider`` is the profile the app starts with."""
     monkeypatch.setattr(config_module, "CONFIG_PATH", tmp_path / "config.toml")
     monkeypatch.setattr(config_module, "CONFIG_DIR", tmp_path)
     monkeypatch.chdir(tmp_path)
@@ -40,6 +40,7 @@ def profile(tmp_path, monkeypatch):
     def write(provider: str) -> None:
         (tmp_path / "config.toml").write_text(
             _PROFILE.replace('provider = "local"', f'provider = "{provider}"')
+            .replace("driver =", "max_context_tokens = 65536\ndriver =")
         )
 
     return write
@@ -70,48 +71,31 @@ def _reply(prompt: int | None, *, mapping: bool = True):
     return [reply]
 
 
-def _estimate(app) -> str:
-    """What the running manager estimates for the messages sent last, as the bar writes it."""
-    manager = app.context_manager
-    counted = getattr(manager, "_estimated_prompt_tokens", None)
-    return StatusBar._fmt_tokens(
-        manager.get_stats().total_tokens if counted is None else counted
-    )
-
-
 @pytest.mark.asyncio
-@pytest.mark.parametrize("start", ["local", "other"], ids=["ollama-manager", "default-manager"])
-async def test_measured_zero_and_estimate(profile, monkeypatch, start):
-    """Baseline regression: the default manager's estimate stands for every count, and the Ollama
-    manager puts its estimate for a zero and an older count for a missing one.
-
-    The manager stays when the profile changes, so the last reply here is one of another server,
-    without a count, over the manager that the first one filled."""
+@pytest.mark.parametrize("start", ["local", "other"])
+async def test_measured_zero_and_no_count(profile, monkeypatch, start):
+    """Baseline regression: an estimate stands for a count that the server did not give."""
     profile(start)
     script = (_reply(14975), _reply(0), _reply(None))
     away = {"local": "other", "other": "local"}[start]
     models = Models(monkeypatch, **{start: script, away: (_reply(None),)})
     async with models.mounted(WIDE) as (app, pilot):
-        assert _bar(app) == "—"
-        assert (await _send(app, pilot, "one")).startswith("15K/66K ")
-        assert (await _send(app, pilot, "two")).startswith("0/66K ")
-        assert (await _send(app, pilot, "three")).startswith(f"~{_estimate(app)}/66K ")
+        shown = [_bar(app)]
+        for text in ("one", "two", "three", f"/provider {away}", "four"):
+            shown.append(await _send(app, pilot, text))
 
-        assert await _send(app, pilot, f"/provider {away}") == "—"
-        assert (await _send(app, pilot, "four")).startswith(f"~{_estimate(app)}/66K ")
+    assert shown == ["—", "15K/66K (23%)", "0/66K (0%)", "—", "—", "—"]
 
 
 @pytest.mark.asyncio
-@pytest.mark.parametrize("start", ["local", "other"], ids=["ollama-manager", "default-manager"])
-async def test_total_is_the_manager_ceiling(profile, monkeypatch, start):
-    """Baseline regression: past the budget the total grew with the used figure, so the bar said
-    100 %. The model's served window is another figure and has no part in it."""
-    profile(start)
-    models = Models(monkeypatch, **{start: (_reply(98304),)})
+async def test_total_is_the_effective_window(profile, monkeypatch):
+    """Baseline regression: the total is the user's cap, also over a model that has less."""
+    profile("other")
+    models = Models(monkeypatch, other=(_reply(24576),))
     async with models.mounted(WIDE) as (app, pilot):
         await models.answer(0, 32768)
 
-        assert await _send(app, pilot, "hi") == "98K/66K (150%)"
+        assert await _send(app, pilot, "hi") == "25K/33K (75%)"
 
 
 @pytest.mark.asyncio
@@ -146,8 +130,8 @@ async def test_old_paint_cannot_restore_usage(profile, monkeypatch, change, show
 
 @pytest.mark.asyncio
 @pytest.mark.parametrize("retry", ["true", "false"], ids=["wrapped", "bare"])
-async def test_legacy_plugin_uses_estimate(profile, tmp_path, monkeypatch, retry):
-    """Baseline regression: the estimate for a driver that reports no counts looks like a count."""
+async def test_legacy_plugin_shows_no_count(profile, tmp_path, monkeypatch, retry):
+    """Baseline regression: a driver that reports no counts has an estimate in the bar."""
     profile("other")
     with (tmp_path / "config.toml").open("a") as file:
         file.write(f"[retry]\nenabled = {retry}\n")
@@ -158,8 +142,8 @@ async def test_legacy_plugin_uses_estimate(profile, tmp_path, monkeypatch, retry
     app = AyderApp()
     async with app.run_test(size=WIDE) as pilot:
         await pilot.pause()
-        assert (await _send(app, pilot, "hi")).startswith(f"~{_estimate(app)}/66K ")
-        assert app.messages[-1]["content"] == "hello"
+        assert await _send(app, pilot, "hi") == "—"
+        assert history(app)[-1]["content"] == "hello"
 
 
 @pytest.mark.asyncio
@@ -169,14 +153,14 @@ async def test_resume_starts_unmeasured(profile, tmp_path, monkeypatch):
     models = Models(monkeypatch, local=(_reply(14975),))
     async with models.mounted(WIDE) as (app, pilot):
         await _send(app, pilot, "hi")
-        saved = save_session(app.messages, root=tmp_path, model="m", provider="local")
+        saved = save_session(history(app), root=tmp_path, model="m", provider="local")
     session = load_session(saved, tmp_path)
 
     resumed = AyderApp(model="m", initial_messages=session.messages, resume_session_id=saved)
     before = len(models.asked)
     async with resumed.run_test(size=WIDE) as pilot:
         await pilot.pause()
-        assert (_bar(resumed), len(resumed.messages)) == ("—", len(session.messages))
+        assert (_bar(resumed), len(history(resumed))) == ("—", len(session.messages))
         for position in range(before, len(models.asked)):
             await models.answer(position, 4096)
         await _until(pilot, lambda: not resumed.chat_loop.facts.snapshot.pending)

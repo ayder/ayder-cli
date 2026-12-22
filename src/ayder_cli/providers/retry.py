@@ -321,7 +321,6 @@ class RetryingProvider(PreparedDriver, AIProvider):
         inner: AIProvider,
         retry_config: RetryConfig,
         *,
-        on_reconnect: Optional[Callable[[], None]] = None,
         sleep: Callable[[float], Any] = asyncio.sleep,
         request_timeout_seconds: float = 0.0,
         slots: Optional[RequestSlots] = None,
@@ -334,7 +333,6 @@ class RetryingProvider(PreparedDriver, AIProvider):
         self._request_timeout = request_timeout_seconds
         self._left_lookups: set[asyncio.Task[Limits]] = set()
         self._retry = retry_config
-        self._on_reconnect = on_reconnect
         self._sleep = sleep
 
     def _hold(self) -> AbstractAsyncContextManager[None]:
@@ -496,11 +494,6 @@ class RetryingProvider(PreparedDriver, AIProvider):
                 )
                 self._announce("Empty response", delay, attempt)
                 await self._sleep(delay)
-                if self._on_reconnect is not None:
-                    try:
-                        self._on_reconnect()
-                    except Exception:  # noqa: BLE001 - reconnect boundary: user-supplied on_reconnect hook must not abort the retry
-                        logger.opt(exception=True).warning("on_reconnect hook raised")
                 continue
 
             except ContextOverflow:
@@ -534,11 +527,6 @@ class RetryingProvider(PreparedDriver, AIProvider):
                 )
                 self._announce(self._reason(exc), delay, attempt)
                 await self._sleep(delay)
-                if self._on_reconnect is not None:
-                    try:
-                        self._on_reconnect()
-                    except Exception:  # noqa: BLE001 - reconnect boundary: user-supplied on_reconnect hook must not abort the retry
-                        logger.opt(exception=True).warning("on_reconnect hook raised")
                 continue
 
         if last_error is not None:

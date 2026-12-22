@@ -106,7 +106,7 @@ class TestRunLoop:
 
         # Verify ChatLoop was constructed with correct messages
         call_kwargs = MockLoop.call_args[1]
-        messages = call_kwargs["messages"]
+        messages = call_kwargs["conversation"].snapshot.messages()
         assert messages[0] == {"role": "system", "content": "You are a helpful assistant."}
         assert messages[1] == {"role": "user", "content": "test prompt"}
 

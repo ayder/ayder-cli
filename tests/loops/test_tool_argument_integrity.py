@@ -26,6 +26,7 @@ from ayder_cli.tools.definition import (
     register_dynamic_definition,
 )
 from ayder_cli.tools.schemas import TOOL_PERMISSIONS
+from tests.conversations import conversation, history
 
 TRUNCATED_WRITE = '{"file_path": "a.py", "operation": "write", "content": "def f():\\n    ret'
 
@@ -58,25 +59,13 @@ class _Callbacks:
         return False
 
 
-class _Context:
-    session_id = None
-    run_id = None
-
-    def prepare_messages(self, messages, max_history=0):
-        return list(messages)
-
-    def update_from_response(self, usage):
-        pass
-
-
 def _loop(registry):
     return ChatLoop(
         llm=None,
         registry=registry,
-        messages=[],
+        conversation=conversation([]),
         config=ChatLoopConfig(permissions={"r", "w", "x", "http"}),
         callbacks=_Callbacks(),
-        context_manager=_Context(),
     )
 
 
@@ -87,7 +76,7 @@ def _call(name, arguments, call_id="c1"):
 
 def _run(loop, *calls):
     asyncio.run(loop._execute_tool_calls(list(calls)))
-    return {m["tool_call_id"]: m["content"] for m in loop.messages if m["role"] == "tool"}
+    return {m["tool_call_id"]: m["content"] for m in history(loop) if m["role"] == "tool"}
 
 
 @pytest.fixture
@@ -174,7 +163,7 @@ def test_complete_concatenated_object_is_not_flagged():
 def test_null_arguments_return_object_error_without_crash():
     """Baseline regression: TypeError today, and the call gets no tool result."""
     loop = _loop(_Registry())
-    loop.messages.append({"role": "assistant", "content": "",
+    loop.conversation.append({"role": "assistant", "content": "",
                           "tool_calls": [{"id": "c1", "type": "function",
                                           "function": {"name": "read_file",
                                                        "arguments": "null"}}]})
@@ -226,12 +215,11 @@ def test_history_stores_object_for_non_object_arguments():
     tc = SimpleNamespace(id="c1", name="read_file", arguments="null", _stream_index=0)
     llm = _ScriptedLLM(("", [tc]), ("done", []))
     loop = ChatLoop(
-        llm=llm, registry=_Registry(), messages=[{"role": "user", "content": "go"}],
+        llm=llm, registry=_Registry(), conversation=conversation([{"role": "user", "content": "go"}]),
         config=ChatLoopConfig(permissions={"r"}), callbacks=_Callbacks(),
-        context_manager=_Context(),
     )
     asyncio.run(loop.run())
-    assistant = next(m for m in loop.messages if m.get("tool_calls"))
+    assistant = next(m for m in history(loop) if m.get("tool_calls"))
     assert assistant["tool_calls"][0]["function"]["arguments"] == "{}"
-    tool = next(m for m in loop.messages if m["role"] == "tool")
+    tool = next(m for m in history(loop) if m["role"] == "tool")
     assert "must be a JSON object" in tool["content"]

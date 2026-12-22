@@ -25,6 +25,7 @@ from tests.agents.test_integration import (
     write,
 )
 from tests.agents.test_worktree_isolation import _init_repo, needs_git
+from tests.conversations import history
 from tests.core.test_session import DEFINITION, session_file
 from tests.loops.turn_fakes import ScriptedProvider, Stall, chunk
 from tests.tools.plugin_fixtures import write_plugin
@@ -215,7 +216,7 @@ async def test_metadata_and_env_keep_original_bounds(tmp_path, monkeypatch):
 
 @pytest.mark.asyncio
 async def test_added_tree_is_not_discovered(tmp_path, monkeypatch):
-    env, _ = setup_case(tmp_path, monkeypatch, "tag")
+    env = setup_case(tmp_path, monkeypatch, "tag")
     other = folder(tmp_path)
     for base, name in [(env.work, "localset"), (other, "externalset")]:
         role(base / ".ayder/agents", name=name)
@@ -427,21 +428,14 @@ async def test_tui_requests_and_refusals_offer_addir(tmp_path, monkeypatch, scra
 
 
 @pytest.mark.asyncio
-@pytest.mark.parametrize("ollama", [False, True])
-async def test_next_request_uses_new_environment(tmp_path, monkeypatch, ollama):
-    from ayder_cli.core.ollama_context_manager import OllamaContextManager
-
+async def test_next_request_uses_new_environment(tmp_path, monkeypatch):
     a, b = folder(tmp_path), folder(tmp_path, "second")
-    env, frozen = setup_case(tmp_path, monkeypatch, "tag")
+    env = setup_case(tmp_path, monkeypatch, "tag")
     (env.work / "alias").symlink_to(a)
     held = Stall()
     main = ScriptedProvider([held, calls(read(a))], [chunk("done")], [chunk("again")])
     monkeypatch.setattr(provider_orchestrator, "create", lambda cfg: main)
     app = agent_app(main, system_prompt_override="Custom base.")
-    if ollama:
-        app.context_manager = app.chat_loop.context_manager = OllamaContextManager(
-            model=""
-        )
     async with app.run_test() as pilot:
         await submit_turn(app, pilot)
         try:
@@ -452,9 +446,9 @@ async def test_next_request_uses_new_environment(tmp_path, monkeypatch, ollama):
         await _settle(app, pilot)
         assert str(a) not in system(main)
         assert str(a) in system(main, 1)
-        count = len(frozen)
+        before = app.conversation.revision
         add(app, "alias")
-        assert len(frozen) == count
+        assert app.conversation.revision == before
         add(app, b)
         await _command(app, pilot, "/model updated")
         await _command(app, pilot, "/clear")
@@ -595,7 +589,7 @@ def test_resume_names_skipped_and_restored_paths(tmp_path, monkeypatch):
     async def resume(app, pilot):
         shown = notices(app)
         assert all(str(item) in shown for item in [*original, new, new_nested])
-        prompt = app.messages[0]["content"]
+        prompt = history(app)[0]["content"]
         for target in (kept, recreated):
             assert str(target) in prompt
             assert "EXTERNAL_TOKEN" in app.registry.execute(*read(target))

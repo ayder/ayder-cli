@@ -5,6 +5,8 @@ from unittest.mock import MagicMock
 
 from ayder_cli.loops.chat_loop import ChatLoop, ChatLoopConfig
 
+from tests.conversations import conversation
+
 
 class FakeProvider:
     async def stream_with_tools(self, *a, **k):
@@ -45,8 +47,8 @@ class TestPreIterationHook:
         """pre_iteration_hook is called at the top of each iteration."""
         hook_called = []
 
-        async def my_hook(messages):
-            hook_called.append(len(messages))
+        async def my_hook(conversation):
+            hook_called.append(len(conversation.snapshot.messages()))
 
         config = ChatLoopConfig()
         config.pre_iteration_hook = my_hook
@@ -54,7 +56,7 @@ class TestPreIterationHook:
         loop = ChatLoop(
             llm=FakeProvider(),
             registry=MagicMock(get_schemas=MagicMock(return_value=[])),
-            messages=[{"role": "system", "content": "test"}],
+            conversation=conversation([{"role": "system", "content": "test"}]),
             config=config,
             callbacks=FakeCallbacks(),
         )
@@ -70,7 +72,7 @@ class TestPreIterationHook:
         loop = ChatLoop(
             llm=FakeProvider(),
             registry=MagicMock(get_schemas=MagicMock(return_value=[])),
-            messages=[{"role": "system", "content": "test"}],
+            conversation=conversation([{"role": "system", "content": "test"}]),
             config=config,
             callbacks=FakeCallbacks(),
         )

@@ -27,6 +27,7 @@ from ayder_cli.providers import base
 from ayder_cli.providers.base import AIProvider, NormalizedStreamChunk
 from ayder_cli.providers.orchestrator import ProviderOrchestrator
 from ayder_cli.providers.retry import RetryConfig, RetryingProvider
+from tests.conversations import history
 from tests.loops.turn_fakes import make_loop, run_turn
 
 SRC = Path(base.__file__).resolve().parents[1]
@@ -157,6 +158,5 @@ def test_old_chunk_constructor_and_registered_turn(wrapped):
     run_turn(loop)
 
     assert loop.outcome.status == "completed"
-    assert loop.messages[-1] == {"role": "assistant", "content": "hello"}
-    assert loop.context_manager.usage == [{"total_tokens": 7}]
+    assert history(loop)[-1] == {"role": "assistant", "content": "hello"}
     assert [args for _, args in loop.cb.of("on_token_usage")] == [(7,)]

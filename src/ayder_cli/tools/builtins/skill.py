@@ -49,14 +49,6 @@ def _after_change(app: Any) -> None:
     _new_agent_generation(app)
 
 
-def _default_scope(project_ctx: ProjectContext, app: Any) -> SkillScope:
-    """Scope for a call without an injected one (direct calls and tests)."""
-    return SkillScope(
-        project_root=Path(project_ctx.root),
-        messages=getattr(app, "messages", None),
-    )
-
-
 def _marked(line: str, active: bool) -> str:
     return f"{line} [active]" if active else line
 
@@ -76,7 +68,7 @@ def skill(
     skill_scope: SkillScope | None = None,
 ) -> ToolSuccess | ToolError:
     """List, load, read or unload skills."""
-    scope = skill_scope if skill_scope is not None else _default_scope(project_ctx, app)
+    scope = skill_scope or SkillScope(project_root=Path(project_ctx.root))
     name = name.strip() if name else None
     active_names = [load.name for load in scope.active()]
 

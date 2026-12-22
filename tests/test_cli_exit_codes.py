@@ -26,7 +26,7 @@ from ayder_cli.context.facts import ContextOverflow
 from ayder_cli.core import config as config_module
 from ayder_cli.providers.base import NormalizedStreamChunk
 from tests.loops.test_chat_loop_errors import _Raising
-from tests.loops.test_chat_loop_guards import _Context, _Provider, _Registry
+from tests.loops.test_chat_loop_guards import _Provider, _Registry
 from tests.loops.turn_fakes import ScriptedProvider, chunk
 from tests.providers.facts_suite import ChatServer
 from tests.providers.llm_http_fakes import (
@@ -56,14 +56,12 @@ def _runtime(provider) -> MagicMock:
     rt.config.stop_sequences = []
     rt.config.verbose = False
     rt.config.tool_tags = None
-    rt.config.max_history_messages = 0
     rt.config.max_iterations = 0
     rt.system_prompt = "system"
     rt.llm_provider = provider
     rt.tool_registry = _Registry()
     rt.tool_registry.register_dynamic_tool = MagicMock()
     rt.tool_registry.project_plugins = []  # as the real registry has
-    rt.context_manager = _Context()
     return rt
 
 

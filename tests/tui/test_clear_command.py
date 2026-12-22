@@ -15,6 +15,7 @@ from ayder_cli.core.config import Config
 from ayder_cli.tui import app as app_module
 from ayder_cli.tui.app import AyderApp
 from ayder_cli.tui.widgets import ChatView, _SubmitTextArea
+from tests.conversations import history
 from tests.loops.turn_fakes import ScriptedProvider, chunk
 
 
@@ -50,7 +51,7 @@ async def test_typing_clear_clears_the_conversation(app):
         box.text = "hello"
         await pilot.press("enter")
         await _settle(app, pilot)
-        assert any(m.get("role") == "assistant" for m in app.messages)
+        assert any(m.get("role") == "assistant" for m in history(app))
 
         messages = []
         monkey_add = app.query_one("#chat-view", ChatView).add_system_message
@@ -63,7 +64,7 @@ async def test_typing_clear_clears_the_conversation(app):
         app._handle_command("/clear")
         await _settle(app, pilot)
 
-    assert [m.get("role") for m in app.messages] == ["system"]
+    assert [m.get("role") for m in history(app)] == ["system"]
     assert not [t for t in messages if "Unknown command" in t]
 
 

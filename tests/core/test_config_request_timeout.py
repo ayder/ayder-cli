@@ -101,9 +101,9 @@ def test_the_default_config_runs_no_stall_watchdog():
     """
     provider = MagicMock()
     off = Config(retry=RetryConfigSection(enabled=False))
-    assert _maybe_wrap_with_retry(provider, off, None) is provider
+    assert _maybe_wrap_with_retry(provider, off) is provider
 
-    wrapped = _maybe_wrap_with_retry(provider, Config(), None)
+    wrapped = _maybe_wrap_with_retry(provider, Config())
     assert isinstance(wrapped, RetryingProvider)
     assert wrapped._request_timeout == 0
 
@@ -112,7 +112,7 @@ def test_the_default_config_runs_no_stall_watchdog():
             await asyncio.Event().wait()
             yield NormalizedStreamChunk()
 
-    silent = _maybe_wrap_with_retry(_Silent(), Config(), None)
+    silent = _maybe_wrap_with_retry(_Silent(), Config())
 
     async def drain() -> None:
         async for _ in silent.stream_with_tools([], "m"):

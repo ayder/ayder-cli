@@ -8,8 +8,8 @@ and project (<project>/.ayder/skills).
 Skills reach the model as appended content, never as a system message: the
 ``skill`` tool returns the block below as its result, and ``/skill`` appends
 it as a user message. Nothing earlier in the history changes, so the message
-prefix (and the provider's KV cache) survives a load. The active set is
-derived from those blocks in the history, so nothing else stores it.
+prefix (and the provider's KV cache) survives a load. The conversation keeps
+which message loaded or unloaded what.
 """
 
 from __future__ import annotations
@@ -23,6 +23,7 @@ from dataclasses import dataclass, replace
 from pathlib import Path
 from typing import Any, Callable, Literal
 
+from ayder_cli.context.conversation import Conversation, Skill, SkillText, Target
 from ayder_cli.core.context import PathOutsideSandboxError, ProjectContext
 from ayder_cli.core.result import ToolError
 from ayder_cli.log import get_logger
@@ -375,11 +376,11 @@ def plugin_available(plugin: LoadedPlugin, tags: frozenset[str] | None) -> bool:
 
 @dataclass
 class SkillScope:
-    """What one session or agent may use, and the history it reads.
+    """What one session or agent may use, and what it has loaded.
 
     ``enabled`` None means every discovered skill (MR A). MR C resolves the
-    ``skills`` setting to a concrete set. ``messages`` is bound by ChatLoop
-    to the list it sends, so the active set always reflects that history.
+    ``skills`` setting to a concrete set. ``loaded`` returns the conversation's
+    active skills, on any thread (ChatLoop binds it).
     ``plugins`` returns the loaded plugins, whose skills join the layers
     while the plugin is available under ``tool_tags()`` (the tags of the loop
     that uses the scope; ChatLoop binds it). ``include_plugin_skills``
@@ -388,7 +389,7 @@ class SkillScope:
 
     project_root: Path | None  # None excludes the project layer, including on later loads.
     enabled: frozenset[str] | None = None
-    messages: list[dict[str, Any]] | None = None
+    loaded: Callable[[], list[Skill]] = list
     plugins: Callable[[], list[LoadedPlugin]] = _no_plugins
     include_plugin_skills: bool = False
     tool_tags: Callable[[], frozenset[str] | None] = _every_tag
@@ -436,12 +437,12 @@ class SkillScope:
         """An enabled skill by name."""
         return next((info for info in self.enabled_skills() if info.name == name), None)
 
-    def active(self) -> list[SkillLoad]:
+    def active(self) -> list[Skill]:
         # The skill tool also offers previously loaded names outside the catalog.
         return [
-            load
-            for load in active_skills(self.messages or [])
-            if self.has_agent_tool or load.name != "agentic-usage"
+            skill
+            for skill in self.loaded()
+            if self.has_agent_tool or skill.name != "agentic-usage"
         ]
 
 
@@ -519,6 +520,42 @@ def resolve_resource(info: SkillInfo, rel_path: str) -> Path:
 
 def _block_name(content: str, marker: str) -> str:
     return content[len(marker) :].split("\n", 1)[0].strip()
+
+
+def loaded_text(content: str) -> SkillText | None:
+    """The skill that a message with this content loads, and where its text ends."""
+    if not content.startswith(LOADED_MARKER):
+        return None
+    name = _block_name(content, LOADED_MARKER)
+    end = content.find(f"{END_MARKER}{name}")
+    return SkillText(name, 0, len(content) if end < 0 else end + len(END_MARKER) + len(name))
+
+
+def unloaded_names(content: str) -> list[str]:
+    """The skills that a message with this content unloads."""
+    return _UNLOADED_RE.findall(content) if content.startswith(UNLOADED_MARKER) else []
+
+
+def conversation_of(
+    messages: list[dict[str, Any]], system: str | None = None, target: Target | None = None
+) -> Conversation:
+    """The conversation that was kept as its messages alone. They do not say what the user asked
+    for, so every user message counts as a request, without the text of a skill it loads.
+    ``system`` replaces the prompt they begin with."""
+    conversation = Conversation(system, target)
+    for message in messages:
+        role, content = message.get("role"), message.get("content")
+        if role == "system":
+            if conversation.snapshot.system is None:
+                conversation.set_system(content)
+            continue
+        text = content if isinstance(content, str) and role in ("user", "tool") else ""
+        load = loaded_text(text)
+        command = text[load.end :].lstrip() if load else text
+        asked = (len(text) - len(command), len(text)) if role == "user" and command else None
+        conversation.append(message, request=asked, load=load, unloads=unloaded_names(text))
+    conversation.close_request()
+    return conversation
 
 
 def active_skills(messages: list[dict[str, Any]]) -> list[SkillLoad]:

@@ -34,7 +34,7 @@ def _skill_read(tmp_path, path):
     skill_dir = tmp_path / ".ayder" / "skills" / "alpha"
     skill_dir.mkdir(parents=True)
     (skill_dir / "SKILL.md").write_text("---\ndescription: X\n---\nBody", encoding="utf-8")
-    scope = SkillScope(project_root=Path(tmp_path), enabled=None, messages=None)
+    scope = SkillScope(project_root=Path(tmp_path), enabled=None)
     return skill(ProjectContext(str(tmp_path)), "read", skill_scope=scope, name="alpha", path=path)
 
 

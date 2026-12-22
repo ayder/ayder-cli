@@ -13,7 +13,7 @@ import inspect
 from pathlib import Path
 from unittest.mock import MagicMock
 
-from ayder_cli.loops.chat_loop import ChatLoop, ChatLoopConfig
+from ayder_cli.loops.chat_loop import ChatLoopConfig
 
 SRC = Path(__file__).resolve().parents[2] / "src" / "ayder_cli"
 
@@ -50,17 +50,6 @@ def _ollama_manager():
         provisional_context_length=65536,
         reserve_ratio=0.3,
         compaction_threshold=0.7,
-    )
-
-
-def _build_loop(manager, **config_kwargs) -> ChatLoop:
-    return ChatLoop(
-        llm=MagicMock(),
-        registry=MagicMock(),
-        messages=[],
-        config=ChatLoopConfig(**config_kwargs),
-        callbacks=MagicMock(),
-        context_manager=manager,
     )
 
 
@@ -139,7 +128,7 @@ def test_session_id_and_run_id_are_appended_last():
     ]
     assert positional == [
         "model", "provider", "max_context_tokens", "max_output_tokens", "stop_sequences",
-        "permissions", "tool_tags", "max_history", "max_iterations", "verbose",
+        "permissions", "tool_tags", "max_iterations", "verbose",
         "pre_iteration_hook", "session_id", "run_id",
     ]
     for name in ("agent_permissions", "record_denial"):
@@ -167,7 +156,7 @@ def test_event_generator_is_not_the_persisted_session_generator():
     assert session_mod.new_session_id is not new_session_id
 
 
-# -- context managers get the ids by assignment, not by constructor ----------
+# -- the context managers declare the ids ------------------------------------
 
 
 def test_default_context_manager_declares_both_ids():
@@ -181,44 +170,6 @@ def test_ollama_context_manager_also_declares_session_id():
     mgr = _ollama_manager()
     assert mgr.session_id is None
     assert mgr.run_id is None
-
-
-def test_chat_loop_assigns_its_session_id_to_the_context_manager():
-    """Agent-shaped config: both ids land on the manager by assignment."""
-    mgr = _default_manager()
-    assert mgr.session_id is None  # declared default
-    assert mgr.run_id is None
-    _build_loop(mgr, session_id="feedfacecafe", run_id=7)
-    assert mgr.session_id == "feedfacecafe"
-    assert mgr.run_id == 7
-
-
-def test_chat_loop_assigns_parent_shaped_ids():
-    """Parent CLI/TUI loop: a real session id, and `run_id` stays None."""
-    mgr = _default_manager()
-    _build_loop(mgr, session_id="0123456789ab")
-    assert mgr.session_id == "0123456789ab"
-    assert mgr.run_id is None
-
-
-def test_chat_loop_assigns_ids_to_the_ollama_manager_too():
-    mgr = _ollama_manager()
-    _build_loop(mgr, session_id="feedfacecafe", run_id=3)
-    assert mgr.session_id == "feedfacecafe"
-    assert mgr.run_id == 3
-
-
-def test_chat_loop_assigns_ids_on_the_legacy_manager_path():
-    """`context_manager=None` builds one internally; it is assigned too."""
-    loop = ChatLoop(
-        llm=MagicMock(),
-        registry=MagicMock(),
-        messages=[],
-        config=ChatLoopConfig(session_id="cafebabe1234"),
-        callbacks=MagicMock(),
-    )
-    assert loop.context_manager.session_id == "cafebabe1234"
-    assert loop.context_manager.run_id is None
 
 
 # -- live construction sites (R-9) -------------------------------------------

@@ -168,6 +168,10 @@ class Snapshot:
         """The raw messages from ``start`` on, each with its index."""
         return [(i, _copy(self._raw[i])) for i in range(start, len(self._raw))]
 
+    def messages(self) -> list[Message]:
+        """The whole conversation, the system prompt first."""
+        return [*self._system(), *(message for _, message in self.read())]
+
     def view(self, end: int | None = None) -> list[Message]:
         """What the model is sent, up to the message before ``end``."""
         end = len(self._raw) if end is None else end
@@ -344,6 +348,20 @@ class Conversation:
         self._set(**changes)
         self.unload(unloads, index)
         return index
+
+    def ask(self, text: str) -> int:
+        """Add a prompt that is a request as a whole."""
+        return self.append({"role": "user", "content": text}, request=(0, len(text)))
+
+    def note(self, text: str, **changes: Any) -> int:
+        """Add a user message that asks for nothing. ``changes`` as for ``append``."""
+        return self.append({"role": "user", "content": text}, **changes)
+
+    def copy(self) -> Conversation:
+        """Another owner of what there is now."""
+        other = Conversation()
+        other._now = self._now
+        return other
 
     def set_system(self, text: str | None) -> None:
         self._set(system=text)

@@ -24,6 +24,7 @@ from ayder_cli.tui import app as app_module
 from ayder_cli.tui.app import AyderApp
 from ayder_cli.tui.commands import COMMAND_MAP
 from ayder_cli.tui.widgets import _SubmitTextArea
+from tests.conversations import history
 from tests.loops.turn_fakes import ScriptedProvider, chunk
 from tests.tui.test_facts_lifecycle import _PROFILE, Models, _until
 
@@ -81,7 +82,7 @@ async def test_context_load_puts_the_slot_into_the_conversation(app):
     async with app.run_test(size=(120, 50)) as pilot:
         text = "\n".join(await _type(app, pilot, "/context load handoff"))
     assert "Loaded context from slot 'handoff'." in text
-    assert any("Where we left off." in str(m.get("content", "")) for m in app.messages)
+    assert any("Where we left off." in str(m.get("content", "")) for m in history(app))
 
 
 @pytest.mark.anyio
@@ -92,7 +93,7 @@ async def test_context_save_starts_the_summary_turn(app):
         text = "\n".join(await _type(app, pilot, "/context save notes"))
     assert "Saving context to slot 'notes'..." in text
     assert any("Summarize the following conversation" in str(m.get("content", ""))
-               for m in app.messages)
+               for m in history(app))
 
 
 @pytest.mark.anyio
@@ -179,16 +180,15 @@ async def test_plugin_stats_unknown(profile, monkeypatch, retry):
     app = AyderApp()
     async with app.run_test(size=(120, 60)) as pilot:
         await _type(app, pilot, "hi")
-        assert (app.messages[-1]["content"], app.chat_loop.total_tokens) == ("hello", 7)
+        assert (history(app)[-1]["content"], app.chat_loop.total_tokens) == ("hello", 7)
 
-        stats, manager = _stats(app), app.context_manager.get_stats()
+        stats = _stats(app)
         assert stats.get("last_reply") == {
             "prompt_tokens": None, "cached_tokens": None, "completion_tokens": None,
             "reasoning_tokens": None, "stop": None}
         assert stats["limits"] == {
             "window": None, "max_input": None, "max_output": None, "source": {}}
-        assert (stats["total_tokens"], stats["message_count"]) == (
-            manager.total_tokens, manager.message_count)
+        assert (stats["message_count"], len(history(app))) == (2, 3)  # the system prompt is no message
         shown = "\n".join(await _type(app, pilot, "/context"))
         for line in ("Prompt tokens: not reported · from cache: not reported",
                      "Stopped: not reported", "Window: unknown"):
@@ -218,7 +218,7 @@ async def test_a_removed_command_names_its_context_form(app, old, new):
     async with app.run_test(size=(120, 50)) as pilot:
         text = "\n".join(await _type(app, pilot, old))
     assert f"Unknown command: {old.split()[0]}. Use {new}." in text
-    assert not any("Where we left off." in str(m.get("content", "")) for m in app.messages)
+    assert not any("Where we left off." in str(m.get("content", "")) for m in history(app))
 
 
 def test_help_lists_context_and_not_the_removed_commands():

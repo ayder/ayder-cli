@@ -13,6 +13,7 @@ from ayder_cli.core.config import Config
 from ayder_cli.tui import app as app_module
 from ayder_cli.tui.app import AyderApp
 from ayder_cli.tui.commands import handle_plugin
+from tests.conversations import history
 from tests.tools.plugin_fixtures import write_plugin
 
 CORE_ONLY = ["core", "metadata"]
@@ -32,7 +33,7 @@ def test_the_first_prompt_has_installed_plugins_tool_prompts(
 
     app = _app(monkeypatch, tmp_path)
 
-    assert "DEMO TOOL PROMPT" in app.messages[0]["content"]
+    assert "DEMO TOOL PROMPT" in history(app)[0]["content"]
 
 
 def test_project_plugin_tags_are_enabled_and_offered(

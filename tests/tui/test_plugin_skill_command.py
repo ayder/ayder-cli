@@ -8,7 +8,6 @@ from __future__ import annotations
 import pytest
 
 from ayder_cli.core.config import Config
-from ayder_cli.core.skills import active_skills
 from ayder_cli.tui import app as app_module
 from ayder_cli.tui.app import AyderApp
 from tests.loops.turn_fakes import ScriptedProvider
@@ -29,8 +28,8 @@ async def test_skill_command_loads_and_completes_a_plugin_skill(
     async with app.run_test() as pilot:
         app._handle_command("/skill plugin:demo-skill")
         for _ in range(100):
-            if active_skills(app.messages):
+            if app.conversation.snapshot.skills():
                 break
             await pilot.pause(0.01)
 
-    assert [load.name for load in active_skills(app.messages)] == ["plugin:demo-skill"]
+    assert [skill.name for skill in app.conversation.snapshot.skills()] == ["plugin:demo-skill"]

@@ -27,6 +27,8 @@ from ayder_cli.providers.base import _FunctionCall, _ToolCall
 from ayder_cli.tools import definition, schemas
 from ayder_cli.tools.definition import ToolDefinition
 
+from tests.conversations import conversation, history
+
 WAIT = 5.0
 
 
@@ -91,17 +93,6 @@ class _Callbacks:
         return self.cancel_event.is_set()
 
 
-class _Context:
-    session_id = None
-    run_id = None
-
-    def prepare_messages(self, messages, max_history=0):
-        return list(messages)
-
-    def update_from_response(self, usage):
-        pass
-
-
 def _call(key, call_id=None, name="read_file"):
     args = '{"file_path": "%s"}' % key
     if name == "file_editor":
@@ -114,9 +105,9 @@ def _setup(permissions):
     registry = _Registry()
     cb = _Callbacks(registry.log)
     chat = ChatLoop(
-        llm=None, registry=registry, messages=[],
+        llm=None, registry=registry, conversation=conversation([]),
         config=ChatLoopConfig(permissions=set(permissions)),
-        callbacks=cb, context_manager=_Context(),
+        callbacks=cb,
     )
     return registry, cb, chat
 
@@ -130,7 +121,7 @@ def _run(chat, calls):
 
 
 def _results(chat):
-    return {m["tool_call_id"]: m["content"] for m in chat.messages if m["role"] == "tool"}
+    return {m["tool_call_id"]: m["content"] for m in history(chat) if m["role"] == "tool"}
 
 
 def _before(log, a, b):
@@ -173,7 +164,7 @@ def test_instruct_skips_later_calls_without_running_them():
     assert not any(e.startswith("start:") for e in registry.log)
     assert _results(chat) == {"id_w": "Tool call skipped by user instruction.",
                               "id_q": "Tool call skipped."}
-    assert chat.messages[-1] == {"role": "user", "content": "do X instead"}
+    assert history(chat)[-1] == {"role": "user", "content": "do X instead"}
 
 
 def test_segments_overlap_inside_and_serialize_across():
@@ -250,5 +241,5 @@ def test_mixed_batch_history_in_emission_order():
     registry, _cb, chat = _setup({"r", "w"})
     registry.sleep["read_file:a"] = 0.2
     _run(chat, [_call("a"), _call("b"), _call("w", name="file_editor"), _call("c")])
-    assert [m["tool_call_id"] for m in chat.messages if m["role"] == "tool"] == \
+    assert [m["tool_call_id"] for m in history(chat) if m["role"] == "tool"] == \
         ["id_a", "id_b", "id_w", "id_c"]

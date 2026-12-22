@@ -16,6 +16,7 @@ Every case is a real input: scripted provider chunks, a provider that raises, an
 from __future__ import annotations
 
 from ayder_cli.loops.chat_loop import TurnOutcome
+from tests.conversations import history
 from tests.loops.turn_fakes import (
     RecordingCallbacks,
     ScriptedProvider,
@@ -87,7 +88,7 @@ def test_the_lost_partial_reply_is_still_not_recorded_after_a_failure():
     """Preservation: the partial reply is not saved, so history holds only the original messages."""
     loop = _failed_after_content()
 
-    assert loop.messages == _original_history(loop)
+    assert history(loop) == _original_history(loop)
 
 
 def test_a_cancellation_after_content_still_re_raises_and_records_nothing():
@@ -100,7 +101,7 @@ def test_a_cancellation_after_content_still_re_raises_and_records_nothing():
     assert ended == "raised"
     assert loop.outcome == TurnOutcome("cancelled")
     assert loop.error is None
-    assert loop.messages == _original_history(loop)
+    assert history(loop) == _original_history(loop)
 
 
 def test_a_failure_before_any_content_has_no_notice():
@@ -143,7 +144,7 @@ def test_a_reply_that_was_saved_has_no_notice_when_the_turn_fails_later():
     run_turn(loop)
 
     assert loop.error == "Error: the user interface failed: usage exploded"
-    assert [m["content"] for m in loop.messages if m["role"] == "assistant"] == ["hello"]
+    assert [m["content"] for m in history(loop) if m["role"] == "assistant"] == ["hello"]
 
 
 def test_the_notice_is_per_iteration():

@@ -20,12 +20,10 @@ from ayder_cli.providers.impl.ollama import OllamaProvider
 from ayder_cli.tools.registry import create_default_registry
 
 
-def _app(messages):
+def _app():
     from ayder_cli.tui.app import AyderApp
 
     app = AyderApp.__new__(AyderApp)
-    app.messages = messages
-    app._active_skill = None  # read by the parent's inject_skill; harmless after
     app._agent_registry = None
     app.query_one = MagicMock(return_value=MagicMock())
     return app
@@ -45,7 +43,7 @@ def _histories(tmp_path):
     before = json.loads(json.dumps(messages))
 
     registry = create_default_registry(ProjectContext(str(tmp_path)))
-    registry.app = _app(messages)
+    registry.app = _app()
     call = {
         "id": "c1",
         "type": "function",

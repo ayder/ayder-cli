@@ -431,52 +431,6 @@ def test_new_generation_keeps_runs_but_filters(registry):
     assert 1 in registry._runs                      # but NOT dropped
 
 
-def _finished(registry, run_id):
-    from ayder_cli.agents.run import AgentRun
-    run = registry._runs[run_id] = AgentRun(
-        run_id, registry.current_generation, "x", 0.0, status="done", result=f"R{run_id}")
-    run.done_event.set()
-    run.finalized.set()
-
-
-def _within_reach(registry):
-    return [run["run_id"] for run in registry.snapshot()]
-
-
-def test_a_revoked_generation_leaves_its_runs_to_the_earlier_one(registry):
-    # Runs hidden before stay hidden. Revoking again changes nothing, also not a later generation.
-    _finished(registry, 1)
-    registry.new_generation()
-    _finished(registry, 2)
-    revoke = registry.revocable_generation()
-    _finished(registry, 3)
-    assert _within_reach(registry) == [3]
-    first = revoke()
-    assert _within_reach(registry) == [3, 2]
-    second = revoke()
-    assert _within_reach(registry) == [3, 2]
-    registry.new_generation()
-    third = revoke()
-    assert _within_reach(registry) == []
-    assert (first, second, third) == (True, False, False)
-
-
-@pytest.mark.asyncio
-@pytest.mark.parametrize("cleared, followed", [(True, True), (True, False), (False, True)])
-async def test_a_stale_revoke_changes_nothing(registry, cleared, followed):
-    _finished(registry, 1)
-    revoke = registry.revocable_generation()
-    if cleared:
-        assert await registry.clear_session() is None
-    if followed:
-        registry.new_generation()
-    _finished(registry, 2)
-    generation = registry.current_generation
-    revoked = revoke()
-    assert (registry.current_generation, _within_reach(registry)) == (generation, [2])
-    assert (registry.read_result(1), revoked) == (None, False)
-
-
 def test_pending_nudge_excludes_drained_and_nudged(registry):
     from ayder_cli.agents.run import AgentRun
     registry._current_generation = 1

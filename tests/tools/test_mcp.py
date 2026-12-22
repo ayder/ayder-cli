@@ -12,6 +12,7 @@ from ayder_cli.core.context import ProjectContext
 from ayder_cli.core.result import ToolSuccess
 from ayder_cli.tools import definition, mcp, plugin_status, schemas
 from ayder_cli.tools.registry import create_default_registry
+from tests.conversations import history
 
 
 @pytest.fixture(autouse=True)
@@ -174,7 +175,7 @@ definitions = "should_not_import.py"
 
 
 @pytest.mark.parametrize("grants", [{"r"}, {"r", "http"}])
-def test_parent_and_agent_runtime_freeze_mcp_schemas(tmp_path, monkeypatch, grants):
+def test_parent_and_agent_runtime_offer_mcp_schemas(tmp_path, monkeypatch, grants):
     from ayder_cli.agents.definition import AgentDefinition
     from ayder_cli.application import runtime_factory
     from ayder_cli.core.config import Config
@@ -182,12 +183,6 @@ def test_parent_and_agent_runtime_freeze_mcp_schemas(tmp_path, monkeypatch, gran
     configure(tmp_path, {"remote": {"url": "http://localhost/mcp"}})
     client, _ = fake_client(monkeypatch, [[tool("remote_search")]])
     monkeypatch.setattr(runtime_factory.provider_orchestrator, "create", MagicMock())
-    managers = [MagicMock(), MagicMock()]
-    monkeypatch.setattr(
-        runtime_factory.context_manager_factory,
-        "create",
-        MagicMock(side_effect=managers),
-    )
     parent = runtime_factory.create_runtime(config=Config(), project_root=str(tmp_path))
     agent = runtime_factory.create_agent_runtime(
         agent_config=AgentDefinition(name="reviewer", system_prompt="Review"),
@@ -197,9 +192,9 @@ def test_parent_and_agent_runtime_freeze_mcp_schemas(tmp_path, monkeypatch, gran
         permissions=grants,
     )
     assert parent.tool_registry is not agent.tool_registry
-    for manager, enabled in zip(managers, (True, "http" in grants), strict=True):
-        frozen_schemas = manager.freeze_system_prompt.call_args.args[1]
-        names = {s["function"]["name"] for s in frozen_schemas}
+    for rt, enabled in ((parent, True), (agent, "http" in grants)):
+        assert history(rt) == [{"role": "system", "content": rt.system_prompt}]
+        names = {s["function"]["name"] for s in rt.tool_registry.get_schemas(rt.tool_tags)}
         assert ("remote_search" in names) is enabled
     client.connect_server.assert_called_once()
 

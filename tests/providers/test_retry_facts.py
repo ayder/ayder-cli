@@ -82,12 +82,11 @@ class Reporting(Scripted):
         return 1000 * len(messages) + 10 * len(tools or []) + len(options or {})
 
 
-def _wrap(inner, *, on_reconnect=None, sleep=None, slots=None, timeout=0.0, **retry):
+def _wrap(inner, *, sleep=None, slots=None, timeout=0.0, **retry):
     retry.setdefault("max_attempts", 2)
     return RetryingProvider(
         inner,
         RetryConfig(initial_delay_seconds=0.0, jitter=False, **retry),
-        on_reconnect=on_reconnect,
         sleep=sleep or RecordingSleep(),
         slots=slots,
         request_timeout_seconds=timeout,
@@ -198,14 +197,14 @@ async def test_overflow_beats_retry_names(name, loguru_caplog):
     """Baseline regression: a refusal named as retryable, itself or by an ancestor, is sent again."""
     refusal = ContextOverflow("too long", window=4096, request=8215)
     inner = Scripted([refusal], [NormalizedStreamChunk(content="second attempt")])
-    sleep, reconnects = RecordingSleep(), []
+    sleep = RecordingSleep()
 
     chunks, error = await _collect(
-        _wrap(inner, sleep=sleep, on_reconnect=lambda: reconnects.append(1), retry_on_names=(name,))
+        _wrap(inner, sleep=sleep, retry_on_names=(name,))
     )
 
     assert error is refusal
-    assert (inner.calls, chunks, sleep.delays, reconnects) == (1, [], [], [])
+    assert (inner.calls, chunks, sleep.delays) == (1, [], [])
     assert classify_error(refusal, (name,)) is RetryVerdict.FATAL
     assert [r["message"] for r in loguru_caplog.records if r["exception"]] == []
 

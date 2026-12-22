@@ -19,6 +19,7 @@ from ayder_cli.core.result import ToolError
 from ayder_cli.providers import provider_orchestrator
 from ayder_cli.providers.orchestrator import ProviderOrchestrator
 from tests.agents.test_catalog import matrix, setup_project
+from tests.conversations import history
 from tests.loops.turn_fakes import ScriptedProvider, Stall, chunk, delta
 from tests.providers.facts_suite import ChatServer
 from tests.providers.llm_http_fakes import (
@@ -722,30 +723,22 @@ def tool_results(provider, i=1):
 async def test_file_patterns_control_offers_and_execution(
     tmp_path, monkeypatch, install_global_plugins
 ):
+    from ayder_cli.agents import runner
     from ayder_cli.agents.definition import AgentDefinition
     from ayder_cli.application.runtime_factory import create_agent_runtime
-    from ayder_cli.core.context_manager_factory import context_manager_factory
     from ayder_cli.tools.definition import TOOL_DEFINITIONS_BY_NAME
 
     install_global_plugins(
         dict(name="demo", tags=("demo",), system_prompt="DEMO_BLOCK"),
         dict(name="bad", tags=("bad",), system_prompt="BAD_BLOCK"),
     )
-    frozen = []
-    create = context_manager_factory.create
+    made = []
 
-    def record(cfg):
-        manager = create(cfg)
-        freeze = manager.freeze_system_prompt
+    def capture(**kwargs):
+        made.append(create_agent_runtime(**kwargs))
+        return made[-1]
 
-        def capture(prompt, schemas):
-            frozen.append((prompt, schemas))
-            return freeze(prompt, schemas)
-
-        manager.freeze_system_prompt = capture
-        return manager
-
-    monkeypatch.setattr(context_manager_factory, "create", record)
+    monkeypatch.setattr(runner, "create_agent_runtime", capture)
     rejected = [
         write("victim"),
         ("bad_tool", {}),
@@ -763,9 +756,12 @@ async def test_file_patterns_control_offers_and_execution(
     result = await result_of(request)
     expected = {"file_explorer", "read_file", "demo_tool", "skill", "report_outcome"}
     assert offered(provider) == offered(provider, 1) == expected
-    assert provider.schemas[0] == provider.schemas[1] == frozen[0][1]
+    assert provider.schemas[0] == provider.schemas[1]
     prompt = provider.requests[0][0]["content"]
-    assert prompt == frozen[0][0] == provider.requests[1][0]["content"]
+    assert prompt == provider.requests[1][0]["content"]
+    [run] = made
+    assert history(run)[0]["content"] == prompt
+    assert run.tool_registry.get_schemas(run.tool_tags) == provider.schemas[0]
     block = TOOL_DEFINITIONS_BY_NAME["skill"].system_prompt
     assert block and block in prompt
     assert "DEMO_BLOCK" in prompt and "BAD_BLOCK" not in prompt

@@ -11,11 +11,11 @@ from unittest.mock import patch
 import pytest
 
 from ayder_cli.core.config import Config
-from ayder_cli.core.ollama_context_manager import OllamaContextManager
-from ayder_cli.core.skills import UNLOADED_MARKER, active_skills
+from ayder_cli.core.skills import UNLOADED_MARKER
 from ayder_cli.tui import app as app_module
 from ayder_cli.tui.app import AyderApp
 from ayder_cli.tui.widgets import _SubmitTextArea
+from tests.conversations import history
 from tests.loops.turn_fakes import ScriptedProvider, chunk
 
 DEMO = dict(name="demo", tags=("demo",), skills=("demo-skill",))
@@ -60,7 +60,7 @@ async def _submit(app, pilot, text: str) -> None:
 
 
 def _catalog(app) -> str:
-    content = app.messages[0]["content"]
+    content = history(app)[0]["content"]
     return content.split("### Skills\n", 1)[1] if "### Skills\n" in content else ""
 
 
@@ -77,11 +77,7 @@ async def test_plugin_toggle_rebuilds_the_catalog(app):
 
 
 @pytest.mark.anyio
-async def test_the_ollama_manager_sends_the_rebuilt_prompt(app):
-    manager = OllamaContextManager(model="")
-    app.context_manager = manager
-    app.chat_loop.context_manager = manager
-
+async def test_the_next_request_sends_the_rebuilt_prompt(app):
     async with app.run_test() as pilot:
         await _submit(app, pilot, "first")
         await _command(app, pilot, "/plugin demo")
@@ -96,13 +92,13 @@ async def test_the_ollama_manager_sends_the_rebuilt_prompt(app):
 async def test_disabling_a_plugin_unloads_its_active_skill(app):
     async with app.run_test() as pilot:
         await _command(app, pilot, "/skill plugin:demo-skill")
-        assert [load.name for load in active_skills(app.messages)] == ["plugin:demo-skill"]
+        assert [skill.name for skill in app.conversation.snapshot.skills()] == ["plugin:demo-skill"]
 
         await _command(app, pilot, "/plugin demo")
 
-        assert app.messages[-1]["role"] == "user"
-        assert app.messages[-1]["content"].startswith(f"{UNLOADED_MARKER}plugin:demo-skill\n")
-        assert active_skills(app.messages) == []
+        assert history(app)[-1]["role"] == "user"
+        assert history(app)[-1]["content"].startswith(f"{UNLOADED_MARKER}plugin:demo-skill\n")
+        assert app.conversation.snapshot.skills() == []
 
 
 ALL_BUILTINS = {"core", "metadata", "agents", "background", "env", "http"}

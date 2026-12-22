@@ -7,6 +7,8 @@ from logging_gates import BATCHES, collect, resolve  # noqa: E402
 
 from ayder_cli.loops.chat_loop import ChatLoop, ChatLoopConfig
 
+from tests.conversations import conversation
+
 pytestmark = pytest.mark.anyio
 
 
@@ -54,8 +56,8 @@ def _loop(content="Hello", *, verbose=False, history=1):
     return ChatLoop(
         llm=_Provider(content),
         registry=MagicMock(get_schemas=MagicMock(return_value=[])),
-        messages=[{"role": "system", "content": "s"}]
-                 + [{"role": "user", "content": f"m{i}"} for i in range(history)],
+        conversation=conversation([{"role": "system", "content": "s"}]
+                 + [{"role": "user", "content": f"m{i}"} for i in range(history)]),
         config=cfg,
         callbacks=_Callbacks(),
     )

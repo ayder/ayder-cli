@@ -20,6 +20,7 @@ from __future__ import annotations
 import pytest
 from loguru import logger
 
+from tests.conversations import history
 from tests.loops.turn_fakes import (
     ScriptedProvider,
     chunk,
@@ -59,7 +60,7 @@ def test_the_finished_reply_is_in_history_when_the_event_sink_fails():
     """Baseline regression, Codex #2: only the system and user messages remain today."""
     loop, _ = _a_finished_reply_with_text_and_one_call_while_the_event_sink_fails()
 
-    replies = [m for m in loop.messages if m["role"] == "assistant"]
+    replies = [m for m in history(loop) if m["role"] == "assistant"]
     assert [m["content"] for m in replies] == [_REPLY_TEXT]
 
 
@@ -68,7 +69,7 @@ def test_the_reply_keeps_its_call_in_history_when_the_event_sink_fails():
     """Baseline regression, Codex #2: the call is not recorded with the reply today."""
     loop, _ = _a_finished_reply_with_text_and_one_call_while_the_event_sink_fails()
 
-    calls = [c["id"] for m in loop.messages if m["role"] == "assistant" for c in m.get("tool_calls", [])]
+    calls = [c["id"] for m in history(loop) if m["role"] == "assistant" for c in m.get("tool_calls", [])]
     assert calls == ["c1"]
 
 

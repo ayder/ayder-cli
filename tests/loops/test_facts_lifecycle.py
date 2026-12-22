@@ -22,8 +22,10 @@ from ayder_cli.cli_runner import _run_loop
 from ayder_cli.context.facts import Stop, Usage
 from ayder_cli.core.config import Config
 from ayder_cli.loops.chat_loop import ChatLoop
+from ayder_cli.providers.base import rendered_chars
 from ayder_cli.providers.request_slots import RequestSlots
 from tests.cli_harness import session_factory
+from tests.conversations import history
 from tests.loops.turn_fakes import (
     RecordingCallbacks,
     RecordingRegistry,
@@ -256,8 +258,8 @@ async def test_reply_before_tool_and_fresh_each_iteration():
     _assert_a_loop_has_facts()
     reported = Usage(900, 20, 5, 300, Stop.TOOL_CALLS, 1234)
     nothing = Usage(None, None, None, None, None)
-    counted = {"prompt_tokens": 900, "completion_tokens": 20, "total_tokens": 920}
-    asks = chunk(usage=counted, calls=[delta("c1", "read_file", '{"file_path": "a.py"}')])
+    usage = {"prompt_tokens": 900, "completion_tokens": 20, "total_tokens": 920}
+    asks = chunk(usage=usage, calls=[delta("c1", "read_file", '{"file_path": "a.py"}')])
     asks.facts = reported
     cut = chunk("half")
     cut.facts = Usage(1, 1, 1, 1, None)
@@ -284,7 +286,9 @@ async def test_reply_before_tool_and_fresh_each_iteration():
     await loop.run()
 
     assert seen == [("callback", reported, 1), ("tool", reported, 1), ("callback", nothing, 2)]
-    assert loop.context_manager.usage == [counted]  # the old accounting goes on beside it
+    assert loop.total_tokens == 920
+    counted = loop.conversation.snapshot.measured
+    assert (counted.prompt_tokens, counted.request_chars) == (900, 1234)
     # A reply that breaks off is no reply.
     await loop.run()
     assert loop.outcome.status == "failed"
@@ -303,18 +307,22 @@ async def test_a_reply_is_known_to_its_first_callback():
 
     def stop() -> None:
         reply = loop.facts.snapshot.reply
-        seen.append((loop.messages[-1]["role"], reply and reply.prompt_tokens))
-        if loop.messages[-1].get("content") == "done":
+        seen.append((history(loop)[-1]["role"], reply and reply.prompt_tokens))
+        if history(loop)[-1].get("content") == "done":
             raise RuntimeError("no screen")
 
-    loop = make_loop(
-        ScriptedProvider([asks], answer), callbacks=RecordingCallbacks(raises={"on_thinking_stop": stop})
-    )
+    provider = ScriptedProvider([asks], answer)
+    loop = make_loop(provider, callbacks=RecordingCallbacks(raises={"on_thinking_stop": stop}))
     await loop.run()
 
     assert (loop.outcome.status, loop.outcome.stage) == ("failed", "ui")
     assert seen[-1] == ("assistant", 300)
     assert loop.facts.snapshot.reply.prompt_tokens == 300
+    # This driver says nothing of the length of its request: the loop measured it as it was sent.
+    measured = loop.conversation.snapshot.measured
+    assert (measured.prompt_tokens, measured.request_chars) == (
+        300, rendered_chars(provider.requests[1], provider.schemas[1])
+    )
 
 
 @pytest.mark.asyncio

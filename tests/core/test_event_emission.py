@@ -25,6 +25,8 @@ from ayder_cli.core.ollama_context_manager import OllamaContextManager
 from ayder_cli.logging_config import LoggingSettings, setup_logging
 from ayder_cli.loops.chat_loop import ChatLoop, ChatLoopConfig
 
+from tests.conversations import conversation
+
 # The correlation envelope every event carries (C11 + R-3). `run_id` is NOT in
 # it: parent-loop events must omit the key entirely rather than serialise None.
 ENVELOPE = {"channel", "evt", "schema_version", "session_id"}
@@ -145,7 +147,7 @@ def _loop(provider, tool_name="search_codebase", fake_result="ok", cancel_after=
     ]
     registry.execute.return_value = fake_result
     return ChatLoop(
-        llm=provider, registry=registry, messages=[{"role": "system", "content": "t"}],
+        llm=provider, registry=registry, conversation=conversation([{"role": "system", "content": "t"}]),
         config=ChatLoopConfig(permissions={"r", "w", "x"}, session_id=SESSION,
                               run_id=run_id),
         callbacks=_Callbacks(cancel_after=cancel_after),

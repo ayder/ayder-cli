@@ -17,6 +17,7 @@ import httpx2
 import pytest
 
 from ayder_cli.loops.chat_loop import TurnOutcome
+from tests.conversations import history
 from tests.loops.turn_fakes import TURN_TIMEOUT, make_loop
 from tests.providers import ollama_http
 from tests.providers.facts_suite import make_provider, wrap
@@ -109,7 +110,7 @@ async def test_refusal_reported_once(
     assert CANARY not in str([(r["message"], r["extra"]) for r in loguru_caplog.records])
 
     # Nothing of the reply is kept or run, and the item its call opened is closed once.
-    assert [m["role"] for m in loop.messages] == ["system", "user"]
+    assert [m["role"] for m in history(loop)] == ["system", "user"]
     assert loop.registry.calls == []
     assert [len(ends) for ends in loop.cb.completes_by_key().values()] == [1] * after_text
     sent = [r for r in server.requests if r.url.path.endswith(("/api/chat", "/chat/completions"))]

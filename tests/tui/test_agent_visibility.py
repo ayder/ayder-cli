@@ -12,12 +12,12 @@ from ayder_cli.agents.tool import (
     create_agent_handler,
 )
 from ayder_cli.core.result import ToolError
-from ayder_cli.core.context_manager_factory import context_manager_factory
 from ayder_cli.providers import provider_orchestrator
 from ayder_cli.tui.app import AyderApp
 from tests.agents.test_catalog import CONFIG, agent_files
 from tests.agents.test_integration import CALL_A, calls, role
 from tests.cli_harness import make_cli_env
+from tests.conversations import history
 from tests.loops.turn_fakes import ScriptedProvider, chunk
 from tests.tui.test_plugin_toggle_skills import _command, _settle, _submit
 
@@ -59,22 +59,16 @@ def setup_case(tmp_path, monkeypatch, case):
         agent_files(env.work, r="ROLE_284")
     elif case == "broken":
         agent_files(env.work, bad="---\n")
-    frozen = []
-    create = context_manager_factory.create
+    return env
 
-    def record(cfg):
-        manager = create(cfg)
-        freeze = manager.freeze_system_prompt
 
-        def capture(prompt, schemas):
-            frozen.append((prompt, schemas))
-            return freeze(prompt, schemas)
+def owner_pair(owner, registry, tags):
+    """The system prompt a conversation holds, and the schemas offered beside it."""
+    return owner.conversation.snapshot.messages()[0]["content"], registry.get_schemas(tags)
 
-        manager.freeze_system_prompt = capture
-        return manager
 
-    monkeypatch.setattr(context_manager_factory, "create", record)
-    return env, frozen
+def app_pair(app):
+    return owner_pair(app, app.registry, app.chat_loop.config.tool_tags)
 
 
 def check_pair(prompt, schemas, enabled):
@@ -90,31 +84,31 @@ def check_pair(prompt, schemas, enabled):
 @pytest.mark.asyncio
 @pytest.mark.parametrize("case", CASES)
 async def test_tui_agent_visibility(tmp_path, monkeypatch, case):
-    _, frozen = setup_case(tmp_path, monkeypatch, case)
+    setup_case(tmp_path, monkeypatch, case)
     provider = ScriptedProvider([chunk("ok")])
     custom = "CUSTOM_872" if case == "custom" else None
     with patch.object(provider_orchestrator, "create", return_value=provider):
         app = AyderApp(system_prompt_override=custom)
         app.chat_loop.llm = provider
         async with app.run_test() as pilot:
+            prompt, schemas = app_pair(app)
             await _submit(app, pilot, "hello")
-    check_pair(*frozen[0], True)
-    check_pair(provider.requests[0][0]["content"], provider.schemas[0], True)
+    check_pair(prompt, schemas, True)
+    assert (provider.requests[0][0]["content"], provider.schemas[0]) == (prompt, schemas)
     if custom:
-        assert frozen[0][0].startswith(custom)
+        assert prompt.startswith(custom)
 
 
 @pytest.mark.asyncio
 async def test_late_file_dispatch(tmp_path, monkeypatch):
-    env, _ = setup_case(tmp_path, monkeypatch, "empty")
+    env = setup_case(tmp_path, monkeypatch, "empty")
     main = ScriptedProvider([chunk("acknowledged")])
     child = ScriptedProvider([chunk("late result")])
     with patch.object(provider_orchestrator, "create", side_effect=[main, child]):
         app = AyderApp()
         app.chat_loop.llm = main
         async with app.run_test(size=(120, 50)) as pilot:
-            tags = app.chat_loop.config.tool_tags
-            check_pair(app.messages[0]["content"], app.registry.get_schemas(tags), True)
+            check_pair(*app_pair(app), True)
             agent_files(env.work, r="LATE_452")
             await _command(app, pilot, "/agent list")
             text = " ".join(s.text for s in app.screen._compositor.render_strips())
@@ -129,10 +123,7 @@ async def test_late_file_dispatch(tmp_path, monkeypatch):
                     break
             assert "LATE_452" in str(child.requests)
             assert "late result" in app._agent_registry.read_result(1)["result"]
-            tags = app.chat_loop.config.tool_tags
-            check_pair(
-                app.messages[0]["content"], app.registry.get_schemas(tags), True
-            )
+            check_pair(*app_pair(app), True)
 
 
 async def wait_for_child(app, pilot, number):
@@ -151,7 +142,7 @@ def agent_app(main, **kwargs):
 async def test_model_skill_and_nudge_keep_provider_block(tmp_path, monkeypatch):
     from tests.tools.test_skill_tool import _write_skill
 
-    env, _ = setup_case(tmp_path, monkeypatch, "default")
+    env = setup_case(tmp_path, monkeypatch, "default")
     role(env.work / ".ayder/agents")
     _write_skill(env.work, "alpha")
     env.cfg.write_text(env.cfg.read_text().replace("[app]", '[app]\nskills=["alpha"]'))
@@ -181,7 +172,7 @@ async def test_model_skill_and_nudge_keep_provider_block(tmp_path, monkeypatch):
     "line", ["/help", "/agent a inspect", "retry", "!echo hi", "!broken"]
 )
 async def test_user_input_clears_provider_block(tmp_path, monkeypatch, line):
-    env, _ = setup_case(tmp_path, monkeypatch, "default")
+    env = setup_case(tmp_path, monkeypatch, "default")
     role(env.work / ".ayder/agents")
     main = ScriptedProvider([chunk("ack")])
     child = ScriptedProvider([RuntimeError("auth 401")], [chunk("fixed")])
@@ -203,7 +194,7 @@ async def test_user_input_clears_provider_block(tmp_path, monkeypatch, line):
             n = main.calls
             await _submit(app, pilot, line)
             if line == "!broken":
-                assert main.calls == n and "broken" in app.messages[-1]["content"]
+                assert main.calls == n and "broken" in history(app)[-1]["content"]
             if not line.startswith("/agent"):
                 response = await asyncio.to_thread(handler, **CALL_A[1])
                 assert "run #2" in response
@@ -218,7 +209,7 @@ async def test_refused_box_picker_and_nudge(tmp_path, monkeypatch):
     from ayder_cli.tui.widgets import AgentBox
     from tests.agents.test_integration import report
 
-    env, _ = setup_case(tmp_path, monkeypatch, "default")
+    env = setup_case(tmp_path, monkeypatch, "default")
     role(env.work / ".ayder/agents")
     main = ScriptedProvider([chunk("ack")])
     child = ScriptedProvider([calls(report())], [chunk("cannot proceed")])
@@ -243,7 +234,7 @@ async def test_plugin_switch_affects_next_agent_only(
     from tests.agents.test_integration import READ, offered
     from tests.loops.turn_fakes import Stall
 
-    env, _ = setup_case(tmp_path, monkeypatch, "default")
+    env = setup_case(tmp_path, monkeypatch, "default")
     install_global_plugins(
         dict(
             name="demo",
@@ -285,7 +276,7 @@ async def test_plugin_switch_affects_next_agent_only(
 async def test_report_survives_metadata_only_tags(tmp_path, monkeypatch):
     from tests.agents.test_integration import offered, report
 
-    env, _ = setup_case(tmp_path, monkeypatch, "file")
+    env = setup_case(tmp_path, monkeypatch, "file")
     role(env.work / ".ayder/agents")
     main = ScriptedProvider([chunk("ack")])
     child = ScriptedProvider([calls(report(reason="no edits"))], [chunk("cannot edit")])
@@ -303,7 +294,7 @@ async def test_report_survives_metadata_only_tags(tmp_path, monkeypatch):
 async def test_main_model_switch_leaves_agent_on_profile(tmp_path, monkeypatch):
     import json
 
-    env, _ = setup_case(tmp_path, monkeypatch, "default")
+    env = setup_case(tmp_path, monkeypatch, "default")
     role(env.work / ".ayder/agents")
     main = ScriptedProvider([chunk("ack")])
     child = ScriptedProvider([chunk("review complete")])
@@ -328,7 +319,7 @@ async def test_allow_warning_tracks_main_plugin_tags(
 
     from tests.agents.test_integration import offered
 
-    env, _ = setup_case(tmp_path, monkeypatch, "default")
+    env = setup_case(tmp_path, monkeypatch, "default")
     install_global_plugins(dict(name="demo", tags=("demo",)))
     role(env.work / ".ayder/agents", 'tools=["demo_*"]')
     main = ScriptedProvider([chunk("ack")])
@@ -359,7 +350,7 @@ async def test_live_write_toggle(tmp_path, monkeypatch, grant):
     from tests.agents.test_integration import DENIAL, tool_results, write
     from tests.loops.turn_fakes import Stall
 
-    env, _ = setup_case(tmp_path, monkeypatch, "default")
+    env = setup_case(tmp_path, monkeypatch, "default")
     role(env.work / ".ayder/agents")
     main = ScriptedProvider([chunk("ack")])
     stall = Stall()
@@ -400,7 +391,7 @@ async def test_execute_grant_changes_next_start(
     from tests.agents.test_integration import READ, offered
     from tests.loops.turn_fakes import Stall
 
-    env, _ = setup_case(tmp_path, monkeypatch, "default")
+    env = setup_case(tmp_path, monkeypatch, "default")
     env.cfg.write_text(
         env.cfg.read_text().replace("[app]", "[app]\nmax_concurrent_agents=1")
     )
@@ -454,7 +445,7 @@ async def test_execute_grant_changes_next_start(
 async def test_picker_and_call_toml_position(tmp_path, monkeypatch):
     from tests.agents.test_definition import BAD_TOML
 
-    env, _ = setup_case(tmp_path, monkeypatch, "empty")
+    env = setup_case(tmp_path, monkeypatch, "empty")
     agent_files(env.work, bad=BAD_TOML)
     main = ScriptedProvider([chunk("ack")])
     with patch.object(provider_orchestrator, "create", return_value=main):
@@ -491,7 +482,7 @@ async def test_create_save_confirmation(tmp_path, monkeypatch, save, write, appr
     from ayder_cli.tui.widgets import _SubmitTextArea
     from tests.agents.test_integration import CREATION
 
-    env, _ = setup_case(tmp_path, monkeypatch, "tag")
+    env = setup_case(tmp_path, monkeypatch, "tag")
     path = env.work / ".ayder/agents/a.md"
     args = CREATION if save is None else CREATION | {"save": save}
     main = ScriptedProvider([calls(("create_agent", args))], [chunk("ack")])
@@ -529,7 +520,7 @@ async def test_user_appears_during_save_confirmation(tmp_path, monkeypatch):
     from ayder_cli.tui.widgets import _SubmitTextArea
     from tests.agents.test_integration import CREATION, tool_results
 
-    env, _ = setup_case(tmp_path, monkeypatch, "tag")
+    env = setup_case(tmp_path, monkeypatch, "tag")
     main = ScriptedProvider(
         [calls(("create_agent", CREATION | {"save": True}))], [chunk("ack")]
     )
@@ -555,7 +546,7 @@ async def test_user_appears_during_save_confirmation(tmp_path, monkeypatch):
 async def test_picker_name_uses_current_layer(tmp_path, monkeypatch):
     from ayder_cli.tui.widgets import _SubmitTextArea
 
-    env, _ = setup_case(tmp_path, monkeypatch, "default")
+    env = setup_case(tmp_path, monkeypatch, "default")
     agent_files(env.home, r="USER_ROLE")
     main = ScriptedProvider([chunk("ok")])
     child = ScriptedProvider([chunk("reviewed")])
@@ -580,20 +571,18 @@ async def test_empty_pair_survives_rebuild(tmp_path, monkeypatch, install_global
     from tests.tui.test_plugin_toggle_skills import DEMO
 
     install_global_plugins(DEMO)
-    env, frozen = setup_case(tmp_path, monkeypatch, "empty")
+    env = setup_case(tmp_path, monkeypatch, "empty")
     env.cfg.write_text(env.cfg.read_text().replace('["core","metadata"]', '["metadata"]'))
     main = ScriptedProvider([chunk("ok")])
     with patch.object(provider_orchestrator, "create", return_value=main):
         app = agent_app(main)
         async with app.run_test() as pilot:
-            check_pair(*frozen[0], True)
+            check_pair(*app_pair(app), True)
             for command in ("/model updated", "/plugin demo"):
-                count = len(frozen)
                 await _command(app, pilot, command)
-                assert len(frozen) > count
-                for freeze in frozen[count:]:
-                    check_pair(*freeze, True)
-                assert app.messages[0]["content"] == frozen[-1][0]
+                check_pair(*app_pair(app), True)
             assert app.model == "updated"
+            prompt = history(app)[0]["content"]
             await _submit(app, pilot, "hello")
+    assert main.requests[0][0]["content"] == prompt
     check_pair(main.requests[0][0]["content"], main.schemas[0], True)
