@@ -168,9 +168,9 @@ def upsert_profile(
 ) -> None:
     """Add ``[llm.<name>]`` or merge ``values`` into it, deleting the keys in ``remove``.
 
-    Keys not named in ``values`` or ``remove`` are kept as they are, and a value
-    equal to the one already in the file is not rewritten (its formatting and
-    trailing comment stay).
+    Keys not named in ``values`` or ``remove`` are kept as they are, except the
+    retired ``num_ctx``, and a value equal to the one already in the file is not
+    rewritten (its formatting and trailing comment stay).
     """
     if not PROFILE_NAME.fullmatch(name):
         raise ProfileEditError(
@@ -196,7 +196,7 @@ def upsert_profile(
     for key, value in values.items():
         if key not in section or _plain(section[key]) != value:
             section[key] = value  # type: ignore[index]
-    for key in remove:
+    for key in (*remove, "num_ctx"):
         if key in section:
             del section[key]  # type: ignore[attr-defined]
 
@@ -275,31 +275,17 @@ class Preset:
     label: str
     driver: str
     model: str
-    num_ctx: int
     base_url: str | None = None
 
 
 _EVREN = DEFAULTS["extra_llm_profiles"]["evren"]
 PRESETS: dict[str, Preset] = {
-    "anthropic": Preset(
-        "anthropic", "Claude", "anthropic",
-        DEFAULTS["anthropic"]["model"], DEFAULTS["anthropic"]["num_ctx"],
-    ),
-    "gemini": Preset(
-        "gemini", "Gemini", "google",
-        DEFAULTS["gemini"]["model"], DEFAULTS["gemini"]["num_ctx"],
-    ),
-    "evren": Preset(
-        "evren", "Evren", "openai", _EVREN["model"], _EVREN["num_ctx"], _EVREN["base_url"],
-    ),
+    "anthropic": Preset("anthropic", "Claude", "anthropic", DEFAULTS["anthropic"]["model"]),
+    "gemini": Preset("gemini", "Gemini", "google", DEFAULTS["gemini"]["model"]),
+    "evren": Preset("evren", "Evren", "openai", _EVREN["model"], _EVREN["base_url"]),
     # Native Ollama API: no /v1 suffix. The model comes from "Fetch models".
-    "ollama": Preset(
-        "ollama", "Ollama", "ollama", "", DEFAULTS["openai"]["num_ctx"], "http://localhost:11434",
-    ),
-    "openai": Preset(
-        "openai", "OpenAI-compatible", "openai", "", DEFAULTS["openai"]["num_ctx"],
-        "http://localhost/v1",
-    ),
+    "ollama": Preset("ollama", "Ollama", "ollama", "", "http://localhost:11434"),
+    "openai": Preset("openai", "OpenAI-compatible", "openai", "", "http://localhost/v1"),
 }
 
 
@@ -316,26 +302,27 @@ class DriverFields:
 # The retry layer reads these for every driver (runtime_factory._maybe_wrap_with_retry).
 _REQUEST_LIMITS = ("max_concurrent_requests", "request_timeout_seconds")
 
+_CAPS = ("max_context_tokens", "max_output_tokens")
+
 DRIVER_FIELDS: dict[str, DriverFields] = {
     "openai": DriverFields(
-        True, True,
-        ("num_ctx", "max_output_tokens", "reasoning_effort", "stop_sequences", *_REQUEST_LIMITS),
-        True,
+        True, True, (*_CAPS, "reasoning_effort", "stop_sequences", *_REQUEST_LIMITS), True
     ),
     # The native Ollama path ignores api_key (ollama.com reads OLLAMA_API_KEY).
     "ollama": DriverFields(
-        True, False, ("num_ctx", "think", "reasoning_effort", *_REQUEST_LIMITS), True
+        True, False,
+        (*_CAPS, "stop_sequences", "think", "reasoning_effort", *_REQUEST_LIMITS),
+        True,
     ),
-    "anthropic": DriverFields(
-        False, True, ("num_ctx", "max_output_tokens", "stop_sequences", *_REQUEST_LIMITS)
-    ),
-    "google": DriverFields(False, True, ("num_ctx", "max_output_tokens", *_REQUEST_LIMITS)),
+    "anthropic": DriverFields(False, True, (*_CAPS, "stop_sequences", *_REQUEST_LIMITS)),
+    "google": DriverFields(False, True, (*_CAPS, *_REQUEST_LIMITS)),
+    "deepseek": DriverFields(True, True, (*_CAPS, *_REQUEST_LIMITS)),
 }
-GENERIC_FIELDS = DriverFields(True, True, ("num_ctx", *_REQUEST_LIMITS))
+GENERIC_FIELDS = DriverFields(True, True, ("max_context_tokens", *_REQUEST_LIMITS))
 
 
 def driver_fields(driver: str) -> DriverFields:
-    """The fields for ``driver``; other drivers (deepseek, qwen, glm) get the generic set."""
+    """The fields for ``driver``; other drivers (qwen, glm) get the generic set."""
     return DRIVER_FIELDS.get(driver, GENERIC_FIELDS)
 
 

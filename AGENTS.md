@@ -486,6 +486,8 @@ Two optional settings of an `[llm.<name>]` profile, which an agent file's header
 
 Neither has a built-in value: an unset cap is left out of the request, and the provider's own limit applies. Claude's API requires a reply cap, so its driver then sends the model's reported maximum. A `num_ctx` in an old config or agent file is ignored.
 
+The config wizard shows both caps as they stand in the profile. A field left blank removes only its own key, and saving a profile drops its old `num_ctx` line.
+
 ### Pluggable Tool System
 
 ayder-cli features a **pluggable tool architecture** with dynamic auto-discovery:

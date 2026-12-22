@@ -25,7 +25,6 @@ class TestDefaultValues:
         assert DEFAULTS["openai"]["base_url"] == "http://localhost:11434/v1"
         assert DEFAULTS["openai"]["api_key"] == "ollama"
         assert DEFAULTS["openai"]["model"] == "qwen3-coder:latest"
-        assert DEFAULTS["openai"]["num_ctx"] == 65536
         assert DEFAULTS["anthropic"]["model"] == "claude-sonnet-5-5"
         assert DEFAULTS["gemini"]["model"] == "gemini-3-flash"
         assert DEFAULTS["editor"] == "vim"
@@ -121,7 +120,7 @@ class TestLoadConfigFirstRun:
         assert config.base_url == DEFAULTS["openai"]["base_url"]
         assert config.api_key == DEFAULTS["openai"]["api_key"]
         assert config.model == DEFAULTS["openai"]["model"]
-        assert config.num_ctx == DEFAULTS["openai"]["num_ctx"]
+        assert (config.max_context_tokens, config.max_output_tokens) == (None, None)
         assert config.editor == DEFAULTS["editor"]
         assert config.verbose == DEFAULTS["verbose"]
         assert config.logging_level is None

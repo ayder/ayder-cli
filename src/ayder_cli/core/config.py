@@ -38,19 +38,16 @@ DEFAULTS: Dict[str, Any] = {
         "base_url": "http://localhost:11434/v1",
         "api_key": "ollama",
         "model": "qwen3-coder:latest",
-        "num_ctx": 65536,
     },
     "anthropic": {
         "driver": "anthropic",
         "api_key": "",
         "model": "claude-sonnet-5-5",
-        "num_ctx": 200000,
     },
     "gemini": {
         "driver": "google",
         "api_key": "",
         "model": "gemini-3-flash",
-        "num_ctx": 65536,
     },
     # Extra [llm.<name>] profiles written into a freshly created config.toml.
     "extra_llm_profiles": {
@@ -59,7 +56,6 @@ DEFAULTS: Dict[str, Any] = {
             "base_url": "https://evren-llmapi.ssyz.org.tr/v1",
             "api_key": "",
             "model": "deepseek-v4-flash",
-            "num_ctx": 131072,
         },
     },
     "editor": "vim",
