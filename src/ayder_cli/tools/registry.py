@@ -7,6 +7,7 @@ Responsibilities (after Phase 2 decomposition):
 """
 
 import importlib
+from contextlib import AbstractAsyncContextManager
 from pathlib import Path
 from typing import Any, Callable, Dict, List
 
@@ -21,6 +22,8 @@ from ayder_cli.tools.hooks import HookManager
 from ayder_cli.tools.normalization import normalize_arguments as normalize_arguments  # re-export: callers/tests use registry.normalize_arguments
 
 logger = get_logger("tool")
+
+Around = Callable[[Callable[[], bool]], AbstractAsyncContextManager[None]]
 
 
 class ToolRegistry:
@@ -46,6 +49,10 @@ class ToolRegistry:
         self.web_state = WebState()  # this agent's fetch_web cookie jar and scratch dir
         self.excluded_tools: set[str] = set()  # names hidden from the model
         self.project_plugins: list[LoadedPlugin] = []  # loaded project plugins, in order
+        # What a chat loop enters around a call of a tool, in the task of its turn. It gets what
+        # tells whether the turn still waits for the result. For a call that is not parallel-safe:
+        # of others that run side by side, only the first is asked for.
+        self.around: dict[str, Around] = {}
         self._registry: Dict[str, Callable] = {}
         self._dynamic_definitions: list = []
         self._agent_tools: dict[str, ToolDefinition] | None = None
@@ -55,7 +62,9 @@ class ToolRegistry:
     def register(self, name: str, func: Callable) -> None:
         self._registry[name] = func
 
-    def register_dynamic_tool(self, tool_def: Any, handler: Callable) -> None:
+    def register_dynamic_tool(
+        self, tool_def: Any, handler: Callable, around: Around | None = None
+    ) -> None:
         """Register a tool dynamically at runtime (e.g., agent).
 
         Adds the ToolDefinition to a per-instance list (included in schema
@@ -68,6 +77,8 @@ class ToolRegistry:
 
         self._dynamic_definitions.append(tool_def)
         self._registry[tool_def.name] = handler
+        if around:
+            self.around[tool_def.name] = around
         register_dynamic_definition(tool_def)
         TOOL_PERMISSIONS[tool_def.name] = tool_def.permission
 

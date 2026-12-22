@@ -51,6 +51,23 @@ measurement failed or `not_started` if the run never entered the checkout.
 A temporary branch run without a commit can return an error with edits still
 in the retained folder. A clean temporary checkout is removed.
 
+`list` shows the size of each kept conversation in tokens: `~` marks an
+estimate, and `—` stands until its server has counted one. `compact` replaces
+the messages of one context, or without a context ID of every context the
+agent has a share of, with a summary that the agent's own model writes. The
+next run by any owner starts from that summary. The call returns when it is
+done:
+
+```text
+agent(action="compact", name="reader", context_id="a1b2-c3d4")
+{"contexts": {"a1b2-c3d4": "Context compacted: ~28,011 → ~5,282 tokens."}}
+```
+
+A context that a run, `destroy` or another `compact` holds is left as it is,
+and so is one whose branch has no checkout since a resume: the next run on it
+makes one. The reason is in `failures`, by context ID, and the other contexts
+are compacted all the same.
+
 `stop` interrupts one run or all runs for a name without releasing a kept
 conversation. `destroy` releases that name's share of one context or, without
 a context ID, all its shares and its session definition. Other owners keep

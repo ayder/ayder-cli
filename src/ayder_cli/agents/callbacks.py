@@ -27,11 +27,13 @@ class AgentCallbacks:
         run_id: int,
         cancel_event: asyncio.Event,
         on_progress: Callable[[int, str, str, Any], None] | None = None,
+        stopped: Callable[[], bool] = lambda: False,
     ) -> None:
         self.agent_name = agent_name
         self.run_id = run_id
         self._cancel_event = cancel_event
         self._on_progress = on_progress
+        self._stopped = stopped
         self.last_content: str = ""
 
     def _emit(self, event: str, data: Any = None) -> None:
@@ -86,4 +88,4 @@ class AgentCallbacks:
         return None
 
     def is_cancelled(self) -> bool:
-        return self._cancel_event.is_set()
+        return self._cancel_event.is_set() or self._stopped()

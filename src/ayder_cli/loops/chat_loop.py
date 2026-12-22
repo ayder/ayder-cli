@@ -31,6 +31,7 @@ from ayder_cli.application.execution_policy import (
     ToolRequest,
     ValidationError,
 )
+from ayder_cli.context.compaction import Compaction
 from ayder_cli.context.conversation import Conversation
 from ayder_cli.context.facts import ContextOverflow, Usage
 from ayder_cli.context.recovery import Next, Verdict
@@ -723,11 +724,11 @@ class ChatLoop:
         """
         return _cancel_count() > cancels or not wanted()
 
-    async def compact(self) -> None:
+    async def compact(self) -> Compaction:
         """Fold the conversation, between two turns. Provider retries are announced as in one."""
         notice_token = retry_notice.set(self.cb.on_system_message)
         try:
-            await self.context.compact()
+            return await self.context.compact()
         finally:
             retry_notice.reset(notice_token)
 
@@ -1352,29 +1353,30 @@ class ChatLoop:
             # alone, after confirmation if it needs one.
             for kind, segment in _plan_tool_segments(runnable, confirm_ids, safe_ids):
                 if kind == "parallel":
-                    tasks = [asyncio.create_task(_worker(tc)) for tc in segment]
-                    for worker_task in tasks:
-                        self._inflight_tasks.add(worker_task)
-                        worker_task.add_done_callback(self._reap_task)
+                    async with self._around(segment):
+                        tasks = [asyncio.create_task(_worker(tc)) for tc in segment]
+                        for worker_task in tasks:
+                            self._inflight_tasks.add(worker_task)
+                            worker_task.add_done_callback(self._reap_task)
 
-                    for completed_task in asyncio.as_completed(tasks):
-                        tc, rd = await completed_task
-                        tool_results_map[tc.id] = rd
+                        for completed_task in asyncio.as_completed(tasks):
+                            tc, rd = await completed_task
+                            tool_results_map[tc.id] = rd
 
-                        # The worker already truncated rd["result"] (the single source
-                        # of truth), so the UI notification, the batch record and the
-                        # later history append read the same bounded form. See
-                        # opus47.md finding #1.
-                        if isinstance(rd, dict):
-                            tid = rd["tool_call_id"]
-                            result = str(rd["result"])
-                            self._display(
-                                self._item_finished, _key(tid), _completion(result, rd.get("status"))
-                            )
-                        else:
-                            self._display(
-                                self._item_finished, _key(tc.id), _completion(f"Error: {rd}", "error")
-                            )
+                            # The worker already truncated rd["result"] (the single source
+                            # of truth), so the UI notification, the batch record and the
+                            # later history append read the same bounded form. See
+                            # opus47.md finding #1.
+                            if isinstance(rd, dict):
+                                tid = rd["tool_call_id"]
+                                result = str(rd["result"])
+                                self._display(
+                                    self._item_finished, _key(tid), _completion(result, rd.get("status"))
+                                )
+                            else:
+                                self._display(
+                                    self._item_finished, _key(tc.id), _completion(f"Error: {rd}", "error")
+                                )
                     continue
 
                 tc = segment[0]
@@ -1387,9 +1389,10 @@ class ChatLoop:
 
                 if confirm is not None and getattr(confirm, "action", None) == "approve":
                     # The same cancel-gated worker as the parallel path.
-                    rd = await self._run_call(
-                        tc, batch, own_task=False, parsed=parsed_by_call[id(tc)]
-                    )
+                    async with self._around(segment):
+                        rd = await self._run_call(
+                            tc, batch, own_task=False, parsed=parsed_by_call[id(tc)]
+                        )
                     result = str(rd["result"])
                     tool_results_map[tc.id] = rd
 
@@ -1578,6 +1581,12 @@ class ChatLoop:
             return rd
 
         return await asyncio.to_thread(run)
+
+    def _around(self, calls: List[_ToolCall]) -> contextlib.AbstractAsyncContextManager[None]:
+        """What the registry wants around the first of these calls. The turn's own task enters it:
+        a cancelled turn leaves the worker of a call behind, but never this."""
+        around = getattr(self.registry, "around", {}).get(calls[0].function.name)
+        return around(self.context.wanted()) if around else contextlib.nullcontext()
 
     def _settle_tool_batch(
         self,

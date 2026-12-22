@@ -562,6 +562,8 @@ TOOL_DEFINITIONS: tuple[ToolDefinition, ...] = (
 
 The main session can use `create_agent` to define an agent for this session (`r`) or save a new project file (`save=true`, `w`). Only session definitions can be replaced. Supplying `task` dispatches the agent immediately.
 
+`agent(action="compact", name=…)` compacts the agent's kept contexts, or with `context_id` the one, as its next run would find them: with its own model, prompt, tools and limits. `AgentRegistry` reserves an idle context for that by its identity, so that no owner can run on it, destroy it or compact it meanwhile. The task ends with the main model's call, with `/clear` and with the session. `ToolRegistry.around` is what makes that call's lifetime known to the registry: the chat loop enters it in the turn's own task, which does not wait for the worker of a tool it cancels.
+
 Each agent also has a private `report_outcome` tool to report `refused` or `error` before its final message. It is outside the main session's tool table.
 
 **Tag System:** Tools are filtered by tags. Default enabled tags: `["core", "metadata"]`. Every main session offers `agent` and `create_agent` regardless of tags. Child agents cannot use either tool. Configure built-in tags in `tool_tags`. Use `/plugin` for installed plugins. The main-only `agentic-usage` skill follows the usual skill settings and `skill` tool visibility.

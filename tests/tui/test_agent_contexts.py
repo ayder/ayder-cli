@@ -119,8 +119,10 @@ async def test_context_rows_in_both_views(tmp_path, monkeypatch, branch):
             await dispatch(app, "b", "review", context_id=key)
             await entered(stall)
             row = (await agent(app))["agents"][0]["contexts"][0]
+            assert row.get("tokens") == "—"  # this server counts nothing
             expected = [key, branch or "project", f"{row['message_count']} messages",
-                        f"{row['characters']} chars", "shared with b", "run #2", "stop.md"]
+                        f"{row['characters']} chars · {row['tokens']} tokens", "shared with b",
+                        "run #2", "stop.md"]
             if branch:
                 path = app._agent_registry.read_result(2)["worktree_path"]
                 assert row.get("worktree_path") == path

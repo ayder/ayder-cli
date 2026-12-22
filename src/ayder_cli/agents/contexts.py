@@ -10,9 +10,11 @@ from pathlib import Path
 
 from ayder_cli.agents.definition import AGENT_NAME, AgentDefinition
 from ayder_cli.agents.worktree import Checkout
+from ayder_cli.context.budget import Budget, Render
 from ayder_cli.context.conversation import Conversation
 from ayder_cli.core.context import _owned_private_dir, new_scratch_dir
 from ayder_cli.core.skills import conversation_of
+from ayder_cli.providers.base import rendered_chars
 
 
 @dataclass
@@ -102,6 +104,16 @@ class LiveContext:
     setting_up: str | None = None
     restored_branch: bool = False
     checkout: Checkout | None = None
+    # How the last agent's driver counts a request. Until one has worked on it in this session the
+    # messages alone count, without the tools.
+    render: Render = rendered_chars
+
+    @property
+    def tokens(self) -> str:
+        """The size of the conversation for the model it was last used with, as the status bar
+        shows it: ``~`` before an estimate, and a dash before the first count."""
+        used, estimated = Budget(self.history.conversation, self.render).used()
+        return "—" if used is None else f"{'~' if estimated else ''}{used:,}"
 
 
 def new_context(

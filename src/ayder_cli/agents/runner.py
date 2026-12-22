@@ -10,15 +10,23 @@ import asyncio
 import re
 from dataclasses import dataclass
 from datetime import datetime
-from typing import Any, Callable
+from typing import TYPE_CHECKING, Any, Callable
 
 from ayder_cli.agents.callbacks import AgentCallbacks
 from ayder_cli.agents.contexts import LiveContext
 from ayder_cli.agents.definition import AgentDefinition
-from ayder_cli.application.runtime_factory import SessionTags, create_agent_runtime
+from ayder_cli.application.runtime_factory import (
+    RuntimeComponents,
+    SessionTags,
+    create_agent_runtime,
+)
+from ayder_cli.context.compaction import Compaction
 from ayder_cli.log import get_logger
 from ayder_cli.providers import ProviderUnavailableError
 from ayder_cli.loops.chat_loop import CONTEXT_OVERFLOW, ChatLoop, ChatLoopConfig
+
+if TYPE_CHECKING:
+    from ayder_cli.agents.tool import OutcomeRecorder
 
 logger = get_logger("agent")
 
@@ -148,6 +156,58 @@ class AgentRunner:
             timestamp=datetime.now().strftime("%Y%m%d-%H%M%S"), error=error,
         )
 
+    def _prepared(
+        self, callbacks: AgentCallbacks, report: OutcomeRecorder | None = None
+    ) -> tuple[RuntimeComponents, ChatLoop]:
+        """The agent as its file and its profile describe it now, on its conversation: its model,
+        prompt, tools, options and limits."""
+        rt = create_agent_runtime(
+            outcome_recorder=report,
+            context=self._context,
+            worktree=self._worktree,
+            agent_config=self._agent_config,
+            parent_config=self._parent_config,
+            project_ctx=self._project_ctx,
+            process_manager=self._process_manager,
+            permissions=self._permissions,
+            session_tags=self._session_tags,
+        )
+        loop = ChatLoop(
+            llm=rt.llm_provider,
+            registry=rt.tool_registry,
+            conversation=rt.conversation,
+            config=ChatLoopConfig(
+                model=rt.config.model,
+                provider=rt.config.provider,
+                max_context_tokens=rt.config.max_context_tokens,
+                max_output_tokens=rt.config.max_output_tokens,
+                stop_sequences=list(rt.config.stop_sequences) if rt.config.stop_sequences else [],
+                permissions=self._permissions,
+                tool_tags=rt.tool_tags,
+                agent_permissions=self._read_permissions,
+                record_denial=self._record_denial,
+                track_tool=self._track_tool,
+                max_iterations=self._agent_config.max_iterations or 0,
+                session_id=self._session_id,
+                run_id=self.run_id,
+            ),
+            callbacks=callbacks,
+        )
+        if self._context:
+            self._context.render = loop.context.target().chars
+        return rt, loop
+
+    async def compact(self, stopped: Callable[[], bool]) -> Compaction:
+        """Fold the kept conversation as this agent's next run would find it. ``stopped`` says
+        that nobody waits for it any more. It is no run: there is no task, and the conversation
+        keeps its last author."""
+        rt, loop = self._prepared(
+            AgentCallbacks(self.agent_name, self.run_id, self._cancel_event, stopped=stopped)
+        )
+        loop.context.run_id = None  # in the log, too
+        async with loop.session_facts(rt.config):
+            return await loop.compact()
+
     async def run(self, task: str) -> AgentRunOutcome:
         """Execute the agent task and return an AgentRunOutcome."""
         self.status = "running"
@@ -162,25 +222,13 @@ class AgentRunner:
             from ayder_cli.agents.tool import OutcomeRecorder
 
             report = OutcomeRecorder()
-            rt = create_agent_runtime(
-                outcome_recorder=report,
-                context=self._context,
-                worktree=self._worktree,
-                agent_config=self._agent_config,
-                parent_config=self._parent_config,
-                project_ctx=self._project_ctx,
-                process_manager=self._process_manager,
-                permissions=self._permissions,
-                session_tags=self._session_tags,
-            )
-
             callbacks = AgentCallbacks(
                 agent_name=self.agent_name,
                 run_id=self.run_id,
                 cancel_event=self._cancel_event,
                 on_progress=self._on_progress,
             )
-
+            rt, chat_loop = self._prepared(callbacks, report)
             conversation = rt.conversation
             turn_start = len(conversation.snapshot)
             author = ""
@@ -203,30 +251,6 @@ class AgentRunner:
 
             def last_answer() -> str:
                 return answers(len(conversation.snapshot) - 1)
-
-            loop_config = ChatLoopConfig(
-                model=rt.config.model,
-                provider=rt.config.provider,
-                max_context_tokens=rt.config.max_context_tokens,
-                max_output_tokens=rt.config.max_output_tokens,
-                stop_sequences=list(rt.config.stop_sequences) if rt.config.stop_sequences else [],
-                permissions=self._permissions,
-                tool_tags=rt.tool_tags,
-                agent_permissions=self._read_permissions,
-                record_denial=self._record_denial,
-                track_tool=self._track_tool,
-                max_iterations=self._agent_config.max_iterations or 0,
-                session_id=self._session_id,
-                run_id=self.run_id,
-            )
-
-            chat_loop = ChatLoop(
-                llm=rt.llm_provider,
-                registry=rt.tool_registry,
-                conversation=conversation,
-                config=loop_config,
-                callbacks=callbacks,
-            )
 
             woken = False  # the turn was cancelled by cancel(), or cancel() beat the deadline
             # The turn runs in a task of its own. cancel() wakes that task, not this one, and a

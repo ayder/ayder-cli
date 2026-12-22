@@ -1829,7 +1829,7 @@ async def test_context_listing_matches_history(tmp_path, monkeypatch):
         for row, peer in zip(rows, ["b", "a"], strict=True):
             assert row.get("contexts") == [{
                 "id": key, "branch": None, "message_count": len(messages),
-                "characters": size, "other_agents": [peer], "run_id": 2,
+                "characters": size, "tokens": "—", "other_agents": [peer], "run_id": 2,
             }]
     finally:
         stall.release.set()

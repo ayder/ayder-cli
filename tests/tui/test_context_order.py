@@ -12,6 +12,7 @@ from __future__ import annotations
 
 import asyncio
 import os
+import threading
 from contextlib import asynccontextmanager, contextmanager, nullcontext
 
 import pytest
@@ -24,7 +25,14 @@ from ayder_cli.tui.screens import CLIConfirmScreen, CLISelectScreen
 from tests.agents.test_integration import KEPT, READ, HoldCancellation, calls, role
 from tests.agents.test_worktree_isolation import _git, _init_repo
 from tests.conversations import history
-from tests.loops.turn_fakes import Late, LimitedProvider, ScriptedProvider, Stall, chunk
+from tests.loops.turn_fakes import (
+    PARK_TIMEOUT,
+    Late,
+    LimitedProvider,
+    ScriptedProvider,
+    Stall,
+    chunk,
+)
 from tests.providers.test_facts_session import Lookup
 from tests.tools.test_skill_tool import _write_skill
 from tests.tui.pilot_wait import until
@@ -541,6 +549,67 @@ async def test_a_shell_question_answered_after_clear(tmp_path, monkeypatch, fail
         assert not (session.env.work / "ran").exists()
         assert ("Could not clear all agent contexts" in _lines(app)) == fails
         assert history(app) == (before if fails else before[:1]) and session.local.calls == 1
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("phase", ["handoff", "summary"])
+async def test_clear_drains_agent_compaction(tmp_path, monkeypatch, phase):
+    """Baseline regression (A36, A43): the main model has an agent's context compacted. /clear ends
+    that at once, whether its worker is still on the way to the registry or the summary is being
+    written, and drops the context only after the agent's driver is done. The next request is the
+    system prompt and the new question."""
+    held = Stall()
+    held.release = Late()
+    helper = LimitedProvider([chunk("done")], summaries=([held, chunk("TOO LATE")],))
+    asks = calls(("agent", {"action": "compact", "name": "a"}))
+    local = Server([chunk("Noted.")], [asks], [chunk("Fine.")])
+    session = Session(tmp_path, monkeypatch, local, helper)
+    reached, over, answers = asyncio.Event(), asyncio.Event(), []
+    gate, notify = threading.Event(), asyncio.get_running_loop().call_soon_threadsafe
+    async with session.mounted() as app:
+        await session.answer_all()
+        await dispatch(app)
+        await wait_for_child(app, session.pilot, 1)
+        await until(session.pilot, lambda: local.calls == 1)  # told of the result
+        await _settle(app, session.pilot)
+
+        def before(name, args):
+            notify(reached.set)
+            gate.wait(PARK_TIMEOUT)
+
+        def after(result):
+            answers.append(str(result.result or result.error))
+            notify(over.set)
+
+        app.registry.add_pre_execute_callback(before)
+        app.registry.add_post_execute_callback(after)
+        await _type(app, session.pilot, "Compact its context.")
+        await asyncio.wait_for(reached.wait(), PARK_TIMEOUT)
+        if phase == "summary":
+            gate.set()
+            await until(session.pilot, lambda: held.entered.is_set() or over.is_set())
+            assert held.entered.is_set(), answers
+        revision, task = app.conversation.revision, app._run_task
+        app._handle_command("/clear")
+        assert app.conversation.revision > revision and task.cancelling()
+        if phase == "handoff":  # the turn is over at once, and so is the reset
+            await _type(app, session.pilot, "The new question?")
+        else:
+            await _type_ahead(app, session.pilot, "The new question?")
+            assert (local.calls, len(app._agent_registry._contexts)) == (2, 1)
+        held.release.set()
+        await _settle(app, session.pilot)
+        gate.set()
+        await asyncio.wait_for(over.wait(), PARK_TIMEOUT)
+        await _settle(app, session.pilot)
+
+        assert ("wanted" if phase == "handoff" else "interrupted") in answers[0]
+        assert helper.kinds == ["request"] + ["summary"] * (phase == "summary")
+        assert app._agent_registry._contexts == {} and "TOO LATE" not in _lines(app)
+        system = app.conversation.snapshot.messages()[0]
+        assert local.requests[2:] == [[system, {"role": "user", "content": "The new question?"}]]
+        now = app.conversation.snapshot
+        assert (now.covered, now.compactions) == (0, 0)
 
 
 @pytest.mark.asyncio

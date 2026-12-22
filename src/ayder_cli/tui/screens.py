@@ -596,7 +596,7 @@ def context_lines(row: dict) -> list[str]:
         place = (entry["branch"] or "project").replace("\n", " ").replace("\r", " ")
         lines.append(
             f"{entry['id']} · {place} · {entry['message_count']} messages · "
-            f"{entry['characters']} chars · {run}"
+            f"{entry['characters']} chars · {entry['tokens']} tokens · {run}"
             + (f" · shared with {peers}" if peers else "")
             + (f" · {entry['worktree_path']}" if entry.get("worktree_path") else "")
         )

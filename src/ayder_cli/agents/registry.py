@@ -13,8 +13,13 @@ import asyncio
 import atexit
 import copy
 import json
+import threading
 import time
 import uuid
+from collections.abc import AsyncIterator, Iterable
+from contextlib import asynccontextmanager
+from contextvars import ContextVar
+from dataclasses import dataclass
 from typing import Any, Callable
 
 from ayder_cli.agents.catalog import AgentCatalog
@@ -34,6 +39,7 @@ from ayder_cli.agents.worktree import (
     worktree_root,
 )
 from ayder_cli.application.execution_policy import permission_flags
+from ayder_cli.context.compaction import Compaction, Status
 from ayder_cli.core.context import ProjectContext
 from ayder_cli.core.result import ToolError
 from ayder_cli.log import emit_event, get_logger
@@ -138,6 +144,37 @@ async def _off_loop[T](fn: Callable[..., T], *args: Any) -> T:
             task.cancel()
 
 
+async def _end(tasks: Iterable[asyncio.Task[Any]]) -> None:
+    """Cancel these tasks and return when they have ended, also for a caller that is cancelled
+    meanwhile. Each is cancelled once: a second time would cut its clean-up short."""
+    tasks, asked = set(tasks), None
+    for task in tasks:
+        if not task.cancelling():
+            task.cancel()
+    while running := {task for task in tasks if not task.done()}:
+        try:
+            await asyncio.wait(running)
+        except asyncio.CancelledError as cancelled:
+            asked = cancelled
+    if asked:
+        raise asked
+
+
+@dataclass(eq=False)
+class AgentCall:
+    """One call of the ``agent`` tool, and how things stood when the main model made it. It goes
+    with the call to the worker thread, out of the model's reach."""
+
+    wanted: Callable[[], bool]  # whether the turn still waits for the result
+    epoch: int  # of the registry
+    revisions: dict[object, int]  # of the kept contexts, by identity
+    over: bool = False  # it has ended, or its worker gave up on the event loop
+    task: asyncio.Task[str] | None = None  # what it started
+
+
+agent_call: ContextVar[AgentCall] = ContextVar("ayder_agent_call")
+
+
 class AgentRegistry:
     """Manages agent lifecycle: create_run, cancel, status, discovery.
 
@@ -190,6 +227,8 @@ class AgentRegistry:
         self._destroying: set[tuple[str, str | None]] = set()
         self._destroy_idle = asyncio.Event()
         self._destroy_idle.set()
+        # The contexts that are taken by a compaction, by identity, until its task has ended.
+        self._compacting: dict[object, asyncio.Task[str]] = {}
         self.draining = False
         self.clear_epoch = 0
         self._run_counter: int = 0
@@ -306,7 +345,7 @@ class AgentRegistry:
         by_name: dict[str, list[dict]] = {}
         for live in self._contexts.values():
             history = live.history
-            summary = history.summary(working.get(history.id))
+            summary = {**history.summary(working.get(history.id)), "tokens": live.tokens}
             if live.checkout:
                 summary["worktree_path"] = live.checkout.relative
             for owner in history.names:
@@ -361,6 +400,10 @@ class AgentRegistry:
                 return ToolError(
                     f"Context {context_id} has a destroy in progress", "execution"
                 )
+            if live.identity in self._compacting:
+                return ToolError(
+                    f"Context {context_id} has a compact in progress", "execution"
+                )
             if branch is not None and kept.branch != branch:
                 location = f"branch {kept.branch}" if kept.branch else "the project directory"
                 return ToolError(
@@ -387,6 +430,31 @@ class AgentRegistry:
                 detail += f", {active.status} run #{active.run_id}"
             detail += f". Join with context_id={history.id}"
         return ToolError(f"Branch {branch} is held by {detail}", "execution")
+
+    def _definition(self, name: str, action: str) -> AgentDefinition | ToolError:
+        """The agent's role as it is now, or why ``action`` is not possible with the agent."""
+        snapshot = self.catalog.scan(self._owner_names())
+        if error := snapshot.folder_errors.get("project"):
+            return ToolError(error, "validation")
+        if name in snapshot.problems:
+            return ToolError(snapshot.problems[name], "validation")
+        definition = snapshot.definitions.get(name)
+        if definition is None:
+            available = ", ".join(sorted(snapshot.definitions.keys() | snapshot.problems.keys()))
+            return ToolError(
+                f"Error: Agent '{name}' not found. Available: {available}. "
+                'Use agent(action="list").'
+                if available else
+                "Error: Agent '{name}' not found. No agents configured.".format(name=name),
+                "validation",
+            )
+        if name in self._provider_failures:
+            return ToolError(
+                f"Error: Cannot {action} '{name}' until the user responds. "
+                f"{self._provider_failures[name]}",
+                "execution",
+            )
+        return definition
 
     def branch_details(self, run_id: int) -> tuple[str | None, str]:
         run = self._runs[run_id]
@@ -420,27 +488,9 @@ class AgentRegistry:
             return ToolError("Invalid context_id", "validation")
         if self._releasing(name, context_id):
             return ToolError(f"Agent {name!r} has a destroy in progress", "execution")
-        snapshot = self.catalog.scan(self._owner_names())
-        if error := snapshot.folder_errors.get("project"):
-            return ToolError(error, "validation")
-        if name in snapshot.problems:
-            return ToolError(snapshot.problems[name], "validation")
-        definition = snapshot.definitions.get(name)
-        if definition is None:
-            available = ", ".join(sorted(snapshot.definitions.keys() | snapshot.problems.keys()))
-            return ToolError(
-                f"Error: Agent '{name}' not found. Available: {available}. "
-                'Use agent(action="list").'
-                if available else
-                "Error: Agent '{name}' not found. No agents configured.".format(name=name),
-                "validation",
-            )
-        if name in self._provider_failures:
-            return ToolError(
-                f"Error: Cannot dispatch '{name}' until the user responds. "
-                f"{self._provider_failures[name]}",
-                "execution",
-            )
+        definition = self._definition(name, "dispatch")
+        if isinstance(definition, ToolError):
+            return definition
 
         # Resolve task_id against .ayder/tasks/. Fail fast (no dispatch) if it
         # doesn't exist — the orchestrator referenced a task that isn't there.
@@ -584,6 +634,31 @@ class AgentRegistry:
         )
         return run_id
 
+    def _inside(self, checkout: Checkout) -> ProjectContext:
+        return ProjectContext(
+            checkout.path,
+            scratch_dir=self._project_ctx.scratch_dir,
+            added_directories=self._project_ctx.added_directories,
+        )
+
+    def _runner(
+        self, definition: AgentDefinition, live: LiveContext | None, project_ctx: Any,
+        worktree: bool, **run: Any,
+    ) -> AgentRunner:
+        """What works for the agent, with the session's settings of this moment. ``run`` is what
+        only a run has."""
+        return AgentRunner(
+            context=live, worktree=worktree,
+            agent_config=definition, parent_config=self._read_config(),
+            project_ctx=project_ctx,
+            process_manager=self._process_manager,
+            permissions=set(self._read_permissions()),
+            session_tags=self._read_tags(),
+            read_permissions=self._read_permissions,
+            session_id=self._session_id,
+            **run,
+        )
+
     async def _run_and_queue(
         self, run: AgentRun, definition: AgentDefinition, task: str,
         base_branch: str | None = None,
@@ -637,11 +712,7 @@ class AgentRegistry:
                         worktree_path = wt_dir
                         self._session_worktrees[wt_dir] = checkout
                         self._branch_revision += 1
-                        project_ctx = ProjectContext(
-                            wt_dir,
-                            scratch_dir=self._project_ctx.scratch_dir,
-                            added_directories=self._project_ctx.added_directories,
-                        )
+                        project_ctx = self._inside(checkout)
                         run.start_commit = await asyncio.to_thread(
                             branch_head, repo_root, run.branch_name
                         )
@@ -653,21 +724,14 @@ class AgentRegistry:
                 if run.stop_requested:
                     outcome = AgentRunOutcome("cancelled", "Stopped during setup.", "cancelled", None)
                 if outcome is None:
-                    runner = AgentRunner(
-                        context=live,
-                        worktree=worktree_path is not None,
+                    runner = self._runner(
+                        definition, live, project_ctx, worktree_path is not None,
                         track_tool=run.track_tool if live or worktree_path else None,
-                        agent_config=definition, parent_config=self._read_config(),
-                        project_ctx=project_ctx, notes_ctx=notes_ctx,
-                        process_manager=self._process_manager,
-                        permissions=set(self._read_permissions()),
-                        session_tags=self._read_tags(),
-                        read_permissions=self._read_permissions,
+                        notes_ctx=notes_ctx,
                         record_denial=run.record_denial,
                         timeout=run.timeout if run.timeout is not None else self._agent_timeout,
                         run_id=run.run_id, generation=run.generation,
                         on_progress=self._on_progress,
-                        session_id=self._session_id,
                     )
                     run.worktree_path = run.planned_worktree_path
                     self._active[run.run_id] = runner
@@ -915,6 +979,151 @@ class AgentRegistry:
             payload["message"] = "Nothing to stop."
         return payload
 
+    @asynccontextmanager
+    async def calling(self, wanted: Callable[[], bool]) -> AsyncIterator[None]:
+        """Around one call of the agent tool, on the event loop. A compaction it started ends
+        with it, however it ends."""
+        call = AgentCall(wanted, self.clear_epoch, {
+            live.identity: live.history.conversation.revision for live in self._contexts.values()
+        })
+        token = agent_call.set(call)
+        try:
+            yield
+        finally:
+            agent_call.reset(token)
+            call.over = True
+            if call.task:
+                await _end([call.task])
+
+    def _wanted(self, call: AgentCall) -> bool:
+        """Whether what this call asked for may still be done."""
+        return not (call.over or self.draining or call.epoch != self.clear_epoch) and call.wanted()
+
+    def _in_use(self, live: LiveContext) -> str | None:
+        """What works on this context or is about to let go of it."""
+        history = live.history
+        if any(self._releasing(owner, history.id) for owner in history.names):
+            return "It has a destroy in progress."
+        for run in self._runs.values():
+            if run.context_id == history.id and not run.finalized.is_set():
+                return f"It is in use by run #{run.run_id} of {run.agent_name} ({run.status})."
+        return None
+
+    def compact(
+        self, name: str, context_id: str | None, call: AgentCall
+    ) -> Callable[[], str] | ToolError:
+        """Start to compact the kept contexts that ``destroy`` would let go of. MUST run on the
+        event loop. The worker thread waits for the end in what this returns."""
+        if self.draining:
+            return ToolError("Agent session is closing or clearing", "execution")
+        if not self._wanted(call):
+            return ToolError("The compaction is not wanted any more", "execution")
+        definition = self._definition(name, "compact")
+        if isinstance(definition, ToolError):
+            return definition
+        selected = [
+            live for key, live in self._contexts.items()
+            if context_id in (None, key) and name in live.history.names
+        ]
+        if not selected:
+            return ToolError(
+                f"Agent {name!r} has no kept context" if context_id is None
+                else f"Agent {name!r} does not own context {context_id}",
+                "validation",
+            )
+        free, failures = [], {}
+        for live in selected:
+            why = self._in_use(live)
+            if live.identity in self._compacting:
+                why = "It has a compact in progress."
+            elif why is None and live.lock.locked():
+                why = "Its last run has not let go of it yet."
+            elif call.revisions.get(live.identity) != live.history.conversation.revision:
+                why = why or "It has changed since the call."
+            if why:
+                failures[live.history.id] = why
+            else:
+                free.append(live)
+        # No await between these checks and the reservation.
+        task = call.task = asyncio.create_task(self._compact(definition, free, failures, call))
+        self._compacting |= dict.fromkeys((live.identity for live in free), task)
+        ended = threading.Event()
+
+        def release(_: asyncio.Task[str]) -> None:
+            # Not in the task: one that is cancelled before its first step never gets there.
+            for live in free:
+                del self._compacting[live.identity]
+            ended.set()
+
+        def reply() -> str:
+            ended.wait()
+            if task.cancelled():
+                return ToolError("The compaction was interrupted", "execution")
+            return task.result()
+
+        task.add_done_callback(release)
+        return reply
+
+    async def _compact(
+        self, definition: AgentDefinition, contexts: list[LiveContext],
+        failures: dict[str, str], call: AgentCall,
+    ) -> str:
+        """Compact them one after the other: a local server has room for one conversation."""
+        done = {}
+        for live in contexts:
+            key = live.history.id
+            try:
+                outcome = await self._fold(definition, live, call)
+            except Exception as exc:  # noqa: BLE001 - provider boundary of one context: whatever a driver, perhaps a plugin's, raises is that context's answer, and the next one goes on
+                logger.opt(exception=True).warning("Agent context compaction failed")
+                failures[key] = f"The context was not compacted. {exc}"
+                continue
+            if isinstance(outcome, str):
+                failures[key] = outcome
+            elif outcome.status in (Status.DONE, Status.NOTHING):
+                done[key] = outcome.line
+            else:
+                failures[key] = outcome.line
+        text = json.dumps(
+            {"contexts": done, **({"failures": failures} if failures else {})}, ensure_ascii=False
+        )
+        return ToolError(text, "execution") if failures else text
+
+    async def _fold(
+        self, definition: AgentDefinition, live: LiveContext, call: AgentCall
+    ) -> Compaction | str:
+        """Compact one context as the agent's next run would find it. A string says why not."""
+        history, checkout = live.history, live.checkout
+
+        def stopped() -> bool:
+            """Asked before each request and each change: the call, and that the context, its
+            branch and its checkout are still what was taken."""
+            return not (
+                self._wanted(call)
+                and self._contexts.get(history.id) is live
+                and live.identity in self._compacting
+                and live.lock.locked()
+                and live.checkout is checkout
+                and (history.branch is None or self._branches.get(history.branch) is live)
+                and self._in_use(live) is None
+            )
+
+        async with live.lock:
+            project_ctx = self._project_ctx
+            if history.branch:
+                if checkout is None:
+                    return (
+                        f"Its branch {history.branch} has no checkout in this session. "
+                        "The next run makes one."
+                    )
+                if problem := await _off_loop(checkout.problem):
+                    return f"Its checkout cannot be used: {problem}"
+                if stopped():
+                    return "The compaction was interrupted."
+                project_ctx = self._inside(checkout)
+            runner = self._runner(definition, live, project_ctx, checkout is not None)
+            return await runner.compact(stopped)
+
     async def _drop_context(
         self, history: AgentContext, counts: dict[str, int] | None = None,
     ) -> str | None:
@@ -954,6 +1163,11 @@ class AgentRegistry:
             return ToolError(
                 f"Agent {name!r} does not own context {context_id}", "validation"
             )
+        for history in histories:
+            if self._contexts[history.id].identity in self._compacting:
+                return ToolError(
+                    f"Context {history.id} has a compact in progress", "execution"
+                )
         runs = [
             run for run in self._runs.values()
             if run.agent_name == name and (context_id is None or run.context_id == context_id)
@@ -1054,10 +1268,12 @@ class AgentRegistry:
         )
 
     async def stop_and_settle(self) -> None:
-        """Close admission and settle every generation without waiting on tools."""
+        """Close admission, end the compactions and settle every generation without waiting on
+        tools."""
         self.draining = True
         runs = list(self._runs.values())
         self._stop_runs(runs)
+        await _end(self._compacting.values())
         for run in runs:
             await run.done_event.wait()
 
