@@ -27,7 +27,7 @@ from tests.agents.test_integration import (
 from tests.agents.test_worktree_isolation import _init_repo, needs_git
 from tests.conversations import history
 from tests.core.test_session import DEFINITION, session_file
-from tests.loops.turn_fakes import ScriptedProvider, Stall, chunk
+from tests.loops.turn_fakes import LimitedProvider, ScriptedProvider, Stall, chunk
 from tests.tools.plugin_fixtures import write_plugin
 from tests.tools.test_skill_tool import _write_skill
 from tests.tui.test_agent_contexts import (
@@ -45,6 +45,9 @@ from tests.tui.test_agent_visibility import (
     setup_case,
     wait_for_child,
 )
+from tests.tui.pilot_wait import until
+from tests.tui.test_context_skills import _serve
+from tests.tui.test_manual_context import _lines, _type
 from tests.tui.test_plugin_toggle_skills import _command, _settle, _submit
 
 BRANCHES = [False, pytest.param(True, marks=needs_git)]
@@ -463,6 +466,58 @@ async def test_next_request_uses_new_environment(tmp_path, monkeypatch):
         )
         assert start in prompt
         assert app.model == "updated"
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("room", [False, True], ids=["room-gone", "room-left"])
+async def test_addir_during_automatic_summary(tmp_path, monkeypatch, room):
+    """Baseline regression: no summary comes before the second request. The directory is there at
+    once while one is written, and whether it goes in is decided with the longer system prompt."""
+    held = Stall()
+    summary = [held]
+    main = LimitedProvider([chunk("z" * 8000)], [chunk("Fine.")], limits=None, summaries=(summary,))
+    _, app = project(tmp_path, monkeypatch, ScriptedProvider([chunk("unused")]), main)
+    long_name = tmp_path.joinpath(*("d" * 240,) * 3)
+    long_name.mkdir(parents=True)
+    question = {"role": "user", "content": "And now?"}
+    render = app.chat_loop.context.budget.render
+
+    def with_summary(length: int) -> int:
+        """The characters of the shortest request after a fold with a summary so long."""
+        now = app.conversation.snapshot
+        view = now.folded(len(now), "s" * length).prefix(request=False)
+        return render([*view, {"role": "user", "content": "x"}])
+
+    async with app.run_test() as pilot:
+        await _submit(app, pilot, "Hi")
+        # The next request fits, the one for its summary just so, and a reply does not.
+        window = render([*history(app), question]) // 4 + 170
+        await _serve(app, pilot, main, window)
+        await _type(app, pilot, "And now?")
+        await until(pilot, lambda: main.calls == 2)
+        assert main.kinds == ["request", "summary"]
+        view, length = app.conversation.snapshot.view(), 7950
+        fitted = with_summary(length) < 4 * window
+        try:
+            add(app, long_name)
+            assert str(long_name) in app.conversation.snapshot.system
+            assert fitted and with_summary(length) >= 4 * window
+        finally:
+            summary.append(chunk("THE SUMMARY" if room else "s" * length))
+            held.release.set()
+        await _settle(app, pilot)
+
+        sent, now = main.requests[2], app.conversation.snapshot
+        assert str(long_name) in sent[0]["content"] and str(long_name) not in view[0]["content"]
+        if room:
+            [folded] = sent[1:]
+            assert "THE SUMMARY" in folded["content"] and "And now?" in folded["content"]
+            assert now.progress.last_compacted_fixed_chars == render(sent[:1]) + len(
+                json.dumps(question, separators=(",", ":"))
+            )
+        else:
+            assert sent[1:] == view[1:] and now.checkpoint is None
+            assert "No prompt would fit beside the summary" in _lines(app)
 
 
 @pytest.mark.asyncio

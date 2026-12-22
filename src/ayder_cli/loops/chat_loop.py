@@ -22,7 +22,7 @@ from collections.abc import AsyncIterator, Mapping
 from dataclasses import dataclass, field, replace
 from typing import TYPE_CHECKING, Any, Callable, List, Protocol, runtime_checkable
 
-from ayder_cli.application.context_runtime import ContextRuntime, Target
+from ayder_cli.application.context_runtime import Allowance, ContextRuntime, OutOfCalls, Target
 from ayder_cli.application.execution_policy import (
     ExecutionPolicy,
     ExecutionResult,
@@ -32,6 +32,7 @@ from ayder_cli.application.execution_policy import (
 )
 from ayder_cli.context.conversation import Conversation
 from ayder_cli.context.facts import ContextOverflow
+from ayder_cli.context.recovery import Next, Verdict
 from ayder_cli.context.settlement import Outcome, ToolResult, settle
 from ayder_cli.core.context_manager import truncate_tool_result
 from ayder_cli.core.result import SuppliedSummary, ToolResultText, ToolSuccess
@@ -96,7 +97,7 @@ class TurnOutcome:
 _UNREPORTED = object()  # the report's default: the receiver did not return
 _UNDESCRIBABLE_TEXT = "Error: the turn failed, and its error could not be described."
 _NO_OUTCOME_TEXT = "Error: internal error in the chat loop: the turn ended without an outcome."
-# The server refused the request for its length. It is a stage of its own, because the provider works.
+# The request is too long for the model. It is a stage of its own, because the provider works.
 CONTEXT_OVERFLOW = "context_overflow"
 _STAGE_PREFIX = {
     "llm": "Error: ",
@@ -140,28 +141,13 @@ class _TurnEnd:
         return decided
 
 
-def _describe_overflow(exc: ContextOverflow) -> str:
-    """One line and one sentence: the server's figures, or its own words where one is missing."""
-    if exc.request is not None and exc.window is not None:
-        what = (
-            f"the prompt has {exc.request} tokens" if exc.request_is_prompt_only
-            else f"the prompt and the requested reply come to {exc.request} tokens"
-        )
-        return f"{what}, and the limit is {exc.window}."
-    words = " ".join(str(exc).split())
-    return words if not words or words.endswith((".", "!", "?")) else f"{words}."
-
-
 def _failure_message(stage: str, exc: BaseException) -> str:
     """The text a failed turn shows for ``exc`` raised at ``stage`` (R7a).
 
     An empty description reads as the exception's class name, so a bare
     ``CancelledError`` is not shown as ``Error: ``.
     """
-    if isinstance(exc, ContextOverflow):
-        description = _describe_overflow(exc)
-    else:
-        description = _describe_llm_error(exc) if stage == "llm" else str(exc)
+    description = _describe_llm_error(exc) if stage == "llm" else str(exc)
     return _STAGE_PREFIX[stage] + (description or type(exc).__name__)
 
 
@@ -210,6 +196,7 @@ _REPAIRED_PREFIX = (
 
 _CANCELLED_BEFORE_RUN = "Tool call was cancelled before it ran."
 _NOT_RUN_TURN_FAILED = "Tool call was not run because the turn failed."
+_NOT_RUN_REFUSED = "Tool call was not run because the server refused the request."
 _PARTIAL_REPLY_NOTICE = "The partial reply above was not saved."
 _INTERRUPTED_WHILE_RUNNING = (
     "Tool call was interrupted while running and may have partially applied. "
@@ -638,7 +625,8 @@ class ChatLoop:
         result's status, ``interrupted``, or ``not_run`` with the cancel text. A call that never
         reached a batch gets ``not_run`` with the text of its tool message (the cancel text on a
         cancellation, the failure text otherwise). Nothing here awaits, and each receiver call is
-        guarded, so the primary outcome stays the turn's.
+        guarded, so the primary outcome stays the turn's. A turn that goes on with another request
+        in place of a refused one closes the items of that one here.
 
         The guard does not catch an interrupt (``KeyboardInterrupt``, ``SystemExit``). One that a
         receiver raises must not strand the other items or the cleanup (R2, R4b, R5b), so the
@@ -648,8 +636,12 @@ class ChatLoop:
         (Codex #8, round 2).
         """
         items = self._items
-        cancelled = end.decided is not None and end.decided.status == "cancelled"
-        unrun = (_CANCELLED_BEFORE_RUN if cancelled else _NOT_RUN_TURN_FAILED, "not_run")
+        if end.decided is None:
+            why = _NOT_RUN_REFUSED
+        else:
+            cancelled = end.decided.status == "cancelled"
+            why = _CANCELLED_BEFORE_RUN if cancelled else _NOT_RUN_TURN_FAILED
+        unrun = (why, "not_run")
         with contextlib.ExitStack() as attempts:
             # An ExitStack runs its callbacks last in, first out: the cleanup is registered first
             # so it runs last, and the items in reverse so they run in opening order.
@@ -727,6 +719,9 @@ class ChatLoop:
         # reply was not saved is announced at the turn's end.
         content_delivered = False
         reply_saved = False
+        self.context.allowance = Allowance(self.config.max_iterations)
+        # What becomes of a request the server refused; it goes round again with that.
+        verdict: Verdict | None = None
         try:
             try:
                 iteration_n = 0
@@ -737,26 +732,42 @@ class ChatLoop:
                     if self.cb.is_cancelled():
                         end.decided = TurnOutcome("cancelled")
                         return
+                    if verdict is None:
+                        stage = "internal"
+                        self.context.allowance.check()
+                        stage = "hook"
+                        if self.config.pre_iteration_hook is not None:
+                            await self.config.pre_iteration_hook(self.conversation)
+                        stage = "tools"
+                        self.context.sync()  # a registry that fails does so here
+                        stage = "ui"
+                        thinking_open = True  # noted first: a start that raises still gets its one stop
+                        self.cb.on_thinking_start()
+                        # The model may write a summary now, to make room for the request.
+                        stage = "llm"
+                        verdict = await self.context.requests.prepare()
+                    elif verdict.next is Next.SEND:
+                        # What came of the refused request is no part of what comes now.
+                        if content_delivered:
+                            self.cb.on_system_message(_PARTIAL_REPLY_NOTICE)
+                        self._finish_open_items(end)
+                        if not thinking_open:
+                            thinking_open = True
+                            self.cb.on_thinking_start()
                     stage = "internal"
-                    cap = self.config.max_iterations
-                    if cap and iteration_n >= cap:
-                        if self.config.run_id is None:
-                            remedy = (
-                                "Send a message to continue, or raise [app] max_iterations "
-                                "(0 = unlimited)."
-                            )
-                        else:
-                            remedy = (
-                                "Raise max_iterations in .ayder/agents/<name>.md "
-                                "(0 = unlimited) to allow more."
-                            )
-                        llm_log.error("Turn stopped after {} LLM calls (max_iterations)", cap)
+                    if verdict.next is Next.CANCELLED:
+                        end.decided = TurnOutcome("cancelled")
+                        return
+                    if verdict.next is Next.STOP:
+                        # An expected end, and the server's text stays out of the log.
+                        llm_log.warning("Chat turn refused: the request is too long for the model")
+                        reason = verdict.reason
+                        reason += "" if reason.endswith((".", "!", "?")) else "."
                         self._fail(
-                            end,
-                            f"Error: stopped after {cap} LLM calls (max_iterations = {cap}). {remedy}",
-                            "limit",
+                            end, _STAGE_PREFIX[CONTEXT_OVERFLOW] + reason, CONTEXT_OVERFLOW
                         )
                         return
+                    verdict = None
 
                     # Every field the event reads is bound BEFORE the try, so the
                     # finally can still describe an iteration that returned early.
@@ -768,16 +779,8 @@ class ChatLoop:
                     content_delivered = False
                     reply_saved = False
                     try:
-                        stage = "hook"
-                        if self.config.pre_iteration_hook is not None:
-                            await self.config.pre_iteration_hook(self.conversation)
-
                         # 1. The request: what the model is sent, and what goes with it
-                        stage = "tools"
-                        self.context.sync()
-                        self.context.requests.make_room()
                         target = self.context.target()
-                        stage = "internal"
                         llm_messages: list[Any] = self.conversation.snapshot.view()
                         revision = self.conversation.revision
 
@@ -804,11 +807,6 @@ class ChatLoop:
                                 )
 
                         # 2. Call LLM (Streaming)
-                        stage = "ui"
-                        thinking_open = True  # noted first: a start that raises still gets its one stop
-                        self.cb.on_thinking_start()
-                        stage = "internal"
-
                         usage_obj = None
                         # final_content / final_reasoning / normalized_tool_calls are
                         # bound above the outer try — one assignment point each.
@@ -860,9 +858,11 @@ class ChatLoop:
                                                     stage = "internal"
 
                                         stage = "llm"  # the next chunk comes from the provider
-                        except ContextOverflow:
+                        except ContextOverflow as refusal:
                             self.facts.request_ended(admitted.epoch)
-                            raise
+                            stage = "llm"
+                            verdict = await self.context.requests.refused(refusal, revision)
+                            continue
 
                         stage = "internal"
 
@@ -1092,10 +1092,24 @@ class ChatLoop:
                     "Chat turn raised a stray cancellation (stage={})", failed_stage
                 )
                 end.decided = self._failed_by(failed_stage, exc)
-            except ContextOverflow as exc:
-                # An expected end, and the server's text stays out of the log.
-                llm_log.warning("Chat turn refused: the request is too long for the model")
-                end.decided = self._failed_by(CONTEXT_OVERFLOW, exc)
+            except OutOfCalls:
+                cap = self.context.allowance.limit
+                if self.config.run_id is None:
+                    remedy = (
+                        "Send a message to continue, or raise [app] max_iterations "
+                        "(0 = unlimited)."
+                    )
+                else:
+                    remedy = (
+                        "Raise max_iterations in .ayder/agents/<name>.md "
+                        "(0 = unlimited) to allow more."
+                    )
+                llm_log.error("Turn stopped after {} LLM calls (max_iterations)", cap)
+                self._fail(
+                    end,
+                    f"Error: stopped after {cap} LLM calls (max_iterations = {cap}). {remedy}",
+                    "limit",
+                )
             except Exception as exc:  # noqa: BLE001 - the turn's boundary: any failure becomes the turn's failed outcome, never an escape
                 failed_stage = self._failure_stage(stage)
                 llm_log.opt(exception=True).error("Chat turn raised (stage={})", failed_stage)

@@ -487,6 +487,8 @@ A session, a one-shot run and an agent context each have one `Conversation` (`co
 - The `context` and `skill` tools run on worker threads and read a snapshot, which never changes.
 - The results of a batch go in together, in the order of the calls (`context/settlement.py`). One that does not fit beside what every request carries is replaced by a notice that says whether the call ran; the chat shows it all the same. Until the server has counted a request and named a limit, `max_result_chars` and the default cut apply. A skill counts as loaded or unloaded from there on, and only then does a new generation of agent results begin.
 
+Before each request the turn asks `Requests.prepare()` (`context/recovery.py`) whether it can go out. Once the server has counted a request and named a limit, a conversation that leaves too little room for the reply is compacted first. When the server refuses a request for its length, the turn compacts and sends it once more; if that is refused too, the prompt leaves the view and the turn ends. Summaries and the second request count towards `max_iterations`.
+
 `/compact` asks the model in use for the summary. It waits in the queue like a turn and can be cancelled like one. With `context(action="clear")` the model hands in its own summary, which takes effect once every call of the batch has its result. Neither touches the agents or their results. `/clear` starts the conversation over and drops the kept agent contexts.
 
 ### Context and Reply Caps

@@ -585,7 +585,7 @@ async def test_report_precedes_overflow(tmp_path, monkeypatch, status):
 
     assert (payload["status"], payload["error_kind"]) == (status, "run")
     assert payload["error"].startswith("needs edits\n")
-    assert TOO_LONG in payload["error"]
+    assert "the request is too long for the model" in payload["error"]
     await dispatch(request, 2)
     await collect(request, 2, "fixed")
 

@@ -214,8 +214,8 @@ async def test_two_anonymous_drivers():
 
     large_view = runtimes[1].conversation.snapshot.view()
     small.answer.set()
-    waiting = asyncio.create_task(runtimes[1].prepare())
-    verdict = await runtimes[0].prepare()
+    waiting = asyncio.create_task(runtimes[1].requests.prepare())
+    verdict = await runtimes[0].requests.prepare()
     assert (verdict.next.value, verdict.reason) == ("send", "")
     assert (runtimes[1].facts.is_waiting(waiting), large.requests) == (True, [])
     large.answer.set()

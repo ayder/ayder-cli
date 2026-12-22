@@ -280,7 +280,7 @@ def test_no_summary_where_an_answered_request_fills_the_window():
     talk.batch(300)
     loop = Loop(talk, Server(2500))
     verdict = loop.request()
-    assert verdict.next is loop.next.STOP and "too long" in verdict.reason
+    assert verdict.next is loop.next.STOP and "2800" in verdict.reason and "2500" in verdict.reason
     assert loop.server.asked == [("request", 2800)] and talk.now.excluded == frozenset()
 
 

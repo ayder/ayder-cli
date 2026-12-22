@@ -58,9 +58,6 @@ def _make_provider(tool_name: str, arguments: str = '{}'):
 
 
 class FakeCallbacks:
-    def __init__(self):
-        self._calls = 0
-
     def on_thinking_start(self): pass
     def on_thinking_stop(self): pass
     def on_assistant_content(self, text): pass
@@ -77,8 +74,7 @@ class FakeCallbacks:
         return approval
 
     def is_cancelled(self):
-        self._calls += 1
-        return self._calls > 4
+        return False
 
 
 def _run_loop(

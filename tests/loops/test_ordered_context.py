@@ -169,7 +169,7 @@ def test_reverse_completion_and_late_limit(tmp_path, case):
 
     asyncio.run(_reversed(loop, folder, len(tools), window))
 
-    results = [m for m in provider.requests[1] if m["role"] == "tool"]
+    results = [m for m in history(loop) if m["role"] == "tool"]
     assert [m["tool_call_id"] for m in results] == [f"call_{i}" for i in range(len(tools))]
     said = [m["content"] for m in results]
     limit = f"{provider._served.window:,} tokens left in the context"
@@ -200,8 +200,10 @@ def test_reverse_completion_and_late_limit(tmp_path, case):
     completes = [key for _, (key, _) in loop.cb.of("on_tool_complete")]
     assert completes[-1] == "call_0" and len(completes) == len(set(completes)) == len(tools)
     withheld = [text for text in said if "tokens left in the context" in text]
-    assert len(loop.cb.system) == len(withheld)
-    assert all(line.endswith(text) for line, text in zip(loop.cb.system, withheld))
+    told = loop.cb.system[: len(withheld)]
+    assert len(told) == len(withheld)
+    assert all(line.endswith(text) for line, text in zip(told, withheld))
+    assert "tokens left in the context" not in str(loop.cb.system[len(withheld) :])
     assert "tokens left in the context" not in str(loop.cb.of("on_tool_complete"))
 
 

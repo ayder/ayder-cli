@@ -76,3 +76,14 @@ class ContextOverflow(Exception):
         self.request = request
         self.request_chars = request_chars
         self.request_is_prompt_only = request_is_prompt_only
+
+    @property
+    def line(self) -> str:
+        """On one line: the figures, or the server's own words where one is missing."""
+        if self.request is None or self.window is None:
+            return " ".join(str(self).split()) or type(self).__name__
+        what = (
+            f"the prompt has {self.request} tokens" if self.request_is_prompt_only
+            else f"the prompt and the requested reply come to {self.request} tokens"
+        )
+        return f"{what}, and the limit is {self.window}"

@@ -82,6 +82,7 @@ async def test_measured_zero_and_no_count(profile, monkeypatch, start):
     async with models.mounted(WIDE) as (app, pilot):
         shown = [_bar(app)]
         for text in ("one", "two", "three", f"/provider {away}", "four"):
+            await models.answer_all(65536)  # once there is a count, a request waits for it
             shown.append(await _send(app, pilot, text))
 
     assert shown == ["—", "15K/66K (23%)", "0/66K (0%)", "—", "—", "—"]
@@ -119,6 +120,7 @@ async def test_old_paint_cannot_restore_usage(profile, monkeypatch, change, show
         assert await _send(app, pilot, "hi") == "—"
         assert len(parked) == 1
         app._callbacks.on_token_usage = paint
+        await models.answer_all(65536)
         assert await _send(app, pilot, change) == shown
 
         app.call_later(parked[0])

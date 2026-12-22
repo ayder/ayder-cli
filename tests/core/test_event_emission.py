@@ -65,14 +65,14 @@ class _ToolCallChunk:
 
 
 class _Callbacks:
-    """Terminates the loop after `cancel_after` is_cancelled() polls."""
+    """Cancels the turn from the start, or once the model has thought."""
 
-    def __init__(self, cancel_after=4):
-        self._n = 0
-        self._cancel_after = cancel_after
+    def __init__(self, cancelled=False, cancel_at_stop=False):
+        self._cancelled = cancelled
+        self._cancel_at_stop = cancel_at_stop
 
     def on_thinking_start(self): pass
-    def on_thinking_stop(self): pass
+    def on_thinking_stop(self): self._cancelled |= self._cancel_at_stop
     def on_assistant_content(self, text): pass
     def on_thinking_content(self, text): pass
     def on_token_usage(self, total_tokens): pass
@@ -87,8 +87,7 @@ class _Callbacks:
         return approval
 
     def is_cancelled(self):
-        self._n += 1
-        return self._n > self._cancel_after
+        return self._cancelled
 
 
 def _setup(tmp_path: Path) -> None:
@@ -139,8 +138,8 @@ def _tool_then_text_provider(tool_name, arguments='{}'):
     return _P()
 
 
-def _loop(provider, tool_name="search_codebase", fake_result="ok", cancel_after=4,
-          run_id=None):
+def _loop(provider, tool_name="search_codebase", fake_result="ok", run_id=None,
+          **cancel):
     registry = MagicMock()
     registry.get_schemas.return_value = [
         {"type": "function", "function": {"name": tool_name, "parameters": {}}}
@@ -150,7 +149,7 @@ def _loop(provider, tool_name="search_codebase", fake_result="ok", cancel_after=
         llm=provider, registry=registry, conversation=conversation([{"role": "system", "content": "t"}]),
         config=ChatLoopConfig(permissions={"r", "w", "x"}, session_id=SESSION,
                               run_id=run_id),
-        callbacks=_Callbacks(cancel_after=cancel_after),
+        callbacks=_Callbacks(**cancel),
     )
 
 
@@ -191,7 +190,7 @@ async def test_parent_loop_iteration_omits_run_id_entirely(tmp_path):
 async def test_pre_request_cancellation_emits_no_iteration_event(tmp_path):
     """No request was sent, so there is no iteration to describe."""
     _setup(tmp_path)
-    await _loop(_text_only_provider(), cancel_after=0).run()
+    await _loop(_text_only_provider(), cancelled=True).run()
 
     assert _events(tmp_path, "iteration") == []
 
@@ -200,7 +199,7 @@ async def test_pre_request_cancellation_emits_no_iteration_event(tmp_path):
 async def test_mid_stream_cancellation_still_emits_an_iteration_event(tmp_path):
     """The `finally:` must cover the early returns that happen after the request."""
     _setup(tmp_path)
-    await _loop(_tool_then_text_provider("search_codebase"), cancel_after=1).run()
+    await _loop(_tool_then_text_provider("search_codebase"), cancel_at_stop=True).run()
 
     events = _events(tmp_path, "iteration")
     assert len(events) == 1, "a turn cancelled after the request is still an iteration"

@@ -198,6 +198,11 @@ class Models:
     async def answer(self, position: int, window: int) -> None:
         await self._lookups[position][1].release(_served(window))
 
+    async def answer_all(self, window: int) -> None:
+        """Answer the lookups there are, but for those that have their answer."""
+        for position in range(len(self._lookups)):
+            await self.answer(position, window)
+
     @asynccontextmanager
     async def mounted(self, size: tuple[int, int] = (80, 24)):
         app = AyderApp()
@@ -206,8 +211,7 @@ class Models:
             try:
                 yield app, pilot
             finally:
-                for position in range(len(self._lookups)):
-                    await self.answer(position, 1)  # the app closes once they are over
+                await self.answer_all(1)  # the app closes once they are over
 
 
 def _system_lines(app) -> list[str]:

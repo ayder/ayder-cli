@@ -71,6 +71,7 @@ class Compaction:
     after: Fraction | None
     folded: int  # messages that went behind the checkpoint
     reason: str = ""
+    trigger: Trigger | None = None  # None: somebody asked for it
 
     @property
     def line(self) -> str:
@@ -150,7 +151,7 @@ class Compactor:
     def supply(self, summary: str, keep: int = 0) -> Compaction:
         """Fold with a summary that is there already, without the newest ``keep`` exchanges."""
         run = self._run()
-        ended = self._started()
+        ended = self._started(run)
         outcome = ended(*self._supplied(run, summary, keep))
         self.emit(outcome)
         return outcome
@@ -181,7 +182,7 @@ class Compactor:
         return _Run(trigger, refusal, revision, now.covered, self.budget.room)
 
     async def _fold(self, run: _Run) -> Compaction:
-        ended, outcome = self._started(), None
+        ended, outcome = self._started(run), None
         try:
             outcome = ended(*await self._folded(run))
             return outcome
@@ -189,7 +190,7 @@ class Compactor:
             # A cancelled task and a provider's failure pass through here.
             self.emit(outcome or ended(Status.INTERRUPTED))
 
-    def _started(self) -> Callable[..., Compaction]:
+    def _started(self, run: _Run) -> Callable[..., Compaction]:
         """Take the size before, and return what reports how the compaction ended."""
         budget, conversation = self.budget, self.budget.conversation
         chars, covered = budget.render(conversation.snapshot.view()), conversation.snapshot.covered
@@ -200,7 +201,8 @@ class Compactor:
             # The first count may have come with the summary.
             before = budget.tokens(chars) if size is None else size
             folded = max(0, now.covered - covered)
-            return Compaction(status, before, budget.size(now.view()), folded, reason)
+            after = budget.size(now.view())
+            return Compaction(status, before, after, folded, reason, run.trigger)
 
         return ended
 
@@ -399,7 +401,7 @@ class Compactor:
         budget = self.budget
         match cause:
             case ContextOverflow():
-                return f"the server refused the summary request ({cause})"
+                return f"the server refused the summary request ({cause.line})"
             case Usage():
                 figures = [f"stop: {cause.stop.value if cause.stop else 'unknown'}"]
                 if cause.prompt_tokens is not None:

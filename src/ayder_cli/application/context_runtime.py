@@ -8,15 +8,15 @@ limits say, and where the outcome of a fold is told.
 from __future__ import annotations
 
 from collections.abc import AsyncIterator, Callable
-from dataclasses import dataclass
+from dataclasses import dataclass, replace
 from fractions import Fraction
 from typing import Any
 
 from ayder_cli.context.budget import Budget, Caps
-from ayder_cli.context.compaction import Compaction, Compactor, Summary
+from ayder_cli.context.compaction import Compaction, Compactor, Status, Summary
 from ayder_cli.context.conversation import Conversation, Message
 from ayder_cli.context.facts import ContextOverflow
-from ayder_cli.context.recovery import Requests, Verdict
+from ayder_cli.context.recovery import Requests
 from ayder_cli.log import emit_event
 from ayder_cli.parser import content_processor
 from ayder_cli.providers.base import NormalizedStreamChunk, closing, provider_request_chars
@@ -57,9 +57,12 @@ class Allowance:
         self.limit = limit
         self.made = 0
 
-    def charge(self) -> None:
+    def check(self) -> None:
         if self.limit and self.made >= self.limit:
             raise OutOfCalls
+
+    def charge(self) -> None:
+        self.check()
         self.made += 1
 
 
@@ -90,7 +93,9 @@ class ContextRuntime:
         self.compactor = Compactor(
             self.budget, self.summarize, emit=self._report, stopped=stopped
         )
-        self.requests = Requests(self.compactor, tell)
+        self.requests = Requests(
+            self.compactor, tell, self.known, lambda: self.allowance.charge()
+        )
 
     def sync(self) -> None:
         """Go by the caps of the model in use and by what is known of its limits now."""
@@ -108,15 +113,9 @@ class ContextRuntime:
             await self.facts.wait(self.facts.snapshot.epoch)
         self.sync()
 
-    async def prepare(self) -> Verdict:
-        """Before each ordinary request, see ``Requests``."""
-        await self.known()
-        return await self.requests.prepare()
-
     async def compact(self) -> Compaction:
         """Fold between two turns. It is no part of either, and as many calls as it takes."""
         self.allowance = Allowance()
-        await self.known()
         return await self.requests.compact()
 
     async def summarize(self, request: list[Message]) -> Summary:
@@ -156,6 +155,8 @@ class ContextRuntime:
         if self.run_id is not None:
             fields["run_id"] = self.run_id
         emit_event("context", "context_compaction", **fields)
+        if outcome.trigger and outcome.status in (Status.STOPPED, Status.FULL):
+            outcome = replace(outcome, reason="")  # the turn stops for it, and says so
         self.tell(outcome.line)
 
 

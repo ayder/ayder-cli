@@ -347,15 +347,15 @@ def failing_iteration_event():
     logger.remove(sink_id)
 
 
-@pytest.mark.parametrize("where", ["batch", "hook", "prompt"])
+@pytest.mark.parametrize("where", ["batch", "prompt"])
 def test_a_task_cancelled_elsewhere_still_re_raises_with_history_settled(
     where, loguru_caplog, failing_iteration_event
 ):
     """Preservation, E15 and E16: the cancellation re-raises, even when the iteration event raises.
 
-    The task is cancelled while a tool runs, while the iteration hook awaits and while the
-    confirmation prompt is open. The turn is ``cancelled``, each call has its one tool message,
-    and the failing event is one guard warning, not a failure. Passes before and after.
+    The task is cancelled while a tool runs and while the confirmation prompt is open. The turn is
+    ``cancelled``, each call has its one tool message, and the failing event is one guard warning,
+    not a failure. Passes before and after.
     """
     release = lambda: None  # noqa: E731
     if where == "batch":
@@ -366,16 +366,6 @@ def test_a_task_cancelled_elsewhere_still_re_raises_with_history_settled(
         parked = lambda: asyncio.to_thread(registry.entered.wait, WAIT)  # noqa: E731
         release = registry.release.set
         expected = {"c1": "Tool call was interrupted while running"}
-    elif where == "hook":
-        entered = asyncio.Event()
-
-        async def hook(messages):
-            entered.set()
-            await asyncio.Event().wait()
-
-        loop = make_loop(ScriptedProvider([chunk(content="done")]), pre_iteration_hook=hook)
-        parked = entered.wait
-        expected = {}
     else:
         callbacks = WaitingConfirmation()
         provider = ScriptedProvider([chunk(calls=[delta("c1", "file_editor", _WRITE)])])
@@ -390,6 +380,22 @@ def test_a_task_cancelled_elsewhere_still_re_raises_with_history_settled(
     results = {m["tool_call_id"]: m["content"] for m in tool_messages(loop)}
     assert {k: v[: len(expected[k])] for k, v in results.items()} == expected
     assert _warnings(loguru_caplog, "") == [_EVENT_WARNING]
+
+
+def test_a_task_cancelled_in_the_hook_re_raises(loguru_caplog, failing_iteration_event):
+    """Baseline regression: the hook comes before the request, and an iteration event describes a
+    request that was never made."""
+    entered = asyncio.Event()
+
+    async def hook(messages):
+        entered.set()
+        await asyncio.Event().wait()
+
+    loop = make_loop(ScriptedProvider([chunk(content="done")]), pre_iteration_hook=hook)
+    ended, _ = cancel_parked_turn(loop, entered.wait)
+
+    assert (ended, loop.outcome, loop.llm.calls) == ("raised", _CANCELLED, 0)
+    assert _warnings(loguru_caplog, "") == []
 
 
 # -- A pending cancellation at a cooperative end (fix-up 26, Codex #5) --------------------------------------

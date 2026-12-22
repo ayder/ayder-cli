@@ -20,9 +20,14 @@ from types import SimpleNamespace
 from math import ceil
 from typing import Any, Awaitable, Callable
 
-from ayder_cli.context.facts import Limits, Usage
+from ayder_cli.context.facts import UNKNOWN_LIMITS, ContextOverflow, Limits, Usage
 from ayder_cli.loops.chat_loop import ChatLoop, ChatLoopConfig
-from ayder_cli.providers.base import NormalizedStreamChunk, ToolCallDef, rendered_chars
+from ayder_cli.providers.base import (
+    NormalizedStreamChunk,
+    ToolCallDef,
+    available_size_refusal,
+    rendered_chars,
+)
 from tests.conversations import conversation, history
 
 DEFAULT_PERMISSIONS = frozenset({"r", "w", "x", "http"})
@@ -94,8 +99,11 @@ class ScriptedProvider:
         self.models: list[str | None] = []
         self.options: list[dict] = []
 
+    def answer(self, messages, tools) -> list[Any]:
+        """The items that come back for the request just noted."""
+        return self.iterations[min(self.calls, len(self.iterations)) - 1]
+
     async def stream_with_tools(self, messages, model=None, tools=None, options=None, verbose=False):
-        index = min(self.calls, len(self.iterations) - 1)
         self.calls += 1
         self.requests.append(copy.deepcopy(list(messages)))
         self.schemas.append(copy.deepcopy(tools or []))
@@ -104,7 +112,7 @@ class ScriptedProvider:
         # Yield to the event loop, so a loop that never ends still lets the
         # test's wait_for time out instead of hanging the suite.
         await asyncio.sleep(0)
-        for item in self.iterations[index]:
+        for item in self.answer(messages, tools):
             if isinstance(item, BaseException):
                 raise item
             if isinstance(item, Stall):
@@ -143,6 +151,53 @@ class CountingProvider(ScriptedProvider):
             yield NormalizedStreamChunk(
                 facts=Usage(tokens, self.REPLY, None, None, None, request_chars=4 * tokens)
             )
+
+
+class LimitedProvider(CountingProvider):
+    """The same server with ``limits`` that it names at once, or with None those of ``serve``, and
+    its model, which also answers a summary request, with the next of ``summaries``: a text, or
+    items as in a script. The server
+    refuses a prompt of more than ``holds`` tokens, with its figures unless ``numbered`` is False.
+
+    ``kinds`` says what came in, in order: "request", "summary", or "refused ..." for either, and
+    ``sizes`` how many tokens long it was.
+    """
+
+    def __init__(
+        self, *iterations: list[Any], limits: Limits | None = UNKNOWN_LIMITS,
+        holds: int | None = None, numbered: bool = True, summaries: tuple[Any, ...] = (), counts_from: int = 0,
+    ) -> None:
+        super().__init__(*iterations, counts_from=counts_from)
+        self.named, self.holds, self.numbered = limits, holds, numbered
+        self.summaries = list(summaries)
+        self.kinds: list[str] = []
+        self.sizes: list[int] = []
+
+    async def limits(self, model: str) -> Limits:
+        return self.named or await super().limits(model)
+
+    def of(self, kind: str) -> list[list[dict]]:
+        return [view for what, view in zip(self.kinds, self.requests) if what == kind]
+
+    def answer(self, messages, tools) -> list[Any]:
+        size = ceil(rendered_chars(messages, tools) / 4)
+        kind = "request"
+        if str(messages[-1]["content"]).startswith("A summary is about to"):
+            kind = "summary"
+        too_long = self.holds is not None and size > self.holds
+        self.sizes.append(size)
+        self.kinds.append(f"refused {kind}" if too_long else kind)
+        if too_long:
+            words = (
+                f"request ({size} tokens) exceeds the available context size ({self.holds} tokens)"
+            )
+            if self.numbered:
+                return [available_size_refusal(words, 4 * size)]
+            return [ContextOverflow("the prompt is too long")]
+        if kind == "summary":
+            given = self.summaries.pop(0) if self.summaries else "They read the files."
+            return [chunk(given)] if isinstance(given, str) else given
+        return self.iterations[min(self.kinds.count("request"), len(self.iterations)) - 1]
 
 
 def window_with(loop: ChatLoop, space: int) -> int:

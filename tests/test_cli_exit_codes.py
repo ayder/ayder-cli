@@ -106,15 +106,18 @@ def test_one_shot_lookup_lifetime(tmp_path, monkeypatch, cap):
     its own. With one no request needs a lookup, and none is made.
 
     Now the session makes one, for all its requests, and a lookup that nobody waited for ends with
-    the run, before its event loop does."""
+    the run, before its event loop does. A second request would wait for it: the first one's count
+    has to be held against a limit."""
     monkeypatch.setattr(config_module, "CONFIG_PATH", tmp_path / "config.toml")
     monkeypatch.setattr(config_module, "CONFIG_DIR", tmp_path)
     (tmp_path / "config.toml").write_text(_CLAUDE + (f"max_output_tokens = {cap}\n" if cap else ""))
     (tmp_path / "a.py").write_text("x = 1\n")
     lookups, drive = [], []
+    asked = asyncio.Event()
 
     async def models():
         lookups.append("asked")
+        asked.set()
         if cap is None:
             return anthropic_model(max_tokens=64000)
         try:
@@ -125,19 +128,18 @@ def test_one_shot_lookup_lifetime(tmp_path, monkeypatch, cap):
 
     async def chat(reply):
         drive.append(asyncio.current_task())
+        await asked.wait()
         return reply
 
-    server = ChatServer(
-        httpx2,
-        lambda body: chat(anthropic_call("read_file", {"file_path": "a.py"})),
-        lambda body: chat(stream_ok("anthropic")),
-        listing=models,
-    )
+    replies = [lambda body: chat(stream_ok("anthropic"))]
+    if cap is None:
+        replies.insert(0, lambda body: chat(anthropic_call("read_file", {"file_path": "a.py"})))
+    server = ChatServer(httpx2, *replies, listing=models)
     patch_anthropic(monkeypatch, server)
 
     assert _run_loop("hello", permissions={"r"}) == 0
 
-    assert [body["max_tokens"] for body in server.chats] == [cap or 64000] * 2
+    assert [body["max_tokens"] for body in server.chats] == [cap or 64000] * len(replies)
     assert lookups == (["asked"] if cap is None else ["asked", "ended with the run"])
 
 

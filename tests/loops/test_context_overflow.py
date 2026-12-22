@@ -82,8 +82,8 @@ def _ollama(monkeypatch, message: str, *, after_text: bool):
                      "and the limit is 8192.", id="openai-combined"),
         pytest.param(_openai, "Too many\ntokens.", f"Too many tokens.{FLAT_TAIL}.",
                      id="openai-unnumbered"),
-        pytest.param(_ollama, NUMBERED, "the prompt has 8215 tokens, and the limit is 4096.",
-                     id="ollama-numbered"),
+        pytest.param(_ollama, NUMBERED, "what every request carries, ~4,303 tokens, fills the "
+                     "4,096-token context.", id="ollama-numbered"),
         pytest.param(_ollama, UNNUMBERED, f"{UNNUMBERED}{FLAT_TAIL}.", id="ollama-unnumbered"),
     ],
 )
