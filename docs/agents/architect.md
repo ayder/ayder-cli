@@ -2,9 +2,7 @@
 provider = "ollama_cloud"
 model = "deepseek-v4-pro:cloud"
 temperature = 0.3
-max_output_tokens = 8192
 reasoning_effort = "high"
-num_ctx = 262144
 tools = ["read_file", "file_explorer", "search_codebase"]
 ---
 You are the Architect — you turn an APPROVED spec into an implementation plan.

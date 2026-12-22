@@ -1,4 +1,4 @@
-"""The app sends the caps of the profile it is on (Context 2, steps 8 and 9, A29, A35).
+"""The app sends the caps of the profile it is on (Context 2, steps 8, 9 and 19, A29, A35).
 
 The real ``AyderApp`` runs over a real temporary profile, and the SDK's own client sends to a
 scripted server. Environment: local-faked. Layer: tui.
@@ -9,6 +9,7 @@ from __future__ import annotations
 import json
 import tomllib
 
+import httpx2
 import pytest
 from textual.widgets import Button, Checkbox, Input
 
@@ -17,7 +18,14 @@ from ayder_cli.core.config import load_config_for_provider
 from ayder_cli.core.config_editor import PRESETS
 from ayder_cli.tui.app import AyderApp
 from ayder_cli.tui.config_wizard import ConfigWizardScreen, ProfileFormScreen, ProviderTypeScreen
-from tests.providers.llm_http_fakes import Script, patch_openai, stream_ok
+from tests.providers.facts_suite import ChatServer
+from tests.providers.llm_http_fakes import (
+    Script,
+    anthropic_model,
+    patch_anthropic,
+    patch_openai,
+    stream_ok,
+)
 from tests.providers.ollama_http import OllamaServer, event, stream
 from tests.tui.pilot_wait import until
 from tests.tui.test_facts_lifecycle import _idle, _type
@@ -238,3 +246,94 @@ async def test_new_profile_inherits_provider(config_file, server):
     assert (app.config.provider, [body.get("options") for body in server.chats]) == (
         "ollama", [None],
     )
+
+
+_ONE = """config_version = "2.0"
+[app]
+provider = "mine"
+{app}
+[llm.mine]
+driver = "{driver}"
+base_url = "http://ollama.test"
+api_key = "k"
+model = "m"
+stop_sequences = ["END"]
+"""
+
+
+def _served(monkeypatch, driver: str):
+    """A server for ``driver`` that names the model's limits."""
+    if driver == "ollama":
+        loaded = {"name": "m:latest", "model": "m:latest", "context_length": 65_536}
+        return OllamaServer(
+            stream(event("ok", done=True, done_reason="stop")), ps={"models": [loaded]}
+        ).patch(monkeypatch)
+    if driver == "deepseek":
+        models = {"object": "list", "data": [{"id": "m", "object": "model", "context_length": 65_536}]}
+        server = ChatServer(
+            httpx2, lambda body: stream_ok("openai"),
+            listing=lambda: httpx2.Response(200, json=models),
+        )
+        patch_openai(monkeypatch, server)
+        return server
+    server = ChatServer(
+        httpx2, lambda body: stream_ok("anthropic"),
+        listing=lambda: anthropic_model(max_tokens=64_000, max_input_tokens=200_000),
+    )
+    patch_anthropic(monkeypatch, server)
+    return server
+
+
+def _bounds(driver: str, body: dict) -> dict:
+    """What a request says of its length and its end."""
+    names = {"deepseek": ("max_tokens", "max_completion_tokens", "stop"),
+             "anthropic": ("max_tokens", "stop_sequences")}
+    if driver == "ollama":
+        return body["options"]
+    return {name: body[name] for name in names[driver] if name in body}
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("driver, app_cap", [
+    ("ollama", None), ("ollama", 2048), ("deepseek", None), ("anthropic", None),
+], ids=["ollama", "ollama-over-the-app's", "deepseek", "claude"])
+async def test_wizard_changes_next_request(config_file, monkeypatch, driver, app_cap):
+    """Preservation (A35, A44): what is saved in /config counts from the next request on, for the
+    server and for the line the conversation is held to, and so does a field that is left blank.
+    The API of Claude requires a reply cap: without one of the user's it is the model's maximum."""
+    config_file.write_text(_ONE.format(
+        driver=driver, app="" if app_cap is None else f"max_output_tokens = {app_cap}"
+    ))
+    server = _served(monkeypatch, driver)
+    app, seen = AyderApp(), []
+    both = {"max_context_tokens": "8192", "max_output_tokens": "1024"}
+    async with app.run_test(size=(100, 60)) as pilot:
+        await pilot.pause()
+        for fields in (
+            None, both, {**both, "max_context_tokens": ""}, {**both, "max_output_tokens": ""},
+            both, dict.fromkeys(both, ""),
+        ):
+            if fields is not None:
+                await _save(app, pilot, await _open(app, pilot, "e"), **fields)
+            await _type(pilot, "hi")
+            await _idle(app, pilot)
+            await until(pilot, lambda: not app.chat_loop.facts.snapshot.pending)
+            window = app.chat_loop.context.reading().limits.window
+            seen.append((window, _bounds(driver, server.chats[-1])))
+
+    def expected(context: int | None, reply: int | None) -> tuple:
+        reply = reply or app_cap
+        if driver == "ollama":
+            sent = {"num_ctx": context, "num_predict": reply, "stop": ["END"]}
+        elif driver == "deepseek":
+            sent = {"max_tokens": reply, "stop": ["END"]}
+        else:
+            sent = {"max_tokens": reply or 64_000, "stop_sequences": ["END"]}
+        served = 200_000 if driver == "anthropic" else 65_536
+        return context or served, {name: value for name, value in sent.items() if value is not None}
+
+    assert seen == [
+        expected(None, None), expected(8192, 1024), expected(None, 1024), expected(8192, None),
+        expected(8192, 1024), expected(None, None),
+    ]
+    assert len(server.chats) == len(seen)

@@ -66,12 +66,16 @@ the system prompt. The header accepts the following fields.
 | `model` | Overrides the selected model for this role. |
 | `tools`, `deny_tools` | Tool name patterns, applied in that order. |
 | `context` | `"temp"` by default, or `"preserved"` for follow-ups. |
-| `num_ctx` | Context budget override, subject to provider support. |
-| `temperature`, `max_output_tokens` | Generation settings where the driver supports them. |
+| `max_context_tokens` | The longest context to use. Ollama loads the model with it. Defaults to the profile's setting, or else the model's own context. |
+| `max_output_tokens` | The longest reply. Defaults to the profile's setting, then to `[app]`, or else the provider's limit. |
+| `temperature` | Accepted, but no driver sends it yet. |
 | `max_iterations` | Model calls per run. Omitted or zero means unlimited, independent of `[app]`. |
 | `think` | Boolean or thinking level. `thinking` is an alias. |
 | `reasoning_effort` | Provider-specific effort. `"default"` clears an inherited effort. |
 | `skills` | List of names or `"none"`. Otherwise the provider profile's setting applies, independent of `[app].skills`. |
+
+An older file's `num_ctx` is ignored. Two agents that use one Ollama model with
+different `max_context_tokens` make the server load it again for each other.
 
 Keep `driver`, `base_url` and `api_key` in the provider profile. The wizard
 protects profiles referenced by readable headers in either folder, even
@@ -124,8 +128,9 @@ agent(action="read_result", run_id=1, wait=true)
 ```
 
 The **run ID** identifies one assignment. Use the ID from the reply.
-`status` shows runs in the current conversation generation. Clearing or
-compacting the chat starts a new generation.
+`status` shows runs in the current conversation generation. `/clear` starts a
+new one, and so does a change of the skills or plugins in use. A summary of the
+chat does not: the agents go on, and their results stay to be read.
 
 `read_result` collects the final answer, assignment details and any error or saved
 `note_path`. It returns immediately unless `wait=true`. The default wait
@@ -141,8 +146,27 @@ different agent join it. Each call uses the current role prompt. When the
 author changes, the new agent sees who wrote the previous assistant turns.
 Calls on one context run in order. Separate contexts can run concurrently.
 
-The default context manager trims history to fit. A fresh Ollama context
-manager can fail on a follow-up whose history already exceeds the window.
+### When a conversation gets long
+
+An agent's conversation follows the [same rules](../README.md#context-management)
+as the main one, with the limits of its own model. When the next request would not
+fit, the agent's model writes a summary, and the run goes on from it. Its summaries
+count towards `max_iterations`.
+
+`agent(action="list")` and the picker show the size of each kept conversation in
+tokens. `~` marks an estimate, and `—` stands until the server has counted one. The
+main model can have idle conversations summarized between two runs.
+
+```text
+agent(action="compact", name="reviewer", context_id="a1b2-c3d4")
+agent(action="compact", name="reviewer")
+```
+
+The first form names one conversation, the second takes every one the agent has a
+share in. The agent's own model writes the summary, as it would in its next run.
+The reply names the size before and after for each. One that is in use, or that
+cannot be summarized now, is left as it is and listed under `failures` with the
+reason. The summary is made while the call waits: cancelling the turn cancels it.
 
 ### Reading an outcome
 
@@ -193,9 +217,9 @@ Committed changes remain on the branch.
 - Omitting the ID, or using `/agent destroy <name>`, releases every share
   for that name and removes its session definition. Agent files survive.
 
-On TUI exit, ayder settles runs and saves kept conversations and session
-roles with the session. `ayder --resume <id>` restores them. A restored
-branch claim gets a fresh checkout on the next call.
+On TUI exit, ayder settles runs and saves kept conversations, with their
+summaries, and session roles with the session. `ayder --resume <id>` restores
+them. A restored branch claim gets a fresh checkout on the next call.
 
 ## Moving from 2.5.x
 
@@ -221,8 +245,8 @@ Legacy tool selections are dropped, so review the files before dispatch.
 Move connection settings to profiles and correct any reported invalid
 entries. `ayder agent list` shows the files visible from this project.
 
-`/plugin` now lists installed plugins only. `/compact` immediately refuses
-and names busy agents while any are still working or queued.
+`/plugin` now lists installed plugins only. `/compact` leaves the agents alone,
+whether they are idle, working or queued.
 
 ## Optional workflow example
 

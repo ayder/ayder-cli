@@ -89,11 +89,18 @@ uv tool install -e .
 ollama pull qwen3-coder
 ollama serve
 
-# Optional: optimize Ollama for your model
+# The context Ollama loads a model with, for the server's environment
 export OLLAMA_CONTEXT_LENGTH=65536
+# Optional: optimize Ollama for your model
 export OLLAMA_FLASH_ATTENTION=true
 export OLLAMA_MAX_LOADED_MODELS=1
 ```
+
+ayder leaves the size of the context to the server unless you set
+`max_context_tokens` in the profile, which Ollama receives as `num_ctx`. Ollama's
+own default can be as small as 4,096 tokens. ayder's system prompt and tools can
+fill that alone, and then Ollama refuses the very first prompt as too long. A larger
+`OLLAMA_CONTEXT_LENGTH` or `max_context_tokens` solves that.
 
 ### Cloud providers
 
@@ -119,7 +126,7 @@ The generated file includes an `[llm.evren]` profile for the evren gateway (`htt
 `/config` opens the config wizard at any time; it is the same screen the first run shows. It lists the `[llm.<name>]` profiles (★ marks the default, "(in use)" the session's profile) and edits them in place:
 
 - **`a` add:** pick Claude, Gemini, Evren, Ollama, or any OpenAI-compatible endpoint; each comes with its default settings. A provider whose SDK extra is not installed is greyed out with the command to install it (e.g. `pip install ayder-cli[anthropic]`). Picking a preset whose seeded profile still has an empty API key (`anthropic`, `gemini`, `evren`) edits that profile instead of adding a copy.
-- **`e` / Enter edit:** the form shows only the keys the profile's driver reads: base URL as Host, Port and Path (with a preview), a masked API key, the model, and an Advanced section (`num_ctx`, `max_output_tokens`, `reasoning_effort`, `think`, `stop_sequences`, depending on the driver, and for every driver `max_concurrent_requests` and `request_timeout_seconds`). Empty advanced fields are not written. For OpenAI-compatible and Ollama profiles, **Fetch models** lists the endpoint's models in a picker: type to filter, ↑↓ to move, Enter to fill the Model field, Esc to keep it (the evren terms are shown first when the gateway asks for them).
+- **`e` / Enter edit:** the form shows only the keys the profile's driver reads: base URL as Host, Port and Path (with a preview), a masked API key, the model, and an Advanced section (`max_context_tokens`, `max_concurrent_requests` and `request_timeout_seconds`, and depending on the driver `max_output_tokens`, `reasoning_effort`, `think` and `stop_sequences`). A field left blank is removed from the profile, so the provider's own value applies again. For OpenAI-compatible and Ollama profiles, **Fetch models** lists the endpoint's models in a picker: type to filter, ↑↓ to move, Enter to fill the Model field, Esc to keep it (the evren terms are shown first when the gateway asks for them).
 - **`s` set default:** writes `provider` under `[app]` and switches the session to it. A profile becomes the default only if its provider can be built, so a missing SDK or a bad URL can never stop the next start.
 - **`d` delete:** asks first; the default profile, the session's profile, a profile referenced by a project or user agent file, and the last profile cannot be deleted.
 
@@ -148,7 +155,7 @@ provider = "qwen_local" # <--- Currently using the local Ollama version
 driver = "ollama"
 base_url = "http://localhost:11434"
 model = "qwen2.5-coder:latest"
-num_ctx = 65536
+max_context_tokens = 65536    # optional
 
 # 2. Cloud Qwen via OpenAI driver (e.g., DeepInfra, Together)
 [llm.qwen_cloud]
@@ -156,7 +163,6 @@ driver = "openai"
 base_url = "https://api.deepinfra.com/v1/openai"
 api_key = "sk-..."
 model = "Qwen/Qwen2.5-Coder-32B-Instruct"
-num_ctx = 65536
 ```
 
 In the TUI, typing `/provider qwen_cloud` seamlessly switches from your local GPU to the cloud endpoint.
@@ -172,8 +178,7 @@ editor = "vim"                # Editor for /task-edit command
 verbose = false               # Show file contents after write + LLM debug
 max_background_processes = 5  # Max concurrent background processes (1-20)
 max_iterations = 0            # LLM calls per message before the loop stops (default 0 = unlimited)
-max_output_tokens = 32768     # Max tokens in LLM response; without it an anthropic profile uses its model's maximum
-max_history_messages = 0      # Messages kept in history (default 0 = unlimited)
+# max_output_tokens = 8192    # Longest reply, for profiles without their own (default: the provider's limit)
 prompt = "STANDARD"           # System prompt tier: MINIMAL, STANDARD, EXTENDED
 tool_tags = ["core", "metadata"]  # Built-in tool tags
 # skills = ["development-workflow"]    # or "none"; default: the built-in skills
@@ -198,40 +203,37 @@ retention     = "7 days"
 #   external = "ERROR"     # throttle third-party libraries
 #   ui       = "NONE"      # disable this channel entirely
 
-[context_manager]
-enabled = true
-max_context_tokens = 8192
-
 # --- Provider Profiles ---
 
 [llm.my_local_ollama]
 driver = "ollama"
 base_url = "http://localhost:11434"
 model = "qwen3-coder:latest"
-num_ctx = 65536
+max_context_tokens = 65536    # optional: sent as num_ctx, the context the model is loaded with
+max_output_tokens = 8192      # optional: longest reply, sent as num_predict
 
 [llm.openai_cloud]
 driver = "openai"
 api_key = "sk-..."
 model = "gpt-4o"
-num_ctx = 128000
 
 [llm.anthropic]
 driver = "anthropic"
 api_key = "sk-ant-..."
 model = "claude-sonnet-5-5"
-num_ctx = 200000
 
 [llm.gemini]
 driver = "google"
 api_key = "AIza..."
 model = "gemini-3-pro"
-num_ctx = 1000000
 request_timeout_seconds = 0   # seconds the stream may stay silent before the attempt is retried, and the most a lookup of the model's limits may take; 0 = no timeout (default)
 max_concurrent_requests = 0   # requests this profile may have in flight at once, main chat and agents together; 0 = unlimited (default)
 ```
 
-Please adjust `num_ctx` context size window according to your local computer RAM. If Ollama crashes, decrease the value.
+Both token limits are optional, and a profile without them runs with what its
+provider allows, see [Context Management](#context-management). For a local model,
+choose `max_context_tokens` by the memory you have: if Ollama runs out of it,
+lower the value.
 
 ### Reasoning Effort (`/effort`)
 
@@ -377,35 +379,52 @@ echo "fix the bug" | ayder -r -w -x
 
 ### Context Management
 
-ayder-cli includes a context manager that automatically keeps your conversation within the model's token budget. The implementation is **driver-aware** — Ollama gets a specialized KV-cache-optimized manager, while cloud providers (Anthropic, OpenAI, Gemini) use a general-purpose tiered manager.
+A conversation grows until the next request would not fit the model's context any
+more. Then the model in use writes a summary, which takes the place of the older
+messages in what the model is sent, and the task goes on. Nothing is trimmed or
+rewritten before that, so every request repeats the previous one and adds to it,
+and the provider's prompt cache stays useful. This works the same with every
+provider.
 
-**Ollama-specific optimizations** (automatic when `driver = "ollama"`):
+**The figures.** The limit is the one the server reports, or names when it refuses
+a request, and the size of the conversation is the one it counted. ayder leaves
+room for the next reply: your `max_output_tokens`, or else as much as the longest
+reply since the last summary. While the server has not counted a request or names
+no limit, nothing is summarized automatically, and the server decides what it takes.
 
-- **KV-cache-aware**: Messages are append-only and never reordered. The system prompt is frozen at session start. This preserves Ollama's KV-cache prefix between calls — subsequent prompts process only new tokens instead of recomputing everything.
-- **Real token counts**: Uses Ollama's `prompt_eval_count` and `eval_count` from native API responses instead of estimates. Compaction decisions are based on actual usage, not heuristics.
-- **Cache monitoring**: Tracks `prompt_eval_duration / prompt_eval_count` ratio to detect KV-cache hits (hot/warm/miss). When the cache is hot, compaction is delayed (threshold raised from 70% to 90%) to avoid invalidating it.
-- **Auto-detected context length**: On startup, queries `/api/show` to get the model's real context length instead of relying on `num_ctx`. Falls back to `num_ctx` if detection fails.
-- **Heuristic compaction**: When the context fills up, the oldest half of the message units is replaced with a text summary — no LLM call needed. The newest unit is never folded. The summary persists: every later request reuses the same summary message, so each request extends the previous one until the next compaction. A new compaction folds the previous summary into one capped summary (8,000 characters).
-- **Prefix contract**: Message-level prefix stability holds while the model, tools and `max_history = 0` stay unchanged and the history is append-only. Rewriting history (`/clear`, a compact, loading a session) starts a new generation: the summary is dropped and compaction waits for a fresh token count. This guarantees a stable message prefix; whether the server reuses its cache is up to the server.
-- **Native SDK**: Uses `ollama.AsyncClient` directly (not the OpenAI compatibility layer) for full timing data, native thinking support, and `keep_alive=-1` to prevent model unloading.
+**Your own limits.** Two optional settings of an `[llm.<name>]` profile. An
+[agent file](docs/README_AGENTS.md#file-format) can override them.
 
-**General-purpose manager** (Anthropic, OpenAI, Gemini, and other drivers):
+| Setting | Meaning | Not set |
+|---------|---------|---------|
+| `max_context_tokens` | The longest context to use. Ollama loads the model with it (`num_ctx`). | The model's own context |
+| `max_output_tokens` | The longest reply. `[app]` can hold a default for all profiles. | The provider's limit. Claude's API requires a figure and gets the model's maximum. |
 
-Every message is assigned an importance tier (system > recent user > recent assistant > tool results > old history). When the conversation approaches the token budget, old tool results are compressed (JSON structurally summarized, large text head/tail truncated) and the lowest-priority messages are pruned. Tool call + result pairs are kept as atomic units. The newest unit is always kept, even when it alone exceeds the budget, so the model always sees the request it is answering.
+A larger `max_context_tokens` than the server's own limit has no effect on the
+line ayder keeps to.
 
-The context manager is configured under `[context_manager]` in `config.toml`:
+**When a request is refused as too long**, ayder summarizes and sends it once more.
+If there is nothing to summarize, or it is refused again, the turn ends with the
+server's reason. That prompt is left out of later requests, so a shorter one can
+follow. A new session on Ollama can meet this at its first prompt, see
+[Ollama setup](#ollama-setup-default-provider).
 
-| Setting | Default | Description |
-|---------|---------|-------------|
-| `enabled` | `true` | Master switch. |
-| `max_context_tokens` | `8192` | Fallback token budget (Ollama auto-detects from model). |
-| `reserve_ratio` | `0.30` | Fraction reserved for the LLM response. |
-| `compaction_threshold` | `0.70` | Utilization ratio that triggers compaction. |
-| `tool_result_compress_age` | `5` | Tool results older than N messages are eligible for compression. |
-| `max_tool_result_length` | `2048` | Maximum character length for a compressed tool result. |
-| `compress_tool_results` | `true` | Enable automatic tool result compression. |
+**Tool results.** Once the limit and a count are known, a result that does not fit
+in what is left is replaced by a notice for the model that says whether the tool
+ran. Before that, results are cut at 65,535 characters, except those of tools that
+page their own output. The chat shows the result either way.
 
-You can also manually manage context with the `context` tool and its slash commands: `/context` (`stats`, `list`, `save <name>`, `load <name>`) and `/compact`.
+**By hand.** `/compact` summarizes now, and waits its turn if something is running.
+The model can hand in a summary of its own with
+`context(action="clear", content="<summary>")`. Esc cancels a summary. `/context`
+shows the tokens of the last reply, the limits and who named them, the room for a
+reply, the number of summaries, and what the last one cost. In the status bar, `~`
+marks an estimate and `—` a figure that nobody has reported yet.
+
+The whole conversation stays in the session file, summaries included, and
+`ayder --resume <id>` goes on from the same summary. Sessions saved by earlier
+versions still open. The `[context_manager]` table, `num_ctx` and
+`max_history_messages` of earlier versions are ignored.
 
 ### Slash Commands
 
@@ -428,9 +447,9 @@ You can also manually manage context with the `context` tool and its slash comma
 | `/skill` | Load a skill as a user message: `/skill <name> [request]`, or pick one |
 | `/verbose` | Toggle verbose mode |
 | `/logging` | Set log level for current session (NONE, ERROR, WARNING, INFO, DEBUG, TRACE) |
-| `/clear` | Clear the conversation (same as Ctrl+L); it is saved first as the `latest-context-before-clear` context slot |
-| `/compact` | Summarize and reload the conversation. Busy agents block compaction and are listed immediately. |
-| `/context [stats]` | Show ayder's token estimate, the last reply as the server counted it, and the model's served limits |
+| `/clear` | Start over: end what runs, drop queued prompts and the agents' conversations, and clear the conversation. It is saved first as the `latest-context-before-clear` context slot |
+| `/compact` | Replace what the model is sent of the conversation with a summary. Agents and their results are not affected. |
+| `/context [stats]` | Show the last reply as the server counted it, the limits and who named them, and the summaries so far |
 | `/context list` | List saved context slots |
 | `/context save <name>` | Summarize conversation and save it to a named context slot (no clear) |
 | `/context load <name>` | Load a saved context slot and restore it |
@@ -493,9 +512,9 @@ provider's KV cache) are unchanged. Several skills can be active; other files
 in a skill's directory are read on demand with `skill(action="read")`.
 A skill directory or `SKILL.md` that links outside its skills directory is
 listed but never read or loaded; copy the skill instead of symlinking it.
-A loaded skill stays in context for the whole session: when trimming or
-compaction removes it, ayder adds it back right after the system prompt, or
-inside the Ollama summary.
+A loaded skill stays active until it is unloaded: a summary carries its text as it
+was loaded. A skill that would leave no room for a prompt is not loaded, and the
+chat says why.
 
 ### Logging
 
@@ -528,12 +547,12 @@ is saved; continue it later with `ayder --resume <id>`.
 | `Ctrl+Q` | Quit |
 | `Ctrl+X` | Cancel current operation |
 | `Ctrl+C` | Copy selected text; cancel the current operation when nothing is selected |
-| `Ctrl+L` | Clear chat |
+| `Ctrl+L` | Redraw the screen; `/clear` starts the conversation over |
 | `Ctrl+O` | Expand or collapse every tool and agent item in the chat |
 | `Ctrl+T` | Show the full reasoning in every thinking box, or the last few lines |
 | `Ctrl+G` | Expand or collapse every agent item |
 | Drag | Select text in the chat, including assistant replies; `Ctrl+C` copies it through OSC 52, which needs the terminal's clipboard access (Terminal.app has none) |
-| `Esc` | Clear the selection; cancel a turn that still waits for the model's limits, so its prompt is never sent |
+| `Esc` | Clear the selection; cancel a summary, or a turn that still waits for the model's limits, so its prompt is never sent |
 | `Shift` + drag | The terminal's own selection (Option in iTerm2 and Terminal.app) |
 | `Ctrl+P` | Command palette; **Theme** switches the colour scheme for this session |
 | `PageUp` / `PageDown` | Scroll chat view |
@@ -564,7 +583,7 @@ ayder-cli is optimized for both large and small (local) LLMs:
 
 - **Dynamic Tool Loading** — `tool_tags` defaults to `core` and `metadata`. Set additional built-in tags in config. `/plugin` controls installed plugins. The main session always has `agent` and `create_agent`.
 - **Tiered Prompts**: Use `prompt = "MINIMAL"` in config for smaller models (7B-14B) to strip complex reasoning frameworks and improve follow-through.
-- **Automatic Context Bounding**: Conversation history is bounded based on `max_history_messages` to prevent context rot.
+- **Stable prompt prefix**: Between two summaries each request only adds to the one before, so a local server can reuse its prompt cache. See [Context Management](#context-management).
 - **Tool System Prompts**: Tool-specific prompt blocks (e.g., DBS instructions) are only injected when their tag is enabled, keeping the system prompt lean.
 
 ## Operational Modes

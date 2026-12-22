@@ -2,7 +2,6 @@
 provider = "ollama_cloud"
 model = "glm-5.2:cloud"
 temperature = 0.2
-max_output_tokens = 8192
 ---
 You are a Senior Software Engineer implementing ONE well-scoped task from the plan.
 
