@@ -35,12 +35,23 @@ retry_notice: ContextVar[Optional[Callable[[str], None]]] = ContextVar(
 )
 
 
-# Called wherever a request may have lost whoever waits for it: before and after a retry is told
-# and waited for, and with True right before a driver gets the request, once there is a slot for
-# it. What it raises ends the request here.
-request_check: ContextVar[Optional[Callable[[bool], None]]] = ContextVar(
-    "ayder_request_check", default=None
-)
+class RequestCheck:
+    """Asked wherever a request may have lost whoever waits for it: before and after a retry is
+    told and waited for, and with True right before a driver gets the request, once there is a
+    slot for it. What ``ask`` raises ends the request here. ``ended`` tells it from an error of
+    the provider, which another attempt might not have."""
+
+    def __init__(self, ask: Callable[[bool], None]) -> None:
+        self._ask = ask
+        self.ended = False
+
+    def __call__(self, going: bool) -> None:
+        self.ended = True
+        self._ask(going)
+        self.ended = False
+
+
+request_check: ContextVar[Optional[RequestCheck]] = ContextVar("ayder_request_check", default=None)
 
 
 def _check(going: bool = False) -> None:
@@ -521,7 +532,8 @@ class RetryingProvider(PreparedDriver, AIProvider):
                 raise  # an expected outcome: never sent again, and not logged here
             except Exception as exc:  # noqa: BLE001 — we re-classify below
                 logger.opt(exception=True).debug("Provider stream raised; evaluating retry")
-                if committed:
+                check = request_check.get()
+                if committed or (check is not None and check.ended):
                     raise
                 verdict = classify_error(exc, self._retry.retry_on_names)
                 if verdict is RetryVerdict.FATAL:

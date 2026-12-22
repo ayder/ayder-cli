@@ -13,7 +13,7 @@ import pytest
 
 from ayder_cli.context.conversation import SkillText
 from ayder_cli.loops.chat_loop import TurnOutcome
-from ayder_cli.providers.base import rendered_chars
+from ayder_cli.providers.base import AIProvider, rendered_chars
 from ayder_cli.providers.request_slots import RequestSlots
 from ayder_cli.providers.retry import RetryConfig, RetryingProvider
 from tests.conversations import history
@@ -231,7 +231,7 @@ class Counted(RequestSlots):
         return super().hold(limit_from)
 
 
-def _retried(server: LimitedProvider, pause: Pause, slots: RequestSlots) -> RetryingProvider:
+def _retried(server: AIProvider, pause: Pause, slots: RequestSlots | None) -> RetryingProvider:
     config = RetryConfig(jitter=False, retry_on_names=("ConnectionError",))
     return RetryingProvider(server, config, sleep=pause, slots=slots)
 
@@ -321,18 +321,50 @@ async def test_each_signal_keeps_a_queued_request_here(signal, kind):
         assert loop.cb.system == ["The compaction was interrupted."]
 
 
+def _before_a(kind: str) -> list[dict]:
+    """Messages for a server that holds 1,500 tokens. For a summary, the request with them is
+    refused, so that one comes next."""
+    earlier = [{"role": "user", "content": "Hi"}, {"role": "assistant", "content": "z" * 3200}]
+    return [*earlier * 2 * (kind == "summary"), {"role": "user", "content": "go"}]
+
+
+@pytest.mark.parametrize("wrappers", [1, 2])
+@pytest.mark.parametrize("when", ["its slot", "nothing", "failure"])
+@pytest.mark.parametrize("kind", ["request", "summary"])
+def test_a_receiver_that_fails_once_is_not_tried_again(kind, when, wrappers):
+    """Baseline regression (J121), but after a failure of the driver with one wrapper:
+    ``is_cancelled`` fails once, with an error as a provider may have it, when there is a slot or
+    the driver's answer is one to ask for again. A retry is told and waited for, and goes out."""
+    answer = [ConnectionError("the server's")] if when == "failure" else []
+    server = LimitedProvider(answer, [chunk("Fine.")], holds=1500, summaries=(answer,))
+    nth, pause, slots = 1 if kind == "request" else 2, Pause(lambda: None), Counted()
+    provider = _retried(server, pause, slots)
+    loop = make_loop(
+        provider if wrappers == 1 else _retried(provider, pause, None), messages=_before_a(kind)
+    )
+
+    def fails() -> None:
+        if (slots.asked, server.calls) == (nth, nth - (when == "its slot")):
+            del loop.cb.raises["is_cancelled"]
+            raise ConnectionError("no such widget")
+
+    loop.cb.raises["is_cancelled"] = fails
+    run_turn(loop)
+
+    assert not pause.entered.is_set() and "retrying" not in str(loop.cb.system)
+    sent = [] if when == "its slot" else [kind]
+    assert server.kinds == (["refused request"] if kind == "summary" else []) + sent
+    assert (loop.outcome.status, loop.outcome.stage) == ("failed", "ui")
+    assert "no such widget" in loop.outcome.message
+
+
 @pytest.mark.parametrize("kind", ["request", "summary"])
 def test_a_receiver_that_fails_after_the_wait_is_not_the_provider(kind):
     """Baseline regression: ``is_cancelled`` fails once there is a slot. The request goes out, and
     for a summary the provider gets the blame."""
     server = LimitedProvider([chunk("Fine.")], holds=1500)
     slots = Counted(1 if kind == "request" else 2)
-    earlier = [{"role": "user", "content": "Hi"}, {"role": "assistant", "content": "z" * 3200}]
-    loop = make_loop(
-        RetryingProvider(server, RetryConfig(), slots=slots),
-        # The request with those is refused, so that a summary comes next.
-        messages=[*earlier * 2 * (kind == "summary"), {"role": "user", "content": "go"}],
-    )
+    loop = make_loop(RetryingProvider(server, RetryConfig(), slots=slots), messages=_before_a(kind))
     slots.then = lambda: loop.cb.raises.update(is_cancelled=RuntimeError("no such widget"))
 
     run_turn(loop)

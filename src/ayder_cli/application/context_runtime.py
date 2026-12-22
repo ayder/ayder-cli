@@ -30,7 +30,7 @@ from ayder_cli.providers.base import (
     provider_request_chars,
 )
 from ayder_cli.providers.facts_session import FactsSession
-from ayder_cli.providers.retry import RetryingProvider, request_check
+from ayder_cli.providers.retry import RequestCheck, RetryingProvider, request_check
 
 
 def _started[T](work: Coroutine[Any, Any, T], context: Context | None = None) -> asyncio.Task[T]:
@@ -132,7 +132,7 @@ class Target:
                 given.put_nowait(None)
 
         context = copy_context()
-        context.run(request_check.set, check)
+        context.run(request_check.set, RequestCheck(check))
         reading = _started(read(), context)
         cancelled = False
         try:
