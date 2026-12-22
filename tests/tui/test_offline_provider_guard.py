@@ -10,6 +10,7 @@ Layer: tui.
 from __future__ import annotations
 
 import asyncio
+import contextlib
 from contextlib import asynccontextmanager
 
 import aiohttp
@@ -20,6 +21,7 @@ import requests
 
 from ayder_cli.context.facts import Limits
 from ayder_cli.core import config as config_module
+from ayder_cli.core.default_context_manager import TokenCounter
 from ayder_cli.tui.app import AyderApp
 from ayder_cli.tui.widgets import _SubmitTextArea
 from tests.tui.pilot_wait import until
@@ -151,7 +153,10 @@ async def test_a_streamed_body_is_refused_too(provider_guard, lib, path, route):
 
 
 @pytest.mark.asyncio
-@pytest.mark.parametrize("body", [b"", b"{", b"[]"])
+@pytest.mark.parametrize("body", [
+    b"", b"{", b"[]", b"{}", b'{"model": null}', b'{"model": []}', b'{"model": ""}',
+    b'{"model": " "}', b'{"model": 7}',
+])
 async def test_a_malformed_metadata_request_is_refused(provider_guard, body):
     async with httpx.AsyncClient() as client:
         await asyncio.gather(client.post("http://ollama.test/api/show", content=body),
@@ -159,24 +164,70 @@ async def test_a_malformed_metadata_request_is_refused(provider_guard, body):
     assert provider_guard.take_refusals() == [Seen("httpx", "POST", "other")]
 
 
-def test_the_tokenizer_may_fetch_its_vocabulary(monkeypatch):
-    """A machine without tiktoken's cached file, such as a new CI runner, gets it from the network.
-    That is no provider's address, and it is the only one the guard lets pass."""
-    sent = []
+@pytest.mark.asyncio
+async def test_an_unfamiliar_model_has_no_figures(provider_guard):
+    async with httpx.AsyncClient() as client:
+        reply = await client.post("http://ollama.test/api/show", json={"model": "some-other"})
+    assert reply.json() == {"model_info": {}, "details": {}}
 
-    def network(self, request, **kwargs):
+
+ENCODINGS = "https://openaipublic.blob.core.windows.net/encodings/"
+VOCABULARY = ENCODINGS + "cl100k_base.tiktoken"
+
+
+@pytest.fixture
+def network(monkeypatch):
+    """What passes a guard over ``requests``: an adapter underneath that records and sends none."""
+    sent: list[str] = []
+
+    def send(self, request, **kwargs):
         sent.append(request.url)
-        return requests.Response()
+        reply = requests.Response()
+        reply.status_code, reply._content = 200, b""
+        return reply
 
-    monkeypatch.setattr(requests.adapters.HTTPAdapter, "send", network)
-    guard = install(monkeypatch)
-    vocabulary = "https://openaipublic.blob.core.windows.net/encodings/cl100k_base.tiktoken"
+    monkeypatch.setattr(requests.adapters.HTTPAdapter, "send", send)
+    return sent, install(monkeypatch)
 
-    requests.get(vocabulary)
-    with pytest.raises(pytest.fail.Exception, match="^unexpected network request$"):
-        requests.get(vocabulary.replace("openaipublic", "elsewhere"))
 
-    assert (sent, guard.take_refusals()) == ([vocabulary], [Seen("requests", "GET", "other")])
+@pytest.mark.parametrize("model", ["gpt-4o", "gpt-4", "claude", "any"])
+def test_the_tokenizer_may_fetch_its_vocabulary(network, monkeypatch, tmp_path, model):
+    """A machine without tiktoken's cached file, such as a new CI runner, gets it from the network.
+    The real tokenizer asks here, and stops at the empty answer."""
+    from tiktoken import registry
+
+    monkeypatch.setenv("TIKTOKEN_CACHE_DIR", str(tmp_path))
+    monkeypatch.setattr(registry, "ENCODINGS", {})
+    sent, guard = network
+    with pytest.raises(ValueError, match="Hash mismatch"):
+        TokenCounter(model)
+    assert (sent, guard.take_refusals()) == ([VOCABULARY], [])
+
+
+@pytest.mark.parametrize("url, extra", [
+    (ENCODINGS + "v1/models", {}),
+    (ENCODINGS + "o200k_base.tiktoken", {}),
+    (VOCABULARY.replace("openaipublic", "elsewhere"), {}),
+    (VOCABULARY, {"params": {"key": "k"}}),
+    (VOCABULARY, {"data": b"hi"}),
+    (VOCABULARY, {"headers": {"Authorization": "Bearer k"}}),
+    (VOCABULARY, {"headers": {"X-Api-Key": "k"}}),
+    (VOCABULARY, {"auth": ("user", "k")}),
+    (VOCABULARY, {"cookies": {"session": "k"}}),
+], ids=["path", "unused", "host", "query", "body", "authorization", "key", "auth", "cookie"])
+def test_nothing_else_passes_as_a_vocabulary(network, url, extra):
+    """Only the bare download is no provider's request."""
+    sent, guard = network
+    with contextlib.suppress(pytest.fail.Exception):
+        requests.get(url, **extra)
+    assert (sent, guard.take_refusals()) == ([], [Seen("requests", "GET", "other")])
+
+
+def test_a_vocabulary_is_only_fetched(network):
+    sent, guard = network
+    with contextlib.suppress(pytest.fail.Exception):
+        requests.post(VOCABULARY)
+    assert (sent, guard.take_refusals()) == ([], [Seen("requests", "POST", "other")])
 
 
 @pytest.mark.asyncio

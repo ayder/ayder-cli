@@ -3,9 +3,10 @@
 ayder looks a model's limits up when a session starts, so any test that builds a real app or runtime
 makes provider requests. The guard stands where the SDKs' default clients would open a connection:
 the transports of ``httpx`` (ollama, zhipuai) and ``httpx2`` (openai, anthropic), ``aiohttp``'s
-session (google-genai) and the adapter of ``requests`` (dashscope). It answers metadata from memory
-and refuses everything else. A test that injects its own ``MockTransport`` or client never comes
-here. One request is passed on: ``tiktoken`` fetches its public vocabulary where no copy is cached.
+session (google-genai) and the adapter of ``requests`` (dashscope, which asks for no metadata). It
+answers metadata from memory and refuses everything else. A test that injects its own
+``MockTransport`` or client never comes here. One request is passed on: ``tiktoken`` fetches its
+public vocabulary where no copy is cached.
 
 ``pytest.fail`` raises a ``BaseException``, which no SDK's ``except Exception`` swallows. A task that
 nobody awaits still can, so each refusal is also recorded, and the fixture fails the test at its end
@@ -18,7 +19,7 @@ import functools
 import json
 from collections.abc import Callable
 from dataclasses import dataclass
-from typing import Any
+from typing import Any, NoReturn
 from unittest.mock import AsyncMock, Mock
 from urllib.parse import urlsplit
 
@@ -39,7 +40,9 @@ _CHATS = (
     "/api/chat", "/chat/completions", "/messages", ":generateContent", ":streamGenerateContent",
     "/aigc/text-generation/generation", "/aigc/multimodal-generation/generation",
 )
-_VOCABULARY = "https://openaipublic.blob.core.windows.net/encodings/"
+# The one ayder counts tokens with, and all that a plain ``requests.get`` sends along.
+_VOCABULARY = "https://openaipublic.blob.core.windows.net/encodings/cl100k_base.tiktoken"
+_PLAIN_HEADERS = {"user-agent", "accept", "accept-encoding", "connection"}
 
 
 @dataclass(frozen=True)
@@ -81,15 +84,29 @@ class OfflineGuard:
     ) -> dict:
         """The JSON answer to one request, or the failure that refuses it. The body is read only
         for the route that needs it: a streamed one cannot be."""
-        path = "/" + urlsplit(str(url)).path.strip("/")
-        route, payload = _route(method, path, {name.lower() for name in headers or ()}, read_body)
-        seen = Seen(stack, method, route)
-        self.requests.append(seen)
+        route, payload = _route(
+            method, _path(url), {name.lower() for name in headers or ()}, read_body
+        )
         if payload is None:
-            why = "unexpected provider chat" if route == "chat" else "unexpected network request"
-            self._refused.append((why, seen))
-            pytest.fail(why, pytrace=False)
+            self.refuse(stack, method, url)
+        self.requests.append(Seen(stack, method, route))
         return payload
+
+    def refuse(self, stack: str, method: str, url: Any) -> NoReturn:
+        chat = _is_chat(method, _path(url))
+        seen = Seen(stack, method, "chat" if chat else "other")
+        why = "unexpected provider chat" if chat else "unexpected network request"
+        self.requests.append(seen)
+        self._refused.append((why, seen))
+        pytest.fail(why, pytrace=False)
+
+
+def _path(url: Any) -> str:
+    return "/" + urlsplit(str(url)).path.strip("/")
+
+
+def _is_chat(method: str, path: str) -> bool:
+    return method == "POST" and path.endswith(_CHATS)
 
 
 def _route(
@@ -97,18 +114,15 @@ def _route(
 ) -> tuple[str, dict | None]:
     """The request's category and its answer, None where it is refused. Only the path's end counts:
     a profile's host and any prefix before the API are its own."""
-    if method == "POST":
-        if path.endswith(_CHATS):
-            return "chat", None
-        if path.endswith("/api/show"):
-            try:
-                asked = json.loads(read_body())
-            except (ValueError, TypeError, httpx.RequestNotRead, httpx2.RequestNotRead):
-                asked = None
-            if not isinstance(asked, dict):
-                return "other", None
-            known = asked.get("model") == GUARD_MODEL
-            return "show", LOADABLE if known else {"model_info": {}, "details": {}}
+    if method == "POST" and path.endswith("/api/show"):
+        try:
+            asked = json.loads(read_body())
+        except (ValueError, TypeError, httpx.RequestNotRead, httpx2.RequestNotRead):
+            asked = None
+        name = asked.get("model") if isinstance(asked, dict) else None
+        if not isinstance(name, str) or not name.strip():
+            return "other", None
+        return "show", LOADABLE if name == GUARD_MODEL else {"model_info": {}, "details": {}}
     if method == "GET":
         if path.endswith(("/api/ps", "/api/tags")):
             return path.rsplit("/", 1)[-1], {"models": []}
@@ -139,6 +153,17 @@ def _model_list(headers: set[str]) -> dict:
     return {"object": "list", "data": [
         {"id": GUARD_MODEL, "object": "model", "created": 0, "owned_by": "guard", **OPENAI_LIMITS}
     ]}
+
+
+def _fetches_vocabulary(request: requests.PreparedRequest) -> bool:
+    """Whether this is the tokenizer's download and carries nothing: no query, body, cookie or
+    key, under whatever name."""
+    return (
+        request.method == "GET"
+        and request.url == _VOCABULARY
+        and request.body is None
+        and {name.lower() for name in request.headers} <= _PLAIN_HEADERS
+    )
 
 
 def install(monkeypatch: pytest.MonkeyPatch) -> OfflineGuard:
@@ -180,16 +205,9 @@ def install(monkeypatch: pytest.MonkeyPatch) -> OfflineGuard:
     connect = requests.adapters.HTTPAdapter.send
 
     def send(self: Any, request: Any, **kwargs: Any) -> requests.Response:
-        if request.method == "GET" and request.url.startswith(_VOCABULARY):
+        if _fetches_vocabulary(request):
             return connect(self, request, **kwargs)
-        payload = guard.answer(
-            "requests", request.method, request.url, request.headers, lambda: request.body
-        )
-        response = requests.Response()
-        response.status_code, response.url, response.request = 200, request.url, request
-        response.headers["Content-Type"] = "application/json"
-        response._content = json.dumps(payload).encode()
-        return response
+        guard.refuse("requests", request.method, request.url)
 
     monkeypatch.setattr(requests.adapters.HTTPAdapter, "send", send)
     return guard
