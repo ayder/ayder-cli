@@ -11,7 +11,7 @@ from pathlib import Path
 from ayder_cli.agents.definition import AGENT_NAME, AgentDefinition
 from ayder_cli.agents.worktree import Checkout
 from ayder_cli.context.budget import Budget, Render
-from ayder_cli.context.conversation import Conversation
+from ayder_cli.context.conversation import Conversation, Message
 from ayder_cli.core.context import _owned_private_dir, new_scratch_dir
 from ayder_cli.core.skills import conversation_of
 from ayder_cli.providers.base import rendered_chars
@@ -25,6 +25,9 @@ class AgentContext:
     scratch_dir: Path | None
     conversation: Conversation = field(default_factory=Conversation)
     last_agent: str | None = None
+    # What a request of the agent has beside the text of the messages, such as its tools. It is
+    # counted when the session is saved, for the sizes shown after a resume.
+    added_chars: int = 0
 
     def copy(self) -> "AgentContext":
         """What there is now, for the session file."""
@@ -38,6 +41,7 @@ class AgentContext:
             "branch": self.branch,
             **self.conversation.capture(),
             **({"last_agent": self.last_agent} if self.last_agent else {}),
+            **({"added_chars": self.added_chars} if self.added_chars else {}),
         }
 
     def restore_scratch(self, parent: Path | None) -> None:
@@ -104,15 +108,29 @@ class LiveContext:
     setting_up: str | None = None
     restored_branch: bool = False
     checkout: Checkout | None = None
-    # How the last agent's driver counts a request. Until one has worked on it in this session the
-    # messages alone count, without the tools.
-    render: Render = rendered_chars
+    # How the last agent's driver counts a request, once one has worked on it in this session.
+    render: Render | None = None
+
+    def chars(self, view: list[Message]) -> int:
+        """The length of a request with ``view``. After a resume, with what an agent's tools came
+        to when the session was saved."""
+        if self.render:
+            return self.render(view)
+        return rendered_chars(view) + self.history.added_chars
+
+    def kept(self) -> AgentContext:
+        """What there is now, for the session file."""
+        now = self.history.conversation.snapshot
+        view = now.view()
+        # Without a count there is no size to show, and the driver may never have rendered one.
+        added = self.chars(view) - rendered_chars(view) if now.measured else 0
+        return replace(self.history.copy(), added_chars=added)
 
     @property
     def tokens(self) -> str:
         """The size of the conversation for the model it was last used with, as the status bar
         shows it: ``~`` before an estimate, and a dash before the first count."""
-        used, estimated = Budget(self.history.conversation, self.render).used()
+        used, estimated = Budget(self.history.conversation, self.chars).used()
         return "—" if used is None else f"{'~' if estimated else ''}{used:,}"
 
 
@@ -200,7 +218,10 @@ def load_contexts(data: dict) -> list[AgentContext]:
         last_agent = record.get("last_agent")
         if "last_agent" in record and not _valid_name(last_agent):
             raise ValueError(f"{label}.last_agent is invalid")
-        contexts[key] = AgentContext(key, set(names), branch, None, conversation, last_agent)
+        added = record.get("added_chars", 0)
+        if type(added) is not int:
+            raise ValueError(f"{label}.added_chars must be a whole number")
+        contexts[key] = AgentContext(key, set(names), branch, None, conversation, last_agent, added)
     return list(contexts.values())
 
 

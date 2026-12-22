@@ -19,6 +19,7 @@ from unittest.mock import MagicMock
 import pytest
 
 from ayder_cli.agents.catalog import AgentCatalog
+from ayder_cli.agents.contexts import load_contexts
 from ayder_cli.agents.registry import AgentRegistry
 from ayder_cli.agents.tool import create_agent_handler, register_agent_tool
 from ayder_cli.core.config import load_config
@@ -303,10 +304,11 @@ async def test_a_driver_that_cannot_be_built(tmp_path, monkeypatch):
 
 
 def resumed(registry, kept):
-    """The next session of the project, with what the last one kept."""
+    """The next session of the project, started like the last one, with what that one kept."""
     again = AgentRegistry(
         catalog=AgentCatalog(registry.catalog.ctx), parent_config=load_config(),
-        project_ctx=registry.catalog.ctx, process_manager=MagicMock(), permissions={"r", "x"},
+        project_ctx=registry.catalog.ctx, process_manager=MagicMock(),
+        permissions=set(registry._read_permissions()), read_tags=registry._read_tags,
     )
     again.set_loop(asyncio.get_running_loop())
     again.restore_session(*kept)
@@ -317,6 +319,49 @@ def resumed(registry, kept):
         return reply if action == "call" else json.loads(reply)
 
     return again, request
+
+
+@pytest.mark.asyncio
+async def test_first_list_after_a_resume(tmp_path, monkeypatch):
+    """Baseline regression (R10): the size includes the agent's tools, as before, for both owners
+    and without a request. It is still there after another session that did nothing with it, and is
+    what the agent finds."""
+    local = LimitedProvider([chunk("an answer")])
+    folder, registry, request = staffed(tmp_path, monkeypatch, local)
+    role(folder, KEPT, name="b")
+    key = await kept_call(request, LONG)
+    await collect(request, 1, "an answer")
+    await kept_call(request, "review", name="b", key=key)
+    await collect(request, 2, "an answer")
+    assert set(await compact(registry, key=key)) == {"contexts"}
+    before, asked = await sizes(request), local.calls
+    assert set(before) == {("a", key), ("b", key)} and before["a", key].startswith("~")
+
+    for _ in range(2):
+        contexts, agents = await registry.finish_session()
+        saved = {"schema_version": 2, "agent_contexts": [one.to_record() for one in contexts]}
+        kept = load_contexts(json.loads(json.dumps(saved))), agents
+        registry, request = resumed(registry, kept)
+        assert await sizes(request) == before
+    assert (await compact(registry))["contexts"] == {key: "There is nothing to compact."}
+    assert await sizes(request) == before and local.calls == asked
+
+
+class Uncountable(LimitedProvider):
+    """A plugin's driver whose own count of a request fails."""
+
+    def request_chars(self, model, messages, tools=None, options=None) -> int:
+        raise RuntimeError("no such model")
+
+
+@pytest.mark.asyncio
+async def test_a_failing_count_keeps_the_session(tmp_path, monkeypatch):
+    """Preservation: the conversations are there when the session closes."""
+    _, registry, request = staffed(tmp_path, monkeypatch, Uncountable([chunk("an answer")]))
+    key = await kept_call(request, LONG)
+    await registry._runs[1].finalized.wait()
+    [kept], _ = await registry.finish_session()
+    assert (kept.id, kept.conversation.snapshot.messages()[1]["content"]) == (key, LONG)
 
 
 @needs_git

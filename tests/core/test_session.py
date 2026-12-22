@@ -305,6 +305,7 @@ def test_agent_only_save_round_trip(tmp_path, history, definition):
     ("agent_contexts", [dict(AGENT_RECORD, messages="no")]),
     ("agent_contexts", [dict(AGENT_RECORD, messages=[False])]),
     ("agent_contexts", [dict(AGENT_RECORD, branch=7)]),
+    ("agent_contexts", [dict(AGENT_RECORD, added_chars="7")]),
     ("session_agents", [dict(DEFINITION, name="destroy")]),
     ("session_agents", [DEFINITION, DEFINITION]),
     ("session_agents", [dict(DEFINITION, tools="broken")]),

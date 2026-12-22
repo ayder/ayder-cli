@@ -1286,7 +1286,7 @@ class AgentRegistry:
                 if removal.error:
                     self._exit_failures[checkout.path] = removal.error
         return (
-            [live.history.copy() for live in self._contexts.values()],
+            [live.kept() for live in self._contexts.values()],
             copy.deepcopy(self.catalog.session_definitions()),
         )
 
