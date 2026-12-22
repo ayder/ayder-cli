@@ -468,6 +468,33 @@ def test_a_request_behind_the_checkpoint_stays_pinned():
     assert held.text.count("Read them all.") == 1
 
 
+def test_a_request_is_passed_over_with_its_batch():
+    """Baseline regression (R13): the summary that was not shorter ended between the two."""
+    talk = _greeted()
+    asked = talk.asks(10, accepted=True)
+    end = talk.batch(8000) + 1
+    talk.says(10)
+    talk.says(10)
+    talk.answers(300)
+    talk.automatic()
+    held = talk.now.checkpoint
+    assert (talk.ends(), held.covered) == ([asked + 1], end)
+    assert 'Hello!\n\n[Not summarized, for its length: the request "x' in held.summary
+
+
+def test_a_request_without_an_answer_is_passed_over_alone():
+    """Baseline regression (R13): the one after it is the open one, and stays a message."""
+    talk = _greeted()
+    asked = talk.asks(8000, accepted=True) + 1
+    assert ask(talk.conversation, "Then only the first.") == asked
+    talk.conversation.accept_request()
+    talk.batch(60)
+    talk.answers(300)
+    talk.automatic()
+    held = talk.now.checkpoint
+    assert (talk.ends(), held.covered, held.pinned) == ([2], asked, None)
+
+
 def test_an_idle_fold_passes_over_each():
     """Baseline regression (R13): it ends at the first greeting. No bound but the messages."""
     module = part("compaction")
