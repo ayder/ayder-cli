@@ -534,9 +534,9 @@ def _not_counted(talk: Talk) -> None:
     talk.answers(lambda chars: part("compaction").Summary("s" * 1200))
 
 
-def _none_too_long_alone(talk: Talk) -> None:
-    for name in ("a", "b", "c", "d", "e", "f"):
-        talk.batch(2000, name)
+def _no_size_between(talk: Talk) -> None:
+    """The batch fits by itself, and not with the greeting before it."""
+    talk.batch(3090)
     talk.answers(300)
 
 
@@ -548,7 +548,7 @@ def _what_was_just_asked(talk: Talk) -> None:
 @pytest.mark.parametrize("way", ["automatic", "manual"])
 @pytest.mark.parametrize("build", [
     _only_the_instruction, _cut_by_the_cap_before, _no_limit_known, _not_counted,
-    _none_too_long_alone, _what_was_just_asked,
+    _no_size_between, _what_was_just_asked,
 ])
 def test_nothing_is_passed_over_without_proof(build, way):
     """Preservation (R13): the summary was not shorter, and the figures do not show that one of the
@@ -652,6 +652,140 @@ def test_nothing_is_dropped_that_cannot_be_quoted(way, message):
     assert (talk.now.checkpoint, talk.now.view()) == (before.checkpoint, before.view())
     assert "read_file" in done.reason and "8,000 tokens" in done.reason
     assert "hold more than text" in done.reason
+
+
+# ---- no message is too long by itself, and the first ones are shorter than a summary ------------
+
+
+def _medium(batches: int = 3, tokens: int = 1400, **more: Any) -> Talk:
+    """A greeting, and batches that fit one or two at a time. The greeting is messages 0 and 1,
+    and each batch has two."""
+    talk = _greeted(**more)
+    for name in "abcdef"[:batches]:
+        talk.batch(tokens, name)
+    return talk
+
+
+@pytest.mark.parametrize("way", ["automatic", "manual"])
+@pytest.mark.parametrize("held", [0, 60])
+def test_a_size_between_is_folded(held, way):
+    """Baseline regression (R14): the fold gives up at the greeting. The greeting alone was sent,
+    and six batches did not fit, nor three, nor two; one does. Then the rest goes as ever."""
+    module = part("compaction")
+    talk = _medium(6, 2000, held=held)
+    first, raw = talk.now.covered, talk.now.read()
+    talk.answers(300, 200, 200, 200, 200, 200, 200)
+    done = getattr(talk, way)()
+    assert talk.ends() == [first + n for n in (2, 4, 6, 8, 10, 12, 14)]
+    assert (done.status, talk.now.covered) == (module.Status.DONE, len(raw))
+    assert talk.now.read() == raw and talk.now.compactions == (2 if held else 1)
+
+
+NOT_SHORTER = "the summary is not shorter than what it would replace"
+
+
+@pytest.mark.parametrize("way", ["automatic", "manual"])
+@pytest.mark.parametrize(
+    ("second", "third", "reason"),
+    [
+        pytest.param(cut(Stop.WINDOW), 1500, NOT_SHORTER, id="window"),
+        pytest.param(cut(Stop.LENGTH, to=4096), 1500, NOT_SHORTER, id="window-filled"),
+        pytest.param(refusal(4000), 1500, NOT_SHORTER, id="refused"),
+        pytest.param(cut(Stop.OUTPUT_CAP, completion=32), 1500, "32 out", id="reply-cap"),
+        pytest.param(cut(Stop.LENGTH, prompt=False), 1500, "stop: length", id="inconclusive"),
+        pytest.param(cut(Stop.WINDOW), lambda chars: part("compaction").Summary(""),
+                     "the model wrote no summary", id="no-text"),
+    ],
+)
+def test_a_search_in_vain_leaves_everything(second, third, reason, way):
+    """Baseline regression (R14): the greeting with two batches is tried, then with one. Three did
+    not fit. That none of it helped proves nothing about a batch, so none gets a note."""
+    module = part("compaction")
+    talk = _medium()
+    before = talk.now
+    talk.answers(300, second, third)
+    done = getattr(talk, way)()
+    assert talk.ends() == [2, 6, 4]
+    stopped = way == "manual" and ("out" in reason or "stop" in reason)
+    assert done.status is module.Status["STOPPED" if stopped else "FAILED"]
+    assert reason in done.reason
+    assert (talk.now.checkpoint, talk.now.view()) == (before.checkpoint, before.view())
+
+
+@pytest.mark.parametrize("second", [
+    pytest.param(cut(Stop.WINDOW), id="window"),
+    pytest.param(refusal(4000), id="refused"),
+    pytest.param(cut(Stop.OUTPUT_CAP, completion=32), id="reply-cap"),
+    pytest.param(1500, id="shorter"),
+])
+def test_a_search_goes_on_after_a_try(second):
+    """Baseline regression (R14): a cut or refused try is followed by a smaller one, and one that
+    does save something ends the search."""
+    module = part("compaction")
+    talk = _medium()
+    talk.answers(300, second, 200, 200, 200)
+    done = talk.manual()
+    tried = [2, 6, 8] if second == 1500 else [2, 6, 4, 6, 8]
+    assert talk.ends() == tried and done.status is module.Status.DONE
+
+
+def test_a_search_by_refusals_alone():
+    """Baseline regression (R14): a server that counts nothing and names no limit. What it refused
+    is not asked for again."""
+    module = part("compaction")
+    talk = Talk(1000, counted=False)
+    ask(talk.conversation, "Hi")
+    talk.conversation.accept_request()
+    talk.conversation.append(reply("Hello!"))
+    talk.conversation.close_request()
+    for name in "abc":
+        talk.batch(1400, name)
+
+    def writes(chars: int) -> Any:
+        return lambda size: module.Summary("s" * chars)
+
+    talk.answers(refusal(), writes(1200), refusal(), writes(800), writes(800))
+    done = talk.manual()
+    assert talk.ends() == [8, 2, 6, 4, 8] and done.status is module.Status.DONE
+
+
+def test_a_search_ends_when_all_of_it_fits():
+    """Baseline regression (R14): the window turns out to be larger while the second summary is
+    written. What did not fit before does now, so no third one is asked for."""
+    module = part("compaction")
+    talk = _medium()
+
+    def cut_off(chars: int) -> Any:
+        talk.conversation.learn(window(8192))
+        return cut(Stop.WINDOW)(chars)
+
+    talk.answers(300, cut_off)
+    done = talk.automatic()
+    assert (talk.ends(), done.status, done.reason) == ([2, 6], module.Status.FAILED, NOT_SHORTER)
+
+
+def test_a_search_can_show_that_a_batch_is_too_long():
+    """Baseline regression (R13, R14): the refusal on the way names a smaller window, in which no
+    batch fits. The first one then gets its note, with the greeting kept."""
+    module = part("compaction")
+    talk = _medium()
+    talk.answers(300, refusal(2300))
+    done = talk.automatic()
+    assert (talk.ends(), done.status, talk.now.covered) == ([2, 6], module.Status.STOPPED, 4)
+    held = talk.now.checkpoint.summary
+    assert "assistant:\nHello!\n\n[Not summarized, for its length: a()" in held
+
+
+def test_a_refused_prompt_leaves_what_a_search_folded():
+    """Baseline regression (R14, R5): the last piece holds the prompt, and goes with it."""
+    module = part("compaction")
+    talk = _medium(2, 1600)
+    asked = talk.asks(20)
+    talk.answers(300, 200, 200)
+    assert talk.automatic().status is module.Status.DONE
+    assert (talk.ends(), talk.now.checkpoint.pinned) == ([2, 4, asked + 1], asked)
+    talk.conversation.exclude_request()
+    assert (talk.now.covered, talk.now.checkpoint.pinned) == (4, None)
 
 
 # ---- between two pieces, and before the first --------------------------------------------------
@@ -770,6 +904,13 @@ def _passes_over(talk: Talk) -> Any:
     return talk.automatic()
 
 
+def _searches(talk: Talk) -> Any:
+    talk.conversation.accept_request()
+    for name in "abc":
+        talk.batch(1300, name)
+    return talk.automatic()
+
+
 @pytest.mark.parametrize("how", Ends.HOW)
 @pytest.mark.parametrize(
     ("tokens", "way", "answers"),
@@ -781,6 +922,7 @@ def _passes_over(talk: Talk) -> Any:
         pytest.param(3000, Talk.automatic, [300], id="automatic"),
         pytest.param(3000, Talk.automatic, [3500], id="longer-than-before"),
         pytest.param(10, _passes_over, [300], id="passes-over"),
+        pytest.param(10, _searches, [300, 300, 300], id="searches"),
     ],
 )
 def test_nothing_changes_after_any_measurement_that_ends_the_turn(tokens, way, answers, how):

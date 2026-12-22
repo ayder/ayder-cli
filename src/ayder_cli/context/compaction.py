@@ -7,8 +7,9 @@ A summary request can be too long itself. It then goes out for the first half of
 so on. What is left in the end is one message, or a batch of calls with its results, that cannot
 be made shorter. Only when the figures prove that it does not fit does a note take its place.
 
-A half can also be so short that no summary is shorter. What does not fit is then further on. The
-messages before it stay word for word, in the checkpoint that holds the note.
+A half can also be so short that no summary is shorter. What does not fit may then be further on,
+and the messages before it stay word for word, in the checkpoint that holds the note. Where nothing
+is too long by itself, a size between that half and the ones that were too long is looked for.
 """
 
 from __future__ import annotations
@@ -68,6 +69,9 @@ class Status(Enum):
     STOPPED = "stopped"  # a turn cannot go on: something in the conversation does not fit
     FULL = "full"  # no request can go out: what every one carries leaves no room for a prompt
     INTERRUPTED = "interrupted"  # cancelled, failed by the provider, or overtaken by a reset
+
+
+Ended = tuple[Status, str]  # with the reason
 
 
 @dataclass(frozen=True)
@@ -164,7 +168,7 @@ class Compactor:
         self.emit(outcome)
         return outcome
 
-    def _supplied(self, run: _Run, summary: str, keep: int) -> tuple[Status, str]:
+    def _supplied(self, run: _Run, summary: str, keep: int) -> Ended:
         if self._too_late(run):
             return Status.INTERRUPTED, ""
         self.budget.conversation.refresh()
@@ -214,7 +218,7 @@ class Compactor:
 
         return ended
 
-    async def _folded(self, run: _Run) -> tuple[Status, str]:
+    async def _folded(self, run: _Run) -> Ended:
         """Fold everything there is now, in as many pieces as it takes."""
         if self._too_late(run):
             return Status.INTERRUPTED, ""
@@ -239,49 +243,91 @@ class Compactor:
         sent or changed: also what measures a request may have ended it."""
         return self.stopped() or self.budget.conversation.revision != run.revision
 
-    async def _piece(self, units: list[Unit], run: _Run) -> tuple[Status, str]:
+    async def _piece(self, units: list[Unit], run: _Run) -> Ended:
         """Fold as many of the ``units`` as one summary request can hold, from the first on."""
-        budget, conversation = self.budget, self.budget.conversation
-        least, count = _least(units, conversation.snapshot), len(units)
-        cause: Cause | None = run.refusal
-        while True:
-            if cause is not None:
-                if count == least:
-                    return self._unsummarized(units[:count], cause, run)
-                count = max(least, count // 2)
-            end = units[count - 1].end
-            request = [*conversation.snapshot.view(end), _INSTRUCTION]
-            chars = budget.render(request)
-            if self._too_late(run):
-                return Status.INTERRUPTED, ""
-            size = budget.tokens(chars)
-            # The least there is goes out once if only another model's count says it is too long.
-            if size and budget.over_input(size) and not (count == least and budget.estimated):
-                cause = size
-                continue
-            try:
-                reply = await self.summarize(request)
-            except ContextOverflow as refused:
-                if self._too_late(run):
-                    return Status.INTERRUPTED, ""
-                conversation.refused(refused, run.revision)
-                cause = refused
-                continue
-            if self._too_late(run):
-                return Status.INTERRUPTED, ""
-            if reply.usage:
-                conversation.measure(reply.usage, chars, run.revision, summary=True)
-                if reply.usage.stop in _CUT:
-                    cause = reply.usage
-                    continue
-            status, reason = self._install(run, end, reply.text, reply.usage, shorter=True)
-            if status is not Status.FAILED:
-                return status, reason
-            if reason == _NOT_SHORTER and count < len(units):
-                return self._passed_over(units, run)
-            return self._given_up(run, reason)
+        now = self.budget.conversation.snapshot
+        count, least = len(units), _least(units, now)
+        sent = count  # the fewest that were sent and were too many
+        came: Cause | Ended | None = run.refusal
+        refused = came is not None
+        if came is None:
+            came = await self._tried(units, count, run)
+        while not isinstance(came, tuple):
+            if count == least:
+                return self._unsummarized(units[:count], came, run)
+            if not isinstance(came, Fraction):
+                sent = count
+            refused = refused or isinstance(came, ContextOverflow)
+            count = max(least, count // 2)
+            came = await self._tried(units, count, run)
+        if came != (Status.FAILED, _NOT_SHORTER) or count == len(units):
+            return self._given_up(run, came[1]) if came[0] is Status.FAILED else came
+        if self._oversized(self.budget.conversation.snapshot, units):
+            return self._passed_over(units, run)
+        return await self._searched(units, count, sent, run, refused)
 
-    def _unsummarized(self, units: list[Unit], cause: Cause, run: _Run) -> tuple[Status, str]:
+    async def _searched(
+        self, units: list[Unit], low: int, high: int, run: _Run, refused: bool
+    ) -> Ended:
+        """Fold a number of the ``units`` between ``low``, which no summary was shorter than, and
+        ``high``, which was too many. Every try leaves fewer between them.
+
+        What only the figures said was too long is worked out again: they may have changed.
+        """
+        cut: Usage | None = None
+        while high - low > 1 and self._none_goes_out(run, refused):
+            count = (low + high + 1) // 2
+            came = await self._tried(units, count, run)
+            if came == (Status.FAILED, _NOT_SHORTER):
+                low = count
+            elif isinstance(came, tuple):
+                return self._given_up(run, came[1]) if came[0] is Status.FAILED else came
+            else:
+                high = count
+                refused = refused or isinstance(came, ContextOverflow)
+                if isinstance(came, Usage) and not self._cut_by_window(came):
+                    cut = came
+        return self._passed_over(units, run, cut)
+
+    def _none_goes_out(self, run: _Run, refused: bool) -> bool:
+        """Whether a request with all there is is too long, by the figures or, where they say
+        nothing, because the server ``refused`` one."""
+        left = self.budget.left(self.budget.conversation.snapshot.view())
+        if left is None or self.budget.estimated:
+            return refused
+        return left < 0 or run.refusal is not None
+
+    async def _tried(self, units: list[Unit], count: int, run: _Run) -> Cause | Ended:
+        """Fold the first ``count`` of the ``units``: how it ended, or why they are too many for
+        one summary request."""
+        budget, conversation = self.budget, self.budget.conversation
+        if self._too_late(run):
+            return Status.INTERRUPTED, ""
+        least, end = _least(units, conversation.snapshot), units[count - 1].end
+        request = [*conversation.snapshot.view(end), _INSTRUCTION]
+        chars = budget.render(request)
+        if self._too_late(run):
+            return Status.INTERRUPTED, ""
+        size = budget.tokens(chars)
+        # The least there is goes out once if only another model's count says it is too long.
+        if size and budget.over_input(size) and not (count == least and budget.estimated):
+            return size
+        try:
+            reply = await self.summarize(request)
+        except ContextOverflow as refused:
+            if self._too_late(run):
+                return Status.INTERRUPTED, ""
+            conversation.refused(refused, run.revision)
+            return refused
+        if self._too_late(run):
+            return Status.INTERRUPTED, ""
+        if reply.usage:
+            conversation.measure(reply.usage, chars, run.revision, summary=True)
+            if reply.usage.stop in _CUT:
+                return reply.usage
+        return self._install(run, end, reply.text, reply.usage, shorter=True)
+
+    def _unsummarized(self, units: list[Unit], cause: Cause, run: _Run) -> Ended:
         """What becomes of the last of ``units``, which no smaller request can hold.
 
         It stays as it is unless the figures prove that the context has no room for it. A
@@ -296,9 +342,7 @@ class Compactor:
         if self._cut_by_cap(now, units, cause) or (
             fits and not self._proven(now, units, cause, run)
         ):
-            sends = run.trigger in (Trigger.HARD, Trigger.ROOM)
-            status = Status.FAILED if sends else Status.STOPPED
-            return self._given_up(run, self._said(cause, ceiling), status)
+            return self._left_whole(run, cause, ceiling)
         if fits:
             status, note = self._noted(run, now, units, summary, now.covered)
             if status is not Status.FAILED:
@@ -308,16 +352,25 @@ class Compactor:
         status = Status.FAILED if sends else Status.FULL
         return self._given_up(run, self._what_fills_it(now, ceiling), status)
 
-    def _passed_over(self, units: list[Unit], run: _Run) -> tuple[Status, str]:
+    def _left_whole(self, run: _Run, cause: Cause, ceiling: int | None) -> Ended:
+        """Nothing is folded, for a ``cause`` that says nothing about how long the messages are."""
+        sends = run.trigger in (Trigger.HARD, Trigger.ROOM)
+        status = Status.FAILED if sends else Status.STOPPED
+        return self._given_up(run, self._said(cause, ceiling), status)
+
+    def _passed_over(self, units: list[Unit], run: _Run, cut: Usage | None = None) -> Ended:
         """What becomes of ``units`` whose first ones are shorter than a summary of them.
 
         A note takes the place of the first one that provably does not fit, and what comes before
-        it stays word for word. Where the figures prove nothing, all stays as it is.
+        it stays word for word. Where the figures prove nothing, all stays as it is, also if a
+        summary of more of them was ``cut`` off.
         """
-        now = self.budget.conversation.snapshot
+        if self._too_late(run):
+            return Status.INTERRUPTED, ""
+        now, ceiling = self.budget.conversation.snapshot, self.budget.ceiling
         excess = self._oversized(now, units)
         if not excess:
-            return self._given_up(run, _NOT_SHORTER)
+            return self._left_whole(run, cut, ceiling) if cut else self._given_up(run, _NOT_SHORTER)
         if reason := self.no_room():
             return self._given_up(run, reason, Status.FULL)
         before, start = [now.checkpoint.summary] if now.checkpoint else [], excess[0].start
@@ -352,7 +405,7 @@ class Compactor:
     def _noted(
         self, run: _Run, now: Snapshot, units: list[Unit], before: str, quoted: int, *,
         shorter: bool = False,
-    ) -> tuple[Status, str]:
+    ) -> Ended:
         """Put ``before`` and a note about the last of ``units`` in the place of all messages up to
         there. ``before`` is the summary there is, with the messages before ``quoted`` word for
         word. FAILED, with the shortest note, where not even that leaves room for a prompt."""
@@ -387,11 +440,17 @@ class Compactor:
             return True
         match cause:
             case Usage():
-                return cause.stop is Stop.WINDOW or bool(self._filled_window(cause))
+                return self._cut_by_window(cause)
             case ContextOverflow():
                 return now.checkpoint is None or self.beyond(now.view(units[-1].end))
             case _:
                 return run.refusal is not None or self.beyond(now.view())
+
+    def _cut_by_window(self, usage: Usage) -> bool:
+        """Whether a reply that was cut off had no more room."""
+        if usage.stop is Stop.OUTPUT_CAP:
+            return False
+        return usage.stop is Stop.WINDOW or bool(self._filled_window(usage))
 
     def _filled_window(self, usage: Usage) -> bool | None:
         """Whether request and reply reached the window. None where a figure is missing."""
@@ -407,17 +466,17 @@ class Compactor:
 
     def _given_up(
         self, run: _Run, reason: str, status: Status = Status.FAILED
-    ) -> tuple[Status, str]:
+    ) -> Ended:
         progress = self.budget.failed(run.trigger, run.covered) if run.trigger else None
         return self._recorded(run, progress, status, reason)
 
-    def _completed(self, run: _Run, reason: str = "") -> tuple[Status, str]:
+    def _completed(self, run: _Run, reason: str = "") -> Ended:
         progress = self.budget.completed(run.trigger, run.room)
         return self._recorded(run, progress, Status.DONE, reason)
 
     def _recorded(
         self, run: _Run, progress: Progress | None, status: Status, reason: str
-    ) -> tuple[Status, str]:
+    ) -> Ended:
         if self._too_late(run):
             return Status.INTERRUPTED, ""
         if progress:
@@ -441,7 +500,7 @@ class Compactor:
         *,
         shorter: bool = False,
         quoted: int | None = None,
-    ) -> tuple[Status, str]:
+    ) -> Ended:
         """Put ``summary`` in the place of the messages before ``end``, or say why not.
 
         The system prompt and the tools may have changed since the summary was asked for, so both

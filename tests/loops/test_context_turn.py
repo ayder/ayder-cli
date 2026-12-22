@@ -23,7 +23,7 @@ from ayder_cli.loops.chat_loop import ChatLoop, ChatLoopConfig, TurnOutcome
 from ayder_cli.providers.base import rendered_chars
 from tests.agents.test_integration import calls, result_of, role, session
 from tests.context.kit import calls as call_of
-from tests.context.kit import result
+from tests.context.kit import result, system_of
 from tests.conversations import history
 from tests.core.test_session import session_file
 from tests.loops.test_context_overflow import NOTICE
@@ -532,10 +532,10 @@ def test_a_batch_behind_greetings(tmp_path, way, greetings):
     assert small.requests[-1][: len(now.view())] == now.view() and history(loop)[: len(raw)] == raw
 
 
-def _greeted(*more: dict) -> list[dict]:
+def _greeted(*more: dict, system: str = "sys") -> list[dict]:
     """The messages of a file: a greeting, a request and what came of it."""
     return [
-        {"role": "system", "content": "sys"}, {"role": "user", "content": "Hi"},
+        {"role": "system", "content": system}, {"role": "user", "content": "Hi"},
         {"role": "assistant", "content": HELLO}, {"role": "user", "content": "Read everything."},
         *more,
     ]
@@ -579,3 +579,50 @@ def test_a_message_in_parts_behind_a_greeting(version, readable):
 
 
 # ---- batches that fit one by one, behind a greeting ---------------------------------------------
+
+SHORT = "The user greeted the assistant, which greeted the user back and offered its help."
+
+
+def _medium(batches: int, **more) -> ChatLoop:
+    """A greeting and batches of 3,000 tokens each, for a server that holds 9,469."""
+    results = [
+        message for i in range(batches)
+        for message in (call_of("read_file", prefix=f"{i}-"), result("read_file", "z" * 12_000, f"{i}-"))
+    ]
+    config = {name: more.pop(name) for name in ("max_iterations",) if name in more}
+    provider = LimitedProvider([chunk("Fine.")], holds=9469, summaries=(SHORT,) * 30, **more)
+    return make_loop(provider, messages=_greeted(*results, system=system_of(14_000)), **config)
+
+
+@pytest.mark.parametrize("numbered", [True, False])
+@pytest.mark.parametrize("batches", [6, 10])
+def test_batches_behind_a_greeting(batches, numbered):
+    """Baseline regression (R14): halving ends at the greeting, and every prompt from there on
+    costs a summary and is refused. Now a size between the two is found, and all of them are
+    answered. A server that names no figures says itself which sizes are too long."""
+    loop = _medium(batches, numbered=numbered)
+    asyncio.run(_turns(loop, "Go", "Go", "Go"))
+
+    assert loop.outcome == TurnOutcome("completed")
+    *folding, first, second, third = loop.llm.kinds
+    assert [first, second, third] == ["request"] * 3 and folding[0] == "refused request"
+    assert set(folding[1:]) == ({"summary"} if numbered else {"summary", "refused summary"})
+    now = loop.conversation.snapshot
+    assert now.compactions == 1 and "Not summarized" not in now.checkpoint.text
+    assert [m["content"] for m in history(loop) if m["content"] == "Fine."] == ["Fine."] * 3
+
+
+def test_each_try_is_a_call_of_the_turn():
+    """Baseline regression (R4, R14): the turn ends at its limit wherever that is in the search,
+    with the pieces that are in place, and one call less than it takes is not enough."""
+    enough = _medium(6)
+    asyncio.run(_turns(enough, "Go"))
+    kinds = enough.llm.kinds
+    assert enough.outcome == TurnOutcome("completed") and len(kinds) > 4
+    for limit in range(1, len(kinds) + 1):
+        loop = _medium(6, max_iterations=limit)
+        asyncio.run(_turns(loop, "Go"))
+        assert loop.llm.kinds == kinds[:limit]
+        # The first summary, of the greeting, is not shorter than it. The second is put in place.
+        assert (loop.conversation.snapshot.checkpoint is not None) == (limit > 2)
+        assert loop.outcome.stage == (None if limit == len(kinds) else "limit")
