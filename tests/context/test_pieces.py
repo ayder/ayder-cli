@@ -14,7 +14,7 @@ from typing import Any
 import pytest
 
 from ayder_cli.context.facts import ContextOverflow, Limits, Stop
-from tests.context.kit import Talk, ask, calls, filled, part, result, usage, user, window
+from tests.context.kit import Talk, ask, body_chars, calls, filled, part, result, usage, user, window
 
 
 def cut(stop: Stop, *, to: int | None = None, prompt: Any = True, completion: Any = None) -> Any:
@@ -456,3 +456,38 @@ def test_nothing_happens_after_a_cancel(build, way):
     done = talk.folding.supply("They talked.") if way == "supplied" else getattr(talk, way)()
     assert done.status is module.Status.INTERRUPTED and talk.folding.seen == [done]
     assert talk.ends() == [] and talk.now == before
+
+
+@pytest.mark.parametrize("change", ["cancelled", "about-to-be-cleared"])
+@pytest.mark.parametrize(
+    ("way", "tokens", "sign"),
+    [
+        pytest.param("supplied", 500, "They talked.", id="supplied"),
+        pytest.param("manual", 500, "A summary is about to", id="request"),
+        pytest.param("manual", 8000, "Not summarized", id="note"),
+        pytest.param("automatic", 8000, "Not summarized", id="note-in-a-turn"),
+    ],
+)
+def test_nothing_happens_after_a_cancel_while_rendering(way, tokens, sign, change):
+    """What measures a request belongs to the application. The turn is over by the time it
+    returns for the first request, note or summary that holds ``sign``."""
+    module = part("compaction")
+    talk = Talk(1000, 4096)
+    talk.says(tokens)
+    before = talk.now
+    stopped, texts = [], set()
+    talk.folding.stopped = lambda: bool(stopped)
+
+    def render(view: Any) -> int:
+        if found := [message["content"] for message in view if sign in message["content"]]:
+            if not texts:
+                stopped.append(True) if change == "cancelled" else talk.conversation.invalidate()
+            texts.update(found)
+        return body_chars(view)
+
+    talk.budget.render = render
+    talk.answers(300)
+    done = talk.folding.supply(sign) if way == "supplied" else getattr(talk, way)()
+    assert done.status is module.Status.INTERRUPTED and talk.folding.seen == [done]
+    assert talk.ends() == [] and len(texts) == 1  # no shorter note is tried either
+    assert talk.now.checkpoint is None and talk.now.progress == before.progress

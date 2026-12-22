@@ -4,7 +4,9 @@
 than its limit, in one of the ways the drivers report, and answers the rest. ``Loop`` stands for
 the chat loop: it sends when it is told to and says what became of it.
 
-Environment: local-faked. Layer: unit. Every test: new interface.
+Environment: local-faked. Layer: unit. Every test: new interface, but for two that keep what
+worked before a fix beside it (preservation), and say so: a view that is still too long without
+its skill, and the ``nothing`` case of the check after a fold that failed.
 """
 
 from __future__ import annotations
@@ -488,7 +490,7 @@ def test_a_batch_without_its_skill_is_sent_as_it_is(again):
 
 
 def test_a_view_still_too_long_without_its_skill():
-    """What is left is folded in pieces, and nothing of it is given up."""
+    """Preservation: what is left is folded in pieces, and nothing of it is given up."""
     talk = Talk(1000, counted=False)
     talk.says(1500)
     talk.says(1500)
@@ -498,6 +500,59 @@ def test_a_view_still_too_long_without_its_skill():
     assert len(loop.told) == 1 and loop.server.refused == 1
     assert loop.ends == [1, len(talk.now)] and len(loop.server.of("request")) == 2
     assert "Not summarized" not in str(talk.now.view())
+
+
+@pytest.mark.parametrize("names", ["total", "window"])
+def test_a_view_over_the_estimate_is_folded_before_the_replay(names):
+    """The refusal of another model's server names its window and not the length of the prompt,
+    so the length is still an estimate. Without the skill it is over the window by that."""
+    talk = Talk(1000, 200_000)
+    talk.says(1500)
+    talk.says(1500)
+    _skill_and_command(talk)
+    talk.says(60)
+    talk.conversation.retarget(("p", "other"))
+    loop = Loop(talk, Server(4096, names))
+    assert loop.turn("Go.") is None
+    assert len(loop.told) == 1 and loop.server.refused == 1
+    assert loop.server.of("summary") and len(loop.server.of("request")) == 2
+    assert talk.now.excluded == frozenset()
+
+
+@pytest.mark.parametrize(("names", "summaries"), [("prompt", 0), ("nothing", 1)])
+def test_a_batch_beside_a_closed_request_in_the_checkpoint(names, summaries):
+    """The checkpoint still carries a request of 2,000 tokens whose turn is over. A refusal is
+    the moment to drop it, and says nothing about the batch without it."""
+    from ayder_cli.context.settlement import Outcome, ToolResult, settle
+
+    talk = Talk(1000, 200_000)
+    talk.asks(2000, accepted=True)
+    talk.batch(2000)
+    talk.folds(2800)
+    talk.conversation.close_request()
+    talk.conversation.retarget(("p", "other"))
+    loop = Loop(talk, Server(4096, names))
+    talk.asks(100)
+    assert loop.request() is None
+    talk.conversation.append(calls("read_file"))
+    read = ToolResult("read_file", "read_file", "r" * 2000, Outcome.RAN)
+    settle(talk.budget, [read], cold=lambda call: call.content)
+    assert loop.request() is None
+    assert loop.server.refused == 1 and len(loop.server.of("request")) == 3
+    # Where the figures show that it fits, it is sent. Where there are none, it is folded first.
+    assert len(loop.server.of("summary")) == summaries
+    assert talk.now.checkpoint.pinned != 0 and "Not summarized" not in str(talk.now.view())
+
+
+def test_only_a_closed_request_in_the_checkpoint_to_drop():
+    """Nothing but the prompt comes after the checkpoint, so there is nothing to summarize."""
+    talk = Talk(1000, counted=False)
+    talk.asks(2000, accepted=True)
+    talk.folds(3500)
+    talk.conversation.close_request()
+    loop = Loop(talk, Server(4096, "nothing"))
+    assert loop.turn("Go.") is None
+    assert [kind for kind, _ in loop.server.asked] == ["request", "request"]
 
 
 def test_a_prompt_the_figures_misjudge_is_sent():
@@ -519,7 +574,8 @@ def test_a_prompt_the_figures_misjudge_is_sent():
 @pytest.mark.parametrize("change", ["system", "ratio", "nothing"])
 def test_the_prefix_is_checked_again_after_a_fold_that_failed(change):
     """While the summary was out, ``/addir`` made the system prompt longer, or the server's count
-    showed that everything is. The summary so far leaves no room any more."""
+    showed that everything is. The summary so far leaves no room any more. Where neither
+    changed (preservation), the request goes out as it is."""
     talk = Talk(1000, 4096, cap=500)
     talk.says(3000)
     talk.folds(2400)

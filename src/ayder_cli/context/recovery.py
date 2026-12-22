@@ -1,9 +1,9 @@
 """One ordinary request, from the check before it to the last word on a refusal.
 
 Whoever sends the requests asks here first, and comes back when the server refuses one for its
-length. A refused request is sent once more at most, after a fold that made it shorter. When that
-does not help either, the prompt that was not accepted leaves the view, so that the next one finds
-the conversation as it was.
+length. A refused request is sent once more at most, after a fold, or without a skill or a closed
+request that made way. When that does not help either, the prompt that was not accepted leaves the
+view, so that the next one finds the conversation as it was.
 """
 
 from __future__ import annotations
@@ -39,6 +39,7 @@ class Requests:
     def __init__(self, compactor: Compactor, tell: Callable[[str], None] = lambda line: None):
         self.compactor = compactor
         self.tell = tell
+        self._sent: list[Message] = []
         self._fold: Compaction | None = None  # the one made for the request
         self._replayed = False
 
@@ -66,19 +67,20 @@ class Requests:
     async def refused(self, refusal: ContextOverflow, revision: int) -> Verdict:
         """After the server refused the request that was sent at ``revision``."""
         compactor, conversation = self.compactor, self.compactor.budget.conversation
-        window, sent = compactor.budget.window, conversation.snapshot.view()
+        window, sent = compactor.budget.window, self._sent
         if compactor.stopped() or not conversation.refused(refusal, revision):
             return Verdict(Next.CANCELLED)
         # The prompt was not accepted, so a fold that holds it does not count.
         conversation.unstage()
+        conversation.refresh()
         if stop := self._stored_too_much() or self._asked_too_much():
             return stop
         said = f"the server refused the request for its length ({refusal})"
         if self._replayed:
             return self._stop(said, exclude=True)
-        if self._shorter_than(sent):  # a skill made way
-            return self._send_again()
-        if self._may_fold(refusal, window):
+        # Without a closed request or a skill that made way, it may fit as it is.
+        shorter = self._shorter_than(sent)
+        if not (shorter and self._fits()) and self._may_fold(refusal, window):
             # A refusal says nothing about messages that are not the ones that were refused.
             same = conversation.snapshot.view() == sent
             fold = await compactor.recover(refusal if same else None)
@@ -92,8 +94,9 @@ class Requests:
                     # With a note in place of what was too long, the prompt is not to blame.
                     return self._stop(fold.reason, exclude=not shorter)
                 # After a whole fold only the server can say whether the request fits now.
-                if fold.status is Status.DONE or shorter:
-                    return self._stored_too_much() or self._send_again()
+                shorter = shorter or fold.status is Status.DONE
+        if shorter:
+            return self._stored_too_much() or self._send_again()
         return self._stop(said, exclude=True)
 
     async def compact(self) -> Compaction:
@@ -155,8 +158,16 @@ class Requests:
         render, now = self.compactor.budget.render, self.compactor.budget.conversation.snapshot
         return render(now.view()) < render(sent) and not self.compactor.beyond(now.view())
 
+    def _fits(self) -> bool:
+        """Whether the figures say so, be they an estimate."""
+        budget = self.compactor.budget
+        left = budget.left(budget.conversation.snapshot.view())
+        return left is not None and left >= 0
+
     def _send(self) -> Verdict:
-        self.compactor.budget.conversation.sent()
+        conversation = self.compactor.budget.conversation
+        conversation.sent()
+        self._sent = conversation.snapshot.view()
         return Verdict(Next.SEND)
 
     def _send_again(self) -> Verdict:
