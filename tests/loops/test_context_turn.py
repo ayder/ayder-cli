@@ -642,14 +642,17 @@ def _call_with(**function) -> dict:
     pytest.param({"role": "assistant", "content": False}, id="false"),
     pytest.param({"role": "assistant", "content": {}}, id="empty-object"),
     pytest.param({"role": "assistant", "content": 0}, id="zero"),
+    pytest.param({"role": "assistant", "content": True}, id="true"),
+    pytest.param({"role": "assistant", "content": 5}, id="five"),
     pytest.param({**_call_with(name="glob", arguments="{}"), "content": False}, id="false-and-call"),
     pytest.param({**_call_with(name="glob", arguments="{}"), "content": {}}, id="empty-object-and-call"),
     pytest.param({**_call_with(name="glob", arguments="{}"), "content": 0}, id="zero-and-call"),
 ])
 def test_a_file_with_messages_of_another_shape(odd, where, version):
     """Baseline regression (R13): what a note would have to quote or describe is not what ayder
-    writes. The turn fails as if the provider had, or the content is lost. Now all stays, and the
-    turn says why."""
+    writes. The turn fails as if the provider had, or before it asks, or the content is lost. Now
+    all stays, and the turn says why. Preservation: zero, and each content beside a call, where
+    they come before what is too long."""
     is_call = "tool_calls" in odd
     if where == "before":
         rest = [odd, *[result("glob", "Keep")] * is_call, call_of("read_file"), result("read_file", "z" * 32_000)]

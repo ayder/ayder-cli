@@ -12,6 +12,7 @@ import gc
 import pytest
 
 from ayder_cli.context.conversation import SkillText
+from ayder_cli.context.facts import ContextOverflow
 from ayder_cli.loops.chat_loop import TurnOutcome
 from ayder_cli.providers.base import AIProvider, rendered_chars
 from ayder_cli.providers.request_slots import RequestSlots
@@ -321,32 +322,34 @@ async def test_each_signal_keeps_a_queued_request_here(signal, kind):
         assert loop.cb.system == ["The compaction was interrupted."]
 
 
-def _before_a(kind: str) -> list[dict]:
-    """Messages for a server that holds 1,500 tokens. For a summary, the request with them is
-    refused, so that one comes next."""
-    earlier = [{"role": "user", "content": "Hi"}, {"role": "assistant", "content": "z" * 3200}]
-    return [*earlier * 2 * (kind == "summary"), {"role": "user", "content": "go"}]
+# With these messages the first request is refused by a server that holds 1,500 tokens, and a
+# summary comes next.
+EARLIER = [{"role": "user", "content": "Hi"}, {"role": "assistant", "content": "z" * 3200}] * 2
+HOLDS = {"request": 8192, "summary": 1500}
 
 
 @pytest.mark.parametrize("wrappers", [1, 2])
 @pytest.mark.parametrize("when", ["its slot", "nothing", "failure"])
-@pytest.mark.parametrize("kind", ["request", "summary"])
-def test_a_receiver_that_fails_once_is_not_tried_again(kind, when, wrappers):
-    """Baseline regression (J121), but after a failure of the driver with one wrapper:
-    ``is_cancelled`` fails once, with an error as a provider may have it, when there is a slot or
-    the driver's answer is one to ask for again. A retry is told and waited for, and goes out."""
+@pytest.mark.parametrize("kind", HOLDS)
+@pytest.mark.parametrize("error", [ConnectionError, ContextOverflow])
+def test_a_receiver_that_fails_once_is_not_tried_again(error, kind, when, wrappers):
+    """Baseline regression (J121, J123), but for the first error after a failure of the driver
+    with one wrapper: ``is_cancelled`` fails once, with an error as a provider may have it, when
+    there is a slot or the driver's answer is one to ask for again. A retry is told and waited
+    for, and goes out, or the conversation is folded for a refusal that never was."""
     answer = [ConnectionError("the server's")] if when == "failure" else []
-    server = LimitedProvider(answer, [chunk("Fine.")], holds=1500, summaries=(answer,))
+    server = LimitedProvider(answer, [chunk("Fine.")], holds=HOLDS[kind], summaries=(answer,))
     nth, pause, slots = 1 if kind == "request" else 2, Pause(lambda: None), Counted()
     provider = _retried(server, pause, slots)
     loop = make_loop(
-        provider if wrappers == 1 else _retried(provider, pause, None), messages=_before_a(kind)
+        provider if wrappers == 1 else _retried(provider, pause, None),
+        messages=[*EARLIER, {"role": "user", "content": "go"}],
     )
 
     def fails() -> None:
         if (slots.asked, server.calls) == (nth, nth - (when == "its slot")):
             del loop.cb.raises["is_cancelled"]
-            raise ConnectionError("no such widget")
+            raise error("no such widget")
 
     loop.cb.raises["is_cancelled"] = fails
     run_turn(loop)
@@ -356,15 +359,43 @@ def test_a_receiver_that_fails_once_is_not_tried_again(kind, when, wrappers):
     assert server.kinds == (["refused request"] if kind == "summary" else []) + sent
     assert (loop.outcome.status, loop.outcome.stage) == ("failed", "ui")
     assert "no such widget" in loop.outcome.message
+    assert loop.conversation.snapshot.checkpoint is None
+
+
+@pytest.mark.parametrize("receiver", [
+    "on_thinking_content", "on_assistant_content", "on_tool_start", "is_cancelled",
+])
+def test_an_overflow_from_a_receiver_is_not_the_servers(receiver):
+    """Baseline regression (J123): it is raised while the reply comes in. The turn folds the
+    conversation for it and asks again."""
+    call = delta("c1", "read_file", '{"file_path": "a.py"}')
+    reply = [chunk(reasoning="Hm."), chunk("Fine."), chunk(calls=[call])]
+    server = LimitedProvider(reply, [chunk("Fine.")], holds=8192)
+    loop = make_loop(server, messages=[*EARLIER, {"role": "user", "content": "go"}])
+
+    def fails(*shown) -> None:
+        if server.calls:
+            del loop.cb.raises[receiver]
+            raise ContextOverflow("no such widget")
+
+    loop.cb.raises[receiver] = fails
+    run_turn(loop)
+
+    assert (server.kinds, loop.conversation.snapshot.checkpoint) == (["request"], None)
+    assert (loop.outcome.status, loop.outcome.stage) == ("failed", "ui")
+    assert "no such widget" in loop.outcome.message
 
 
 @pytest.mark.parametrize("kind", ["request", "summary"])
 def test_a_receiver_that_fails_after_the_wait_is_not_the_provider(kind):
     """Baseline regression: ``is_cancelled`` fails once there is a slot. The request goes out, and
     for a summary the provider gets the blame."""
-    server = LimitedProvider([chunk("Fine.")], holds=1500)
+    server = LimitedProvider([chunk("Fine.")], holds=HOLDS[kind])
     slots = Counted(1 if kind == "request" else 2)
-    loop = make_loop(RetryingProvider(server, RetryConfig(), slots=slots), messages=_before_a(kind))
+    loop = make_loop(
+        RetryingProvider(server, RetryConfig(), slots=slots),
+        messages=[*EARLIER, {"role": "user", "content": "go"}],
+    )
     slots.then = lambda: loop.cb.raises.update(is_cancelled=RuntimeError("no such widget"))
 
     run_turn(loop)

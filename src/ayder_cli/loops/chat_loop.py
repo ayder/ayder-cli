@@ -703,10 +703,13 @@ class ChatLoop:
 
     def _is_cancelled(self) -> bool:
         """What the receiver says. As in ``_display``, a raise belongs to the UI wherever it is
-        asked."""
+        asked, and is never taken for a refusal of the server's."""
         resting = self._batch_stage
         self._batch_stage = "ui"
-        cancelled = self.cb.is_cancelled()
+        try:
+            cancelled = self.cb.is_cancelled()
+        except ContextOverflow as raised:
+            raise RuntimeError(str(raised)) from raised
         self._batch_stage = resting
         return cancelled
 
@@ -820,13 +823,9 @@ class ChatLoop:
                         # Log history preview
                         history_summary = []
                         for m in llm_messages:
-                            role = m.get("role")
-                            content = m.get("content", "") or ""
-                            if isinstance(content, list):  # handle native tool results if any
-                                content_str = str(content)
-                            else:
-                                content_str = content
-                            history_summary.append(f"{role}({len(content_str)})")
+                            # A file may hold anything as content.
+                            content = str(m.get("content") or "")
+                            history_summary.append(f"{m.get('role')}({len(content)})")
                         llm_log.debug("Calling LLM with history: {}", " -> ".join(history_summary))
                         if self.config.verbose:
                             for i, m in enumerate(llm_messages):
@@ -914,6 +913,8 @@ class ChatLoop:
                             iteration_n -= 1
                             continue
                         except ContextOverflow as refusal:
+                            if stage == "ui":  # a receiver raised it
+                                raise
                             self._unsent = False
                             self.facts.request_ended(admitted.epoch)
                             stage = "llm"
