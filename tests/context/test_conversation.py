@@ -149,6 +149,38 @@ def test_fused_request_projections(tmp_path, resumed):
     ]
 
 
+@pytest.mark.parametrize("state, left", [
+    ("closed", "[Skill 'tidy']\n\nSay \"tidy\"."),
+    ("taken back", "[Skill 'tidy']"),
+    ("does not fit", 'Say "tidy".'),
+    ("refused", None),
+    ("unloaded", None),
+])
+def test_a_quoted_message_leaves_out_an_active_skill(tmp_path, state, left):
+    module = part("conversation")
+    conversation = module.Conversation("sys", ("p", "m"))
+    block = _block(tmp_path, "tidy", 'Say "tidy". Then tidy up.')
+    index = _load(conversation, module, "tidy", block, command='Say "tidy".')
+    whole = conversation.snapshot.view()[1:]
+    match state:
+        case "taken back":
+            conversation.abandon_request()
+        case "does not fit":
+            conversation.deactivate([index])
+        case "refused":
+            conversation.exclude_request()
+        case "closed" | "unloaded":
+            answered(conversation, "Fine.")
+            conversation.unload(["tidy"] if state == "unloaded" else [])
+    now = conversation.snapshot
+
+    quoted = now.quoted(index + 1)
+    assert quoted == ([] if state == "refused" else whole if left is None else [user(left)])
+    # The checkpoint that holds the quotes has the skill's text once.
+    text = now.folded(index + 1, str(quoted)).checkpoint.text
+    assert text.count("Then tidy up.") == (state not in ("does not fit", "refused"))
+
+
 def test_checkpoint_uses_loaded_text(tmp_path):
     module = part("conversation")
     conversation = module.Conversation("system")

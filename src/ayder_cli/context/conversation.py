@@ -29,6 +29,7 @@ _SUMMARY = "[Summary of the conversation up to here]\n\n{}"
 _SKILLS = "[Skills loaded before the summary, still active]"
 _REQUEST = "[The user's current request, word for word]\n\n{}"
 _INACTIVE = "Skill '{}' is not active: its text does not fit in the context."
+_QUOTED_SKILL = "[Skill '{}']"
 
 
 class Stage(Enum):
@@ -191,6 +192,17 @@ class Snapshot:
         before = [skill.text for skill in self.skills() if skill.index < start]
         return [*self._system(), *_joined(before), *self._between(start, end)]
 
+    def quoted(self, end: int) -> list[Message]:
+        """The messages between the checkpoint and ``end``, for one that covers them and holds
+        them word for word. It carries the text of the active skills anyway, so that is left
+        out."""
+        messages = {i: self._shown(i) for i in range(self.covered, end) if i not in self.excluded}
+        for skill in self.skills():
+            if message := messages.get(skill.index):
+                before, _, after = message["content"].partition(skill.text)
+                message["content"] = before + _QUOTED_SKILL.format(skill.name) + after
+        return list(messages.values())
+
     def skills(self) -> list[Skill]:
         """The active skills, in the order they were loaded."""
         newest = {
@@ -260,12 +272,16 @@ class Snapshot:
         return starts[-keep] if keep <= len(starts) else self.covered
 
     def folded(
-        self, covered: int, summary: str, usage: Usage | None = None, *, further: bool = False
+        self, covered: int, summary: str, usage: Usage | None = None, *, further: bool = False,
+        quoted: int = 0,
     ) -> Snapshot:
         """This conversation with ``summary`` in place of the messages before ``covered``.
-        ``further``: by the compaction that wrote the checkpoint there is."""
+        ``further``: by the compaction that wrote the checkpoint there is. ``quoted``: the
+        messages before this one are in ``summary`` word for word, the open request too."""
         request = self.open_request
         pinned = request if request is not None and request < covered else None
+        if pinned is not None and self.covered <= pinned < quoted:
+            pinned = None
         number = self.compactions + (not further)
         return self._frozen(Checkpoint("", covered, summary, usage, pinned, number))
 

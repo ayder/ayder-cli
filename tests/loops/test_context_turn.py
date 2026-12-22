@@ -8,17 +8,21 @@ reply, see ``LimitedProvider``. Environment: local-faked. Layer: unit.
 from __future__ import annotations
 
 import asyncio
+import json
 from math import ceil
 
 import pytest
 
 from ayder_cli.agents.tool import AGENT_TOOL_DEFINITION, create_agent_handler
-from ayder_cli.context.conversation import SkillText
+from ayder_cli.context.conversation import Conversation, SkillText
 from ayder_cli.context.facts import ContextOverflow, Limits
-from ayder_cli.loops.chat_loop import ChatLoopConfig, TurnOutcome
+from ayder_cli.core.config import Config
+from ayder_cli.core.session import load_session
+from ayder_cli.loops.chat_loop import ChatLoop, ChatLoopConfig, TurnOutcome
 from ayder_cli.providers.base import rendered_chars
 from tests.agents.test_integration import calls, result_of, role, session
 from tests.conversations import history
+from tests.core.test_session import session_file
 from tests.loops.test_context_overflow import NOTICE
 from tests.loops.test_context_overflow import PREFIX as TOO_LONG
 from tests.loops.test_ordered_context import Folder
@@ -26,6 +30,7 @@ from tests.loops.test_thinking_phases import _phases
 from tests.loops.turn_fakes import (
     TURN_TIMEOUT,
     LimitedProvider,
+    RecordingCallbacks,
     Stall,
     chunk,
     delta,
@@ -449,3 +454,75 @@ def test_a_reply_broken_off_by_a_refusal(tmp_path):
         "thinking_start", "thinking_stop", "assistant_content",
         "thinking_start", "thinking_stop", "assistant_content",
     ]
+
+
+# ---- a batch that does not fit, behind messages shorter than any summary -------------------------
+
+HELLO = "Hello! How can I help you today?"
+# What a model writes about a greeting is longer than the greeting.
+ABOUT_IT = "The user greeted the assistant. " * 12
+
+
+@pytest.mark.parametrize("greetings", [1, 2, 3])
+@pytest.mark.parametrize("way", ["refused", "switched", "resumed", "asked"])
+def test_a_batch_behind_greetings(tmp_path, way, greetings):
+    """Baseline regression (A23, R13): the fold ends at the first greeting, which no summary makes
+    shorter. Every later prompt is refused, and /compact brings nothing. Now a note takes the place
+    of the batch, the greetings stay word for word, and the next prompt is answered.
+
+    refused: the request with the result is too long, for a server that names no limits before.
+    switched: the next model is smaller. resumed: from a file without figures. asked: and /compact.
+    """
+    folder = Folder(tmp_path)
+    large = folder.file("large.txt", 16_000)
+    holds = _beside_tools(folder, 1500)
+    small = LimitedProvider([chunk("Fine.")], holds=holds, summaries=(ABOUT_IT,) * 9)
+    hello, read = [chunk(HELLO)], [calls(large)]
+    prompts = ["Hi"] * greetings + ["Read it."]
+    if way == "refused":
+        small.iterations = [*[hello] * greetings, read, [chunk("Fine.")]]
+        loop = _loop(small, folder)
+        asyncio.run(_turns(loop, *prompts))
+        kinds = [*["request"] * (greetings + 1), "refused request", "summary"]
+    else:
+        said = [chunk("It is one letter, over and over. " * 12)]
+        roomy = LimitedProvider(*[hello] * greetings, read, said, limits=_window(100_000))
+        loop = _loop(roomy, folder)
+        asyncio.run(_turns(loop, *prompts))
+        assert loop.outcome == TurnOutcome("completed")
+        if way == "switched":
+            small.named = _window(holds)
+            loop.llm, loop.config.model = small, "small"
+            loop.switch_facts(Config(provider="small", driver="openai"))
+            kinds = ["summary"]
+        else:
+            stem = session_file(tmp_path, messages=history(loop), model="m").stem
+            before = load_session(stem, tmp_path).conversation
+            loop = ChatLoop(small, folder.registry, before, ChatLoopConfig(), RecordingCallbacks())
+            kinds = ["refused summary" if way == "asked" else "refused request", "summary"]
+    if way == "asked":
+        asyncio.run(loop.compact())
+        # The batch had a reply, which a summary of the whole takes in.
+        kinds.append("summary")
+    elif way != "refused":
+        asyncio.run(_turns(loop, "And now?"))
+    raw, now = history(loop), loop.conversation.snapshot
+
+    assert small.kinds == kinds
+    [batch] = [i for i, message in now.read() if message["role"] == "tool"]
+    assert (now.covered, len(raw)) == (len(now) if way == "asked" else batch + 1, len(now) + 1)
+    if way == "asked":
+        assert loop.cb.system[-1].startswith("Context compacted: ")
+        kept = small.requests[-1][1]["content"]
+    else:
+        assert loop.outcome.stage == "context_overflow" and "~4,0" in loop.outcome.message
+        kept = now.checkpoint.text
+    assert kept.count(HELLO) == greetings
+    assert kept.count("Read it.") == 1 and 'read_file(file_path="large.txt")' in kept
+    assert "xxx" not in kept and "The user greeted" not in kept
+    again = Conversation.restore(json.loads(json.dumps(loop.conversation.capture()))).snapshot
+    assert (again.view(), again.messages()) == (now.view(), raw)
+
+    asyncio.run(_turns(loop, "And then?"))
+    assert loop.outcome == TurnOutcome("completed") and small.kinds == [*kinds, "request"]
+    assert small.requests[-1][: len(now.view())] == now.view() and history(loop)[: len(raw)] == raw

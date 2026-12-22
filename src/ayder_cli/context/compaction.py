@@ -6,6 +6,9 @@ installs a checkpoint, or leaves the one that is there.
 A summary request can be too long itself. It then goes out for the first half of the messages, and
 so on. What is left in the end is one message, or a batch of calls with its results, that cannot
 be made shorter. Only when the figures prove that it does not fit does a note take its place.
+
+A half can also be so short that no summary is shorter. What does not fit is then further on. The
+messages before it stay word for word, in the checkpoint that holds the note.
 """
 
 from __future__ import annotations
@@ -33,6 +36,8 @@ _INSTRUCTION: Message = {
 }
 _CUT = frozenset({Stop.LENGTH, Stop.WINDOW, Stop.OUTPUT_CAP})
 _NOTE = "not summarized, for its length: {}"
+_NOT_SHORTER = "the summary is not shorter than what it would replace"
+_QUOTED = "[Messages kept word for word]\n\n{}"
 _LINE = 80  # characters of a text that a note quotes; a longer one is named by its length
 
 # Why a summary request did not do: the server refused it, the reply was cut off after so much, or
@@ -266,8 +271,12 @@ class Compactor:
                 if reply.usage.stop in _CUT:
                     cause = reply.usage
                     continue
-            status, reason = self._install(run, end, reply.text, reply.usage, written=True)
-            return self._given_up(run, reason) if status is Status.FAILED else (status, reason)
+            status, reason = self._install(run, end, reply.text, reply.usage, shorter=True)
+            if status is not Status.FAILED:
+                return status, reason
+            if reason == _NOT_SHORTER and count < len(units):
+                return self._passed_over(units, run)
+            return self._given_up(run, reason)
 
     def _unsummarized(self, units: list[Unit], cause: Cause, run: _Run) -> tuple[Status, str]:
         """What becomes of the last of ``units``, which no smaller request can hold.
@@ -288,18 +297,69 @@ class Compactor:
             status = Status.FAILED if sends else Status.STOPPED
             return self._given_up(run, self._said(cause, ceiling), status)
         if fits:
-            for unit in self._notes(now, units):
-                note = _NOTE.format(unit)
-                text = f"{summary}\n\n[{note[0].upper()}{note[1:]}.]"
-                status, _ = self._install(run, end, text)
-                if status is Status.INTERRUPTED:
-                    return status, ""
-                if status is Status.DONE:
-                    return (Status.STOPPED if run.trigger else Status.DONE), note
+            status, note = self._noted(run, now, units, summary)
+            if status is not Status.FAILED:
+                return status, note
         # The next request may be fine all the same, if only the room for a reply was missing.
         sends = run.trigger is Trigger.ROOM and not self.beyond(now.view())
         status = Status.FAILED if sends else Status.FULL
         return self._given_up(run, self._what_fills_it(now, ceiling), status)
+
+    def _passed_over(self, units: list[Unit], run: _Run) -> tuple[Status, str]:
+        """What becomes of ``units`` whose first ones are shorter than a summary of them.
+
+        A note takes the place of the first one that provably does not fit, and what comes before
+        it stays word for word. Where the figures prove nothing, all stays as it is.
+        """
+        now = self.budget.conversation.snapshot
+        excess = self._oversized(now, units)
+        if not excess:
+            return self._given_up(run, _NOT_SHORTER)
+        if reason := self.no_room():
+            return self._given_up(run, reason, Status.FULL)
+        before, start = [now.checkpoint.summary] if now.checkpoint else [], excess[0].start
+        if quoted := now.quoted(start):
+            before.append(_QUOTED.format(_word_for_word(quoted)))
+        status, note = self._noted(run, now, excess, "\n\n".join(before), quoted=start)
+        if status is Status.FAILED:
+            reason = f"{note}; beside the messages before it, no prompt would fit"
+            return self._given_up(run, reason, Status.STOPPED)
+        return status, note
+
+    def _oversized(self, now: Snapshot, units: list[Unit]) -> list[Unit]:
+        """The first of ``units``, with the request before it, that the count of the model in use
+        shows to be too long whatever goes with it. What the server has not accepted yet is not
+        looked at."""
+        if not self.beyond(now.view()):
+            return []
+        while units:
+            least = _least(units, now)
+            group, units = units[:least], units[least:]
+            if now.pending in [unit.start for unit in group]:
+                break
+            if self.beyond(now.alone(group[0].start, group[-1].end)):
+                return group
+        return []
+
+    def _noted(
+        self, run: _Run, now: Snapshot, units: list[Unit], before: str, *,
+        quoted: int | None = None,
+    ) -> tuple[Status, str]:
+        """Put ``before`` and a note about the last of ``units`` in the place of all messages up to
+        there. ``before`` may hold those before ``quoted`` word for word. FAILED, with the shortest
+        note, where not even that leaves room for a prompt."""
+        note = ""
+        for unit in self._notes(now, units):
+            note = _NOTE.format(unit)
+            text = f"{before}\n\n[{note[0].upper()}{note[1:]}.]"
+            status, _ = self._install(
+                run, units[-1].end, text, shorter=quoted is not None, quoted=quoted or 0
+            )
+            if status is Status.INTERRUPTED:
+                return status, ""
+            if status is Status.DONE:
+                return (Status.STOPPED if run.trigger else Status.DONE), note
+        return Status.FAILED, note
 
     def _cut_by_cap(self, now: Snapshot, units: list[Unit], cause: Cause) -> bool:
         """Whether the summary was cut off by a limit on the reply, not by the window."""
@@ -373,23 +433,27 @@ class Compactor:
         summary: str,
         usage: Usage | None = None,
         *,
-        written: bool = False,
+        shorter: bool = False,
+        quoted: int = 0,
     ) -> tuple[Status, str]:
         """Put ``summary`` in the place of the messages before ``end``, or say why not.
 
         The system prompt and the tools may have changed since the summary was asked for, so both
-        views are rendered as they are now. A ``written`` summary has to be shorter than what it
-        replaces.
+        views are rendered as they are now. ``shorter``: it has to be, than what it replaces.
+        ``quoted``: see ``Snapshot.folded``.
         """
+        if self._too_late(run):
+            return Status.INTERRUPTED, ""
         budget, now = self.budget, self.budget.conversation.snapshot
         further = now.covered > run.covered
-        new, reason = now.folded(end, summary.strip(), usage, further=further), ""
+        new = now.folded(end, summary.strip(), usage, further=further, quoted=quoted)
+        reason = ""
         if not summary.strip():
             reason = "the model wrote no summary"
-        elif written and budget.render(new.view(end)) >= budget.render(now.view(end)):
-            reason = "the summary is not shorter than what it would replace"
         elif budget.admits_prompt(new.prefix(request=False)) is False:
             reason = "no prompt would fit beside the summary"
+        elif shorter and budget.render(new.view(end)) >= budget.render(now.view(end)):
+            reason = _NOT_SHORTER
         if self._too_late(run):
             return Status.INTERRUPTED, ""
         if reason or new.checkpoint is None:
@@ -474,6 +538,21 @@ def _least(units: list[Unit], now: Snapshot) -> int:
 
 def _figure(tokens: Fraction | None) -> str:
     return "—" if tokens is None else f"~{round(tokens):,}"
+
+
+def _word_for_word(messages: list[Message]) -> str:
+    """The messages as one text: who said it, and the ids that join the calls and their results."""
+    texts = []
+    for message in messages:
+        answered = message.get("tool_call_id")
+        calls = [
+            f"{call['id']}: {call['function']['name']}({call['function']['arguments']})"
+            for call in message.get("tool_calls") or ()
+        ]
+        said = [message["content"]] if message.get("content") else []
+        who = f"{message['role']} ({answered})" if answered else message["role"]
+        texts.append("\n".join([f"{who}:", *said, *calls]))
+    return "\n\n".join(texts)
 
 
 def _is_line(text: str) -> bool:

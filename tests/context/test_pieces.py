@@ -15,7 +15,9 @@ from typing import Any
 import pytest
 
 from ayder_cli.context.facts import ContextOverflow, Limits, Stop
-from tests.context.kit import Ends, Talk, ask, body_chars, calls, filled, part, result, usage, user, window
+from tests.context.kit import (
+    Ends, Talk, ask, body_chars, calls, filled, part, reply, result, usage, user, window,
+)
 
 
 def cut(stop: Stop, *, to: int | None = None, prompt: Any = True, completion: Any = None) -> Any:
@@ -396,6 +398,166 @@ def test_no_note_where_none_fits():
     assert talk.budget.admits_prompt(talk.now.prefix())
 
 
+# ---- what does not fit comes after messages that no summary makes shorter ----------------------
+
+
+def _greeted(system: int = 1000, held: int = 0) -> Talk:
+    """A conversation that begins with "Hi" and "Hello!", behind a checkpoint of ``held`` tokens."""
+    talk = Talk(system, 4096)
+    if held:
+        talk.says(900)
+        talk.folds(held)
+    ask(talk.conversation, "Hi")
+    talk.conversation.accept_request()
+    talk.conversation.append(reply("Hello!"))
+    talk.conversation.close_request()
+    return talk
+
+
+@pytest.mark.parametrize("way", ["automatic", "manual"])
+def test_what_comes_before_the_note_is_kept(way):
+    """Baseline regression (R13): nothing is folded. The checkpoint there was, the skill and the
+    open request are each in the new one once, and a result still names its call. The request is
+    one of the messages, so it is still there when its turn is over."""
+    module = part("compaction")
+    talk = _greeted(held=60)
+    earlier = talk.now.checkpoint.summary
+    skill = "How to tidy up."
+    talk.conversation.append(user(f"{skill} Now."), load=part("conversation").SkillText("tidy", 0, len(skill)))
+    ask(talk.conversation, 'Say "both".\nThen stop.')
+    talk.conversation.accept_request()
+    talk.batch(60, "glob")
+    end, raw = talk.batch(8000, "grep", "read_file") + 1, talk.now.read()
+    talk.answers(600)
+    done = getattr(talk, way)()
+
+    assert done.status is module.Status["STOPPED" if way == "automatic" else "DONE"]
+    assert len(talk.ends()) == 1 and (talk.now.covered, talk.now.read()) == (end, raw)
+    held = talk.now.checkpoint
+    assert held.summary.startswith(f"{earlier}\n\n") and held.summary_usage is None
+    assert held.text.count(skill) == held.text.count('Say "both".\nThen stop.') == 1
+    quoted = held.summary[len(earlier):held.summary.index("[Not summarized")].strip().split("\n\n")
+    result_text = quoted.pop().removeprefix("tool (glob):\n")
+    assert quoted == [
+        "[Messages kept word for word]", "user:\nHi", "assistant:\nHello!",
+        "user:\n[Skill 'tidy'] Now.", 'user:\nSay "both".\nThen stop.',
+        "assistant:\nglob: glob({})",
+    ]
+    assert set(result_text) == {"x"} and "x" * 1000 not in held.text
+    assert "grep(), read_file()" in done.reason and "8,000 tokens" in done.reason
+    assert talk.budget.admits_prompt(talk.now.prefix())
+    talk.conversation.close_request()
+    talk.conversation.refresh()
+    assert talk.now.checkpoint == held
+
+
+def test_a_request_behind_the_checkpoint_stays_pinned():
+    """Baseline regression (R13), in a turn that was folded once: nothing is folded any more."""
+    module = part("compaction")
+    talk = Talk(1000, 4096)
+    asked = ask(talk.conversation, "Read them all.")
+    talk.conversation.accept_request()
+    talk.batch(900, "ls")
+    talk.folds(80)
+    talk.batch(60, "glob")
+    end = talk.batch(8000) + 1
+    talk.answers(600)
+    assert talk.automatic().status is module.Status.STOPPED
+    held = talk.now.checkpoint
+    assert (held.covered, held.pinned) == (end, asked) and "assistant:\nglob: glob({})" in held.text
+    assert held.text.count("Read them all.") == 1
+
+
+def test_an_idle_fold_passes_over_each():
+    """Baseline regression (R13): it ends at the first greeting. No bound but the messages."""
+    module = part("compaction")
+    talk = _greeted()
+    talk.batch(8000, "grep")
+    talk.asks(10, accepted=True)
+    talk.says(10)
+    end = talk.batch(6000, "read_file") + 1
+    talk.answers(300, 900)
+    done = talk.manual()
+    assert (done.status, talk.now.covered, talk.ends()) == (module.Status.DONE, end, [2, end - 2])
+    summary = talk.now.checkpoint.summary
+    assert summary.index("Hello!") < summary.index("~8,000") < summary.index("~6,000")
+
+
+def _only_the_instruction(talk: Talk) -> None:
+    talk.says(3040)
+    talk.answers(300)
+
+
+def _cut_by_the_cap_before(talk: Talk) -> None:
+    talk.says(1900)
+    talk.says(100)
+    talk.budget.caps = part("budget").Caps(output=1200)
+    talk.answers(cut(Stop.OUTPUT_CAP, completion=1200), 300)
+
+
+def _no_limit_known(talk: Talk) -> None:
+    talk.conversation.retarget(("p", "other"))
+    talk.batch(8000)
+    talk.answers(refusal(), 300)
+
+
+def _not_counted(talk: Talk) -> None:
+    talk.switches(4096)
+    talk.batch(8000)
+    talk.answers(lambda chars: part("compaction").Summary("s" * 1200))
+
+
+def _none_too_long_alone(talk: Talk) -> None:
+    for name in ("a", "b", "c", "d", "e", "f"):
+        talk.batch(2000, name)
+    talk.answers(300)
+
+
+def _what_was_just_asked(talk: Talk) -> None:
+    talk.asks(8000)
+    talk.answers(300)
+
+
+@pytest.mark.parametrize("way", ["automatic", "manual"])
+@pytest.mark.parametrize("build", [
+    _only_the_instruction, _cut_by_the_cap_before, _no_limit_known, _not_counted,
+    _none_too_long_alone, _what_was_just_asked,
+])
+def test_nothing_is_passed_over_without_proof(build, way):
+    """Preservation (R13): the summary was not shorter, and the figures do not show that one of the
+    messages after it is too long for the context by itself."""
+    module = part("compaction")
+    talk = _greeted()
+    talk.conversation.measure(usage(1000, 100), 4000, talk.conversation.revision)
+    build(talk)
+    before, script = talk.now.view(), len(talk.model.script)
+    done = getattr(talk, way)()
+    if done is None:  # nothing is over a line that nobody knows, or that no fold helps with
+        assert build in (_no_limit_known, _what_was_just_asked)
+        return
+    assert (done.status, done.folded) == (module.Status.FAILED, 0)
+    assert done.reason == "the summary is not shorter than what it would replace"
+    assert (talk.now.view(), len(talk.ends())) == (before, script)
+
+
+@pytest.mark.parametrize("way", ["automatic", "manual"])
+@pytest.mark.parametrize("held", [0, 60])
+def test_no_note_where_what_comes_before_it_takes_the_room(held, way):
+    """Baseline regression (R13): the reason names what does not fit, not the greeting."""
+    module = part("compaction")
+    talk = _greeted(held=held)
+    talk.asks(20, accepted=True)
+    talk.says(3070 - held)  # fits with the question before it
+    talk.batch(8000)
+    before = talk.now
+    talk.answers(600)
+    done = getattr(talk, way)()
+    assert (done.status, done.folded, len(talk.ends())) == (module.Status.STOPPED, 0, 1)
+    assert (talk.now.checkpoint, talk.now.view()) == (before.checkpoint, before.view())
+    assert "read_file" in done.reason and "8,000 tokens" in done.reason
+    assert "no prompt would fit" in done.reason
+
+
 # ---- between two pieces, and before the first --------------------------------------------------
 
 
@@ -506,6 +668,12 @@ def _supplied(summary: str) -> Any:
     return way
 
 
+def _passes_over(talk: Talk) -> Any:
+    talk.conversation.accept_request()
+    talk.batch(8000)
+    return talk.automatic()
+
+
 @pytest.mark.parametrize("how", Ends.HOW)
 @pytest.mark.parametrize(
     ("tokens", "way", "answers"),
@@ -516,6 +684,7 @@ def _supplied(summary: str) -> Any:
         pytest.param(8000, Talk.manual, [], id="note"),
         pytest.param(3000, Talk.automatic, [300], id="automatic"),
         pytest.param(3000, Talk.automatic, [3500], id="longer-than-before"),
+        pytest.param(10, _passes_over, [300], id="passes-over"),
     ],
 )
 def test_nothing_changes_after_any_measurement_that_ends_the_turn(tokens, way, answers, how):
