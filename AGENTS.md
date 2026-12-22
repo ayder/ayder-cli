@@ -92,7 +92,8 @@ ayder-cli/
 │   │   ├── conversation.py     # Conversation: raw messages, checkpoint, what the model is sent
 │   │   ├── budget.py           # Budget: size of a request, limits, when to compact
 │   │   ├── settlement.py       # Which tool results and skills fit in the context
-│   │   └── compaction.py       # Compactor: a summary takes the place of older messages
+│   │   ├── compaction.py       # Compactor: a summary takes the place of older messages
+│   │   └── recovery.py         # Requests: checks before a request, one recovery from a refusal
 │   │
 │   ├── agents/                 # Multi-agent system
 │   │   ├── definition.py       # AgentDefinition (files and session agents)

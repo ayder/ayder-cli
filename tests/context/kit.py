@@ -9,6 +9,7 @@ characters a token, which ``calibrate`` measures, ``filled(…, 400)`` adds exac
 
 from __future__ import annotations
 
+import asyncio
 import importlib
 import importlib.util
 import json
@@ -142,3 +143,92 @@ def answered(conversation: Any, text: str) -> int:
     index = conversation.append(reply(text))
     conversation.close_request()
     return index
+
+
+class Talk:
+    """A conversation built from sizes, with a model that follows a script."""
+
+    def __init__(
+        self, system: int, limit: int | None = None, *, cap: int | None = None,
+        counted: bool = True,
+    ) -> None:
+        self.conversation = part("conversation").Conversation(system_of(4 * system), ("p", "m"))
+        budget = part("budget")
+        self.budget = budget.Budget(self.conversation, body_chars, budget.Caps(output=cap))
+        self.model = Model()
+        self.folding = compactor(self.conversation, self.model, budget=self.budget)
+        if counted:
+            calibrate(self.conversation)
+        if limit:
+            self.conversation.learn(window(limit))
+
+    @property
+    def now(self) -> Any:
+        return self.conversation.snapshot
+
+    @property
+    def size(self) -> float:
+        return body_chars(self.now.view()) / 4
+
+    def asks(self, tokens: int, *, accepted: bool = False) -> int:
+        index = ask(self.conversation, filled(user(""), 4 * tokens)["content"])
+        if accepted:
+            self.conversation.accept_request()
+        return index
+
+    def says(self, tokens: int) -> int:
+        """A reply that ends its turn."""
+        self.conversation.close_request()
+        return self.conversation.append(filled(reply(""), 4 * tokens))
+
+    def batch(self, tokens: int, *names: str) -> int:
+        """Calls with their results, the last of which holds what is left of ``tokens``."""
+        names = names or ("read_file",)
+        messages = [calls(*names), *(result(name, "") for name in names)]
+        used = sum(body_chars([m, m]) - body_chars([m]) for m in messages[:-1])
+        for message in [*messages[:-1], filled(messages[-1], 4 * tokens - used)]:
+            index = self.conversation.append(message)
+        return index
+
+    def folds(self, tokens: int) -> None:
+        """Everything so far is behind a checkpoint of this size."""
+        end = len(self.now)
+        self.conversation.install(self.now.folded(end, self._text(end, tokens)).checkpoint)
+
+    def switches(self, limit: int) -> None:
+        self.conversation.retarget(("p", "smaller"))
+        self.conversation.learn(window(limit))
+
+    def ends(self) -> list[int]:
+        """Up to which message each summary request went."""
+        return [end for end, _ in self._asked]
+
+    def answers(self, *items: Any) -> None:
+        """What the model says to each summary request: a checkpoint of so many tokens, or an
+        exception, or a function of the size of the request that returns a ``Summary``."""
+        self._asked: list[tuple[int, int]] = []
+
+        def item(answer: Any) -> Any:
+            def given(view: Any) -> Any:
+                now, size = self.now, body_chars(view)
+                end = next(
+                    e for e in range(now.covered + 1, len(now) + 1) if now.view(e) == view[:-1]
+                )
+                self._asked.append((end, -(-size // 4)))
+                if isinstance(answer, int):
+                    counted = usage(size, 4, request_chars=4 * size)  # four characters each
+                    return part("compaction").Summary(self._text(end, answer), counted)
+                return answer(size) if callable(answer) else answer
+            return given
+
+        self.model.script = [item(answer) for answer in items]
+
+    def _text(self, end: int, tokens: int) -> str:
+        empty = self.now.folded(end, "").view(end)
+        return "s" * (4 * tokens - body_chars(empty) + body_chars(self.now.view()[:1]))
+
+    def automatic(self) -> Any:
+        return asyncio.run(self.folding.automatic())
+
+    def manual(self) -> Any:
+        return asyncio.run(self.folding.manual())

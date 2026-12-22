@@ -137,6 +137,8 @@ class Snapshot:
     served: Served = Served()
     progress: Progress = Progress()
     limits_seen: Limited = (None, None)
+    # What a fold replaced that took in the pending request: a refusal brings it back.
+    replaced: tuple[Checkpoint | None, Progress] | None = None
 
     def __len__(self) -> int:
         return len(self._raw)
@@ -247,6 +249,15 @@ class Snapshot:
         fewer = replace(self, deactivated=self.deactivated | frozenset(loads))
         return fewer._frozen(fewer.checkpoint) if fewer.checkpoint else fewer
 
+    def unstaged(self) -> Snapshot:
+        """This conversation without a fold that holds the pending request."""
+        if self.replaced is None:
+            return self
+        held, progress = self.replaced
+        before = replace(self, checkpoint=held, progress=progress, replaced=None)
+        # A skill may have been unloaded since.
+        return before._frozen(held) if held else before
+
     def _frozen(self, checkpoint: Checkpoint) -> Snapshot:
         """This conversation with ``checkpoint``, its text written anew from what it holds."""
         parts = [_SUMMARY.format(checkpoint.summary)]
@@ -317,7 +328,7 @@ class Conversation:
         changes: dict[str, Any] = {"_raw": (*now._raw, _copy(message))}
         if request:
             changes["requests"] = MappingProxyType({**now.requests, index: request})
-            changes |= {"latest": index, "stage": Stage.PENDING}
+            changes |= {"latest": index, "stage": Stage.PENDING, "replaced": None}
             changes["progress"] = replace(now.progress, hard_failed_key=None)
         if load:
             changes["loads"] = MappingProxyType({**now.loads, index: load})
@@ -353,23 +364,32 @@ class Conversation:
     def accept_request(self) -> None:
         """The server answered the open turn."""
         if self._now.stage is Stage.PENDING:
-            self._set(stage=Stage.ACCEPTED)
+            self._set(stage=Stage.ACCEPTED, replaced=None)
 
     def close_request(self) -> None:
-        self._set(stage=Stage.CLOSED)
+        self._set(stage=Stage.CLOSED, replaced=None)
 
     def exclude_request(self) -> None:
-        """Leave the pending request out of the view, a skill in the same message included."""
+        """Leave the pending request out of the view, a skill in the same message included. A
+        fold that holds it is undone, here and in the next two."""
         self._drop_request(whole=True)
 
     def abandon_request(self) -> None:
         """The user took the pending request back. A skill in the same message stays."""
         self._drop_request(whole=self._now.latest not in self._now.loads)
 
+    def unstage(self) -> None:
+        """Undo a fold that holds the pending request, which the server refused."""
+        self._now = self._now.unstaged()
+
     def install(self, checkpoint: Checkpoint) -> None:
         """Put the checkpoint in place. How long the replies were belongs to the time before."""
-        progress = replace(self._now.progress, largest_reply=0)
-        self._set(checkpoint=checkpoint, progress=progress)
+        now = self._now
+        replaced = now.replaced
+        if now.pending is not None and checkpoint.covered > now.pending and replaced is None:
+            replaced = (now.checkpoint, now.progress)
+        progress = replace(now.progress, largest_reply=0)
+        self._set(checkpoint=checkpoint, progress=progress, replaced=replaced)
 
     def refresh(self) -> None:
         """Drop a request the checkpoint still carries although its turn is over. Only a fold
@@ -440,13 +460,14 @@ class Conversation:
         """
         if target == self._now.target:
             return False
-        measured = self._now.measured
+        measured, replaced = self._now.measured, self._now.replaced
         self._set(
             target=target,
             measured=measured and replace(measured, estimated=True),
             served=Served(),
             progress=Progress(),
             limits_seen=(None, None),
+            replaced=replaced and (replaced[0], Progress()),
         )
         self._revision += 1
         return True
@@ -507,9 +528,10 @@ class Conversation:
         self._now = replace(self._now, **changes)
 
     def _drop_request(self, *, whole: bool) -> None:
-        now = self._now
-        if now.pending is None:
+        if self._now.pending is None:
             return
+        self.unstage()
+        now = self._now
         gone = "excluded" if whole else "cancelled"
         self._set(
             **{gone: getattr(now, gone) | {now.pending}}, latest=None, stage=Stage.CLOSED

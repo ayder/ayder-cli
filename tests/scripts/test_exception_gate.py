@@ -380,12 +380,12 @@ def test_full_tree_census_is_frozen():
     # module and one handler: a plugin's own fault inside a lookup.
     # The Claude driver's chat() (Context 1) collects its stream, which logs its
     # own errors: one handler fewer.
-    # context/conversation.py, budget.py, settlement.py and compaction.py
-    # (Context 2, the owner of a conversation and its policy) add four modules
-    # and no broad handler, like every module of that package.
+    # context/conversation.py, budget.py, settlement.py, compaction.py and
+    # recovery.py (Context 2, the owner of a conversation and its policy) add
+    # five modules and no broad handler, like every module of that package.
     code, out = _run()
     assert "broad=127" in out, out
-    assert "files=133/133" in out, out
+    assert "files=134/134" in out, out
     code, out = _run("--expect-broad", "137")
     assert code == 1
     assert "census: found 127" in out

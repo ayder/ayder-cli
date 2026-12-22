@@ -25,6 +25,7 @@ class Trigger(Enum):
 
     HARD = "hard"  # it is longer than the model takes
     ROOM = "room"  # it fits, and a reply beside it may not
+    REFUSED = "refused"  # the server says so
 
 
 @dataclass(frozen=True)

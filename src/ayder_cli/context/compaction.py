@@ -58,6 +58,7 @@ class Status(Enum):
     NOTHING = "nothing"  # there was nothing to fold
     FAILED = "failed"  # no summary that could be used; a request goes out as it is
     STOPPED = "stopped"  # a turn cannot go on: something in the conversation does not fit
+    FULL = "full"  # no request can go out: what every one carries leaves no room for a prompt
     INTERRUPTED = "interrupted"  # cancelled, failed by the provider, or overtaken by a reset
 
 
@@ -79,7 +80,7 @@ class Compaction:
                 return f"Context compacted: {self._sizes}.{self._sentence}"
             case Status.NOTHING:
                 return "There is nothing to compact."
-            case Status.FAILED | Status.STOPPED:
+            case Status.FAILED | Status.STOPPED | Status.FULL:
                 done = f"compacted only in part: {self._sizes}" if self.folded else "not compacted"
                 return f"The context was {done}.{self._sentence}"
             case Status.INTERRUPTED:
@@ -118,6 +119,13 @@ class Compactor:
             return None
         return await self._fold(trigger)
 
+    async def recover(self, refusal: ContextOverflow) -> Compaction | None:
+        """Fold because the server refused the request, or None where a fold cannot help."""
+        fixed = self.budget.size(self.budget.conversation.snapshot.fixed())
+        if not self._units() or (fixed is not None and not self.budget.foldable(fixed)):
+            return None
+        return await self._fold(Trigger.REFUSED, refusal)
+
     async def manual(self) -> Compaction:
         """Fold because the user, or another agent, asked for it."""
         return await self._fold()
@@ -137,12 +145,21 @@ class Compactor:
         self.emit(outcome)
         return outcome
 
-    async def _fold(self, trigger: Trigger | None = None) -> Compaction:
+    def no_room(self) -> str | None:
+        """Why no prompt fits in any request from here on, or None when one does."""
+        budget, now = self.budget, self.budget.conversation.snapshot
+        if budget.admits_prompt(now.prefix(request=False)) is not False:
+            return None
+        return self._what_fills_it(now)
+
+    async def _fold(
+        self, trigger: Trigger | None = None, refusal: ContextOverflow | None = None
+    ) -> Compaction:
         # The room that was missing: an installed summary sets the longest reply back.
         ended, room = self._started(), self.budget.room
         outcome = None
         try:
-            status, reason = await self._folded(trigger)
+            status, reason = await self._folded(trigger, refusal)
             if status is Status.DONE:
                 self.budget.completed(trigger, room)
             outcome = ended(status, reason)
@@ -167,14 +184,19 @@ class Compactor:
 
         return ended
 
-    async def _folded(self, trigger: Trigger | None) -> tuple[Status, str]:
+    async def _folded(
+        self, trigger: Trigger | None, refusal: ContextOverflow | None
+    ) -> tuple[Status, str]:
         """Fold everything there is now, in as many pieces as it takes."""
+        if reason := self.no_room():
+            return self._given_up(trigger, reason, Status.FULL)
         units, revision = self._units(), self.budget.conversation.revision
         if not units:
             return Status.NOTHING, ""
         end, noted = units[-1].end, []
         while units := self._units(end):
-            status, reason = await self._piece(units, trigger, revision)
+            status, reason = await self._piece(units, trigger, revision, refusal)
+            refusal = None
             if status is not Status.DONE:
                 return status, reason
             if reason:
@@ -182,12 +204,17 @@ class Compactor:
         return Status.DONE, "; ".join(noted)
 
     async def _piece(
-        self, units: list[Unit], trigger: Trigger | None, revision: int
+        self,
+        units: list[Unit],
+        trigger: Trigger | None,
+        revision: int,
+        refusal: ContextOverflow | None,
     ) -> tuple[Status, str]:
-        """Fold as many of the ``units`` as one summary request can hold, from the first on."""
+        """Fold as many of the ``units`` as one summary request can hold, from the first on.
+        With a ``refusal``, all of them have just been refused."""
         budget, conversation = self.budget, self.budget.conversation
         least, count = _least(units, conversation.snapshot), len(units)
-        cause: Cause | None = None
+        cause: Cause | None = refusal
         while True:
             if cause is not None:
                 if count == least:
@@ -203,10 +230,10 @@ class Compactor:
                 continue
             try:
                 reply = await self.summarize(request)
-            except ContextOverflow as refusal:
-                if self.stopped() or not conversation.refused(refusal, revision):
+            except ContextOverflow as refused:
+                if self.stopped() or not conversation.refused(refused, revision):
                     return Status.INTERRUPTED, ""
-                cause = refusal
+                cause = refused
                 continue
             # From here to the installation nothing waits: what is checked now still holds then.
             if self.stopped() or conversation.revision != revision:
@@ -232,16 +259,21 @@ class Compactor:
         summary = held.summary if held else ""
         without_it = now.folded(end, summary).prefix(request=False)
         fits = budget.admits_prompt(without_it) is not False
-        if self._cut_by_cap(units, cause) or (fits and not self._proven(units, cause)):
-            return self._given_up(trigger, self._said(cause), stops=trigger is None)
+        if self._cut_by_cap(units, cause) or (
+            fits and not self._proven(units, cause, trigger)
+        ):
+            sends = trigger in (Trigger.HARD, Trigger.ROOM)
+            status = Status.FAILED if sends else Status.STOPPED
+            return self._given_up(trigger, self._said(cause), status)
         if fits:
             for unit in self._notes(units):
                 note = _NOTE.format(unit)
                 if not self._install(end, f"{summary}\n\n[{note[0].upper()}{note[1:]}.]"):
                     return (Status.STOPPED if trigger else Status.DONE), note
         # The next request may be fine all the same, if only the room for a reply was missing.
-        goes_out = trigger is Trigger.ROOM and not self._beyond(now.view())
-        return self._given_up(trigger, self._no_room(now), stops=not goes_out)
+        sends = trigger is Trigger.ROOM and not self.beyond(now.view())
+        status = Status.FAILED if sends else Status.FULL
+        return self._given_up(trigger, self._what_fills_it(now), status)
 
     def _cut_by_cap(self, units: list[Unit], cause: Cause) -> bool:
         """Whether the summary was cut off by a limit on the reply, not by the window."""
@@ -249,25 +281,25 @@ class Compactor:
             return False
         if cause.stop is Stop.OUTPUT_CAP:
             return True
-        if self._beyond(self._alone(units)) or cause.completion_tokens is None:
+        if self.beyond(self._alone(units)) or cause.completion_tokens is None:
             return False
         cap = self.budget.caps.output
         if cap is not None and cause.completion_tokens >= cap:
             return True
         return self._filled_window(cause) is False
 
-    def _proven(self, units: list[Unit], cause: Cause) -> bool:
+    def _proven(self, units: list[Unit], cause: Cause, trigger: Trigger | None) -> bool:
         """Whether the figures show that the context has no room for ``units``."""
         now = self.budget.conversation.snapshot
-        if self._beyond(self._alone(units)):
+        if self.beyond(self._alone(units)):
             return True
         match cause:
             case Usage():
                 return cause.stop is Stop.WINDOW or bool(self._filled_window(cause))
             case ContextOverflow():
-                return now.checkpoint is None or self._beyond(now.view(units[-1].end))
+                return now.checkpoint is None or self.beyond(now.view(units[-1].end))
             case _:
-                return self._beyond(now.view())
+                return trigger is Trigger.REFUSED or self.beyond(now.view())
 
     def _filled_window(self, usage: Usage) -> bool | None:
         """Whether request and reply reached the window. None where a figure is missing."""
@@ -279,17 +311,17 @@ class Compactor:
     def _alone(self, units: list[Unit]) -> list[Message]:
         return self.budget.conversation.snapshot.alone(units[0].start, units[-1].end)
 
-    def _beyond(self, view: list[Message]) -> bool:
+    def beyond(self, view: list[Message]) -> bool:
         """Whether the count of the model in use shows that ``view`` does not fit."""
         left = self.budget.left(view)
         return left is not None and left < 0 and not self.budget.estimated
 
     def _given_up(
-        self, trigger: Trigger | None, reason: str, *, stops: bool = False
+        self, trigger: Trigger | None, reason: str, status: Status = Status.FAILED
     ) -> tuple[Status, str]:
         if trigger:
             self.budget.failed(trigger)
-        return (Status.STOPPED if stops else Status.FAILED), reason
+        return status, reason
 
     def _units(self, end: int | None = None) -> list[Unit]:
         """What can be folded before ``end``. An open request alone cannot: it stays word for
@@ -340,7 +372,7 @@ class Compactor:
                     f"{budget.ceiling:,}-token context"
                 )
 
-    def _no_room(self, now: Snapshot) -> str:
+    def _what_fills_it(self, now: Snapshot) -> str:
         """That what every request carries leaves no room, with the checkpoint named."""
         budget = self.budget
         chars = budget.render(now.prefix(request=False))
