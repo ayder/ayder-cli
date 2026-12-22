@@ -172,6 +172,35 @@ def test_a_receiver_that_ends_the_turn_between_two_calls():
     assert len(turn.loop.cb.of("on_tool_start")) == 1
 
 
+@pytest.mark.parametrize("reply", ["text", "reasoning", "call"])
+@pytest.mark.parametrize("how", ["cancelled", "cleared"])
+def test_a_receiver_that_ends_the_turn_ends_the_stream(how, reply):
+    """Baseline regression: the turn that a receiver ended goes on to wait for the next chunk, and
+    what is shown as running stays so for as long as the server takes."""
+    held = Stall()
+    chunks = {
+        "text": chunk("Hm."), "reasoning": chunk(reasoning="Hm."),
+        "call": chunk(calls=[
+            delta("c1", "read_file", '{"file_path": "a.py"}', index=0),
+            delta("c2", "read_file", '{"file_path": "STALE"}', index=1),
+        ]),
+    }
+    receiver = {"text": "on_assistant_content", "reasoning": "on_thinking_content", "call": "on_tool_start"}
+    turn = Turn(LimitedProvider([chunks[reply], held, chunk("STALE")]))
+    turn.loop.cb.raises[receiver[reply]] = lambda *shown: turn.ends(how)
+
+    async def run() -> None:
+        task, asked = asyncio.create_task(turn.loop.run()), asyncio.create_task(held.entered.wait())
+        await asyncio.wait({task, asked}, return_when=asyncio.FIRST_COMPLETED)
+        assert not held.entered.is_set()
+        await task
+        asked.cancel()
+
+    asyncio.run(run())
+    turn.check(how)
+    assert list(turn.loop.cb.starts_by_key()) == list(turn.loop.cb.completes_by_key())
+
+
 # ---- a retry that nobody waits for ---------------------------------------------------------------
 
 

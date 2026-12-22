@@ -905,6 +905,8 @@ class ChatLoop:
                                                     self._item_started(started[0], started[1], {})
                                                     stage = "internal"
 
+                                        if outdated():  # by a receiver: read no further
+                                            break
                                         stage = "llm"  # the next chunk comes from the provider
                         except ModelSwitched:
                             # The request was not sent. It is made anew, for the other model.
