@@ -291,7 +291,7 @@ class Compactor:
         ceiling = budget.ceiling  # a refusal's is gone once the conversation is cleared
         held, end = now.checkpoint, units[-1].end
         summary = held.summary if held else ""
-        without_it = now.folded(end, summary).prefix(request=False)
+        without_it = now.folded(end, summary, quoted=now.covered).prefix(request=False)
         fits = budget.admits_prompt(without_it) is not False
         if self._cut_by_cap(now, units, cause) or (
             fits and not self._proven(now, units, cause, run)
@@ -300,7 +300,7 @@ class Compactor:
             status = Status.FAILED if sends else Status.STOPPED
             return self._given_up(run, self._said(cause, ceiling), status)
         if fits:
-            status, note = self._noted(run, now, units, summary)
+            status, note = self._noted(run, now, units, summary, now.covered)
             if status is not Status.FAILED:
                 return status, note
         # The next request may be fine all the same, if only the room for a reply was missing.
@@ -328,7 +328,7 @@ class Compactor:
             return self._given_up(run, reason, Status.STOPPED)
         if quote:
             before.append(_QUOTED.format(quote))
-        status, note = self._noted(run, now, excess, "\n\n".join(before), quoted=start)
+        status, note = self._noted(run, now, excess, "\n\n".join(before), start, shorter=True)
         if status is Status.FAILED:
             reason = f"{note}; beside the messages before it, no prompt would fit"
             return self._given_up(run, reason, Status.STOPPED)
@@ -350,19 +350,17 @@ class Compactor:
         return []
 
     def _noted(
-        self, run: _Run, now: Snapshot, units: list[Unit], before: str, *,
-        quoted: int | None = None,
+        self, run: _Run, now: Snapshot, units: list[Unit], before: str, quoted: int, *,
+        shorter: bool = False,
     ) -> tuple[Status, str]:
         """Put ``before`` and a note about the last of ``units`` in the place of all messages up to
-        there. ``before`` may hold those before ``quoted`` word for word. FAILED, with the shortest
-        note, where not even that leaves room for a prompt."""
+        there. ``before`` is the summary there is, with the messages before ``quoted`` word for
+        word. FAILED, with the shortest note, where not even that leaves room for a prompt."""
         note = ""
         for unit in self._notes(now, units):
             note = _NOTE.format(unit)
             text = f"{before}\n\n[{note[0].upper()}{note[1:]}.]"
-            status, _ = self._install(
-                run, units[-1].end, text, shorter=quoted is not None, quoted=quoted or 0
-            )
+            status, _ = self._install(run, units[-1].end, text, shorter=shorter, quoted=quoted)
             if status is Status.INTERRUPTED:
                 return status, ""
             if status is Status.DONE:
@@ -442,7 +440,7 @@ class Compactor:
         usage: Usage | None = None,
         *,
         shorter: bool = False,
-        quoted: int = 0,
+        quoted: int | None = None,
     ) -> tuple[Status, str]:
         """Put ``summary`` in the place of the messages before ``end``, or say why not.
 

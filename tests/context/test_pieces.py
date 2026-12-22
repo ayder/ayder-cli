@@ -585,6 +585,47 @@ def test_no_note_where_what_comes_before_it_takes_the_room(held, way):
     assert "no prompt would fit" in done.reason
 
 
+def test_a_quoted_request_is_not_pinned_by_the_next_note():
+    """Baseline regression (R13): two batches in a row do not fit. The first note's summary quotes
+    the open request, and the second goes on from it. A summary that a model writes afterwards
+    says it anew, so the request is pinned from then on."""
+    module = part("compaction")
+    talk = _greeted()
+    asked = ask(talk.conversation, "Do first and last.")
+    talk.conversation.accept_request()
+    for tokens, name in ((60, "glob"), (8000, "grep"), (8000, "read_file")):
+        end = talk.batch(tokens, name) + 1
+    talk.answers(600)
+    done = talk.manual()
+    held = talk.now.checkpoint
+    assert (done.status, held.covered) == (module.Status.DONE, end)
+    assert held.text.count("Do first and last.") == 1 and held.text.count("[Not summarized") == 2
+
+    end = talk.batch(900, "ls") + 1
+    talk.answers(100)
+    assert talk.manual().status is module.Status.DONE
+    held = talk.now.checkpoint
+    assert (held.covered, held.pinned) == (end, asked)
+    assert held.text.count("Do first and last.") == 1
+
+
+def test_a_pinned_request_stays_pinned_by_two_notes():
+    """Preservation: here a model wrote the summary before them, so nothing quotes the request."""
+    module = part("compaction")
+    talk = Talk(1000, 4096)
+    asked = ask(talk.conversation, "Do first and last.")
+    talk.conversation.accept_request()
+    talk.batch(900, "ls")
+    talk.folds(80)
+    talk.batch(8000, "grep")
+    end = talk.batch(8000, "read_file") + 1
+    talk.answers()
+    assert talk.manual().status is module.Status.DONE
+    held = talk.now.checkpoint
+    assert (held.covered, held.pinned) == (end, asked)
+    assert held.text.count("Do first and last.") == 1
+
+
 def _parts(*parts: Any) -> dict[str, Any]:
     return {"role": "user", "content": list(parts)}
 

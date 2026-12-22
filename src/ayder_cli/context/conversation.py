@@ -273,15 +273,18 @@ class Snapshot:
 
     def folded(
         self, covered: int, summary: str, usage: Usage | None = None, *, further: bool = False,
-        quoted: int = 0,
+        quoted: int | None = None,
     ) -> Snapshot:
         """This conversation with ``summary`` in place of the messages before ``covered``.
-        ``further``: by the compaction that wrote the checkpoint there is. ``quoted``: the
-        messages before this one are in ``summary`` word for word, the open request too."""
-        request = self.open_request
+        ``further``: by the compaction that wrote the checkpoint there is. ``quoted``: the summary
+        there is goes on in this one, with the messages before ``quoted`` word for word."""
+        request, held = self.open_request, self.checkpoint
         pinned = request if request is not None and request < covered else None
-        if pinned is not None and self.covered <= pinned < quoted:
-            pinned = None
+        if pinned is not None and quoted is not None:
+            # A checkpoint pins the open request unless its summary quotes it.
+            before = held is not None and pinned < held.covered and held.pinned is None
+            if before or self.covered <= pinned < quoted:
+                pinned = None
         number = self.compactions + (not further)
         return self._frozen(Checkpoint("", covered, summary, usage, pinned, number))
 
