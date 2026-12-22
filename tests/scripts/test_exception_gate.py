@@ -383,9 +383,11 @@ def test_full_tree_census_is_frozen():
     # context/conversation.py, budget.py, settlement.py, compaction.py and
     # recovery.py (Context 2, the owner of a conversation and its policy) add
     # five modules and no broad handler, like every module of that package.
+    # application/context_runtime.py (Context 2, that engine in a running session)
+    # adds one module and no handler.
     code, out = _run()
     assert "broad=127" in out, out
-    assert "files=134/134" in out, out
+    assert "files=135/135" in out, out
     code, out = _run("--expect-broad", "137")
     assert code == 1
     assert "census: found 127" in out

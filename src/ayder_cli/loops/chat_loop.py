@@ -32,7 +32,7 @@ from ayder_cli.context.facts import ContextOverflow
 from ayder_cli.core.context_manager import ContextManager, truncate_tool_result
 from ayder_cli.core.result import ToolResultText, ToolSuccess
 from ayder_cli.log import emit_event, get_logger
-from ayder_cli.providers.base import _FunctionCall, _ToolCall
+from ayder_cli.providers.base import _FunctionCall, _ToolCall, closing
 from ayder_cli.providers.facts_session import FactsSession
 from ayder_cli.providers.retry import retry_notice
 from ayder_cli.tools.definition import is_parallel_safe
@@ -818,7 +818,7 @@ class ChatLoop:
                         try:
                             # Bound in this coroutine: the driver may wait for the session's lookup.
                             with self.facts.bound():
-                                async with _closing(async_stream):
+                                async with closing(async_stream):
                                     async for chunk in async_stream:
                                         if chunk.usage is not None:
                                             usage_obj = chunk.usage
@@ -1736,16 +1736,6 @@ def _usage_is_usable(usage: object) -> bool:
         return False
     total = usage.get("total_tokens", 0)
     return isinstance(total, int) and not isinstance(total, bool) and total >= 0
-
-
-@contextlib.asynccontextmanager
-async def _closing(stream: Any) -> AsyncIterator[None]:
-    """Close a provider's stream on every exit; a plugin's iterator may have nothing to close."""
-    try:
-        yield
-    finally:
-        if (aclose := getattr(stream, "aclose", None)) is not None:
-            await aclose()
 
 
 def _cancel_count() -> int:

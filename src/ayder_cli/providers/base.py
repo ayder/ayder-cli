@@ -9,8 +9,16 @@ import inspect
 import json
 import re
 from abc import ABC, abstractmethod
-from collections.abc import Awaitable, Callable, Iterable, Iterator, Mapping, Sequence
-from contextlib import contextmanager
+from collections.abc import (
+    AsyncIterator,
+    Awaitable,
+    Callable,
+    Iterable,
+    Iterator,
+    Mapping,
+    Sequence,
+)
+from contextlib import asynccontextmanager, contextmanager
 from dataclasses import dataclass, field
 from typing import List, Dict, Any, AsyncGenerator, Optional
 
@@ -358,6 +366,16 @@ def provider_request_chars(
     if method is None:
         return rendered_chars(messages, tools)
     return method(model, messages, tools, options)
+
+
+@asynccontextmanager
+async def closing(stream: Any) -> AsyncIterator[None]:
+    """Close a provider's stream on every exit; a plugin's iterator may have nothing to close."""
+    try:
+        yield
+    finally:
+        if (aclose := getattr(stream, "aclose", None)) is not None:
+            await aclose()
 
 
 class ProviderUnavailableError(RuntimeError):

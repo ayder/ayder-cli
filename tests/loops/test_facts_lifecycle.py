@@ -63,11 +63,13 @@ class OneSlot(RequestSlots):
 class Body(httpx.AsyncByteStream):
     """A streamed reply that notes when it is closed. A ``parked`` one stops after its text."""
 
-    def __init__(self, trace: list[str], last: dict, parked: asyncio.Event | None) -> None:
-        self._trace, self._last, self._parked = trace, last, parked
+    def __init__(
+        self, trace: list[str], opening: str, last: dict, parked: asyncio.Event | None
+    ) -> None:
+        self._trace, self._opening, self._last, self._parked = trace, opening, last, parked
 
     async def __aiter__(self):
-        yield ndjson(event("well, "))
+        yield ndjson(event(self._opening))
         if self._parked is not None:
             self._parked.set()
             await asyncio.Event().wait()
@@ -81,8 +83,9 @@ class LoadingServer:
     """An Ollama server that loads the model, with a window of 4096, for its first request. Its
     trace has the lookups, the slot and the end of each streamed reply, in order."""
 
-    def __init__(self, monkeypatch, *script, **wrapper) -> None:
+    def __init__(self, monkeypatch, *script, protocol: str = "ollama", **wrapper) -> None:
         self.trace: list[str] = []
+        self.opening = "well, "  # of every reply
         self.parked = asyncio.Event()  # a reply stopped after its text
         self.asked = asyncio.Event()  # the first lookup has arrived
         self.first_lookup, self.refresh = asyncio.Event(), asyncio.Event()  # may be answered
@@ -91,7 +94,7 @@ class LoadingServer:
         self._run: asyncio.Task | None = None  # the task that sends the requests
         self.server = OllamaServer(*map(self._reply, script), ps=self._running).patch(monkeypatch)
         self.provider = wrap(
-            make_provider("ollama", chat_protocol="ollama"), slots=OneSlot(self.trace), **wrapper
+            make_provider("ollama", chat_protocol=protocol), slots=OneSlot(self.trace), **wrapper
         )
 
     def _reply(self, item):
@@ -101,7 +104,7 @@ class LoadingServer:
             if isinstance(item, httpx.Response):
                 return item
             last, parked = (TEXT, self.parked) if item == "parked" else (item, None)
-            return httpx.Response(200, stream=Body(self.trace, last, parked))
+            return httpx.Response(200, stream=Body(self.trace, self.opening, last, parked))
 
         return reply
 

@@ -221,9 +221,9 @@ CHAIN_TALLY: dict[str, int] = {"bind": 6, "opt": 101, "patch": 0}
 # gate's own synthetic fixtures) are exempt: this is a fact about one file.
 FROZEN_TALLY: dict[str, int] = {
     "R-name": 101,
-    "R-id": 41,
-    "R-count": 93,
-    "R-status": 32,
+    "R-id": 43,
+    "R-count": 96,
+    "R-status": 33,
     "R-class": 12,
     "R-path": 25,
     # Both 5-04 deferrals are closed: the two asyncio rows now interpolate the

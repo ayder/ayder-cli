@@ -108,6 +108,7 @@ ayder-cli/
 │   │   └── tool.py             # Main `agent`, `create_agent` and agent-only `report_outcome`
 │   │
 │   ├── application/            # Shared application layer (CLI + TUI)
+│   │   ├── context_runtime.py  # ContextRuntime: the context engine over the model in use
 │   │   ├── execution_policy.py # ExecutionPolicy, PermissionDeniedError
 │   │   ├── message_contract.py # LLM message format contracts
 │   │   ├── runtime_factory.py  # create_runtime() + create_agent_runtime()
