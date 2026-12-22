@@ -26,7 +26,7 @@ from ayder_cli.application.runtime_factory import create_runtime, session_prompt
 from ayder_cli.core.config import Config, load_config_for_provider
 from ayder_cli.core.context import AddedDirectories, PathOutsideSandboxError
 from ayder_cli.core.reasoning import get_effort_label
-from ayder_cli.prompts import build_environment_prompt
+from ayder_cli.prompts import AGENT_RESULTS_UNREAD, build_environment_prompt
 from ayder_cli.diagnostics import install_asyncio_handler
 from ayder_cli.log import get_logger
 from ayder_cli.logging_config import (
@@ -84,8 +84,7 @@ class TurnRequest:
     ``prompt`` says that the message ``prepare`` ends the history with is what the
     user asks for in this turn: all of it (True), or the text it ends with. A cancel
     takes that back while it is unsent. Without it the message stays, as a record
-    of something that happened. ``undo`` does this for a request whose ``prepare``
-    changed more than that.
+    of something that happened. ``undo`` then takes back what else ``prepare`` did.
     """
 
     prepare: Callable[[], None | Awaitable[None]] | None = None
@@ -1264,10 +1263,7 @@ class AyderApp(App):
         if not pending:
             return
         n = len(pending)
-        text = (
-            f"[system] {n} agent result(s) are ready and unread. "
-            'Call agent(action="status") then agent(action="read_result", run_id=...) to collect.'
-        )
+        text = AGENT_RESULTS_UNREAD.format(n=n)
 
         # Defer the append into the request's prepare so ALL self.messages writes
         # are uniformly deferred — a user message submitted just before this nudge
@@ -1354,13 +1350,12 @@ class AyderApp(App):
         at = next((i for i, m in enumerate(self.messages) if m is message), None)
         if at is None or any(m.get("role") == "assistant" for m in self.messages[at:]):
             return
-        if request.undo is not None:
-            request.undo()
-            return
         rest = ""
         if isinstance(request.prompt, str):
             rest = message["content"].removesuffix(request.prompt).rstrip()
         self.messages[at:at + 1] = [{**message, "content": rest}] if rest else []
+        if request.undo is not None:
+            request.undo()
 
     def action_toggle_tools(self) -> None:
         """Ctrl+O: expand (or collapse) every tool and agent item in the chat."""

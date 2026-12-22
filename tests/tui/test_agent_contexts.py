@@ -2,6 +2,7 @@
 
 import asyncio
 import json
+import threading
 
 import httpx2
 import pytest
@@ -10,6 +11,7 @@ from textual.widgets import TextArea
 from ayder_cli.agents.tool import create_agent_handler
 from ayder_cli.core.result import ToolError
 from ayder_cli.providers import provider_orchestrator
+from ayder_cli.tools.builtins import skill as skill_tool
 from ayder_cli.tui.widgets import ChatView
 from tests.agents.test_integration import CREATION, KEPT, calls, create, role
 from tests.agents.test_worktree_isolation import _init_repo, needs_git
@@ -333,16 +335,36 @@ api_key = "k"
 """
 
 
-@pytest.mark.asyncio
-@pytest.mark.parametrize("key", ["escape", "ctrl+c"])
-@pytest.mark.parametrize("meanwhile", [False, True], ids=["nothing-else", "another-run"])
-async def test_a_cancelled_compact_keeps_agent_results(tmp_path, monkeypatch, meanwhile, key):
-    """Baseline regression: the conversation comes back, with the notice of a result to collect,
-    and the result is out of its reach. A run the user started meanwhile belongs to it too."""
+@pytest.fixture
+def claude(monkeypatch):
+    """``await claude(app, pilot, child)`` switches to a Claude profile, whose first request waits
+    for held limits; agents go on with ``child``. Also the server, and what holds the limits."""
     real = provider_orchestrator.create
     limits = HeldModels(anthropic_model(max_tokens=64000))
     server = ChatServer(httpx2, lambda body: stream_ok("anthropic"), listing=limits)
     patch_anthropic(monkeypatch, server)
+
+    async def switch(app, pilot, child):
+        monkeypatch.setattr(provider_orchestrator, "create", real)
+        await _command(app, pilot, "/provider claude")
+        monkeypatch.setattr(provider_orchestrator, "create", lambda cfg: child)
+
+    return switch, server, limits
+
+
+async def _compact_waits(app, pilot) -> asyncio.Task:
+    app._handle_command("/compact")
+    await until(pilot, lambda: app._run_task and app.chat_loop.facts.is_waiting(app._run_task))
+    return app._run_task
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("key", ["escape", "ctrl+c"])
+@pytest.mark.parametrize("meanwhile", [False, True], ids=["nothing-else", "another-run"])
+async def test_a_cancelled_compact_keeps_agent_results(tmp_path, monkeypatch, claude, meanwhile, key):
+    """Baseline regression: the conversation comes back, with the notice of a result to collect,
+    and the result is out of its reach. A run the user started meanwhile belongs to it too."""
+    switch, server, limits = claude
     second = Stall()
     child = ScriptedProvider([chunk("the finding")], [second, chunk("another finding")])
     env, app = project(tmp_path, monkeypatch, child)
@@ -352,15 +374,12 @@ async def test_a_cancelled_compact_keeps_agent_results(tmp_path, monkeypatch, me
     async with app.run_test() as pilot:
         await _submit(app, pilot, "/agent a inspect")
         await wait_for_child(app, pilot, 1)
-        monkeypatch.setattr(provider_orchestrator, "create", real)
-        await _command(app, pilot, "/provider claude")
-        monkeypatch.setattr(provider_orchestrator, "create", lambda cfg: child)
+        await switch(app, pilot, child)
         before, runs = app.messages.copy(), reg.snapshot()
         assert [(run["run_id"], run["status"]) for run in runs] == [(1, "done")]
         assert any("unread" in str(message["content"]) for message in before[1:])
 
-        app._handle_command("/compact")
-        await until(pilot, lambda: app._run_task and app.chat_loop.facts.is_waiting(app._run_task))
+        await _compact_waits(app, pilot)
         assert app.messages != before
         try:
             if meanwhile:
@@ -378,6 +397,99 @@ async def test_a_cancelled_compact_keeps_agent_results(tmp_path, monkeypatch, me
         if meanwhile:
             await wait_for_child(app, pilot, 2)
             assert reg.read_result(2)["result"] == "another finding"
+
+
+def _notices(messages: list[dict]) -> list[int]:
+    """Where the messages ask the model to collect agent results."""
+    return [i for i, m in enumerate(messages) if "ready and unread" in str(m["content"])]
+
+
+@pytest.mark.asyncio
+async def test_a_cancelled_compact_keeps_a_later_generation(tmp_path, monkeypatch, claude):
+    """Baseline regression: a skill whose load outlived its cancelled turn starts a generation
+    while /compact waits, and cancelling /compact undoes that one too: a result that was out of
+    reach is back. The conversation returns, and no longer asks for it."""
+    switch, server, limits = claude
+    loop, change = asyncio.get_running_loop(), skill_tool._after_change
+    loading, loaded, release = asyncio.Event(), asyncio.Event(), threading.Event()
+
+    def held_change(app):
+        loop.call_soon_threadsafe(loading.set)
+        release.wait()
+        change(app)
+        loop.call_soon_threadsafe(loaded.set)
+
+    monkeypatch.setattr(skill_tool, "_after_change", held_change)
+    child = ScriptedProvider([chunk("the finding")], [chunk("another finding")])
+    main = ScriptedProvider(
+        [chunk("noted")], [calls(("skill", {"action": "load", "name": "alpha"}))]
+    )
+    env, app = project(tmp_path, monkeypatch, child, main, skill=True)
+    env.cfg.write_text(env.cfg.read_text() + CLAUDE)
+    role(env.work / ".ayder/agents")
+    reg = app._agent_registry
+    try:
+        async with app.run_test() as pilot:
+            await _submit(app, pilot, "/agent a inspect")
+            await wait_for_child(app, pilot, 1)
+            app.request_turn(lambda: app.messages.append({"role": "user", "content": "use alpha"}))
+            await loading.wait()
+            await pilot.press("ctrl+c")
+            await _settle(app, pilot)
+            await switch(app, pilot, child)
+            before = app.messages.copy()
+            notice, = _notices(before)
+
+            compact = await _compact_waits(app, pilot)
+            release.set()
+            await loaded.wait()
+            generation = reg.current_generation
+            app._handle_command("/agent a again")
+            await reg._runs[2].done_event.wait()
+            assert [run["run_id"] for run in reg.snapshot()] == [2]
+
+            await pilot.press("escape")
+            await until(pilot, lambda: app._run_task not in (None, compact))  # tells of run 2
+
+            assert reg.current_generation == generation
+            assert [run["run_id"] for run in reg.snapshot()] == [2]
+            assert reg.read_result(1) is None
+            restored, added = app.messages[:len(before)], app.messages[len(before):]
+            assert [i for i, m in enumerate(restored) if m != before[i]] == [notice]
+            assert (_notices(restored), _notices(added), len(added)) == ([], [0], 1)
+            assert (server.chats, reg.read_result(2)["result"]) == ([], "another finding")
+            limits.release.set()
+            await _settle(app, pilot)
+    finally:
+        release.set()
+        limits.release.set()
+
+
+@pytest.mark.asyncio
+async def test_a_cancelled_compact_restores_nothing_cleared(tmp_path, monkeypatch, claude):
+    """Baseline regression: a session that was cleared under the waiting /compact comes back with
+    its result. /clear itself waits for the turn, so the test clears the registry directly."""
+    switch, server, limits = claude
+    child = ScriptedProvider([chunk("the finding")])
+    env, app = project(tmp_path, monkeypatch, child)
+    env.cfg.write_text(env.cfg.read_text() + CLAUDE)
+    role(env.work / ".ayder/agents")
+    reg = app._agent_registry
+    async with app.run_test() as pilot:
+        await _submit(app, pilot, "/agent a inspect")
+        await wait_for_child(app, pilot, 1)
+        await switch(app, pilot, child)
+        await _compact_waits(app, pilot)
+        try:
+            assert await reg.clear_session() is None
+            reg.new_generation()
+            await pilot.press("escape")
+            await _settle(app, pilot)
+
+            assert (reg.snapshot(), reg.read_result(1)) == ([], None)
+            assert (server.chats, [m["role"] for m in app.messages]) == ([], ["system"])
+        finally:
+            limits.release.set()
 
 
 @pytest.mark.asyncio

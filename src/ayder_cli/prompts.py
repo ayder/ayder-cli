@@ -215,6 +215,15 @@ TASK_EXECUTION_ALL_PROMPT_TEMPLATE = """Find all pending tasks with `task(action
 If you encounter errors, fix them and continue. Only stop when all tasks are marked as done."""
 
 
+# What the app tells the model when agents have finished, and what stands in its place once the
+# conversation can no longer reach their results.
+AGENT_RESULTS_UNREAD = (
+    "[system] {n} agent result(s) are ready and unread. "
+    'Call agent(action="status") then agent(action="read_result", run_id=...) to collect.'
+)
+AGENT_RESULTS_GONE = "[system] Agent results were ready here. They can no longer be read."
+
+
 # =============================================================================
 # CONVERSATION MANAGEMENT PROMPTS
 # =============================================================================

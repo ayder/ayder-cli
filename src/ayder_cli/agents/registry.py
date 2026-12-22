@@ -12,7 +12,9 @@ from __future__ import annotations
 import asyncio
 import atexit
 import copy
+import itertools
 import json
+import threading
 import time
 import uuid
 from typing import Any, Callable
@@ -195,6 +197,10 @@ class AgentRegistry:
         self._run_counter: int = 0
         self._runs: dict[int, AgentRun] = {}
         self._current_generation: int = 0
+        # No number is given twice, also after one was taken back. The lock is for the skill tool,
+        # which starts a generation from its worker thread.
+        self._generations = itertools.count(1)
+        self._generation_lock = threading.RLock()
         self._settled: dict[str, str] = {}
         self._provider_failures: dict[str, str] = {}
         self._session_worktrees: dict[str, Checkout] = {}
@@ -239,23 +245,33 @@ class AgentRegistry:
         """Bump the conversation generation and reset display status.
         Does NOT drop _runs: active agents keep running and are simply filtered
         out of delivery (snapshot/read/nudge) for the new conversation."""
-        self._current_generation += 1
-        self._settled = {}
+        with self._generation_lock:
+            generation = self._current_generation = next(self._generations)
+            self._settled = {}
         logger.debug("agent generation -> {} (settled reset; {} run(s) retained)",
                      self._current_generation, len(self._runs))
-        return self._current_generation
+        return generation
 
-    def revocable_generation(self) -> Callable[[], None]:
+    def revocable_generation(self) -> Callable[[], bool]:
         """Start a new generation, and return the function that takes this back: the earlier
-        conversation goes on, with its runs and with every run dispatched since."""
-        earlier, settled = self._current_generation, self._settled
-        self.new_generation()
+        conversation goes on, with its runs and with those dispatched since.
 
-        def revoke() -> None:
-            for run in self._runs.values():
-                run.generation = min(run.generation, earlier)
-            self._current_generation = earlier
-            self._settled = {**settled, **self._settled}
+        That function changes nothing and returns False once the generation is no longer the
+        current one, because another followed or it was taken back, or the session was cleared."""
+        with self._generation_lock:
+            earlier, settled, epoch = self._current_generation, self._settled, self.clear_epoch
+            provisional = self.new_generation()
+
+        def revoke() -> bool:
+            with self._generation_lock:
+                if (self._current_generation, self.clear_epoch) != (provisional, epoch):
+                    return False
+                for run in self._runs.values():
+                    if run.generation == provisional:
+                        run.generation = earlier
+                self._current_generation = earlier
+                self._settled = {**settled, **self._settled}
+                return True
 
         return revoke
 
@@ -1086,7 +1102,8 @@ class AgentRegistry:
 
     async def clear_session(self) -> ToolError | None:
         """Reset session-owned state after all users of its scratch have left."""
-        self.clear_epoch += 1
+        with self._generation_lock:
+            self.clear_epoch += 1
         try:
             await self.stop_and_settle()
             await self._destroy_idle.wait()

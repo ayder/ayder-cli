@@ -17,6 +17,7 @@ from ayder_cli.core.context import ProjectContext
 from ayder_cli.core.reasoning import get_effort_label
 from ayder_cli.log import LOG_LEVELS, get_logger
 from ayder_cli.logging_config import setup_logging
+from ayder_cli.prompts import AGENT_RESULTS_GONE, AGENT_RESULTS_UNREAD
 import openai
 
 from ayder_cli.providers import evren, provider_orchestrator, ProviderUnavailableError
@@ -607,6 +608,18 @@ def handle_logging(app: AyderApp, args: str, chat_view: ChatView) -> None:
     )
 
 
+def _withdraw_result_notices(messages: list[dict]) -> list[dict]:
+    """``messages`` where no notice asks for agent results any more. Each keeps its place, because
+    the model has answered it."""
+    asks = AGENT_RESULTS_UNREAD.partition("{n}")[2]
+    return [
+        {**message, "content": AGENT_RESULTS_GONE}
+        if message.get("role") == "user" and str(message.get("content")).endswith(asks)
+        else message
+        for message in messages
+    ]
+
+
 def handle_compact(app: AyderApp, args: str, chat_view: ChatView) -> None:
     """Handle /compact command."""
     from ayder_cli.prompts import COMPACT_COMMAND_PROMPT_TEMPLATE
@@ -630,10 +643,11 @@ def handle_compact(app: AyderApp, args: str, chat_view: ChatView) -> None:
     chat_view.add_system_message("Compacting: summarize → save → clear → load")
     prepared = False
     earlier: list[dict] = []
-    revoke: Callable[[], None] | None = None
+    revoke: Callable[[], bool] | None = None
+    clears = 0
 
     def _prepare() -> None:
-        nonlocal prepared, revoke
+        nonlocal prepared, revoke, clears
         if blocked():
             return
         earlier.extend(app.messages)
@@ -662,14 +676,18 @@ def handle_compact(app: AyderApp, args: str, chat_view: ChatView) -> None:
         )
         app.messages.append({"role": "user", "content": compact_prompt})
         if registry is not None:
+            clears = registry.clear_epoch
             revoke = registry.revocable_generation()
         prepared = True
 
     def _undo() -> None:
-        """The conversation goes on uncompacted, and its agent results stay within reach."""
-        app.messages[:] = earlier
-        if revoke is not None:
-            revoke()
+        """The conversation goes on uncompacted, with its agent results within reach. If a skill
+        change has put them out of reach meanwhile, their notices go. A session that was cleared
+        meanwhile gets nothing back."""
+        if registry is None or revoke is None or revoke():
+            app.messages[:] = earlier
+        elif registry.clear_epoch == clears:
+            app.messages[:] = _withdraw_result_notices(earlier)
 
     app.request_turn(prepare=_prepare, run_loop=lambda: prepared, prompt=True, undo=_undo)
 
