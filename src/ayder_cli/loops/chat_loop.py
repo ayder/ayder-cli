@@ -936,6 +936,14 @@ class ChatLoop:
                             end.unsettled = list(normalized_tool_calls)
                             reply_saved = True
 
+                        if final_content or normalized_tool_calls or final_reasoning:
+                            # Published with the history, before the callbacks and the tools, which
+                            # may read it or fail. The record is replaced whole: nothing of an
+                            # earlier reply stays in it.
+                            self.facts.record_reply(
+                                admitted.epoch, reply_facts, admitted.reply_revision
+                            )
+
                         # The loop's own telemetry is fallible (a sink can raise), so it comes after
                         # the complete reply is in history and its calls are held for settlement
                         # (R3b): a failing event then fails the turn, not the reply.
@@ -969,12 +977,6 @@ class ChatLoop:
                                 "llm",
                             )
                             return
-
-                        # Published before the callbacks and the tools, which may read it. The
-                        # record is replaced whole: nothing of an earlier reply stays in it.
-                        self.facts.record_reply(
-                            admitted.epoch, reply_facts, admitted.reply_revision
-                        )
 
                         # 3. Process final response metadata and token counting (D4)
                         if usage_obj is None:

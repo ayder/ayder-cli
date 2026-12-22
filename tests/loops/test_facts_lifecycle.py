@@ -289,6 +289,32 @@ async def test_reply_before_tool_and_fresh_each_iteration():
 
 
 @pytest.mark.asyncio
+async def test_a_reply_is_known_to_its_first_callback():
+    """Baseline regression: the callback that closes a reply's reasoning still reads the reply
+    before, and one that fails there leaves that one on record."""
+    asks = chunk(calls=[delta("c1", "read_file", '{"file_path": "a.py"}')])
+    asks.facts = Usage(100, 5, None, None, None)
+    answer = [chunk("done"), chunk(reasoning="and one more thought")]
+    answer[-1].facts = Usage(300, 9, None, None, None)
+    seen = []
+
+    def stop() -> None:
+        reply = loop.facts.snapshot.reply
+        seen.append((loop.messages[-1]["role"], reply and reply.prompt_tokens))
+        if loop.messages[-1].get("content") == "done":
+            raise RuntimeError("no screen")
+
+    loop = make_loop(
+        ScriptedProvider([asks], answer), callbacks=RecordingCallbacks(raises={"on_thinking_stop": stop})
+    )
+    await loop.run()
+
+    assert (loop.outcome.status, loop.outcome.stage) == ("failed", "ui")
+    assert seen[-1] == ("assistant", 300)
+    assert loop.facts.snapshot.reply.prompt_tokens == 300
+
+
+@pytest.mark.asyncio
 @pytest.mark.parametrize("driver", ["openai", "deepseek"])
 @pytest.mark.parametrize("prepare", [lambda inner: inner, wrap], ids=["bare", "wrapped"])
 async def test_leaving_a_reply_closes_its_response(monkeypatch, driver, prepare):
