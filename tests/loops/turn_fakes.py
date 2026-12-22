@@ -17,10 +17,12 @@ import asyncio
 import copy
 import threading
 from types import SimpleNamespace
+from math import ceil
 from typing import Any, Awaitable, Callable
 
+from ayder_cli.context.facts import Limits, Usage
 from ayder_cli.loops.chat_loop import ChatLoop, ChatLoopConfig
-from ayder_cli.providers.base import NormalizedStreamChunk, ToolCallDef
+from ayder_cli.providers.base import NormalizedStreamChunk, ToolCallDef, rendered_chars
 from tests.conversations import conversation, history
 
 DEFAULT_PERMISSIONS = frozenset({"r", "w", "x", "http"})
@@ -110,6 +112,45 @@ class ScriptedProvider:
                 await item.release.wait()
                 continue
             yield item
+
+
+class CountingProvider(ScriptedProvider):
+    """Also counts as a server does, from request ``counts_from`` on: a token for every four
+    characters, and 500 for each reply. Whoever asks for its limits waits until ``serve`` names
+    the window."""
+
+    REPLY = 500
+
+    def __init__(self, *iterations: list[Any], counts_from: int = 0) -> None:
+        super().__init__(*iterations)
+        self._counts_from = counts_from
+        self._served: Limits | None = None
+        self._known = asyncio.Event()
+
+    def serve(self, window: int) -> None:
+        self._served = Limits(window, None, None, {"window": "model list"})
+        self._known.set()
+
+    async def limits(self, model: str) -> Limits:
+        await self._known.wait()
+        return self._served
+
+    async def stream_with_tools(self, messages, model=None, tools=None, options=None, verbose=False):
+        tokens = ceil(rendered_chars(messages, tools) / 4)
+        async for item in super().stream_with_tools(messages, model, tools, options, verbose):
+            yield item
+        if self.calls > self._counts_from:
+            yield NormalizedStreamChunk(
+                facts=Usage(tokens, self.REPLY, None, None, None, request_chars=4 * tokens)
+            )
+
+
+def window_with(loop: ChatLoop, space: int) -> int:
+    """The window that leaves ``space`` tokens for the results of the batch that ``loop`` runs,
+    beside what no fold can take away and the room for a reply."""
+    now = loop.conversation.snapshot
+    size = loop.context.budget.size([*now.prefix(), now.view()[-1]])
+    return ceil(size) + CountingProvider.REPLY + space
 
 
 # -- Recording callbacks -------------------------------------------------------

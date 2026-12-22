@@ -68,7 +68,7 @@ def execute_tool(
         hook_manager: Manages middleware and callbacks.
         project_ctx: Project context for path sandboxing.
         process_manager: Optional process manager injected for shell tools.
-        app: Optional TUI app handle injected for the skill tool.
+        app: Optional TUI app handle, for a tool that asks for it.
         web_state: Optional per-agent fetch_web state (cookie jar, scratch dir).
         read_facts: Optional reader of the session's model limits and last reply.
         read_conversation: Optional reader of the session's conversation.

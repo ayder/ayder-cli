@@ -105,7 +105,7 @@ def _call(key, call_id=None, name="read_file"):
 
 def _chat(registry, callbacks, permissions=frozenset({"r"})):
     return ChatLoop(
-        llm=None, registry=registry, conversation=conversation([]),
+        llm=None, registry=registry, conversation=conversation([{"role": "user", "content": "go"}]),
         config=ChatLoopConfig(permissions=set(permissions)),
         callbacks=callbacks,
     )
@@ -395,7 +395,7 @@ def test_normal_batch_history_unchanged():
         await chat._execute_tool_calls([_call("a"), _call("b")])
 
     _scenario(body)
-    assert history(chat) == [
+    assert history(chat)[1:] == [
         {"role": "tool", "tool_call_id": "id_a", "name": "read_file",
          "content": "result:a"},
         {"role": "tool", "tool_call_id": "id_b", "name": "read_file",

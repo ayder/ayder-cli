@@ -105,7 +105,7 @@ def _setup(permissions):
     registry = _Registry()
     cb = _Callbacks(registry.log)
     chat = ChatLoop(
-        llm=None, registry=registry, conversation=conversation([]),
+        llm=None, registry=registry, conversation=conversation([{"role": "user", "content": "go"}]),
         config=ChatLoopConfig(permissions=set(permissions)),
         callbacks=cb,
     )

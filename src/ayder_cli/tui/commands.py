@@ -13,6 +13,7 @@ from pathlib import Path
 from typing import TYPE_CHECKING, Any, Callable
 
 from ayder_cli.context.conversation import SkillText
+from ayder_cli.context.settlement import load_refusal
 from ayder_cli.core.config import list_provider_profiles, load_config_for_provider
 from ayder_cli.core.context import ProjectContext
 from ayder_cli.core.reasoning import get_effort_label
@@ -24,7 +25,6 @@ from ayder_cli.providers import evren, provider_orchestrator, ProviderUnavailabl
 from ayder_cli.application.runtime_factory import _maybe_wrap_with_retry, apply_skill_setting
 from ayder_cli.core.result import ToolError
 from ayder_cli.core.skills import SkillInfo, render_skill_block, unload_notice
-from ayder_cli.tools.builtins.skill import _after_change
 from ayder_cli.tui.config_wizard import ConfigWizardScreen
 from ayder_cli.tui.screens import (
     AgentListScreen,
@@ -995,6 +995,13 @@ def _load_skill_for_user(
     if isinstance(block, ToolError):
         chat_view.add_system_message(str(block))
         return False
+    if not command:
+        context, revision = app.chat_loop.context, app.conversation.revision
+        context.sync()
+        if refusal := load_refusal(context.budget, info.name, block):
+            chat_view.add_system_message(refusal)
+        if refusal or app.conversation.revision != revision:
+            return False
     content = f"{block}\n\n{command}" if command else block
     app.conversation.append(
         {"role": "user", "content": content},
@@ -1003,8 +1010,9 @@ def _load_skill_for_user(
     )
     chat_view.add_system_message(f"Activated skill: {info.name}")
     if command:
-        chat_view.add_user_message(command)
-    _after_change(app)
+        chat_view.add_user_message(command)  # the skill stays only if the server takes both
+    else:
+        app._agent_registry.new_generation()
     return True
 
 
@@ -1332,7 +1340,7 @@ def _unload_unavailable_skills(app: "AyderApp", chat_view: ChatView) -> None:
     if not gone:
         return
     app.conversation.note(unload_notice(gone), unloads=gone)
-    _after_change(app)
+    app._agent_registry.new_generation()
     chat_view.add_system_message(f"Unloaded skills of disabled plugins: {', '.join(gone)}")
 
 

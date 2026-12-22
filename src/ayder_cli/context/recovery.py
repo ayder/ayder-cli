@@ -113,6 +113,11 @@ class Requests:
             self._make_room()
         return await self.compactor.manual(self._revision)
 
+    def make_room(self) -> None:
+        """Before a request: let go of the skills that leave no room for any prompt."""
+        self._revision = self.compactor.budget.conversation.revision
+        self._make_room()
+
     def _too_late(self) -> bool:
         """Whether the turn is over: cancelled, or its conversation cleared or given another
         model. Asked last before anything is sent or changed, since what measures a request

@@ -2,14 +2,17 @@
 
 from __future__ import annotations
 
+import asyncio
 from pathlib import Path
-from unittest.mock import MagicMock
 
 from ayder_cli.core.context import ProjectContext
 from ayder_cli.core.result import ToolError, ToolSuccess
 from ayder_cli.core.skills import SkillScope, conversation_of
 from ayder_cli.tools.builtins.skill import discover_skills, skill
 from ayder_cli.tools.definition import TOOL_DEFINITIONS_BY_NAME
+from ayder_cli.tools.registry import create_default_registry
+from tests.agents.test_integration import calls
+from tests.loops.turn_fakes import ScriptedProvider, chunk, make_loop
 
 
 def _ctx(tmp_path):
@@ -164,11 +167,26 @@ def test_unknown_action(tmp_path):
     assert "list, load, read, unload" in result
 
 
-def test_load_with_app_advances_the_agent_generation(tmp_path):
+def test_a_load_counts_once_the_conversation_holds_it(tmp_path):
+    """The tool only answers; the loop says that the skills changed, once per batch."""
     _write_skill(tmp_path, "alpha")
-    app = MagicMock()
-    skill(_ctx(tmp_path), "load", name="alpha", app=app)
-    app._agent_registry.new_generation.assert_called_once()
+    registry = create_default_registry(_ctx(tmp_path))
+    registry.skill_scope = SkillScope(project_root=tmp_path)
+    changed = []
+    loop = make_loop(
+        ScriptedProvider(
+            [calls(("skill", {"action": "load", "name": "alpha"}), ("skill", {"action": "list"}))],
+            [calls(("skill", {"action": "load", "name": "alpha"}))],  # active already
+            [calls(("skill", {"action": "unload"}))],
+            [chunk("Done.")],
+        ),
+        registry=registry,
+        skills_changed=lambda: changed.append(
+            [skill.name for skill in loop.conversation.snapshot.skills()]
+        ),
+    )
+    asyncio.run(loop.run())
+    assert changed == [["alpha"], []]
 
 
 def test_discover_skills_is_unfiltered(tmp_path):

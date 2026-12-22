@@ -1,12 +1,14 @@
 """/skill appends the skill block as a user message (spec 4.6)."""
 
+import asyncio
 from pathlib import Path
 from unittest.mock import MagicMock
 
 from ayder_cli.core.context import ProjectContext
 from ayder_cli.core.skills import SkillScope, conversation_of
 from ayder_cli.tui.commands import COMMAND_MAP, handle_skill
-from tests.conversations import conversation, history
+from tests.conversations import history
+from tests.loops.turn_fakes import ScriptedProvider, chunk, make_loop
 
 
 def _write_skill(tmp_path, name: str, content: str = "Skill body") -> None:
@@ -21,11 +23,16 @@ def _app(tmp_path):
     app = AyderApp.__new__(AyderApp)
     app.registry = MagicMock()
     app.registry.project_ctx = ProjectContext(str(tmp_path))
-    app.conversation = conversation([{"role": "system", "content": "base"}])
+    app._agent_registry = MagicMock()
+    app.chat_loop = make_loop(
+        ScriptedProvider([chunk("ok")]),
+        messages=[{"role": "system", "content": "base"}],
+        skills_changed=app._agent_registry.new_generation,
+    )
+    app.conversation = app.chat_loop.conversation
     app.registry.skill_scope = SkillScope(
         project_root=Path(tmp_path), loaded=lambda: app.conversation.snapshot.skills()
     )
-    app._agent_registry = None
     app.query_one = MagicMock(return_value=MagicMock())
     app.push_screen = MagicMock()
 
@@ -95,6 +102,12 @@ def test_trailing_prompt_shares_the_block_message(tmp_path):
     chat_view.add_user_message.assert_called_once_with("fix this")
     assert app._last_request["run_loop"]() is True
 
+    # Baseline regression: the skill counts only once the server has taken the request with it.
+    app._agent_registry.new_generation.assert_not_called()
+    asyncio.run(app.chat_loop.run())
+    assert app.chat_loop.llm.requests == [history(app)[:2]]
+    app._agent_registry.new_generation.assert_called_once()
+
 
 def test_second_load_reports_already_active(tmp_path):
     _write_skill(tmp_path, "alpha")
@@ -126,7 +139,6 @@ def test_request_with_an_active_skill_still_runs(tmp_path):
 def test_user_load_advances_the_agent_generation(tmp_path):
     _write_skill(tmp_path, "alpha")
     app = _app(tmp_path)
-    app._agent_registry = MagicMock()
     chat_view = MagicMock()
 
     handle_skill(app, "alpha", chat_view)
@@ -147,6 +159,8 @@ def test_picker_selection_appends_the_block(tmp_path):
     handle_skill(app, "", chat_view)
 
     assert _active(app) == ["alpha"]
+    assert "### SKILL LOADED: alpha" in app.conversation.snapshot.view()[1]["content"]
+    app._agent_registry.new_generation.assert_called_once()
 
 
 def test_old_injected_message_is_inert():

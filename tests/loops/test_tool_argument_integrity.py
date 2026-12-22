@@ -63,7 +63,7 @@ def _loop(registry):
     return ChatLoop(
         llm=None,
         registry=registry,
-        conversation=conversation([]),
+        conversation=conversation([{"role": "user", "content": "go"}]),
         config=ChatLoopConfig(permissions={"r", "w", "x", "http"}),
         callbacks=_Callbacks(),
     )

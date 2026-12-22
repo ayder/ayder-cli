@@ -505,6 +505,7 @@ class AyderApp(App):
                 tool_tags=rt.tool_tags,
                 max_iterations=self.config.max_iterations,
                 session_id=self._session_id,
+                skills_changed=self._agent_registry.new_generation,
             ),
             callbacks=self._callbacks,
         )

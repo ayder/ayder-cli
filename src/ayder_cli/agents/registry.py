@@ -13,7 +13,6 @@ import asyncio
 import atexit
 import copy
 import json
-import threading
 import time
 import uuid
 from typing import Any, Callable
@@ -196,8 +195,6 @@ class AgentRegistry:
         self._run_counter: int = 0
         self._runs: dict[int, AgentRun] = {}
         self._current_generation: int = 0
-        # The lock is for the skill tool, which starts a generation from its worker thread.
-        self._generation_lock = threading.RLock()
         self._settled: dict[str, str] = {}
         self._provider_failures: dict[str, str] = {}
         self._session_worktrees: dict[str, Checkout] = {}
@@ -233,12 +230,11 @@ class AgentRegistry:
         """Bump the conversation generation and reset display status.
         Does NOT drop _runs: active agents keep running and are simply filtered
         out of delivery (snapshot/read/nudge) for the new conversation."""
-        with self._generation_lock:
-            generation = self._current_generation = self._current_generation + 1
-            self._settled = {}
+        self._current_generation += 1
+        self._settled = {}
         logger.debug("agent generation -> {} (settled reset; {} run(s) retained)",
                      self._current_generation, len(self._runs))
-        return generation
+        return self._current_generation
 
     async def _on_loop_coro(self, fn):
         return fn()
@@ -1067,8 +1063,7 @@ class AgentRegistry:
 
     async def clear_session(self) -> ToolError | None:
         """Reset session-owned state after all users of its scratch have left."""
-        with self._generation_lock:
-            self.clear_epoch += 1
+        self.clear_epoch += 1
         try:
             await self.stop_and_settle()
             await self._destroy_idle.wait()

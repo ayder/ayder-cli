@@ -28,9 +28,11 @@ from ayder_cli.application.execution_policy import (
     ExecutionResult,
     PermissionDeniedError,
     ToolRequest,
+    ValidationError,
 )
 from ayder_cli.context.conversation import Conversation
 from ayder_cli.context.facts import ContextOverflow
+from ayder_cli.context.settlement import Outcome, ToolResult, settle
 from ayder_cli.core.context_manager import truncate_tool_result
 from ayder_cli.core.result import SuppliedSummary, ToolResultText, ToolSuccess
 from ayder_cli.core.skills import loaded_text, unloaded_names
@@ -72,6 +74,8 @@ class ChatLoopConfig:
     agent_permissions: Callable[[], set[str]] | None = field(default=None, kw_only=True)
     record_denial: Callable[[str, str], None] | None = field(default=None, kw_only=True)
     track_tool: Callable[[], Callable[[], None]] | None = field(default=None, kw_only=True)
+    # Called when a skill was loaded or unloaded, once the conversation holds that.
+    skills_changed: Callable[[], Any] = field(default=lambda: None, kw_only=True)
 
 
 @dataclass(frozen=True)
@@ -227,7 +231,6 @@ class _ToolBatch:
     cancelled: threading.Event = field(default_factory=threading.Event)
     started: set[str] = field(default_factory=set)
     results: dict[str, dict] = field(default_factory=dict)
-    appended: set[str] = field(default_factory=set)
 
 
 @dataclass
@@ -359,6 +362,10 @@ class ChatLoop:
         self._batch_stage: str | None = None
         # The running turn offers no tools (until it has run one after all).
         self._no_tools = False
+        # The conversation when the reply came whose calls wait for their results.
+        self._asked = conversation.snapshot
+        # The request that loads a skill, until it is known whether the skill stays.
+        self._loading: int | None = None
 
         # The model's limits and the last reply. It looks nothing up until its owner starts it.
         self.facts = FactsSession(llm, config.model)
@@ -598,8 +605,7 @@ class ChatLoop:
             return
         cancelled = end.decided is not None and end.decided.status == "cancelled"
         text = _CANCELLED_BEFORE_RUN if cancelled else _NOT_RUN_TURN_FAILED
-        for tc in end.unsettled:
-            self._append_result(tc.id, tc.function.name, text)
+        self._settle([_record(tc, text, "not_run") for tc in end.unsettled])
         end.unsettled = []
 
     def _item_started(self, key: str, name: str, arguments: dict) -> None:
@@ -710,6 +716,8 @@ class ChatLoop:
         self.outcome = None
         self._batch_stage = None
         self._no_tools = no_tools
+        asked = self.conversation.snapshot
+        self._loading = asked.pending if asked.pending in asked.loads else None
         self._items = _ToolItems()
         end = _TurnEnd(cancels_at_entry=_cancel_count())
         stage = "internal"  # the collaborator now active (R7c); see _failure_stage
@@ -766,6 +774,8 @@ class ChatLoop:
 
                         # 1. The request: what the model is sent, and what goes with it
                         stage = "tools"
+                        self.context.sync()
+                        self.context.requests.make_room()
                         target = self.context.target()
                         stage = "internal"
                         llm_messages: list[Any] = self.conversation.snapshot.view()
@@ -866,6 +876,7 @@ class ChatLoop:
                             # The stream is closed and its request slot free.
                             self.facts.request_ended(admitted.epoch)
                             self.conversation.accept_request()
+                            self._skill_stays()
                         # Identity is settled after the split and before anything is
                         # recorded or run (R9a).
                         assembler.settle_ids(raw_tool_calls_for_history)
@@ -929,6 +940,7 @@ class ChatLoop:
                                 msg_dict["reasoning_content"] = final_reasoning
 
                             self.conversation.append(msg_dict)
+                            self._asked = self.conversation.snapshot
                             # Hold its calls until the batch takes them: the turn's end
                             # settles any that are left (R3b).
                             end.unsettled = list(normalized_tool_calls)
@@ -1027,6 +1039,10 @@ class ChatLoop:
                                 normalized_tool_calls, unattributed, ui_keys, parsed_calls
                             )
                             self._batch_stage = None
+                            if self.conversation.revision != revision:
+                                # Cleared since: what goes on belongs to nothing.
+                                end.decided = TurnOutcome("cancelled")
+                                return
                             if escalated:
                                 stage = "ui"
                                 self.cb.on_system_message(
@@ -1113,6 +1129,7 @@ class ChatLoop:
             self.outcome = end.final()
             self.error = self.outcome.message
             self.conversation.close_request()
+            self._skill_stays()
             self._no_tools = False
             retry_notice.reset(notice_token)
 
@@ -1134,11 +1151,15 @@ class ChatLoop:
         each call itself.
 
         Every call gets exactly one tool message, however the batch ends. The
-        ``finally`` settles any call the normal path did not append (Ctrl+C
-        cancels the turn task, or a callback raises), using the batch's own
-        recorded results, then the exception propagates unchanged.
+        ``finally`` settles them all at once: also when Ctrl+C cancelled the
+        turn task or a callback raised, with what the batch recorded so far,
+        and then the exception propagates unchanged.
         """
         batch = _ToolBatch()
+        # What the harness says before and after the result of a call.
+        remarks: dict[int, tuple[str, str]] = {}
+        custom_instructions = None
+        escalated = False
         revision = self.conversation.revision
         supplied: SuppliedSummary | None = None
         tool_results_map: dict[str, Any] = {}
@@ -1161,25 +1182,19 @@ class ChatLoop:
 
             for tc in tool_calls:
                 if not tc.function.name or tc.function.name == "unknown":
-                    rd = {
-                        "tool_call_id": tc.id,
-                        "name": "unknown",
-                        "result": "Error: tool name is empty or unknown. You must specify a valid function name.",
-                        "status": "error",
-                    }
+                    rd = _record(
+                        tc,
+                        "Error: tool name is empty or unknown. You must specify a valid function name.",
+                        "error",
+                    )
+                    rd["name"] = "unknown"
                     tool_results_map[tc.id] = rd
                     self._display(self._item_started, _key(tc.id), "unknown", {})
                     self._display(self._item_finished, _key(tc.id), _completion(rd["result"], "error"))
                     continue
 
                 if tc.id in unattributed:
-                    rd = {
-                        "tool_call_id": tc.id,
-                        "name": tc.function.name,
-                        "result": _UNATTRIBUTED_CALL,
-                        "status": "error",
-                    }
-                    tool_results_map[tc.id] = rd
+                    tool_results_map[tc.id] = _record(tc, _UNATTRIBUTED_CALL, "error")
                     self._display(self._item_started, _key(tc.id), tc.function.name, {})
                     self._display(self._item_finished, _key(tc.id), _completion(_UNATTRIBUTED_CALL, "error"))
                     continue
@@ -1195,13 +1210,7 @@ class ChatLoop:
                 if refusal is None:
                     refusal = ungiven_tool_error(self.registry, tc.function.name)
                 if refusal is not None:
-                    rd = {
-                        "tool_call_id": tc.id,
-                        "name": tc.function.name,
-                        "result": refusal,
-                        "status": "error",
-                    }
-                    tool_results_map[tc.id] = rd
+                    tool_results_map[tc.id] = _record(tc, refusal, "error")
                     self._display(
                         self._item_started, _key(tc.id), tc.function.name, parsed_call.arguments()
                     )
@@ -1218,13 +1227,7 @@ class ChatLoop:
                         f"Raw arguments received: {_bounded_echo(tc.function.arguments)}. "
                         f"You must provide all required arguments in the function call."
                     )
-                    rd = {
-                        "tool_call_id": tc.id,
-                        "name": tc.function.name,
-                        "result": err_msg,
-                        "status": "error",
-                    }
-                    tool_results_map[tc.id] = rd
+                    tool_results_map[tc.id] = _record(tc, err_msg, "error")
                     self._display(
                         self._item_started, _key(tc.id), tc.function.name, parsed_call.arguments()
                     )
@@ -1257,7 +1260,6 @@ class ChatLoop:
                 )
 
             self._batch_stage = "internal"
-            escalated = False
 
             async def _worker(tc_obj):
                 return tc_obj, await self._run_call(
@@ -1267,7 +1269,6 @@ class ChatLoop:
             # Calls take effect in emission order: a run of parallel-safe,
             # auto-approved calls runs concurrently; every other call runs
             # alone, after confirmation if it needs one.
-            custom_instructions = None
             for kind, segment in _plan_tool_segments(runnable, confirm_ids, safe_ids):
                 if kind == "parallel":
                     tasks = [asyncio.create_task(_worker(tc)) for tc in segment]
@@ -1320,38 +1321,32 @@ class ChatLoop:
                     # User provided instructions instead of approval
                     custom_instructions = getattr(confirm, "instructions", None)
                     denied_msg = "Tool call skipped by user instruction."
-                    rd = {"tool_call_id": tc.id, "name": name, "result": denied_msg, "status": "denied"}
-                    tool_results_map[tc.id] = rd
+                    tool_results_map[tc.id] = _record(tc, denied_msg, "denied")
                     self._display(self._item_finished, _key(tc.id), _completion(denied_msg, "denied"))
                     break  # No later call runs once the user redirects the turn
                 else:
                     # User denied tool — still must add a result so the LLM sees
                     # a valid tool_call → tool_result sequence (required by API)
                     denied_msg = "Tool call denied by user."
-                    rd = {"tool_call_id": tc.id, "name": name, "result": denied_msg, "status": "denied"}
-                    tool_results_map[tc.id] = rd
+                    tool_results_map[tc.id] = _record(tc, denied_msg, "denied")
                     self._display(self._item_finished, _key(tc.id), _completion(denied_msg, "denied"))
 
             # Ensure every tool_call has a result (API requires it)
             for tc in tool_calls:
                 if tc.id not in tool_results_map:
                     skipped_msg = "Tool call skipped."
-                    tool_results_map[tc.id] = {
-                        "tool_call_id": tc.id,
-                        "name": tc.function.name,
-                        "result": skipped_msg,
-                        "status": "skipped",
-                    }
+                    tool_results_map[tc.id] = _record(tc, skipped_msg, "skipped")
                     self._display(self._item_finished, _key(tc.id), _completion(skipped_msg, "skipped"))
 
-            # Process results in correct order -> append tool messages
+            # Look at the results in the order of the calls
             for tc in tool_calls:
                 rd_result: dict[str, Any] | None = tool_results_map.get(tc.id)
                 if rd_result is None:
                     continue
 
+                note = self._repeat_note(tc, parsed_by_call[id(tc)])
+                remarks[id(tc)] = (_REPAIRED_PREFIX if tc.id in repaired_ids else "", note)
                 if isinstance(rd_result, dict):
-                    tid = rd_result["tool_call_id"]
                     name = rd_result["name"]
                     result = str(rd_result["result"])
 
@@ -1363,34 +1358,25 @@ class ChatLoop:
 
                     escalated = escalated or _is_escalation_result(result)
                     supplied = rd_result.get("supplied") or supplied
-                    self._append_result(
-                        tid, name, result,
-                        before=_REPAIRED_PREFIX if tc.id in repaired_ids else "",
-                        after=self._repeat_note(tc, parsed_by_call[id(tc)]),
-                    )
-                    batch.appended.add(tc.id)
                 else:
                     # rd_result is BaseException (includes Exception)
-                    err_id, err_name = tc.id, tc.function.name
-                    error_msg = f"Error: {rd_result}" + self._repeat_note(tc, parsed_by_call[id(tc)])
-                    if tc.id in repaired_ids:
-                        error_msg = _REPAIRED_PREFIX + error_msg
+                    err_name = tc.function.name
+                    error_msg = f"Error: {rd_result}"
                     tool_log.trace(
                         "Appending Tool Error [{}] to history: {} chars", err_name, len(error_msg)
                     )
-                    self._append_result(err_id, err_name, error_msg)
-                    batch.appended.add(tc.id)
+                    tool_results_map[tc.id] = _record(tc, error_msg, "error", Outcome.UNKNOWN)
+        finally:
+            self._settle_tool_batch(tool_calls, batch, tool_results_map, _key, remarks)
 
-            if supplied is not None:
-                self._supply(supplied, revision)
+        if self.conversation.revision == revision:
+            if supplied is not None and not self.cb.is_cancelled():
+                self._supply(supplied)
             if custom_instructions:
                 # The turn goes on for the same request.
                 self.conversation.note(custom_instructions)
-
-            self._display(self._cleanup)
-            return escalated
-        finally:
-            self._settle_tool_batch(tool_calls, batch, tool_results_map, _key)
+        self._display(self._cleanup)
+        return escalated
 
     async def _run_call(
         self, tc, batch: "_ToolBatch", *, own_task: bool, parsed: _ParsedCall | None = None
@@ -1423,12 +1409,7 @@ class ChatLoop:
         with batch.lock:
             recorded = batch.results.get(tc.id)
             if recorded is None:
-                recorded = {
-                    "tool_call_id": tc.id,
-                    "name": name,
-                    "result": _failure_text(name, failure),
-                    "status": "error",
-                }
+                recorded = _record(tc, _failure_text(name, failure), "error", Outcome.UNKNOWN)
                 batch.results[tc.id] = recorded
         return recorded
 
@@ -1445,9 +1426,9 @@ class ChatLoop:
            records the call as started. The latch belongs to the batch, so a
            later turn's fresh cancel event cannot revive a cancelled batch.
         2. It runs ``ExecutionPolicy.execute_with_registry`` outside the lock.
-        3. It truncates and records the result in the batch, then emits the
-           ``tool_call`` event. A late completion therefore never writes
-           history or reaches the UI; the batch's settlement reads the record.
+        3. It records the result in the batch, as a whole and as the UI shows it,
+           then emits the ``tool_call`` event. A late completion therefore never
+           writes history or reaches the UI; the batch's settlement reads the record.
         """
         name = tc.function.name
         # The executor's own deep copy of the validated arguments; called directly, it parses them.
@@ -1463,12 +1444,7 @@ class ChatLoop:
                 with state.lock:
                     if state.cancelled.is_set() or self.cb.is_cancelled() is True:
                         settled = True
-                        return {
-                            "tool_call_id": tc.id,
-                            "name": name,
-                            "result": _CANCELLED_BEFORE_RUN,
-                            "status": "not_run",
-                        }
+                        return _record(tc, _CANCELLED_BEFORE_RUN, "not_run")
                     state.started.add(tc.id)
                     if self.config.track_tool is not None:
                         finish_tool = self.config.track_tool()
@@ -1500,24 +1476,19 @@ class ChatLoop:
                     # unchanged to the waiter. Only a call that reached the
                     # policy emits its completion event.
                     raised = sys.exc_info()[1]
-                    failure = {
-                        "tool_call_id": tc.id,
-                        "name": name,
-                        "result": _failure_text(name, raised),
-                        "status": "error",
-                    }
+                    outcome = _outcome(raised, Outcome.UNKNOWN) if reached else Outcome.SKIPPED
+                    failure = _record(tc, _failure_text(name, raised), "error", outcome)
                     with state.lock:
                         state.results[tc.id] = failure
                     if reached:
                         failed = ExecutionResult(success=False, error=raised)
                         self._emit_tool_call(name, args, started, failed)
-            result = _truncate_for_tool(name, _unwrap_exec_result(exec_result))
-            rd = {
-                "tool_call_id": tc.id,
-                "name": name,
-                "result": result,
-                "status": _result_status(exec_result),
-            }
+            full = _unwrap_exec_result(exec_result)
+            rd = _record(
+                tc, _truncate_for_tool(name, full), _result_status(exec_result),
+                _outcome(getattr(exec_result, "error", None), Outcome.RAN),
+            )
+            rd["full"] = full
             if isinstance(given := getattr(exec_result, "result", None), SuppliedSummary):
                 rd["supplied"] = given
             with state.lock:
@@ -1532,62 +1503,78 @@ class ChatLoop:
         tool_calls: List[_ToolCall],
         batch: "_ToolBatch",
         tool_results_map: dict[str, Any],
-        key_of: Callable[[str], str] = lambda call_id: call_id,
+        key_of: Callable[[str], str],
+        remarks: Mapping[int, tuple[str, str]],
     ) -> None:
-        """Append one tool message for every call the batch did not append.
+        """Settle every call of the batch, once it is over.
 
         Runs in ``_execute_tool_calls``'s ``finally``. It first latches the
         batch as cancelled, so no queued worker starts afterwards, and takes
         its snapshot of started calls and recorded results under the lock.
-        Each unsettled call then gets, in call order: its collected or
-        recorded result; the interrupted notice if a worker had started it;
-        or the cancelled notice. No UI callback runs here: each call's text and
-        status are published to the turn's item tracker, and the turn's end finishes
-        the items (R4b). On a normal batch every call is already appended and this
-        appends nothing.
+        Each call then gets, in call order: its collected or recorded result;
+        the interrupted notice if a worker had started it; or the cancelled
+        notice. No item is finished here: each call's text and status are
+        published to the turn's item tracker, and the turn's end finishes
+        the items that are still open (R4b).
         """
         with batch.lock:
             batch.cancelled.set()
             started = set(batch.started)
             recorded = dict(batch.results)
+        records = []
         for tc in tool_calls:
-            if tc.id in batch.appended:
-                continue
             rd = tool_results_map.get(tc.id, recorded.get(tc.id))
-            status: str | None
-            if isinstance(rd, dict):
-                name, content, status = rd["name"], str(rd["result"]), rd.get("status")
-            elif rd is not None:
-                name, content, status = tc.function.name, f"Error: {rd}", "error"
-            elif tc.id in started:
-                name, content, status = tc.function.name, _INTERRUPTED_WHILE_RUNNING, "interrupted"
-            else:
-                name, content, status = tc.function.name, _CANCELLED_BEFORE_RUN, "not_run"
-            self._append_result(tc.id, name, content)
-            batch.appended.add(tc.id)
-            self._items.published[key_of(tc.id)] = (content, status)
+            if rd is None and tc.id in started:
+                rd = _record(tc, _INTERRUPTED_WHILE_RUNNING, "interrupted", Outcome.UNKNOWN)
+            elif rd is None:
+                rd = _record(tc, _CANCELLED_BEFORE_RUN, "not_run")
+            records.append(rd)
+            self._items.published[key_of(tc.id)] = (str(rd["result"]), rd["status"])
+        self._settle(records, [remarks.get(id(tc), ("", "")) for tc in tool_calls])
 
-    def _append_result(
-        self, call_id: str, name: str, result: str, *, before: str = "", after: str = ""
+    def _settle(
+        self, records: list[dict[str, Any]], remarks: list[tuple[str, str]] | None = None
     ) -> None:
-        """Add a call's result, with what the harness says ``before`` and ``after`` it."""
-        load = loaded_text(result) if name == "skill" else None
-        if load is not None:
-            load = replace(load, start=len(before), end=len(before) + load.end)
-        self.conversation.append(
-            {
-                "role": "tool", "tool_call_id": call_id, "name": name,
-                "content": before + result + after,
-            },
-            load=load,
-            unloads=unloaded_names(result) if name == "skill" else (),
-        )
-
-    def _supply(self, given: SuppliedSummary, revision: int) -> None:
-        """Put the summary the model handed in in place, now that every call of its batch has its
-        result, unless the turn was cancelled or the conversation cleared since."""
-        if self.cb.is_cancelled() or self.conversation.revision != revision:
+        """Give every call of the last reply its tool message, in the order of the calls. The
+        budget says which results fit; without figures each goes in as the UI shows it. Nothing
+        is stored when the conversation was cleared since."""
+        if not self.conversation.snapshot.follows(self._asked):
             return
+        batch: list[ToolResult] = []
+        bounded: dict[ToolResult, str] = {}
+        for rd, (before, after) in zip(records, remarks or [("", "")] * len(records)):
+            result, name = str(rd.get("full", rd["result"])), rd["name"]
+            load = loaded_text(result) if name == "skill" else None
+            if load is not None:
+                load = replace(load, start=len(before), end=len(before) + load.end)
+            call = ToolResult(
+                rd["tool_call_id"], name, before + result + after, rd["outcome"], load,
+                tuple(unloaded_names(result)) if name == "skill" else (),
+            )
+            batch.append(call)
+            bounded[call] = before + str(rd["result"]) + after
+        self.context.sync()
+        revision = self.conversation.revision
+        settled = settle(self.context.budget, batch, bounded.__getitem__)
+        if self.conversation.revision == revision and any(s.loaded or s.unloaded for s in settled):
+            self.config.skills_changed()
+        for call, outcome in zip(batch, settled):
+            if outcome.withheld:
+                what = "" if call.load else f"The model did not get the result of {call.name}. "
+                self._guarded(
+                    "withheld result notice", self.cb.on_system_message, what + outcome.content
+                )
+
+    def _skill_stays(self) -> None:
+        """Tell once that the skill in the turn's request stays: the server accepted the request,
+        or the turn is over and the skill is still active."""
+        index, self._loading = self._loading, None
+        if index is not None and any(s.index == index for s in self.conversation.snapshot.skills()):
+            self.config.skills_changed()
+
+    def _supply(self, given: SuppliedSummary) -> None:
+        """Put the summary the model handed in in place, now that every call of its batch has its
+        result."""
         snapshot_conversation_for_clear(
             self.registry.project_ctx, self.conversation.snapshot.messages()
         )
@@ -1763,6 +1750,31 @@ def _completion(text: str, status: str | None) -> str:
     receiver's own text rule still applies to it.
     """
     return ToolResultText(text, status) if status else text
+
+
+_NOT_EXECUTED = {"denied": Outcome.DENIED, "error": Outcome.INVALID}
+
+
+def _record(
+    tc: _ToolCall, result: str, status: str | None, outcome: Outcome | None = None
+) -> dict[str, Any]:
+    """What became of a call. Without an ``outcome`` it did not run, and ``status`` says why."""
+    return {
+        "tool_call_id": tc.id,
+        "name": tc.function.name,
+        "result": result,
+        "status": status,
+        "outcome": outcome or _NOT_EXECUTED.get(status or "", Outcome.SKIPPED),
+    }
+
+
+def _outcome(error: Any, otherwise: Outcome) -> Outcome:
+    """What is known of a call that came back with this error, if any."""
+    if isinstance(error, (PermissionDeniedError, PermissionError)):
+        return Outcome.DENIED
+    if isinstance(error, ValidationError) or getattr(error, "category", None) == "validation":
+        return Outcome.INVALID
+    return otherwise
 
 
 def _result_status(exec_result: Any) -> str | None:

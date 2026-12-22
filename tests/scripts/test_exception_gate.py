@@ -387,9 +387,11 @@ def test_full_tree_census_is_frozen():
     # adds one module and no handler. With the conversation in one owner (Context 2)
     # three guards go: both around the retry layer's reconnect callback, which reset
     # a cache monitor, and the status bar's read of the old context manager.
+    # tools/builtins/skill.py (Context 2) no longer starts a generation of the agents
+    # itself, which was guarded: one handler fewer.
     code, out = _run()
-    assert "broad=124" in out, out
+    assert "broad=123" in out, out
     assert "files=135/135" in out, out
     code, out = _run("--expect-broad", "137")
     assert code == 1
-    assert "census: found 124" in out
+    assert "census: found 123" in out
