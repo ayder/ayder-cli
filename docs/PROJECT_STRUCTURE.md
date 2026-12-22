@@ -591,7 +591,7 @@ It exposes key components like AyderApp, widgets (ChatView, CLIInputBar), and sc
 
 AyderApp is the main Textual application implementing a chat-style interface:
 - **Layout**: ChatView (messages plus the thinking, tool and agent items, so the chat never shrinks while a turn runs), ActivityBar, CLIInputBar, StatusBar. The app runs full-screen (`app.run(inline=False)`).
-- **Keybindings**: Ctrl+Q (quit), Ctrl+C (copy the mouse selection, else cancel), Ctrl+X (cancel), Esc (clear the selection), Ctrl+L (clear), Ctrl+O (expand tool and agent items), Ctrl+T (expand thinking), Ctrl+G (expand agent items)
+- **Keybindings**: Ctrl+Q (quit), Ctrl+C (copy the mouse selection, else cancel), Ctrl+X (cancel), Esc (clear the selection, else cancel a turn that waits for the model's limits), Ctrl+L (clear), Ctrl+O (expand tool and agent items), Ctrl+T (expand thinking), Ctrl+G (expand agent items)
 - **Stray output**: `run_tui` always captures fds 1 and 2 into `<log dir>/stderr.log` and gives Textual a private dup of the terminal (`_StderrCapture`), restored before the exit path; a stdio MCP server's stderr goes to `<log dir>/mcp-<server>.log`. A crash leaves a one-line notice pointing at `stderr.log`.
 - **Features**:
   - Async processing with worker threads

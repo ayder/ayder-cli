@@ -217,6 +217,44 @@ async def test_evren_terms_second_refusal():
 
 
 @pytest.mark.anyio
+@pytest.mark.parametrize(
+    "during, sent",
+    [("the text", []), ("the decision", []), ("the acceptance", [{"version": 1}])],
+)
+async def test_a_switch_ends_the_terms_flow(during, sent):
+    """Baseline regression: the terms, the acceptance or the new listing follow a profile that the
+    user has left. A switch replaces the app's provider; it happens here at each of the waits."""
+    apps: list[HarnessApp] = []
+
+    class SwitchingGateway(FakeGateway):
+        def __call__(self, request):
+            waits = {"/v1/terms/text": "the text", "/v1/terms/accept": "the acceptance"}
+            if waits.get(request.url.path) == during:
+                apps[0].llm = OpenAIProvider(Config(provider="other", driver="openai", api_key="k"))
+            return super().__call__(request)
+
+    gateway = SwitchingGateway(
+        [httpx.Response(403, json=TERMS_403), httpx.Response(200, json=MODELS)]
+    )
+    app, chat = HarnessApp(EVREN, gateway), ChatRecorder()
+    apps.append(app)
+    with patch("ayder_cli.providers.evren.make_client", return_value=app.client):
+        async with app.run_test() as pilot:
+            await _list_and_show_models(app, chat)  # type: ignore[arg-type]
+            await pilot.pause()
+            if during == "the decision":
+                app.llm = OpenAIProvider(Config(provider="other", driver="openai", api_key="k"))
+            if isinstance(app.screen, EvrenTermsScreen):
+                await pilot.click("#terms-approve")
+            await _until(pilot, lambda: len(gateway.calls("GET", "/v1/models")) == 2)
+
+    assert app.pushed == ([] if during == "the text" else [EvrenTermsScreen])
+    assert gateway.calls("POST", "/v1/terms/accept") == sent
+    assert len(gateway.calls("GET", "/v1/models")) == 1
+    assert chat.messages == (["Accepted evren terms v1."] if sent else [])
+
+
+@pytest.mark.anyio
 async def test_evren_terms_text_failure():
     gateway = FakeGateway(
         [httpx.Response(403, json=TERMS_403)],

@@ -7,6 +7,7 @@ Command handlers are in tui.commands.
 """
 
 from textual.app import App, ComposeResult, InvalidThemeError
+from textual.binding import Binding
 from textual.content import Content
 from textual.css.query import NoMatches
 from textual.widgets import Static
@@ -55,6 +56,7 @@ from ayder_cli.tui.widgets import (
     ActivityBar,
     CLIInputBar,
     StatusBar,
+    _SubmitTextArea,
 )
 from ayder_cli.tui.commands import (
     COMMAND_MAP,
@@ -213,6 +215,7 @@ class AyderApp(App):
         ("ctrl+q", "quit", "Quit"),
         ("ctrl+x", "cancel", "Cancel"),
         ("ctrl+c", "cancel", "Cancel"),
+        Binding("escape", "cancel_wait", "Cancel", show=False, priority=True),
         ("ctrl+l", "clear", "Clear Chat"),
         ("ctrl+o", "toggle_tools", "Expand tool and agent items"),
         ("ctrl+t", "toggle_thinking", "Expand thinking"),
@@ -1292,6 +1295,24 @@ class AyderApp(App):
         input_bar.focus_input()
         chat_view = self.query_one("#chat-view", ChatView)
         chat_view.add_system_message("Turn cancelled.")
+
+    def check_action(self, action: str, parameters: tuple[object, ...]) -> bool | None:
+        """Esc cancels a turn only while it waits for the model's limits and nothing else on the
+        screen has a use for the key; otherwise the key goes on as if it were not bound."""
+        if action == "cancel_wait":
+            return self._esc_cancels_the_wait()
+        return super().check_action(action, parameters)
+
+    def _esc_cancels_the_wait(self) -> bool:
+        if self._run_task is None or not self.chat_loop.facts.is_waiting(self._run_task):
+            return False
+        if len(self.screen_stack) > 1 or self.screen.selections:
+            return False
+        return not (isinstance(self.focused, _SubmitTextArea) and self.focused.takes_escape)
+
+    def action_cancel_wait(self) -> None:
+        """Esc: the turn ends as with Ctrl+C. The lookup goes on, for the next request."""
+        self.action_cancel()
 
     def action_toggle_tools(self) -> None:
         """Ctrl+O: expand (or collapse) every tool and agent item in the chat."""

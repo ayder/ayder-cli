@@ -390,11 +390,16 @@ class ChatLoop:
         ``active`` is the config of the profile in use. Whoever starts the lookups ends them with
         ``await loop.facts.aclose()``; ``session_facts`` does both.
         """
+        self.switch_facts(active)
+        self.facts.start()
+
+    def switch_facts(self, active: Any) -> None:
+        """The loop's provider or model was replaced: drop what is known of the earlier one, and
+        look the new one up if the lookups have been started."""
         self.facts.switch(
             self.llm, self.config.model,
             driver=active.driver, timeout=active.request_timeout_seconds,
         )
-        self.facts.start()
 
     @contextlib.asynccontextmanager
     async def session_facts(self, active: Any) -> AsyncIterator[None]:

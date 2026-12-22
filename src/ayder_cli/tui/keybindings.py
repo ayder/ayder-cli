@@ -24,6 +24,7 @@ KEYBINDING_REGISTRY: list[tuple[str, str, str]] = [
     ("Ctrl+L", "Clear chat", "General"),
     ("Ctrl+C", "Copy selected text, else cancel", "General"),
     ("Ctrl+X", "Cancel generation", "General"),
+    ("Esc", "Clear the selection; cancel a turn that waits for the model's limits", "General"),
     ("Ctrl+P", "Command palette; Theme sets the colours", "General"),
     ("Ctrl+H", "Show help", "General"),
     ("Ctrl+Q", "Quit", "General"),

@@ -140,6 +140,7 @@ def _apply_provider_switch(
         app.model = new_config.model
         app.chat_loop.config.model = new_config.model
         app.chat_loop.config.num_ctx = new_config.num_ctx
+        app.chat_loop.switch_facts(new_config)
         app.update_system_prompt_model()
         app.refresh_commands()  # /quota is offered on evren only
         _agent_reg = getattr(app, "_agent_registry", None)
@@ -179,9 +180,16 @@ def handle_config(app: AyderApp, args: str, chat_view: ChatView) -> None:
 async def _list_and_show_models(
     app: AyderApp, chat_view: ChatView, *, terms_prompted: bool = False
 ) -> None:
-    """Async helper to list models and show selector."""
+    """Async helper to list models and show selector.
+
+    A provider switch replaces ``app.llm``. Whatever arrives after that, a list, an error or a
+    choice, is about a profile the user has left, and is dropped.
+    """
+    llm = app.llm
     try:
-        models = await app.llm.list_models()
+        models = await llm.list_models()
+        if app.llm is not llm:
+            return
         if not models:
             chat_view.add_system_message(f"Current model: {app.model}")
             return
@@ -191,15 +199,7 @@ async def _list_and_show_models(
 
         def on_model_selected(selected: str | None) -> None:
             if selected:
-                def _prepare(new_model=selected) -> None:
-                    app.model = new_model
-                    app.chat_loop.config.model = new_model
-                    app.update_system_prompt_model()
-                    status_bar = app.query_one("#status-bar", StatusBar)
-                    status_bar.set_model(new_model)
-                    chat_view.add_system_message(f"Switched to model: {new_model}")
-
-                app.request_turn(prepare=_prepare, run_loop=False)
+                _request_model(app, chat_view, selected, listed_by=llm)
 
         app.push_screen(
             CLISelectScreen(
@@ -212,6 +212,8 @@ async def _list_and_show_models(
         )
     except Exception as e:  # noqa: BLE001 - slash-command guard: /model reports listing failures in chat rather than killing the app
         logger.opt(exception=True).error("Model listing failed")
+        if app.llm is not llm:
+            return
         if not terms_prompted and evren.is_evren_terms_error(app.config.base_url, e):
             await _prompt_evren_terms(app, chat_view)
             return
@@ -237,13 +239,20 @@ async def _show_quota(app: AyderApp, chat_view: ChatView) -> None:
 
 
 async def _prompt_evren_terms(app: AyderApp, chat_view: ChatView) -> None:
-    """Show the evren terms; on Approve accept them and list models again."""
+    """Show the evren terms; on Approve accept them and list models again.
+
+    A provider switch meanwhile ends it: nothing more is shown, sent or listed.
+    """
+    llm = app.llm
     client = evren.make_client(app.config)
     try:
         terms = await evren.fetch_terms(client)
     except (openai.APIError, ValueError) as e:
         logger.opt(exception=True).warning("Fetching evren terms failed")
-        chat_view.add_system_message(f"Could not load evren terms: {e}")
+        if app.llm is llm:
+            chat_view.add_system_message(f"Could not load evren terms: {e}")
+        return
+    if app.llm is not llm:
         return
 
     async def _accept_and_relist() -> None:
@@ -254,9 +263,12 @@ async def _prompt_evren_terms(app: AyderApp, chat_view: ChatView) -> None:
             chat_view.add_system_message(f"Could not accept evren terms: {e}")
             return
         chat_view.add_system_message(f"Accepted evren terms v{accepted}.")
-        await _list_and_show_models(app, chat_view, terms_prompted=True)
+        if app.llm is llm:
+            await _list_and_show_models(app, chat_view, terms_prompted=True)
 
     def on_decision(approved: bool | None) -> None:
+        if app.llm is not llm:
+            return
         if approved:
             app.run_worker(_accept_and_relist(), exclusive=False)
         else:
@@ -267,23 +279,33 @@ async def _prompt_evren_terms(app: AyderApp, chat_view: ChatView) -> None:
     app.push_screen(EvrenTermsScreen(terms), on_decision)
 
 
+def _request_model(
+    app: AyderApp, chat_view: ChatView, model: str, *, listed_by: Any = None
+) -> None:
+    """Switch to ``model`` once no turn runs. One picked from a provider's list is dropped when a
+    switch to another provider came first."""
+
+    def _prepare() -> None:
+        if listed_by is not None and app.llm is not listed_by:
+            return
+        app.model = model
+        app.chat_loop.config.model = model
+        app.chat_loop.switch_facts(app.config)
+        app.update_system_prompt_model()
+        status_bar = app.query_one("#status-bar", StatusBar)
+        status_bar.set_model(model)
+        chat_view.add_system_message(f"Switched to model: {model}")
+
+    app.request_turn(prepare=_prepare, run_loop=False)
+
+
 def handle_model(app: AyderApp, args: str, chat_view: ChatView) -> None:
     """Handle /model command."""
     if not args.strip():
         # Run async model listing in the background
         asyncio.create_task(_list_and_show_models(app, chat_view))
     else:
-        new_model = args.strip()
-
-        def _prepare() -> None:
-            app.model = new_model
-            app.chat_loop.config.model = new_model
-            app.update_system_prompt_model()
-            status_bar = app.query_one("#status-bar", StatusBar)
-            status_bar.set_model(new_model)
-            chat_view.add_system_message(f"Switched to model: {new_model}")
-
-        app.request_turn(prepare=_prepare, run_loop=False)
+        _request_model(app, chat_view, args.strip())
 
 
 def handle_effort(app: AyderApp, args: str, chat_view: ChatView) -> None:
@@ -1119,6 +1141,9 @@ def do_clear(app: AyderApp, chat_view: ChatView) -> None:
         context_manager = getattr(app, "context_manager", None)
         if context_manager is not None and hasattr(context_manager, "clear"):
             context_manager.clear()
+        chat_loop = getattr(app, "chat_loop", None)
+        if chat_loop is not None:
+            chat_loop.facts.forget_reply()
 
         chat_view.clear_messages()
         if recovery_slot is not None:

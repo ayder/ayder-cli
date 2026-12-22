@@ -1094,6 +1094,11 @@ class _SubmitTextArea(TextArea):
         self._file_picker_index = min(self._file_picker_index, len(suggestions) - 1)
         self._render_file_picker()
 
+    @property
+    def takes_escape(self) -> bool:
+        """Whether Esc has something to do in this box: close the picker or drop a paste."""
+        return self._file_picker_active() or bool(self._pastes)
+
     def _file_picker_active(self) -> bool:
         """Return True when @ suggestions are visible."""
         return bool(self._file_picker_suggestions and self._file_picker_token)

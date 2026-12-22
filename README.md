@@ -533,7 +533,7 @@ is saved; continue it later with `ayder --resume <id>`.
 | `Ctrl+T` | Show the full reasoning in every thinking box, or the last few lines |
 | `Ctrl+G` | Expand or collapse every agent item |
 | Drag | Select text in the chat, including assistant replies; `Ctrl+C` copies it through OSC 52, which needs the terminal's clipboard access (Terminal.app has none) |
-| `Esc` | Clear the selection |
+| `Esc` | Clear the selection; cancel a turn that still waits for the model's limits |
 | `Shift` + drag | The terminal's own selection (Option in iTerm2 and Terminal.app) |
 | `Ctrl+P` | Command palette; **Theme** switches the colour scheme for this session |
 | `PageUp` / `PageDown` | Scroll chat view |

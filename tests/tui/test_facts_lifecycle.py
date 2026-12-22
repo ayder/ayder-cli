@@ -1,4 +1,9 @@
-"""The app looks its model up while it is mounted, and leaves nothing behind (Context 1, step 12).
+"""The app looks its model up while it is mounted, and leaves nothing behind (Context 1, steps 12
+and 13).
+
+A switch of the profile or model starts anew: nothing known of the earlier one, and nothing that
+arrives late about it, counts. Esc ends a turn that waits for the limits, unless something on the
+screen has a use for the key.
 
 The real ``AyderApp`` runs over a real temporary profile. Environment: local-faked. Layer: tui.
 """
@@ -6,18 +11,27 @@ The real ``AyderApp`` runs over a real temporary profile. Environment: local-fak
 from __future__ import annotations
 
 import asyncio
+from contextlib import asynccontextmanager
 
 import httpx
+import httpx2
 import pytest
+from textual import events
 
-from ayder_cli.context.facts import UNKNOWN_LIMITS
+from ayder_cli.context.facts import UNKNOWN_LIMITS, Usage
 from ayder_cli.core import config as config_module
 from ayder_cli.providers import provider_orchestrator
+from ayder_cli.providers.base import ProviderUnavailableError
 from ayder_cli.tui.app import AyderApp
-from ayder_cli.tui.widgets import _SubmitTextArea
-from tests.providers.facts_suite import HeldBody
+from ayder_cli.tui.screens import CLIHelpScreen, CLISelectScreen
+from ayder_cli.tui.types import MessageType
+from ayder_cli.tui.widgets import ChatView, _SubmitTextArea
+from tests.loops.turn_fakes import ScriptedProvider, Stall, chunk
+from tests.providers.facts_suite import ChatServer, HeldBody
+from tests.providers.llm_http_fakes import anthropic_model, patch_anthropic, stream_ok
 from tests.providers.ollama_http import OllamaServer, event, ndjson, stream
-from tests.providers.test_facts_session import HeldDriver, _served
+from tests.providers.test_claude_limits import HeldModels
+from tests.providers.test_facts_session import HeldDriver, Lookup, _served
 
 _PROFILE = """config_version = "2.0"
 [app]
@@ -28,6 +42,14 @@ model = "m"
 base_url = "http://ollama.test"
 chat_protocol = "ollama"
 max_concurrent_requests = 1
+[llm.other]
+driver = "openai"
+model = "n"
+api_key = "k"
+[llm.claude]
+driver = "anthropic"
+model = "m"
+api_key = "k"
 """
 
 
@@ -123,3 +145,332 @@ async def test_ctrl_c_closes_ollama_response(monkeypatch):
         assert body.closed
         assert [chat["messages"][-1]["content"] for chat in server.chats] == ["first", "second"]
         assert app.messages[-1]["content"] == "the next reply"
+
+
+# -- Switches (step 13) --------------------------------------------------------------------------
+
+
+class Model(ScriptedProvider):
+    """One provider the app built. The test answers its lookups, which ignore a cancellation."""
+
+    def __init__(self, profile: str, lookups: list, script: tuple) -> None:
+        super().__init__(*(script or ([chunk("ok")],)))
+        self._profile, self._lookups = profile, lookups
+        self.listing: list | Exception = ["m1", "m3"]
+        self.listed, self.release_list = asyncio.Event(), asyncio.Event()
+        self.release_list.set()
+
+    async def limits(self, model: str):
+        lookup = Lookup(model)
+        self._lookups.append((self._profile, lookup))
+        return await lookup.result(stubborn=True)
+
+    async def list_models(self) -> list:
+        self.listed.set()
+        await self.release_list.wait()
+        if isinstance(self.listing, Exception):
+            raise self.listing
+        return self.listing
+
+
+class Models:
+    """The app over scripted providers: each one it built, and every lookup, in order."""
+
+    def __init__(self, monkeypatch, **scripts: tuple) -> None:
+        self._scripts = scripts
+        self.built: list[Model] = []
+        self._lookups: list[tuple[str, Lookup]] = []
+        monkeypatch.setattr(provider_orchestrator, "create", self._create)
+
+    def _create(self, config) -> Model:
+        if config.provider == "claude":
+            raise ProviderUnavailableError("claude", "anthropic", {"anthropic": False})
+        self.built.append(
+            Model(config.provider, self._lookups, self._scripts.get(config.provider, ()))
+        )
+        return self.built[-1]
+
+    @property
+    def asked(self) -> list[tuple[str, str]]:
+        return [(profile, lookup.model) for profile, lookup in self._lookups]
+
+    async def answer(self, position: int, window: int) -> None:
+        await self._lookups[position][1].release(_served(window))
+
+    @asynccontextmanager
+    async def mounted(self):
+        app = AyderApp()
+        async with app.run_test() as pilot:
+            await pilot.pause()
+            try:
+                yield app, pilot
+            finally:
+                for position in range(len(self._lookups)):
+                    await self.answer(position, 1)  # the app closes once they are over
+
+
+def _system_lines(app) -> list[str]:
+    chat = app.query_one("#chat-view", ChatView)
+    return [m["content"] for m in chat.messages if m["type"] == MessageType.SYSTEM]
+
+
+async def _idle(app, pilot) -> None:
+    """Let the app run until no turn is running and nothing is queued."""
+    await _until(pilot, lambda: not app.is_turn_running and app._requests.empty())
+    await pilot.pause()
+
+
+@pytest.mark.asyncio
+async def test_idle_lookup_and_switches(monkeypatch):
+    """Baseline regression: the lookup of the first model is the only one. A lookup is still open at
+    every switch here, and all of them are answered at the end, the abandoned ones first."""
+    models = Models(monkeypatch)
+    async with models.mounted() as (app, pilot):
+        expected = [("local", "m")]
+        for command, switched_to in [
+            ("/provider other", ("other", "n")),
+            ("/provider local", ("local", "m")),
+            ("/model m2", ("local", "m2")),
+            ("/model", ("local", "m3")),
+        ]:
+            await _type(pilot, command)
+            if command == "/model":
+                await _until(pilot, lambda: isinstance(app.screen, CLISelectScreen))
+                await pilot.press("down", "enter")
+            await _until(pilot, lambda: (app.config.provider, app.model) == switched_to)
+            await _idle(app, pilot)
+            expected.append(switched_to)
+            assert models.asked == expected
+            facts = app.chat_loop.facts.snapshot
+            assert (facts.limits, facts.pending) == (UNKNOWN_LIMITS, True)
+
+        for position in range(len(expected) - 1):
+            await models.answer(position, 1000 + position)
+            await pilot.pause()
+        assert app.chat_loop.facts.snapshot == facts
+        await models.answer(-1, 4096)
+        await _until(pilot, lambda: not app.chat_loop.facts.snapshot.pending)
+        assert app.chat_loop.facts.snapshot.limits == _served(4096)
+
+
+@pytest.mark.asyncio
+async def test_switch_queued_behind_reply(monkeypatch):
+    """Baseline regression: the new profile starts with the old one's last reply. The switch waits
+    for the running reply, whose facts then go with its profile."""
+    held, last = Stall(), chunk(" reply")
+    last.facts = Usage(900, 20, None, None, None)
+    models = Models(monkeypatch, local=([chunk("half a"), held, last],))
+    async with models.mounted() as (app, pilot):
+        await _type(pilot, "hi")
+        await _until(pilot, held.entered.is_set)
+        await _type(pilot, "/provider other")
+        await pilot.pause()
+        assert (app.config.provider, models.asked) == ("local", [("local", "m")])
+
+        held.release.set()
+        await _until(pilot, lambda: app.config.provider == "other")
+        await _idle(app, pilot)
+
+        assert app.messages[-1]["content"] == "half a reply"
+        facts = app.chat_loop.facts.snapshot
+        assert (facts.reply, facts.limits, facts.pending) == (None, UNKNOWN_LIMITS, True)
+        # The second one follows an Ollama server's first reply; the switch comes after it.
+        assert models.asked == [("local", "m"), ("local", "m"), ("other", "n")]
+
+
+@pytest.mark.asyncio
+async def test_stale_model_picker_cannot_switch_profile(monkeypatch):
+    """Baseline regression: a model picked from the old profile's list becomes the new profile's.
+    The switch was asked for first and both wait for the running turn."""
+    held = Stall()
+    models = Models(monkeypatch, local=([held, chunk("ok")],))
+    async with models.mounted() as (app, pilot):
+        await _type(pilot, "hi")
+        await _until(pilot, held.entered.is_set)
+        await _type(pilot, "/provider other")
+        await _type(pilot, "/model")
+        await _until(pilot, lambda: isinstance(app.screen, CLISelectScreen))
+        await pilot.press("down", "enter")
+
+        held.release.set()
+        await _until(pilot, lambda: app.config.provider == "other")
+        await _idle(app, pilot)
+
+        assert (app.model, app.chat_loop.config.model) == ("n", "n")
+        assert models.asked[-1] == ("other", "n")
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("listing", [["m1", "m3"], [], RuntimeError("boom")],
+                         ids=["list", "empty", "error"])
+async def test_a_late_listing_is_dropped(monkeypatch, listing):
+    """Baseline regression: the old profile's list, or its error, appears under the new profile."""
+    models = Models(monkeypatch)
+    async with models.mounted() as (app, pilot):
+        first = models.built[0]
+        first.listing = listing
+        first.release_list.clear()
+        await _type(pilot, "/model")
+        await _until(pilot, first.listed.is_set)
+        await _type(pilot, "/provider other")
+        await _until(pilot, lambda: app.config.provider == "other")
+        await _idle(app, pilot)
+        lines = _system_lines(app)
+
+        first.release_list.set()
+        for _ in range(5):
+            await pilot.pause()
+
+        assert (len(app.screen_stack), _system_lines(app)) == (1, lines)
+
+
+@pytest.mark.asyncio
+async def test_failed_switch_keeps_active_provider(monkeypatch):
+    """Preservation: a profile whose package is missing changes nothing, also during a reply."""
+    held = Stall()
+    models = Models(monkeypatch, local=([held, chunk("first reply")], [chunk("second reply")]))
+    async with models.mounted() as (app, pilot):
+        await _type(pilot, "one")
+        await _until(pilot, held.entered.is_set)
+        before = app.chat_loop.facts.snapshot
+        await _type(pilot, "/provider claude")
+        await pilot.pause()
+        assert app.chat_loop.facts.snapshot == before
+        held.release.set()
+        await _idle(app, pilot)
+        assert app.messages[-1]["content"] == "first reply"
+
+        await _type(pilot, "two")
+        await _until(pilot, lambda: app.messages[-1]["content"] == "second reply")
+
+        assert (app.config.provider, models.built[0].calls) == ("local", 2)
+        assert models.asked == [("local", "m")] * 2  # at the mount, and after the first reply
+
+
+@pytest.mark.asyncio
+async def test_clear_resets_reply_only(monkeypatch):
+    """Baseline regression: the last reply outlives the conversation it belongs to. The model stays,
+    so its limits do too, and an Ollama server is not asked once more."""
+    final = {"done": True, "done_reason": "stop", "eval_count": 20}
+    body = HeldBody(ndjson(event("one")), ndjson(event(**final, prompt_eval_count=900)))
+    server = OllamaServer(
+        httpx.Response(200, stream=body),
+        stream(event("two"), event(**final, prompt_eval_count=30)),
+        ps={"models": [{"name": "m:latest", "model": "m:latest", "context_length": 4096}]},
+    ).patch(monkeypatch)
+    app = AyderApp()
+    async with app.run_test() as pilot:
+        await _type(pilot, "first")
+        await _until(pilot, body.entered.is_set)
+        await _type(pilot, "/clear")
+        body.release.set()
+        await _until(pilot, lambda: any("history cleared" in line for line in _system_lines(app)))
+        await _until(pilot, lambda: not app.chat_loop.facts.snapshot.pending)
+
+        facts = app.chat_loop.facts.snapshot
+        assert (len(server.chats), facts.reply, facts.limits.window) == (1, None, 4096)
+        lookups = server.lookups.count("ps")
+
+        await _type(pilot, "again")
+        await _until(pilot, lambda: len(server.chats) == 2)
+        await _idle(app, pilot)
+
+        assert app.chat_loop.facts.snapshot.reply.prompt_tokens == 30
+        assert (server.lookups.count("ps"), lookups) == (2, 2)
+
+
+# -- Esc while a turn waits for the limits (step 13) ---------------------------------------------
+
+
+@pytest.fixture
+def claude(tmp_path, monkeypatch):
+    """The app over a Claude profile without a cap: its first request waits for the held lookup."""
+    config = (tmp_path / "config.toml").read_text()
+    (tmp_path / "config.toml").write_text(config.replace('provider = "local"', 'provider = "claude"'))
+    entry = HeldModels(anthropic_model(max_tokens=64000))
+    server = ChatServer(httpx2, lambda body: stream_ok("anthropic"), listing=entry)
+    patch_anthropic(monkeypatch, server)
+    return AyderApp(), server, entry
+
+
+async def _waits(app, pilot, prompt: str) -> None:
+    await _type(pilot, prompt)
+    await _until(pilot, lambda: app._run_task and app.chat_loop.facts.is_waiting(app._run_task))
+    assert app.chat_loop.facts.is_waiting(app._run_task)
+
+
+@pytest.mark.asyncio
+async def test_escape_cancels_wait_only(claude):
+    """Baseline regression: Esc does nothing, and the abandoned prompt is sent once the lookup has
+    answered. The lookup itself goes on, for the prompt queued behind."""
+    app, server, entry = claude
+    async with app.run_test() as pilot:
+        await _waits(app, pilot, "first")
+        await _type(pilot, "second")
+
+        await pilot.press("escape")
+        await pilot.pause()
+        assert server.chats == []
+        entry.release.set()
+        await _until(pilot, lambda: server.chats and app._requests.empty())
+        await _idle(app, pilot)
+
+        assert [line for line in _system_lines(app) if "cancelled" in line] == ["Turn cancelled."]
+        assert [body["max_tokens"] for body in server.chats] == [64000]
+        assert "second" in str(server.chats[0]["messages"][-1])
+        assert len(server.lookups) == 1
+
+
+async def _open_picker(app, pilot) -> None:
+    await pilot.press("@")
+
+
+async def _paste(app, pilot) -> None:
+    app.post_message(events.Paste("\n".join("abcdefgh")))
+    await pilot.pause()
+
+
+async def _select(app, pilot) -> None:
+    app.screen.text_select_all()
+
+
+async def _open_help(app, pilot) -> None:
+    app.push_screen(CLIHelpScreen())
+    await pilot.pause()
+
+
+def _input(app) -> _SubmitTextArea:
+    return app.screen_stack[0].query_one("#chat-input", _SubmitTextArea)
+
+
+CLAIMS = {
+    "picker": (_open_picker, lambda app: _input(app)._file_picker_active()),
+    "paste": (_paste, lambda app: bool(_input(app)._pastes)),
+    "selection": (_select, lambda app: bool(app.screen.selections)),
+    "dialog": (_open_help, lambda app: len(app.screen_stack) > 1),
+}
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("claim", list(CLAIMS))
+async def test_escape_priority_and_idle_probe(claude, claim):
+    """Preservation: whatever Esc does on the screen today, it still does that first. The turn goes
+    on waiting. With no turn there is nothing to cancel, and the lookup goes on as well."""
+    app, server, entry = claude
+    show, shown = CLAIMS[claim]
+    async with app.run_test() as pilot:
+        await _until(pilot, entry.entered.is_set)
+        await pilot.press("escape")
+        await _waits(app, pilot, "first")
+        await show(app, pilot)
+        assert shown(app)
+
+        await pilot.press("escape")
+        await pilot.pause()
+        assert (shown(app), app.is_turn_running) == (False, True)
+        entry.release.set()
+        await _until(pilot, lambda: server.chats)
+        await _idle(app, pilot)
+
+        assert not [line for line in _system_lines(app) if "cancelled" in line]
+        assert (len(server.chats), len(server.lookups)) == (1, 1)

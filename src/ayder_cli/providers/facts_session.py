@@ -119,6 +119,10 @@ class FactsSession:
                 reply_revision=self._snapshot.reply_revision + 1,
             )
 
+    def forget_reply(self) -> None:
+        """The conversation starts anew: no reply yet. The model and what is known of it stay."""
+        self._replace(reply=None, reply_revision=self._snapshot.reply_revision + 1)
+
     def request_ended(self, epoch: int) -> None:
         """A request of ``epoch`` got its reply or a refusal for length, and its slot is free.
 
