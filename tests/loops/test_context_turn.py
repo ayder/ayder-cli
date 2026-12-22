@@ -21,6 +21,7 @@ from ayder_cli.core.config import Config
 from ayder_cli.core.session import load_session
 from ayder_cli.loops.chat_loop import ChatLoop, ChatLoopConfig, TurnOutcome
 from ayder_cli.providers.base import rendered_chars
+from ayder_cli.providers.request_slots import RequestSlots
 from tests.agents.test_integration import calls, result_of, role, session
 from tests.context.kit import calls as call_of
 from tests.context.kit import result, system_of
@@ -392,6 +393,53 @@ def test_a_fold_before_the_request_is_charged(tmp_path, limit):
     done = limit == 3
     assert provider.kinds == ["request", "summary", "summary", *["request"] * done]
     assert loop.outcome.stage == (None if done else "limit")
+
+
+class Busy(RequestSlots):
+    """One slot, which says when somebody asks for it."""
+
+    def __init__(self) -> None:
+        super().__init__(1)
+        self.asked = asyncio.Event()
+
+    def hold(self, limit_from=None):
+        self.asked.set()
+        return super().hold(limit_from)
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("wrappers", [1, 2])
+@pytest.mark.parametrize("ends", ["cancelled", "cleared", "answered", "retried"])
+async def test_a_request_counts_when_the_driver_gets_it(ends, wrappers):
+    """Baseline regression (M:48, R4): a request that waits for its slot is counted, and stays so
+    when the turn is cancelled there. After /clear it even goes out once the slot is free."""
+    slots, failed = Busy(), [[ConnectionError("reset")]] if ends == "retried" else []
+    server = LimitedProvider(*failed, [chunk("Fine.")])
+    provider = wrap(server, slots=slots)
+    if wrappers == 2:
+        provider = wrap(provider)
+    loop = make_loop(provider, max_iterations=1)
+
+    def counts() -> tuple[int, int, int]:
+        progress = loop.conversation.snapshot.progress
+        return server.calls, progress.requests_since_compaction, loop.context.allowance.made
+
+    async with slots.hold():
+        slots.asked.clear()
+        turn = asyncio.create_task(loop.run())
+        await slots.asked.wait()
+        assert counts() == (0, 0, 0)
+        if ends == "cancelled":
+            turn.cancel()
+            await asyncio.wait({turn})
+        elif ends == "cleared":
+            loop.cb.cancelled = True
+            loop.conversation.clear("anew")
+    await asyncio.wait({turn})
+
+    assert counts() == {"answered": (1, 1, 1), "retried": (2, 1, 1)}.get(ends, (0, 0, 0))
+    assert loop.outcome == TurnOutcome("completed" if ends in ("answered", "retried") else "cancelled")
+    assert turn.cancelled() == (ends == "cancelled") and slots.in_use == 0
 
 
 def test_a_drivers_own_retry_is_not_charged(tmp_path):

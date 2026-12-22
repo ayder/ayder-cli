@@ -33,6 +33,7 @@ from tests.loops.turn_fakes import (
     chunk,
     delta,
     make_loop,
+    turn_tasks,
 )
 from tests.providers.facts_suite import ChatServer, HeldBody, make_provider, wrap
 from tests.providers.llm_http_fakes import OPENAI_SSE, patch_openai, stream_ok
@@ -93,7 +94,7 @@ class LoadingServer:
         self.first_lookup, self.refresh = asyncio.Event(), asyncio.Event()  # may be answered
         self.first_lookup.set()
         self.refresh.set()
-        self._run: asyncio.Task | None = None  # the task that sends the requests
+        self._turns = turn_tasks(monkeypatch)
         self.server = OllamaServer(*map(self._reply, script), ps=self._running).patch(monkeypatch)
         self.provider = wrap(
             make_provider("ollama", chat_protocol=protocol), slots=OneSlot(self.trace), **wrapper
@@ -101,7 +102,6 @@ class LoadingServer:
 
     def _reply(self, item):
         async def reply(_) -> httpx.Response:
-            self._run = asyncio.current_task()
             await self.asked.wait()  # it started first, so over a network it arrives first
             if isinstance(item, httpx.Response):
                 return item
@@ -116,7 +116,8 @@ class LoadingServer:
         try:
             await (self.first_lookup if self.trace.count("lookup") == 1 else self.refresh).wait()
         except asyncio.CancelledError:
-            self.trace.append("ended late" if self._run is None or self._run.done() else "ended")
+            running = self._turns and not self._turns[-1].done()
+            self.trace.append("ended" if running else "ended late")
             raise
         loaded = {"name": "m:latest", "model": "m:latest", "context_length": 4096}
         return httpx.Response(200, json={"models": [loaded] if self.server.chats else []})

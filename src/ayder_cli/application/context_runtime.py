@@ -7,8 +7,10 @@ limits say, and where the outcome of a fold is told.
 
 from __future__ import annotations
 
+import asyncio
 import threading
-from collections.abc import AsyncIterator, Callable
+from collections.abc import AsyncGenerator, Callable, Coroutine
+from contextvars import Context, copy_context
 from dataclasses import dataclass, replace
 from fractions import Fraction
 from typing import Any
@@ -28,11 +30,42 @@ from ayder_cli.providers.base import (
     provider_request_chars,
 )
 from ayder_cli.providers.facts_session import FactsSession
+from ayder_cli.providers.retry import RetryingProvider, request_out
+
+
+def _started[T](work: Coroutine[Any, Any, T], context: Context | None = None) -> asyncio.Task[T]:
+    """A task for ``work`` that starts right here: nothing comes between the caller's last check
+    and the request."""
+    loop = asyncio.get_running_loop()
+    return asyncio.Task(work, loop=loop, context=context, eager_start=True)
+
+
+async def _ended(task: asyncio.Task[Any]) -> None:
+    """Return when ``task`` has ended. A caller that is cancelled meanwhile passes that on, and is
+    cancelled only then, whatever the task made of it."""
+    asked = None
+    while not task.done():
+        try:
+            await asyncio.wait({task})
+        except asyncio.CancelledError as cancelled:
+            asked = cancelled
+            task.cancel()
+    if asked:
+        if not task.cancelled():
+            # Taken, or asyncio reports an error that nobody waits for now. Bound first, as in
+            # ChatLoop._reap_task: the logging gate cannot tell this from a logger's call.
+            retrieve_outcome = task.exception
+            retrieve_outcome()
+        raise asked
 
 
 @dataclass(frozen=True)
 class Target:
-    """The model in use, and what a request to it carries beside the messages."""
+    """The model in use, and what a request to it carries beside the messages.
+
+    A driver works in a task of its own. What it does with a cancellation, or cancels itself, stays
+    there, so the caller's own always reaches the caller.
+    """
 
     provider: Any
     model: str
@@ -46,18 +79,67 @@ class Target:
 
     async def ready(self) -> Target:
         """This target with its driver ready for one request, which may wait for the limits."""
-        driver = await prepared_provider(
+        preparing = _started(prepared_provider(
             self.provider, self.model, lambda model: provider_limits(self.provider, model),
             self.options,
-        )
-        return replace(self, provider=driver)
+        ))
+        await _ended(preparing)
+        return replace(self, provider=preparing.result())
 
-    def stream(
-        self, view: list[Message], *, verbose: bool = False
-    ) -> AsyncIterator[NormalizedStreamChunk]:
-        return self.provider.stream_with_tools(
-            view, self.model, tools=self.tools, options=self.options, verbose=verbose
-        )
+    async def stream(
+        self, view: list[Message], *, verbose: bool = False, out: Callable[[], bool] = lambda: True
+    ) -> AsyncGenerator[NormalizedStreamChunk, None]:
+        """The reply to ``view``. ``out`` is asked right before the driver gets the request, at
+        each attempt. If it says no, there is no request and the stream is empty. A plugin's own
+        wrapper counts as the driver."""
+        caller = asyncio.current_task()
+        if caller and caller.cancelling():
+            await asyncio.sleep(0)  # one that came while the request was made arrives here
+        cancels = caller.cancelling() if caller else 0
+        given: asyncio.Queue[NormalizedStreamChunk | None] = asyncio.Queue()
+        wanted: asyncio.Queue[None] = asyncio.Queue()
+        kept = left = False
+
+        def goes_out() -> None:
+            nonlocal kept
+            if (caller and caller.cancelling() > cancels) or not out():
+                kept = True
+                raise asyncio.CancelledError
+
+        async def read() -> None:
+            try:
+                if not isinstance(self.provider, RetryingProvider):  # that one says so itself
+                    goes_out()
+                stream = self.provider.stream_with_tools(
+                    view, self.model, tools=self.tools, options=self.options, verbose=verbose
+                )
+                async with closing(stream):
+                    async for chunk in stream:
+                        if left:
+                            break
+                        given.put_nowait(chunk)
+                        await wanted.get()  # the driver goes on when the caller does
+            finally:
+                given.put_nowait(None)
+
+        context = copy_context()
+        context.run(request_out.set, goes_out)
+        reading = _started(read(), context)
+        cancelled = False
+        try:
+            while (chunk := await given.get()) is not None:
+                yield chunk
+                wanted.put_nowait(None)
+        except asyncio.CancelledError:
+            cancelled = True
+            raise
+        finally:
+            left = not reading.done()
+            if left:
+                reading.cancel()
+            await _ended(reading)
+            if not (cancelled or kept or (left and reading.cancelled())):
+                reading.result()  # the driver's own failure, on the way or as it was closed
 
 
 class OutOfCalls(Exception):
@@ -141,10 +223,23 @@ class ContextRuntime:
             await self.facts.wait(self.facts.snapshot.epoch)
         self.sync()
 
-    def sent(self) -> None:
-        """An ordinary request goes out."""
-        self.allowance.charge()
-        self.conversation.sent()
+    def goes_out(self, revision: int) -> Callable[[], bool]:
+        """For ``Target.stream``: an ordinary request of the conversation at ``revision``. It
+        counts when the driver first gets it, and stays here if the conversation was cleared
+        before that."""
+        sent = False
+
+        def out() -> bool:
+            nonlocal sent
+            if self.conversation.revision != revision:
+                return False
+            if not sent:
+                sent = True
+                self.allowance.charge()
+                self.conversation.sent()
+            return True
+
+        return out
 
     async def compact(self) -> Compaction:
         """Fold between two turns. It is no part of either, and as many calls as it takes."""

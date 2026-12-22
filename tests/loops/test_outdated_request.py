@@ -14,7 +14,16 @@ from ayder_cli.context.conversation import SkillText
 from ayder_cli.loops.chat_loop import TurnOutcome
 from ayder_cli.providers.base import rendered_chars
 from tests.conversations import history
-from tests.loops.turn_fakes import Late, LimitedProvider, Stall, chunk, delta, make_loop, run_turn
+from tests.loops.turn_fakes import (
+    Late,
+    LimitedProvider,
+    Stall,
+    chunk,
+    delta,
+    escape,
+    make_loop,
+    run_turn,
+)
 
 SKILL, COMMAND = "Keep it tidy.", "sweep the floor"
 REPLIES = {
@@ -22,7 +31,7 @@ REPLIES = {
     "reasoning": chunk(reasoning="STALE"),
     "call": chunk(calls=[delta("c1", "read_file", '{"file_path": "STALE"}')]),
 }
-ENDS = ("cancelled", "about to be cleared", "cleared")
+ENDS = ("its task", "cancelled", "about to be cleared", "cleared")
 
 
 class Turn:
@@ -41,8 +50,9 @@ class Turn:
         )
 
     def ends(self, how: str) -> None:
-        """What Esc does, /clear at once, and /clear with a new question behind it."""
-        self.loop.cb.cancelled = True
+        """What Ctrl+C or an agent's deadline does, which only cancel the task; what Esc does,
+        /clear at once, and /clear with a new question behind it."""
+        self.loop.cb.cancelled = how != "its task"
         if how == "about to be cleared":
             self.loop.conversation.invalidate()
         elif how == "cleared":
@@ -53,6 +63,7 @@ class Turn:
     def check(self, how: str) -> None:
         """Nothing came of the request, and the turn did not end another one's."""
         loop, now = self.loop, self.loop.conversation.snapshot
+        assert loop.registry.calls == []
         assert loop.outcome == TurnOutcome("cancelled")
         assert "STALE" not in str(loop.cb.calls) and history(loop) == self.then
         assert (loop.facts.snapshot.reply, now.measured) == (None, None)
@@ -66,10 +77,12 @@ class Turn:
 @pytest.mark.parametrize("how", ENDS)
 def test_a_late_reply_goes_nowhere(how, reply):
     """Baseline regression: a server that does not heed the cancellation answers. The reply is
-    shown, stored and counted, after /clear in the new conversation, whose question it closes."""
+    shown, stored and counted, after /clear in the new conversation, whose question it closes.
+    Where only the task is cancelled, the call runs too, a second request follows, and whoever
+    cancelled the turn sees it end as if nobody had."""
     held = Stall()
     held.release = Late()
-    turn = Turn(LimitedProvider([held, REPLIES[reply]]))
+    turn = Turn(LimitedProvider([held, REPLIES[reply]], [chunk("STALE, too")]))
 
     async def run() -> None:
         task = asyncio.create_task(turn.loop.run())
@@ -77,10 +90,34 @@ def test_a_late_reply_goes_nowhere(how, reply):
         turn.ends(how)
         task.cancel()
         held.release.set()
-        await task
+        await asyncio.wait({task})
+        turn.check(how)
+        assert turn.loop.llm.calls == 1 and task.cancelled()
 
     asyncio.run(run())
-    turn.check(how)
+
+
+@pytest.mark.parametrize("fails", [False, True], ids=["answers", "fails"])
+def test_a_late_summary_goes_nowhere(fails):
+    """Baseline regression, /compact cancelled by its task alone: the late summary is put in
+    place. A server that fails instead of answering hides the cancellation in the same way."""
+    held = Stall()
+    held.release = Late()
+    late = RuntimeError("reset") if fails else chunk("STALE")
+    loop = make_loop(LimitedProvider([chunk("Fine.")], summaries=([held, late],)))
+    loop.conversation.append({"role": "assistant", "content": "z" * 4000})
+    before = loop.conversation.snapshot
+
+    async def run() -> None:
+        task = asyncio.create_task(loop.compact())
+        await held.entered.wait()
+        task.cancel()
+        held.release.set()
+        await asyncio.wait({task})
+        assert (loop.conversation.snapshot, loop.llm.kinds) == (before, ["summary"])
+        assert loop.cb.system == ["The compaction was interrupted."] and task.cancelled()
+
+    asyncio.run(run())
 
 
 class Measuring(LimitedProvider):
@@ -109,10 +146,16 @@ def test_a_turn_that_ends_at_the_last_measurement_sends_nothing(how):
     run_turn(Turn(undisturbed).loop)
     provider = Measuring(undisturbed.sent_after)
     turn = Turn(provider)
-    provider.then = lambda: turn.ends(how)
 
-    run_turn(turn.loop)
+    def ends() -> None:
+        turn.ends(how)
+        if how == "its task":
+            asyncio.current_task().cancel()
 
+    provider.then = ends
+    escaped = escape(run_turn, turn.loop)
+
+    assert isinstance(escaped, asyncio.CancelledError if how == "its task" else type(None))
     assert provider.calls == 0
     turn.check(how)
     assert turn.loop.conversation.snapshot.progress.requests_since_compaction == 0

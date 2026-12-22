@@ -27,7 +27,7 @@ from ayder_cli.core import config as config_module
 from ayder_cli.providers.base import NormalizedStreamChunk
 from tests.loops.test_chat_loop_errors import _Raising
 from tests.loops.test_chat_loop_guards import _Provider, _Registry
-from tests.loops.turn_fakes import ScriptedProvider, chunk
+from tests.loops.turn_fakes import ScriptedProvider, chunk, turn_tasks
 from tests.providers.facts_suite import ChatServer
 from tests.providers.llm_http_fakes import (
     anthropic_call,
@@ -112,7 +112,7 @@ def test_one_shot_lookup_lifetime(tmp_path, monkeypatch, cap):
     monkeypatch.setattr(config_module, "CONFIG_DIR", tmp_path)
     (tmp_path / "config.toml").write_text(_CLAUDE + (f"max_output_tokens = {cap}\n" if cap else ""))
     (tmp_path / "a.py").write_text("x = 1\n")
-    lookups, drive = [], []
+    lookups, turns = [], turn_tasks(monkeypatch)
     asked = asyncio.Event()
 
     async def models():
@@ -123,11 +123,10 @@ def test_one_shot_lookup_lifetime(tmp_path, monkeypatch, cap):
         try:
             await asyncio.Event().wait()
         except asyncio.CancelledError:
-            lookups.append("ended after the run" if drive[0].done() else "ended with the run")
+            lookups.append("ended after the run" if turns[0].done() else "ended with the run")
             raise
 
     async def chat(reply):
-        drive.append(asyncio.current_task())
         await asked.wait()
         return reply
 

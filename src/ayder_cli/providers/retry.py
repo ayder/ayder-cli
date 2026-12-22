@@ -35,6 +35,13 @@ retry_notice: ContextVar[Optional[Callable[[str], None]]] = ContextVar(
 )
 
 
+# Called right before a driver gets a request, at each attempt, once there is a slot for it.
+# What it raises keeps the request here.
+request_out: ContextVar[Optional[Callable[[], None]]] = ContextVar(
+    "ayder_request_out", default=None
+)
+
+
 class RetryVerdict(enum.Enum):
     RETRYABLE = "retryable"
     FATAL = "fatal"
@@ -409,6 +416,9 @@ class RetryingProvider(PreparedDriver, AIProvider):
     ) -> AbstractAsyncContextManager[AsyncGenerator[NormalizedStreamChunk, None]]:
         """One request's guarded stream. Leaving the block closes it at once, the driver's
         own stream included, so a slot held around the block is free only after that."""
+        out = request_out.get()
+        if out is not None and not isinstance(driver, RetryingProvider):  # that one says so itself
+            out()
         return aclosing(
             _stall_guarded(
                 driver.stream_with_tools(

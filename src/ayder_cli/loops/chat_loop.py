@@ -14,6 +14,7 @@ from __future__ import annotations
 import asyncio
 import contextlib
 import copy
+import functools
 import json
 import sys
 import threading
@@ -700,11 +701,17 @@ class ChatLoop:
         limits it can go on with another model."""
         return self._unsent and not self.context.summarizing
 
-    def _outdated(self, revision: int, epoch: int) -> bool:
-        """Whether nobody wants the request of then any more: the turn was cancelled, or its
-        conversation cleared or given another model."""
+    def _outdated(self, revision: int, epoch: int, cancels: int) -> bool:
+        """Whether nobody wants the request of then any more: the turn was cancelled, by the flag
+        or its task, or its conversation cleared or given another model.
+
+        ``cancels`` is the task's count of then. A count alone proves nothing, since a recovered
+        ``TaskGroup`` leaves one behind. During a request nothing of that kind runs in this task:
+        the driver has its own.
+        """
         return (
             self.cb.is_cancelled()
+            or _cancel_count() > cancels
             or self.conversation.revision != revision
             or self.facts.snapshot.epoch != epoch
         )
@@ -838,23 +845,26 @@ class ChatLoop:
 
                         stage = "llm"
                         admitted, reply_facts = self.facts.snapshot, None
+                        outdated = functools.partial(
+                            self._outdated, revision, admitted.epoch, _cancel_count()
+                        )
 
                         try:
                             # Bound in this coroutine: the driver may wait for the session's lookup.
                             with self.facts.bound():
                                 target = await target.ready()
                                 sent_chars = target.chars(llm_messages)
-                                if self._outdated(revision, admitted.epoch):
+                                if outdated():
                                     end.decided = TurnOutcome("cancelled")
                                     return
-                                self.context.sent()
                                 async_stream = target.stream(
-                                    llm_messages, verbose=self.config.verbose
+                                    llm_messages, verbose=self.config.verbose,
+                                    out=self.context.goes_out(revision),
                                 )
                                 async with closing(async_stream):
                                     async for chunk in async_stream:
                                         stage = "ui"
-                                        if self._outdated(revision, admitted.epoch):
+                                        if outdated():
                                             break
                                         if chunk.usage is not None:
                                             usage_obj = chunk.usage
@@ -905,7 +915,7 @@ class ChatLoop:
 
                         stage = "ui"
                         self._unsent = False
-                        if self._outdated(revision, admitted.epoch):
+                        if outdated():
                             # A server may answer after all. Nothing keeps what came.
                             end.decided = TurnOutcome("cancelled")
                             return

@@ -379,6 +379,18 @@ def make_loop(
     )
 
 
+def turn_tasks(monkeypatch) -> list[asyncio.Task]:
+    """The task of each turn from now on, in the order they start. A driver runs in another."""
+    tasks, run = [], ChatLoop.run
+
+    async def noted(self, *args: Any, **kwargs: Any) -> None:
+        tasks.append(asyncio.current_task())
+        await run(self, *args, **kwargs)
+
+    monkeypatch.setattr(ChatLoop, "run", noted)
+    return tasks
+
+
 def run_turn(loop: ChatLoop, *, timeout: float = TURN_TIMEOUT, **kwargs: Any) -> None:
     """Run one turn to its end; a turn that never ends times out instead of hanging."""
     asyncio.run(asyncio.wait_for(loop.run(**kwargs), timeout=timeout))

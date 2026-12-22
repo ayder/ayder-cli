@@ -96,8 +96,9 @@ class FactsSession:
 
     @contextmanager
     def bound(self) -> Iterator[None]:
-        """Let the requests made inside share this session's lookup, see ``request_limits``."""
-        token = _bound.set((self, self._snapshot.epoch))
+        """Let the requests made inside share this session's lookup, see ``request_limits``. The
+        caller is the one who waits for it, also where a task of its own makes the request."""
+        token = _bound.set((self, self._snapshot.epoch, asyncio.current_task()))
         try:
             yield
         finally:
@@ -107,10 +108,11 @@ class FactsSession:
         """Whether this session's lookups are about ``driver``'s ``model``."""
         return self._running and self._provider is driver and self._model == model
 
-    async def wait(self, epoch: int) -> Limits:
+    async def wait(self, epoch: int, task: asyncio.Task[Any] | None = None) -> Limits:
         """The limits, once the newest lookup of ``epoch`` has answered. Unknown when the session
-        has left that epoch. Cancelling the caller leaves the lookup to everyone else."""
-        task = asyncio.current_task()
+        has left that epoch. Cancelling the caller leaves the lookup to everyone else. ``task`` is
+        who is held up, if not the caller."""
+        task = task or asyncio.current_task()
         self._waiting.add(task)
         try:
             while self._snapshot.pending and self._snapshot.epoch == epoch:
@@ -208,8 +210,10 @@ class FactsSession:
             self._snapshot = replace(self._snapshot, **changes)
 
 
-# The session whose request is being made, and its epoch when the request started.
-_bound: ContextVar[tuple[FactsSession, int] | None] = ContextVar("facts_session", default=None)
+# The session whose request is being made, its epoch when the request started, and who asked.
+_bound: ContextVar[tuple[FactsSession, int, asyncio.Task[Any] | None] | None] = ContextVar(
+    "facts_session", default=None
+)
 
 
 async def request_limits(
@@ -218,9 +222,9 @@ async def request_limits(
     """The limits a driver needs before it can send a request: the bound session's, which may
     still be on their way, or one ``lookup`` for this request where no session is bound."""
     if bound := _bound.get():
-        session, epoch = bound
+        session, epoch, task = bound
         if epoch != session.snapshot.epoch or session.looks_up(driver, model):
-            limits = await session.wait(epoch)
+            limits = await session.wait(epoch, task)
             if session.left(epoch):
                 raise ModelSwitched
             return limits
