@@ -477,9 +477,9 @@ def test_a_request_is_passed_over_with_its_batch():
     talk.says(10)
     talk.answers(300)
     talk.automatic()
-    held = talk.now.checkpoint
-    assert (talk.ends(), held.covered) == ([asked + 1], end)
-    assert 'Hello!\n\n[Not summarized, for its length: the request "x' in held.summary
+    assert (talk.ends(), talk.now.covered) == ([asked + 1], end)
+    note = 'Hello!\n\n[Not summarized, for its length: the request "x'
+    assert note in talk.now.checkpoint.summary
 
 
 def test_a_request_without_an_answer_is_passed_over_alone():
@@ -491,8 +491,8 @@ def test_a_request_without_an_answer_is_passed_over_alone():
     talk.batch(60)
     talk.answers(300)
     talk.automatic()
-    held = talk.now.checkpoint
-    assert (talk.ends(), held.covered, held.pinned) == ([2], asked, None)
+    assert (talk.ends(), talk.now.covered) == ([2], asked)
+    assert talk.now.checkpoint.pinned is None
 
 
 def test_an_idle_fold_passes_over_each():
