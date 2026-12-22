@@ -323,6 +323,33 @@ def test_invalid_agent_sections(tmp_path, field, bad, version):
     assert path.read_bytes() == original
 
 
+@pytest.mark.parametrize("beyond", [None, 0, 1, 1_000_000])
+def test_a_size_below_nothing_refuses_resume(tmp_path, beyond):
+    """Baseline regression (R10): what a request has beside its messages can be less than nothing,
+    for a driver that needs fewer characters than their JSON, but not less than the messages have.
+    ``beyond`` is by how much, and None a driver that saves 20."""
+    from ayder_cli.agents.contexts import LiveContext
+    from ayder_cli.context.facts import Usage
+    from ayder_cli.core.session import SessionError
+    from ayder_cli.providers.base import rendered_chars
+
+    talk = conversation(AGENT_RECORD["messages"])
+    plain = rendered_chars(talk.snapshot.view())
+    assert talk.measure(Usage(100, 5, None, None, None, request_chars=100), 100, talk.revision)
+    added = -20 if beyond is None else -plain - beyond
+    path = session_file(tmp_path, 2, agent_contexts=[
+        {**talk.capture(), "id": "1234-abcd", "names": ["a"], "branch": None, "added_chars": added}
+    ])
+    original = path.read_bytes()
+    if beyond:
+        with pytest.raises(SessionError, match=r"agent_contexts\[0\]\.added_chars"):
+            load_session(path.stem, tmp_path)
+    else:
+        [kept] = load_session(path.stem, tmp_path).agent_contexts
+        assert LiveContext(kept).tokens == f"~{plain + added}"
+    assert path.read_bytes() == original
+
+
 @pytest.mark.parametrize("damage", [
     {"checkpoint": 7}, {"requests": [[0]]}, {"measurement": {"prompt_tokens": 1}}, {"skill_loads": [[9, "a", 0, 1]]},
     {"progress": None}, {"target": 7},

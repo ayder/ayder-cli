@@ -214,6 +214,8 @@ def load_contexts(data: dict) -> list[AgentContext]:
         added = record.get("added_chars", 0)
         if type(added) is not int:
             raise ValueError(f"{label}.added_chars must be a whole number")
+        if rendered_chars(conversation.snapshot.view()) + added < 0:
+            raise ValueError(f"{label}.added_chars takes away more than the messages have")
         contexts[key] = AgentContext(key, set(names), branch, None, conversation, last_agent, added)
     return list(contexts.values())
 
