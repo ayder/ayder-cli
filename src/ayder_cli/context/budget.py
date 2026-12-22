@@ -95,6 +95,10 @@ class Budget:
         left = self.left([*view, _SHORTEST_PROMPT])
         return None if left is None else left > 0
 
+    def over_input(self, size: Fraction) -> bool:
+        """Whether a prompt of this size is longer than the model takes."""
+        return _over(size, self.ceiling)
+
     def trigger(self) -> Trigger | None:
         """Why the next request calls for a fold, or None: also where a fold cannot help, or
         brought nothing the last time and nothing has changed since."""
@@ -104,7 +108,7 @@ class Budget:
         size, fixed = self.size(snapshot.view()), self.tokens(fixed_chars)
         if size is None or fixed is None or not self.foldable(fixed):
             return None
-        if self._over_input(size):
+        if self.over_input(size):
             return None if progress.hard_failed_key else Trigger.HARD
         if progress.room_suppressed or self._cap_never_fits(fixed):
             return None
@@ -129,7 +133,7 @@ class Budget:
         if size is not None and last is not None and size < last:
             progress = replace(progress, room_suppressed=False, room_suppressed_fixed_chars=None)
         if trigger and exact is not None:
-            still_over = self._over_input(exact) or _over(exact + room, self.window)
+            still_over = self.over_input(exact) or _over(exact + room, self.window)
             if still_over or (trigger is Trigger.ROOM and _in_circles(progress, size, fixed)):
                 progress = _suppressed(progress, fixed)
         progress = replace(
@@ -158,7 +162,7 @@ class Budget:
     def foldable(self, fixed: Fraction) -> bool:
         """Whether a fold can bring a request with this fixed part under the limits."""
         window = self.window
-        return not self._over_input(fixed) and (window is None or fixed < window)
+        return not self.over_input(fixed) and (window is None or fixed < window)
 
     def cap_warning(self) -> str | None:
         """That the user's reply cap leaves no room for a prompt, once for each profile."""
@@ -174,10 +178,6 @@ class Budget:
             f"max_output_tokens ({cap:,}) leaves too little of the {window:,}-token context "
             "for a prompt, so the conversation is not compacted to make room for a reply."
         )
-
-    def _over_input(self, size: Fraction) -> bool:
-        """Whether a prompt of this size is longer than the model takes."""
-        return _over(size, self.window) or _over(size, self.conversation.snapshot.served.max_input)
 
     def _cap_never_fits(self, fixed: Fraction) -> bool:
         return self.caps.output is not None and _over(fixed + self.caps.output, self.window)

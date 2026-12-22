@@ -2,17 +2,23 @@
 
 The caller hands in how a summary is asked for. The messages themselves are never touched: a fold
 installs a checkpoint, or leaves the one that is there.
+
+A summary request can be too long itself. It then goes out for the first half of the messages, and
+so on. What is left in the end is one message, or a batch of calls with its results, that cannot
+be made shorter. Only when the figures prove that it does not fit does a note take its place.
 """
 
 from __future__ import annotations
 
-from collections.abc import Awaitable, Callable
-from dataclasses import dataclass
+import json
+from collections.abc import Awaitable, Callable, Iterator
+from dataclasses import dataclass, replace
 from enum import Enum
 from fractions import Fraction
+from math import floor
 
 from .budget import Budget, Trigger
-from .conversation import Message, Unit
+from .conversation import Message, SkillText, Snapshot, Unit
 from .facts import ContextOverflow, Stop, Usage
 
 _INSTRUCTION: Message = {
@@ -26,6 +32,12 @@ _INSTRUCTION: Message = {
     ),
 }
 _CUT = frozenset({Stop.LENGTH, Stop.WINDOW, Stop.OUTPUT_CAP})
+_NOTE = "not summarized, for its length: {}"
+_LINE = 80  # characters of a text that a note quotes; a longer one is named by its length
+
+# Why a summary request did not do: the server refused it, the reply was cut off after so much, or
+# it was not sent at all, being this many tokens long.
+Cause = ContextOverflow | Usage | Fraction
 
 
 @dataclass(frozen=True)
@@ -44,7 +56,8 @@ Summarize = Callable[[list[Message]], Awaitable[Summary]]
 class Status(Enum):
     DONE = "done"
     NOTHING = "nothing"  # there was nothing to fold
-    FAILED = "failed"  # no summary that could be used
+    FAILED = "failed"  # no summary that could be used; a request goes out as it is
+    STOPPED = "stopped"  # a turn cannot go on: something in the conversation does not fit
     INTERRUPTED = "interrupted"  # cancelled, failed by the provider, or overtaken by a reset
 
 
@@ -63,13 +76,22 @@ class Compaction:
         """What the user reads about it."""
         match self.status:
             case Status.DONE:
-                return f"Context compacted: {_figure(self.before)} → {_figure(self.after)} tokens."
+                return f"Context compacted: {self._sizes}.{self._sentence}"
             case Status.NOTHING:
                 return "There is nothing to compact."
-            case Status.FAILED:
-                return f"The context was not compacted: {self.reason}."
+            case Status.FAILED | Status.STOPPED:
+                done = f"compacted only in part: {self._sizes}" if self.folded else "not compacted"
+                return f"The context was {done}.{self._sentence}"
             case Status.INTERRUPTED:
                 return "The compaction was interrupted."
+
+    @property
+    def _sizes(self) -> str:
+        return f"{_figure(self.before)} → {_figure(self.after)} tokens"
+
+    @property
+    def _sentence(self) -> str:
+        return f" {self.reason[0].upper()}{self.reason[1:]}." if self.reason else ""
 
 
 class Compactor:
@@ -120,11 +142,9 @@ class Compactor:
         ended, room = self._started(), self.budget.room
         outcome = None
         try:
-            status, reason = await self._folded()
+            status, reason = await self._folded(trigger)
             if status is Status.DONE:
                 self.budget.completed(trigger, room)
-            elif status is Status.FAILED and trigger:
-                self.budget.failed(trigger)
             outcome = ended(status, reason)
             return outcome
         finally:
@@ -147,34 +167,135 @@ class Compactor:
 
         return ended
 
-    async def _folded(self) -> tuple[Status, str]:
-        units = self._units()
+    async def _folded(self, trigger: Trigger | None) -> tuple[Status, str]:
+        """Fold everything there is now, in as many pieces as it takes."""
+        units, revision = self._units(), self.budget.conversation.revision
         if not units:
             return Status.NOTHING, ""
-        budget, conversation = self.budget, self.budget.conversation
-        end, revision = units[-1].end, conversation.revision
-        request = [*conversation.snapshot.view(end), _INSTRUCTION]
-        chars = budget.render(request)
-        try:
-            reply = await self.summarize(request)
-        except ContextOverflow as refusal:
-            if self.stopped() or not conversation.refused(refusal, revision):
-                return Status.INTERRUPTED, ""
-            return Status.FAILED, f"the server refused the summary request ({refusal})"
-        # From here to the installation nothing waits: what is checked now still holds then.
-        if self.stopped() or conversation.revision != revision:
-            return Status.INTERRUPTED, ""
-        if reply.usage:
-            conversation.measure(reply.usage, chars, revision, summary=True)
-            if reply.usage.stop in _CUT:
-                return Status.FAILED, "the summary was cut off"
-        reason = self._install(end, reply.text, reply.usage, written=True)
-        return (Status.FAILED, reason) if reason else (Status.DONE, "")
+        end, noted = units[-1].end, []
+        while units := self._units(end):
+            status, reason = await self._piece(units, trigger, revision)
+            if status is not Status.DONE:
+                return status, reason
+            if reason:
+                noted.append(reason)
+        return Status.DONE, "; ".join(noted)
 
-    def _units(self) -> list[Unit]:
-        """What can be folded. An open request alone cannot: it stays word for word."""
+    async def _piece(
+        self, units: list[Unit], trigger: Trigger | None, revision: int
+    ) -> tuple[Status, str]:
+        """Fold as many of the ``units`` as one summary request can hold, from the first on."""
+        budget, conversation = self.budget, self.budget.conversation
+        least, count = _least(units, conversation.snapshot), len(units)
+        cause: Cause | None = None
+        while True:
+            if cause is not None:
+                if count == least:
+                    return self._unsummarized(units[:count], cause, trigger)
+                count = max(least, count // 2)
+            end = units[count - 1].end
+            request = [*conversation.snapshot.view(end), _INSTRUCTION]
+            chars = budget.render(request)
+            size = budget.tokens(chars)
+            # The least there is goes out once if only another model's count says it is too long.
+            if size and budget.over_input(size) and not (count == least and budget.estimated):
+                cause = size
+                continue
+            try:
+                reply = await self.summarize(request)
+            except ContextOverflow as refusal:
+                if self.stopped() or not conversation.refused(refusal, revision):
+                    return Status.INTERRUPTED, ""
+                cause = refusal
+                continue
+            # From here to the installation nothing waits: what is checked now still holds then.
+            if self.stopped() or conversation.revision != revision:
+                return Status.INTERRUPTED, ""
+            if reply.usage:
+                conversation.measure(reply.usage, chars, revision, summary=True)
+                if reply.usage.stop in _CUT:
+                    cause = reply.usage
+                    continue
+            reason = self._install(end, reply.text, reply.usage, written=True)
+            return self._given_up(trigger, reason) if reason else (Status.DONE, "")
+
+    def _unsummarized(
+        self, units: list[Unit], cause: Cause, trigger: Trigger | None
+    ) -> tuple[Status, str]:
+        """What becomes of the last of ``units``, which no smaller request can hold.
+
+        It stays as it is unless the figures prove that the context has no room for it. A
+        checkpoint that leaves no room itself is not the fault of what comes after it.
+        """
+        budget, now = self.budget, self.budget.conversation.snapshot
+        held, end = now.checkpoint, units[-1].end
+        summary = held.summary if held else ""
+        without_it = now.folded(end, summary).prefix(request=False)
+        fits = budget.admits_prompt(without_it) is not False
+        if self._cut_by_cap(units, cause) or (fits and not self._proven(units, cause)):
+            return self._given_up(trigger, self._said(cause), stops=trigger is None)
+        if fits:
+            for unit in self._notes(units):
+                note = _NOTE.format(unit)
+                if not self._install(end, f"{summary}\n\n[{note[0].upper()}{note[1:]}.]"):
+                    return (Status.STOPPED if trigger else Status.DONE), note
+        # The next request may be fine all the same, if only the room for a reply was missing.
+        goes_out = trigger is Trigger.ROOM and not self._beyond(now.view())
+        return self._given_up(trigger, self._no_room(now), stops=not goes_out)
+
+    def _cut_by_cap(self, units: list[Unit], cause: Cause) -> bool:
+        """Whether the summary was cut off by a limit on the reply, not by the window."""
+        if not isinstance(cause, Usage) or cause.stop is Stop.WINDOW:
+            return False
+        if cause.stop is Stop.OUTPUT_CAP:
+            return True
+        if self._beyond(self._alone(units)) or cause.completion_tokens is None:
+            return False
+        cap = self.budget.caps.output
+        if cap is not None and cause.completion_tokens >= cap:
+            return True
+        return self._filled_window(cause) is False
+
+    def _proven(self, units: list[Unit], cause: Cause) -> bool:
+        """Whether the figures show that the context has no room for ``units``."""
         now = self.budget.conversation.snapshot
-        units = now.units()
+        if self._beyond(self._alone(units)):
+            return True
+        match cause:
+            case Usage():
+                return cause.stop is Stop.WINDOW or bool(self._filled_window(cause))
+            case ContextOverflow():
+                return now.checkpoint is None or self._beyond(now.view(units[-1].end))
+            case _:
+                return self._beyond(now.view())
+
+    def _filled_window(self, usage: Usage) -> bool | None:
+        """Whether request and reply reached the window. None where a figure is missing."""
+        asked, wrote, window = usage.prompt_tokens, usage.completion_tokens, self.budget.window
+        if asked is None or wrote is None or window is None:
+            return None
+        return asked + wrote >= window
+
+    def _alone(self, units: list[Unit]) -> list[Message]:
+        return self.budget.conversation.snapshot.alone(units[0].start, units[-1].end)
+
+    def _beyond(self, view: list[Message]) -> bool:
+        """Whether the count of the model in use shows that ``view`` does not fit."""
+        left = self.budget.left(view)
+        return left is not None and left < 0 and not self.budget.estimated
+
+    def _given_up(
+        self, trigger: Trigger | None, reason: str, *, stops: bool = False
+    ) -> tuple[Status, str]:
+        if trigger:
+            self.budget.failed(trigger)
+        return (Status.STOPPED if stops else Status.FAILED), reason
+
+    def _units(self, end: int | None = None) -> list[Unit]:
+        """What can be folded before ``end``. An open request alone cannot: it stays word for
+        word."""
+        now = self.budget.conversation.snapshot
+        units = [unit for unit in now.units() if end is None or unit.end <= end]
         return [] if [unit.start for unit in units] == [now.open_request] else units
 
     def _install(
@@ -198,6 +319,112 @@ class Compactor:
         conversation.install(new.checkpoint)
         return None
 
+    def _said(self, cause: Cause) -> str:
+        """Why there is no summary, with the figures that are known."""
+        budget = self.budget
+        match cause:
+            case ContextOverflow():
+                return f"the server refused the summary request ({cause})"
+            case Usage():
+                figures = [f"stop: {cause.stop.value if cause.stop else 'unknown'}"]
+                if cause.prompt_tokens is not None:
+                    figures.append(f"{cause.prompt_tokens:,} tokens in")
+                if cause.completion_tokens is not None:
+                    figures.append(f"{cause.completion_tokens:,} out")
+                if budget.caps.output is not None:
+                    figures.append(f"max_output_tokens {budget.caps.output:,}")
+                return f"the summary was cut off ({', '.join(figures)})"
+            case _:
+                return (
+                    f"the summary request, {_figure(cause)} tokens, does not fit in the "
+                    f"{budget.ceiling:,}-token context"
+                )
+
+    def _no_room(self, now: Snapshot) -> str:
+        """That what every request carries leaves no room, with the checkpoint named."""
+        budget = self.budget
+        chars = budget.render(now.prefix(request=False))
+        context = f"{budget.ceiling:,}-token context"
+        if now.checkpoint is None:
+            return f"what every request carries, {_figure(budget.tokens(chars))} tokens, fills the {context}"
+        bare = budget.render(replace(now, checkpoint=None).prefix(request=False))
+        return (
+            f"the summary so far, {_figure(budget.tokens(chars - bare))} tokens, leaves no room "
+            f"in the {context}"
+        )
+
+    def _notes(self, units: list[Unit]) -> Iterator[str]:
+        """What can stand for the last of ``units``, and for a closed request before it, from the
+        fullest to the shortest."""
+        budget, now = self.budget, self.budget.conversation.snapshot
+        start, end = units[-1]
+        messages = [message for i, message in now.read(start) if i < end]
+        size = self._taken(units[-1])
+        left = budget.left([*now.view(end), _INSTRUCTION])
+        room = ""
+        if left is not None:
+            free = f"~{max(0, floor(left)):,} of {budget.ceiling:,} tokens"
+            room = f", with {free} left for a summary"
+        full, short = _described(messages, now.loads.get(start))
+        asked = quoted = ""
+        if len(units) > 1 and units[0].start != now.open_request:
+            text = now.request_text(units[0].start)
+            asked = f"a request of the user, {self._taken(units[0])}, and "
+            quoted = f'the request "{text}" and ' if _is_line(text) else asked
+        yield f"{quoted}{full}, {size}{room}"
+        yield f"{asked}{short}, {size}{room}"
+        yield f"{'a request and ' if asked else ''}{short}, {size}"
+
+    def _taken(self, unit: Unit) -> str:
+        """How long the unit is in a request."""
+        budget, now = self.budget, self.budget.conversation.snapshot
+        chars = budget.render(now.view(unit.end)) - budget.render(now.view(unit.start))
+        tokens = budget.tokens(chars)
+        return f"{chars:,} characters" + ("" if tokens is None else f", {_figure(tokens)} tokens")
+
+
+def _least(units: list[Unit], now: Snapshot) -> int:
+    """How many units a summary request holds at least. A request goes with what came of it: the
+    open one stays word for word, so that a summary of it alone makes nothing shorter."""
+    first, second = units[0].start, units[1].start if len(units) > 1 else None
+    if second is None or first not in now.requests or first in now.cancelled:
+        return 1
+    return 2 if first == now.open_request or second != now.open_request else 1
+
 
 def _figure(tokens: Fraction | None) -> str:
     return "—" if tokens is None else f"~{round(tokens):,}"
+
+
+def _is_line(text: str) -> bool:
+    return len(text) <= _LINE and "\n" not in text
+
+
+def _described(messages: list[Message], load: SkillText | None) -> tuple[str, str]:
+    """What a unit is, with the arguments of its calls and without."""
+    first = messages[0]
+    calls = [call["function"] for call in first.get("tool_calls") or ()]
+    if calls:
+        names = ", ".join(dict.fromkeys(call["name"] for call in calls))
+        full = ", ".join(f"{call['name']}({_arguments(call['arguments'])})" for call in calls)
+        return f"{full} with what came back", f"{names} with what came back"
+    if load:
+        what = f"the skill '{load.name}'"
+    else:
+        what = "a reply" if first["role"] == "assistant" else f"a message ({first['role']})"
+    return what, what
+
+
+def _arguments(written: str) -> str:
+    """The arguments of a call, the long ones by their length."""
+    try:
+        given = json.loads(written)
+    except ValueError:
+        given = None
+    if not isinstance(given, dict):
+        return written if _is_line(written) else f"{len(written):,} characters"
+    texts = {name: json.dumps(value, ensure_ascii=False) for name, value in given.items()}
+    return ", ".join(
+        f"{name}={text if _is_line(text) else f'{len(text):,} characters'}"
+        for name, text in texts.items()
+    )

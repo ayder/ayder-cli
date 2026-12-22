@@ -28,6 +28,7 @@ class Turn:
         assert hasattr(module.Conversation, "sent"), "nobody counts the requests that were sent"
         self.conversation = module.Conversation(system_of(4 * (fixed - 100)))
         self.model = Model()
+        self.sizes: list[int | str] = []
         budget = part("budget")
         self.budget = budget.Budget(self.conversation, body_chars, budget.Caps(output=cap))
         self.folding = compactor(self.conversation, self.model, budget=self.budget)
@@ -40,21 +41,28 @@ class Turn:
         ask(self.conversation, filled(user(""), 4 * tokens)["content"])
 
     def answers(self, *sizes: int | str) -> None:
-        """Each summary makes the whole view this many tokens long, or is the text given."""
-        def item(size):
-            def summary(view):
-                snapshot = self.conversation.snapshot
-                empty = body_chars(snapshot.folded(snapshot.units()[-1].end, "").view())
-                return "s" * (4 * size - empty)
-            return size if isinstance(size, str) else summary
-        self.model.script += [item(size) for size in sizes]
+        """Each fold, in however many pieces, leaves this many tokens of what it folds, or gets
+        the text given."""
+        self.sizes += sizes
+
+    def _summary(self, view: list) -> str:
+        assert self.sizes, "a summary request nobody expected"
+        if isinstance(self.sizes[0], str):
+            return self.sizes[0]
+        now = self.conversation.snapshot
+        end = next(e for e in range(now.covered + 1, len(now) + 1) if now.view(e) == view[:-1])
+        return "s" * (4 * self.sizes[0] - body_chars(now.folded(end, "").view(end)))
 
     def request(self) -> bool:
         """Whether a summary was asked for before the next request, which is then sent."""
         before = len(self.model.requests)
+        self.model.script = [self._summary] * 9
         asyncio.run(self.folding.automatic())
         self.conversation.sent()
-        return len(self.model.requests) > before
+        asked = len(self.model.requests) > before
+        if asked:
+            self.sizes.pop(0)
+        return asked
 
     def batch(self, tokens: int, *, ratio: int = 4000) -> None:
         """The model replies with a call, whose result comes back: ``tokens`` more in all."""
@@ -93,7 +101,7 @@ def test_a_result_that_leaves_no_room_stops_the_forecast(cap):
     turn = Turn(2700, cap=cap)
     turn.answers(3700)
     turn.request()
-    assert turn.requests(1300, 100, 100) == [True, False, False]
+    assert turn.requests(1250, 100, 100) == [True, False, False]
 
 
 def test_a_second_forecast_much_later_keeps_the_next():
@@ -120,7 +128,7 @@ def test_forecast_rearms_only_on_progress(second, again):
     turn = Turn(2700)
     turn.answers(3800, second, 3000)
     turn.request()
-    assert turn.requests(1300, 100, 400) == [True, False, True]
+    assert turn.requests(1250, *[60] * 5) == [True, *[False] * 4, True]
     turn.batch(4096 - second - 200)
     assert turn.request() is again
 
@@ -140,7 +148,7 @@ def _failing(*, over: bool):
     text = part("conversation").SkillText("tidy", 0, len(SKILL))
     turn.conversation.append(user(SKILL), load=text)
     turn.asks()
-    turn.model.script += [""] * 9
+    turn.answers(*[""] * 9)
     turn.request()
     assert turn.requests(500) == [True]  # which also lets the earlier request go: 3,218 are left
     # Not on the next request, although the earlier turn's fold carried more than this turn does.
@@ -212,7 +220,9 @@ def test_hard_retry_key_ignores_ratio_drift(change, window_again, forecast_again
 
 def test_clear_starts_anew():
     turn = _failing(over=True)
+    turn.sizes.clear()
     turn.conversation.clear(turn.conversation.snapshot.system)
     turn.asks()
     assert turn.request() is False
+    turn.answers("")
     assert turn.requests(1500, 60) == [True, False]

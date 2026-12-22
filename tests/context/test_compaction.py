@@ -6,6 +6,7 @@ Environment: local-faked. Layer: unit. Every test: new interface.
 from __future__ import annotations
 
 import asyncio
+from functools import partial
 
 import pytest
 
@@ -17,14 +18,15 @@ from tests.context.kit import (
 
 
 def _working(*, system: int = 4000, limit: int = 4096):
-    """An accepted request with one batch behind it, over the line of ``limit`` tokens."""
+    """An accepted request with one batch behind it. At a ``limit`` of 4,096 tokens they fit with
+    the instruction for a summary, and not with another reply as long as the last one."""
     part("compaction")
     conversation = part("conversation").Conversation(system_of(system))
     ask(conversation, "sort the books")
     conversation.accept_request()
     conversation.append(calls("read_file", "shell"))
-    conversation.append(filled(result("read_file", ""), 8000))
-    conversation.append(filled(result("shell", ""), 8000))
+    conversation.append(filled(result("read_file", ""), 5600))
+    conversation.append(filled(result("shell", ""), 5600))
     conversation.measure(usage(1000, 300), 4000, conversation.revision)
     conversation.learn(window(limit))
     return conversation
@@ -46,7 +48,7 @@ def test_unsplit_snapshot_and_pin():
     text = first[1]["content"]
     assert first[1]["role"] == "user"
     assert text.count("Half of them are sorted.") == text.count("sort the books") == 1
-    assert done.before > 4096 > done.after == folding.budget.size(first)
+    assert done.before + 300 > 4096 > done.after == folding.budget.size(first)
     assert folding.seen == [done]
     assert asyncio.run(folding.automatic()) is None  # below the line again
 
@@ -86,10 +88,10 @@ def test_nothing_to_fold():
 
 
 @pytest.mark.parametrize("earlier", [False, True], ids=["first", "with-a-checkpoint"])
-@pytest.mark.parametrize("wrong", ["no text", "equal", "longer", "no prompt fits"])
+@pytest.mark.parametrize("wrong", ["no text", "equal", "longer"])
 def test_reject_empty_or_larger(wrong, earlier):
     module = part("compaction")
-    conversation = _working(limit=2000 if wrong == "no prompt fits" else 100_000)
+    conversation = _working(limit=100_000)
     if earlier:
         conversation.install(conversation.snapshot.folded(4, "They are half sorted.").checkpoint)
         conversation.append(filled(calls("shell", prefix="2"), 8000))
@@ -97,10 +99,6 @@ def test_reject_empty_or_larger(wrong, earlier):
     held, end = conversation.snapshot, len(conversation.snapshot)
     old = body_chars(held.view())
     longest = summary_that(conversation, end, lambda new: body_chars(new.view()) < old)
-    if wrong == "no prompt fits":
-        longest = summary_that(
-            conversation, end, lambda new: body_chars([*new.view(), user("x")]) < 8000
-        )
     text = {"no text": " \n", "longer": longest + "ss"}.get(wrong, longest + "s")
 
     counted = usage(700, 90, request_chars=2800)
@@ -179,6 +177,9 @@ def test_supplied_exchange_boundary(keep):
     assert [index for index, _ in conversation.snapshot.read(2)] == [2, 3, 4, 5, 6]
 
 
+first = partial(asyncio.wait, return_when=asyncio.FIRST_COMPLETED)
+
+
 def _held(conversation, summary, meanwhile):
     """Hold the summary request, do ``meanwhile`` to the conversation, then let it answer."""
     async def scenario():
@@ -192,7 +193,7 @@ def _held(conversation, summary, meanwhile):
         stopped = []
         folding = compactor(conversation, Model(lambda view: item()), stopped=lambda: bool(stopped))
         task = asyncio.create_task(folding.manual())
-        await asked.wait()
+        await first({task, asyncio.create_task(asked.wait())})
         meanwhile(stopped)
         answer.set()
         return folding, await task
@@ -226,14 +227,14 @@ def test_a_new_system_prompt_during_the_summary(case):
     """``/addir`` gives the conversation another system prompt while the request is out. What
     comes back is judged beside the new one, the old view as well as the new."""
     module = part("compaction")
-    conversation = _working(limit=5000 if "fit" in case else 100_000)
+    conversation = _working(limit=4096 if "fit" in case else 100_000)
     end, old = len(conversation.snapshot), body_chars(conversation.snapshot.view())
-    longer = conversation.snapshot.system + "d" * 400
+    longer = conversation.snapshot.system + "d" * 1600
     if "fit" in case:
-        added = 400 if case == "fits" else 0
+        added = 1600 if case == "fits" else 0
         summary = summary_that(
             conversation, end,
-            lambda new: body_chars([*new.view(), user("x")]) + added < 4 * 5000,
+            lambda new: body_chars([*new.view(), user("x")]) + added < 4 * 4096,
         )
     else:
         summary = summary_that(conversation, end, lambda new: body_chars(new.view()) < old)
@@ -263,7 +264,7 @@ def test_a_cancelled_task_leaves_the_conversation():
 
         folding = compactor(conversation, Model(lambda view: never()))
         task = asyncio.create_task(folding.automatic())
-        await asked.wait()
+        await first({task, asyncio.create_task(asked.wait())})
         task.cancel()
         with pytest.raises(asyncio.CancelledError):
             await task

@@ -162,8 +162,13 @@ class Snapshot:
     def view(self, end: int | None = None) -> list[Message]:
         """What the model is sent, up to the message before ``end``."""
         end = len(self._raw) if end is None else end
-        tail = (self._shown(i) for i in range(self.covered, end) if i not in self.excluded)
-        return [*self._system(), *self._covering(), *tail]
+        return [*self._system(), *self._covering(), *self._between(self.covered, end)]
+
+    def alone(self, start: int, end: int) -> list[Message]:
+        """The messages from ``start`` to before ``end`` with what they cannot be without: the
+        system prompt and the skills loaded before them, and no checkpoint."""
+        before = [skill.text for skill in self.skills() if skill.index < start]
+        return [*self._system(), *_joined(before), *self._between(start, end)]
 
     def skills(self) -> list[Skill]:
         """The active skills, in the order they were loaded."""
@@ -257,6 +262,9 @@ class Snapshot:
 
     def _covering(self) -> list[Message]:
         return _joined([self.checkpoint.text] if self.checkpoint else [])
+
+    def _between(self, start: int, end: int) -> list[Message]:
+        return [self._shown(i) for i in range(start, end) if i not in self.excluded]
 
     def _shown(self, index: int) -> Message:
         """A message as the model sees it. Its role and its call's id stay."""
