@@ -15,10 +15,12 @@ import gc
 import json
 import weakref
 from contextlib import asynccontextmanager
+from functools import partial
 
 import httpx
 import httpx2
 import pytest
+from loguru import logger
 from textual import events
 
 from ayder_cli.context.facts import UNKNOWN_LIMITS, Usage
@@ -423,18 +425,18 @@ async def test_clear_resets_reply_only(monkeypatch):
     """Baseline regression: the last reply outlives the conversation it belongs to. The model stays,
     so its limits do too, and an Ollama server is not asked once more."""
     final = {"done": True, "done_reason": "stop", "eval_count": 20}
-    body = HeldBody(ndjson(event("one")), ndjson(event(**final, prompt_eval_count=900)))
     server = OllamaServer(
-        httpx.Response(200, stream=body),
+        stream(event("one"), event(**final, prompt_eval_count=900)),
         stream(event("two"), event(**final, prompt_eval_count=30)),
         ps={"models": [{"name": "m:latest", "model": "m:latest", "context_length": 4096}]},
     ).patch(monkeypatch)
     app = AyderApp()
     async with app.run_test() as pilot:
         await _type(pilot, "first")
-        await _until(pilot, body.entered.is_set)
+        await _until(pilot, lambda: len(server.chats) == 1)
+        await _idle(app, pilot)
+        assert app.chat_loop.facts.snapshot.reply.prompt_tokens == 900
         await _type(pilot, "/clear")
-        body.release.set()
         await _until(pilot, lambda: any("history cleared" in line for line in _system_lines(app)))
         await _until(pilot, lambda: not app.chat_loop.facts.snapshot.pending)
 
@@ -529,6 +531,8 @@ async def test_escape_cancels_wait_only(claude, queued, key):
         chat = app.query_one("#chat-view", ChatView)
         assert [m["content"] for m in chat.messages if m["type"] == MessageType.USER] == [
             "the abandoned one", "the next one"]
+        asked = [m["content"] for m in history(app) if m["role"] == "user"]
+        assert asked == ["the abandoned one", "the next one"]  # the conversation keeps both
 
 
 @pytest.mark.asyncio
@@ -559,6 +563,42 @@ async def test_escape_takes_back_only_the_request(claude, tmp_path, command, sta
         sent = _asked(server.chats[0])
         assert goes is None or goes not in sent, sent
         assert [text for text in [*stays, "the next one"] if sent.count(text) != 1] == [], sent
+        if command.startswith("/skill"):
+            assert goes in str(history(app))  # the conversation keeps it
+
+
+@pytest.mark.asyncio
+async def test_the_first_prompt_goes_on_with_another_model(claude, request, tmp_path, monkeypatch):
+    """Baseline regression: the prompt goes to the model that the user has left, once its server
+    has said how long a reply may be. Now the other one gets it, once, and the request that was
+    never made counts neither towards max_iterations nor as an iteration."""
+    config = (tmp_path / "config.toml").read_text()
+    (tmp_path / "config.toml").write_text(config.replace("[app]", "[app]\nmax_iterations = 1"))
+    _, server, entry = claude
+    reply = stream(event("one"), event(done=True, done_reason="stop"))
+    ollama = OllamaServer(reply).patch(monkeypatch)
+    app = AyderApp()
+    phases, rounds = [], []
+    for name in ("on_thinking_start", "on_thinking_stop"):
+        monkeypatch.setattr(app._callbacks, name, partial(phases.append, name))
+    sink = logger.add(
+        lambda line: rounds.append(line.record["extra"]), level=0,
+        filter=lambda record: record["extra"].get("evt") == "iteration",
+    )
+    request.addfinalizer(partial(logger.remove, sink))
+    async with app.run_test() as pilot:
+        await _waits(app, pilot, "first")
+        await _type(pilot, "/provider local")
+        await pilot.pause()
+        entry.release.set()
+        await _idle(app, pilot)
+
+        assert (len(server.chats), len(ollama.chats)) == (0, 1)
+        [chat] = ollama.chats
+        assert [m["content"] for m in chat["messages"] if m["role"] == "user"] == ["first"]
+        assert app.chat_loop.outcome.status == "completed"
+        assert phases == ["on_thinking_start", "on_thinking_stop"]
+        assert [event["n"] for event in rounds] == [1]
 
 
 async def _open_picker(app, pilot) -> None:

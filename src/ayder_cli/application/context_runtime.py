@@ -89,6 +89,7 @@ class ContextRuntime:
         self.session_id = session_id
         self.run_id = run_id  # of an agent's run
         self.allowance = Allowance()
+        self.summarizing = False  # the model is writing a summary, or was just asked for one
         self.budget = Budget(conversation, lambda view: self.target().chars(view))
         self.compactor = Compactor(
             self.budget, self.summarize, emit=self._report, stopped=stopped
@@ -122,6 +123,13 @@ class ContextRuntime:
         """Ask the model in use, with the tools and options of any other request. Its calls are
         not run."""
         self.allowance.charge()
+        self.summarizing = True
+        try:
+            return await self._summary(request)
+        finally:
+            self.summarizing = False
+
+    async def _summary(self, request: list[Message]) -> Summary:
         target, epoch = self.target(), self.facts.snapshot.epoch
         text, usage, answered = "", None, False
         stream = target.stream(request)

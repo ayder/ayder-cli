@@ -34,6 +34,7 @@ from ayder_cli.tui.screens import (
     CLIPermissionScreen,
     TaskEditScreen,
 )
+from ayder_cli.tui.types import RequestKind
 from ayder_cli.tui.widgets import ActivityBar, ChatView, StatusBar
 
 if TYPE_CHECKING:
@@ -154,7 +155,7 @@ def _apply_provider_switch(
             f"Switched to provider: {provider} (model: {new_config.model})"
         )
 
-    app.request_turn(prepare=_prepare, run_loop=False)
+    app.request_turn(prepare=_prepare, run_loop=False, kind=RequestKind.SWITCH)
 
 
 def open_config_wizard(
@@ -307,7 +308,7 @@ def _request_model(
         status_bar.reset_context_usage()
         chat_view.add_system_message(f"Switched to model: {model}")
 
-    app.request_turn(prepare=_prepare, run_loop=False)
+    app.request_turn(prepare=_prepare, run_loop=False, kind=RequestKind.SWITCH)
 
 
 def handle_model(app: AyderApp, args: str, chat_view: ChatView) -> None:
@@ -375,7 +376,7 @@ def handle_effort(app: AyderApp, args: str, chat_view: ChatView) -> None:
                 agent_registry.set_parent_config(config)
             chat_view.add_system_message(f"Reasoning effort: {selected} ({driver}).")
 
-        app.request_turn(prepare=prepare, run_loop=False)
+        app.request_turn(prepare=prepare, run_loop=False, kind=RequestKind.SETTING)
 
     available = choices(app.config.driver)
     if not available:
@@ -632,7 +633,7 @@ def handle_plan(app: AyderApp, args: str, chat_view: ChatView) -> None:
     def _prepare() -> None:
         app.conversation.ask(planning_prompt)
 
-    app.request_turn(prepare=_prepare, prompt=True)
+    app.request_turn(prepare=_prepare, kind=RequestKind.PROMPT)
 
 
 def handle_ask(app: AyderApp, args: str, chat_view: ChatView) -> None:
@@ -649,7 +650,7 @@ def handle_ask(app: AyderApp, args: str, chat_view: ChatView) -> None:
     def _prepare() -> None:
         app.conversation.ask(q)
 
-    app.request_turn(prepare=_prepare, no_tools=True, prompt=True)
+    app.request_turn(prepare=_prepare, no_tools=True, kind=RequestKind.PROMPT)
 
 
 def handle_implement(app: AyderApp, args: str, chat_view: ChatView) -> None:
@@ -685,7 +686,7 @@ def handle_implement(app: AyderApp, args: str, chat_view: ChatView) -> None:
         def _prepare() -> None:
             app.conversation.ask(command)
 
-        app.request_turn(prepare=_prepare, prompt=True)
+        app.request_turn(prepare=_prepare, kind=RequestKind.PROMPT)
         return
 
     # No arg — show interactive select screen
@@ -744,7 +745,7 @@ def handle_implement(app: AyderApp, args: str, chat_view: ChatView) -> None:
                     def _prepare(command=cmd) -> None:
                         app.conversation.ask(command)
 
-                    app.request_turn(prepare=_prepare, prompt=True)
+                    app.request_turn(prepare=_prepare, kind=RequestKind.PROMPT)
 
         app.push_screen(
             CLISelectScreen(
@@ -1044,7 +1045,8 @@ def handle_skill(app: "AyderApp", args: str, chat_view: ChatView) -> None:
             loaded = _load_skill_for_user(app, match, command, chat_view)
 
         app.request_turn(
-            prepare=_prepare, run_loop=lambda: loaded and bool(command), prompt=bool(command)
+            prepare=_prepare, run_loop=lambda: loaded and bool(command),
+            kind=RequestKind.PROMPT if command else RequestKind.OTHER,
         )
         return
 
@@ -1074,10 +1076,10 @@ def handle_skill(app: "AyderApp", args: str, chat_view: ChatView) -> None:
 def do_clear(app: AyderApp, chat_view: ChatView) -> None:
     """Clear the conversation and everything counted for it.
 
-    Called by both ``/clear`` and Ctrl+L (``action_clear``). The wipe (and the
-    pre-wipe recovery snapshot, which READS the conversation) is deferred into
-    ``prepare`` and enqueued with ``run_loop=False`` so it runs only when the
-    turn consumer is quiescent — serializing Ctrl+L too.
+    What runs is cancelled at once, and what is queued for the conversation is
+    dropped, see ``request_turn``. The wipe (and the pre-wipe recovery snapshot,
+    which READS the conversation) is deferred into ``prepare``, so it runs only
+    when the turn consumer is quiescent.
 
     Before wiping, snapshots the current conversation into the recovery slot
     `latest-context-before-clear` so the user (or a future LLM turn) can
@@ -1103,6 +1105,7 @@ def do_clear(app: AyderApp, chat_view: ChatView) -> None:
             app.query_one("#activity-bar", ActivityBar).set_agents_running(0)
             app._maybe_stop_activity_timer()
         app.conversation.clear(app.conversation.snapshot.system)
+        app.update_system_prompt_model()
         app.chat_loop.facts.forget_reply()
         app.query_one("#status-bar", StatusBar).reset_context_usage()
 
@@ -1115,7 +1118,9 @@ def do_clear(app: AyderApp, chat_view: ChatView) -> None:
         else:
             chat_view.add_system_message("Conversation history cleared.")
 
-    app.request_turn(prepare=_prepare, run_loop=False)
+    app.request_turn(
+        prepare=_prepare, run_loop=False, interrupt=True, kind=RequestKind.CLEAR
+    )
 
 
 def handle_save_context(app: AyderApp, args: str, chat_view: ChatView) -> None:
@@ -1148,7 +1153,7 @@ def handle_save_context(app: AyderApp, args: str, chat_view: ChatView) -> None:
         )
         app.conversation.ask(prompt)
 
-    app.request_turn(prepare=_prepare, prompt=True)
+    app.request_turn(prepare=_prepare, kind=RequestKind.PROMPT)
 
 
 def handle_load_context(app: AyderApp, args: str, chat_view: ChatView) -> None:
@@ -1389,7 +1394,7 @@ def handle_plugin(app: "AyderApp", args: str, chat_view: ChatView) -> None:
             chat_view.add_system_message(f"Plugin '{plugin_name}' {status}.")
             _after_plugin_change(app, chat_view)
 
-        app.request_turn(prepare=_prepare, run_loop=False)
+        app.request_turn(prepare=_prepare, run_loop=False, kind=RequestKind.SETTING)
     else:
         # Show multi-select screen
         items = []
@@ -1416,7 +1421,7 @@ def handle_plugin(app: "AyderApp", args: str, chat_view: ChatView) -> None:
                 )
                 _after_plugin_change(app, chat_view)
 
-            app.request_turn(prepare=_prepare, run_loop=False)
+            app.request_turn(prepare=_prepare, run_loop=False, kind=RequestKind.SETTING)
 
         app.push_screen(
             CLIMultiSelectScreen(

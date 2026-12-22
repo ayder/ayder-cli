@@ -13,8 +13,10 @@ from textual.css.query import NoMatches
 from textual.widgets import Static
 from textual.timer import Timer
 from textual import on
-from collections.abc import Awaitable, Callable, Coroutine
+from collections.abc import Awaitable, Callable, Coroutine, Iterator
+from contextlib import contextmanager
 from dataclasses import dataclass
+from itertools import takewhile
 from pathlib import Path
 from typing import Any, cast
 import asyncio
@@ -44,7 +46,7 @@ from ayder_cli.tui.theme_manager import (
     get_theme_textual_theme,
 )
 from ayder_cli.themes.ayder import AYDER_TEXTUAL_THEMES
-from ayder_cli.tui.types import ConfirmResult
+from ayder_cli.tui.types import ConfirmResult, RequestKind
 from ayder_cli.tui.screens import CLIConfirmScreen, CLIHelpScreen
 from ayder_cli.agents.catalog import AgentCatalog
 from ayder_cli.agents.contexts import AgentContext
@@ -63,7 +65,6 @@ from ayder_cli.tui.commands import (
     _available_plugin_tags,
     REMOVED_COMMANDS,
     command_offered,
-    do_clear,
     open_config_wizard,
 )
 from ayder_cli.loops.chat_loop import ChatLoop, ChatLoopConfig, new_session_id
@@ -79,14 +80,13 @@ class TurnRequest:
 
     ``prepare`` runs while no turn is active (quiescent); if ``run_loop`` is
     True the consumer then starts one ``ChatLoop.run()``, or ``work`` instead of
-    it, and awaits its full teardown before pulling the next request. ``prompt``
-    says that the turn is for a prompt of the user.
+    it, and awaits its full teardown before pulling the next request.
     """
 
     prepare: Callable[[], None | Awaitable[None]] | None = None
     run_loop: bool | Callable[[], bool] = True
     no_tools: bool = False
-    prompt: bool = False
+    kind: RequestKind = RequestKind.OTHER
     work: Callable[[], Coroutine[Any, Any, None]] | None = None
 
 
@@ -216,7 +216,7 @@ class AyderApp(App):
         ("ctrl+x", "cancel", "Cancel"),
         ("ctrl+c", "cancel", "Cancel"),
         Binding("escape", "cancel_wait", "Cancel", show=False, priority=True),
-        ("ctrl+l", "clear", "Clear Chat"),
+        ("ctrl+l", "redraw", "Redraw"),
         ("ctrl+o", "toggle_tools", "Expand tool and agent items"),
         ("ctrl+t", "toggle_thinking", "Expand thinking"),
         ("ctrl+g", "toggle_agents", "Expand agent items"),
@@ -846,15 +846,17 @@ class AyderApp(App):
         """
         while True:
             req = await self._requests.get()
-            try:
+            revision, prepared = self.conversation.revision, False
+            with self._reporting_a_failed_preparation():
                 if req.prepare is not None:
                     maybe_awaitable = req.prepare()    # quiescent: no turn running here
                     if hasattr(maybe_awaitable, "__await__"):
                         await cast(Awaitable[None], maybe_awaitable)
-            except Exception as e:  # noqa: BLE001 - turn-preparation boundary: a failed prepare is reported and the consumer takes the next request
-                logger.opt(exception=True).error("Turn preparation failed")
-                self._report_turn_error(e)
+                prepared = True
+            if not prepared:
                 continue
+            if self.conversation.revision != revision:
+                continue  # cleared meanwhile, or a switch, which has nothing to run
             should_run = req.run_loop() if callable(req.run_loop) else req.run_loop
             if not should_run:
                 continue
@@ -895,6 +897,14 @@ class AyderApp(App):
                 self._run_task = None
                 self._after_turn_finished()
 
+    @contextmanager
+    def _reporting_a_failed_preparation(self) -> Iterator[None]:
+        try:
+            yield
+        except Exception as e:  # noqa: BLE001 - turn-preparation boundary: a failed prepare is reported and the consumer takes the next request
+            logger.opt(exception=True).error("Turn preparation failed")
+            self._report_turn_error(e)
+
     def request_turn(
         self,
         prepare: Callable[[], None | Awaitable[None]] | None = None,
@@ -902,20 +912,53 @@ class AyderApp(App):
                      run_loop: bool | Callable[[], bool] = True,
                      no_tools: bool = False,
                      interrupt: bool = False,
-                     prompt: bool = False,
+                     kind: RequestKind = RequestKind.OTHER,
                      work: Callable[[], Coroutine[Any, Any, None]] | None = None) -> None:
         """Enqueue a unit of work for the serial turn consumer.
 
         ``prepare`` runs when quiescent (no turn active). With ``interrupt`` the
-        active turn is cancelled so this request runs sooner; queued requests
-        are never discarded. For ``prompt`` and ``work`` see ``TurnRequest``.
+        active turn is cancelled so this request runs sooner. For ``work`` see
+        ``TurnRequest``.
+
+        Requests run in the order they came, with two exceptions. ``CLEAR`` goes
+        first, and what was queued for the old conversation is dropped. A
+        ``SWITCH`` goes before the prompts, up to the first request that is
+        neither, while the turn that runs still waits for the limits of a model
+        it has sent nothing: that turn goes on with the new model.
         """
-        self._requests.put_nowait(TurnRequest(prepare, run_loop, no_tools, prompt, work))
+        request = TurnRequest(prepare, run_loop, no_tools, kind, work)
         if interrupt and self._run_task is not None:
-            cancel_event = getattr(self, "_cancel_event", None)
-            if cancel_event is not None:
-                cancel_event.set()
-            self._run_task.cancel()
+            self._cancel_turn()
+        if kind is RequestKind.CLEAR:
+            # Whatever is still on its way for the conversation is too late.
+            self.conversation.invalidate()
+            kept = (RequestKind.SWITCH, RequestKind.SETTING)
+            self._requeue(request, *(r for r in self._take_queue() if r.kind in kept))
+            return
+        self._requests.put_nowait(request)
+        if kind is RequestKind.SWITCH and self._waits_for_limits() and self.chat_loop.unsent:
+            self._switch_now()
+
+    def _switch_now(self) -> None:
+        """Apply the queued switches that have only prompts before them."""
+        queued = self._take_queue()
+        may_go = (RequestKind.PROMPT, RequestKind.SWITCH)
+        first = list(takewhile(lambda request: request.kind in may_go, queued))
+        self._requeue(
+            *(r for r in first if r.kind is RequestKind.PROMPT), *queued[len(first):]
+        )
+        for switch in first:
+            if switch.kind is RequestKind.SWITCH and switch.prepare is not None:
+                with self._reporting_a_failed_preparation():
+                    switch.prepare()
+
+    def _take_queue(self) -> list[TurnRequest]:
+        """Take all that is queued out of the queue."""
+        return [self._requests.get_nowait() for _ in range(self._requests.qsize())]
+
+    def _requeue(self, *requests: TurnRequest) -> None:
+        for request in requests:
+            self._requests.put_nowait(request)
 
     def _report_turn_error(self, exc: Exception) -> None:
         """Surface a turn/prepare error in the chat view (best effort)."""
@@ -992,6 +1035,7 @@ class AyderApp(App):
         call_id = f"shell-shortcut-{uuid.uuid4().hex}"
         policy = ExecutionPolicy(self.chat_loop.config.permissions)
 
+        revision = self.conversation.revision
         if policy.get_confirmation_requirement("bash").requires_confirmation:
             confirm = await self._request_confirmation("bash", arguments)
             if confirm is None or getattr(confirm, "action", None) != "approve":
@@ -1017,18 +1061,23 @@ class AyderApp(App):
             self._callbacks.on_tools_cleanup()
             return False
 
+        # A /clear while the command ran: what it printed belongs to nothing.
+        cleared = self.conversation.revision != revision
         if not exec_result.success:
             error = str(exec_result.error)
             chat_view.add_system_message(error)
             self._callbacks.on_tool_complete(call_id, error)
             self._callbacks.on_tools_cleanup()
-            self.conversation.note(self._format_shell_context_message(command, error))
+            if not cleared:
+                self.conversation.note(self._format_shell_context_message(command, error))
             return False
 
         result = str(exec_result.result or "")
         self._callbacks.on_tool_complete(call_id, result)
         self._callbacks.on_tools_cleanup()
         chat_view.add_system_message(self._format_shell_display_message(command, result))
+        if cleared:
+            return False
 
         if self._agent_registry:
             self._agent_registry.reset_settled()
@@ -1086,7 +1135,7 @@ class AyderApp(App):
                 self._agent_registry.reset_settled()   # finding 5: at turn-prep, not submit
             self.conversation.ask(text)
 
-        self.request_turn(prepare=_prepare, prompt=True)
+        self.request_turn(prepare=_prepare, kind=RequestKind.PROMPT)
 
     def _messaging_enabled(self) -> bool:
         """Whether the peer inbox should be published for this session."""
@@ -1137,7 +1186,7 @@ class AyderApp(App):
             self.conversation.ask(msg)
 
         logger.info("Peer message accepted; enqueued as a user turn")
-        self.request_turn(prepare=_prepare, prompt=True)
+        self.request_turn(prepare=_prepare, kind=RequestKind.PROMPT)
 
     def rename_session(self, name: str) -> str:
         """Set the handle peers address this session by.
@@ -1228,8 +1277,8 @@ class AyderApp(App):
         answered is already off the screen stack while its answer waits for delivery, so its answer
         stands.
 
-        A turn that still waits for the model's limits has sent nothing: the model is not sent
-        its prompt later either. The conversation and the chat keep it.
+        A prompt whose request is not out, see ``_holds_back``, is not sent to the model later
+        either. The conversation and the chat keep it.
         """
         pending = getattr(self, "_pending_confirmation", None)
         if self._run_task is None and pending is not None:
@@ -1242,13 +1291,7 @@ class AyderApp(App):
             self._activity_timer.stop()
             self._activity_timer = None
 
-        cancel_event = getattr(self, "_cancel_event", None)
-        if cancel_event is not None:
-            cancel_event.set()
-        if self._run_task is not None:
-            if self._waits_for_limits():
-                self.conversation.abandon_request()
-            self._run_task.cancel()          # active turn only — do NOT drain self._requests
+        self._cancel_turn()          # active turn only — do NOT drain self._requests
 
         activity = self.query_one("#activity-bar", ActivityBar)
         activity.clear()
@@ -1258,9 +1301,19 @@ class AyderApp(App):
         chat_view = self.query_one("#chat-view", ChatView)
         chat_view.add_system_message("Turn cancelled.")
 
+    def _cancel_turn(self) -> None:
+        """Cancel what runs, a turn or a compaction."""
+        cancel_event = getattr(self, "_cancel_event", None)
+        if cancel_event is not None:
+            cancel_event.set()
+        if self._run_task is not None:
+            if self._holds_back():
+                self.conversation.abandon_request()
+            self._run_task.cancel()
+
     def check_action(self, action: str, parameters: tuple[object, ...]) -> bool | None:
-        """Esc cancels a turn only while it waits for the model's limits and nothing else on the
-        screen has a use for the key; otherwise the key goes on as if it were not bound."""
+        """Esc cancels what runs only while no request of the conversation is out and nothing else
+        on the screen has a use for the key; otherwise the key goes on as if it were not bound."""
         if action == "cancel_wait":
             return self._esc_cancels_the_wait()
         return super().check_action(action, parameters)
@@ -1268,8 +1321,15 @@ class AyderApp(App):
     def _waits_for_limits(self) -> bool:
         return self._run_task is not None and self.chat_loop.facts.is_waiting(self._run_task)
 
+    def _holds_back(self) -> bool:
+        """Whether something comes first before the next request of the conversation goes out, or
+        goes out again: the model's limits, or a summary to make room."""
+        return self._waits_for_limits() or (
+            self._run_task is not None and self.chat_loop.context.summarizing
+        )
+
     def _esc_cancels_the_wait(self) -> bool:
-        if not self._waits_for_limits():
+        if not self._holds_back():
             return False
         if len(self.screen_stack) > 1 or self.screen.selections:
             return False
@@ -1306,10 +1366,9 @@ class AyderApp(App):
         chat_view = self.query_one("#chat-view", ChatView)
         chat_view.page_down()
 
-    def action_clear(self) -> None:
-        """Clear chat history."""
-        chat_view = self.query_one("#chat-view", ChatView)
-        do_clear(self, chat_view)
+    def action_redraw(self) -> None:
+        """Ctrl+L: paint the whole screen again."""
+        self.refresh(layout=True)
 
     def on_app_focus(self) -> None:
         """Restore input focus when terminal window regains focus."""

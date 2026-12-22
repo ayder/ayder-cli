@@ -21,7 +21,7 @@ from ayder_cli.context.facts import UNKNOWN_LIMITS
 from ayder_cli.core import config as config_module
 from ayder_cli.core.config import load_config_for_provider
 from ayder_cli.core.context import ProjectContext
-from ayder_cli.providers.facts_session import FactsSession
+from ayder_cli.providers.facts_session import FactsSession, ModelSwitched
 from ayder_cli.providers.request_slots import RequestSlots
 from tests.providers.facts_suite import (
     MODES,
@@ -355,7 +355,11 @@ async def test_a_waiting_request_is_never_sent(ends):
             session.facts.switch(object(), "other")
         else:
             await session.facts.aclose()
-        assert "Set max_output_tokens" in str((await request).error)
+        error = (await request).error
+        if ends == "switch":  # the loop asks the other model instead
+            assert isinstance(error, ModelSwitched)
+        else:
+            assert "Set max_output_tokens" in str(error)
 
     assert session.server.chats == []
     await session.facts.aclose()

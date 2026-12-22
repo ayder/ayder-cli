@@ -39,7 +39,7 @@ from ayder_cli.core.result import SuppliedSummary, ToolResultText, ToolSuccess
 from ayder_cli.core.skills import loaded_text, unloaded_names
 from ayder_cli.log import emit_event, get_logger
 from ayder_cli.providers.base import _FunctionCall, _ToolCall, closing
-from ayder_cli.providers.facts_session import FactsSession
+from ayder_cli.providers.facts_session import FactsSession, ModelSwitched
 from ayder_cli.providers.retry import retry_notice
 from ayder_cli.tools.builtins.context import snapshot_conversation_for_clear
 from ayder_cli.tools.definition import is_parallel_safe
@@ -349,6 +349,7 @@ class ChatLoop:
         self._batch_stage: str | None = None
         # The running turn offers no tools (until it has run one after all).
         self._no_tools = False
+        self._unsent = False
         # The conversation when the reply came whose calls wait for their results.
         self._asked = conversation.snapshot
         # The request that loads a skill, until it is known whether the skill stays.
@@ -690,6 +691,12 @@ class ChatLoop:
                 on_error(exc)
             return default
 
+    @property
+    def unsent(self) -> bool:
+        """Whether a turn runs that has sent the model nothing so far. While it waits for the
+        limits it can go on with another model."""
+        return self._unsent and not self.context.summarizing
+
     async def compact(self) -> None:
         """Fold the conversation, between two turns. Provider retries are announced as in one."""
         notice_token = retry_notice.set(self.cb.on_system_message)
@@ -720,6 +727,7 @@ class ChatLoop:
         content_delivered = False
         reply_saved = False
         self.context.allowance = Allowance(self.config.max_iterations)
+        self._unsent = True
         # What becomes of a request the server refused; it goes round again with that.
         verdict: Verdict | None = None
         try:
@@ -741,8 +749,9 @@ class ChatLoop:
                         stage = "tools"
                         self.context.sync()  # a registry that fails does so here
                         stage = "ui"
-                        thinking_open = True  # noted first: a start that raises still gets its one stop
-                        self.cb.on_thinking_start()
+                        if not thinking_open:
+                            thinking_open = True  # noted first: a start that raises still gets its one stop
+                            self.cb.on_thinking_start()
                         # The model may write a summary now, to make room for the request.
                         stage = "llm"
                         verdict = await self.context.requests.prepare()
@@ -778,6 +787,7 @@ class ChatLoop:
                     normalized_tool_calls = []
                     content_delivered = False
                     reply_saved = False
+                    switched = False
                     try:
                         # 1. The request: what the model is sent, and what goes with it
                         target = self.context.target()
@@ -858,13 +868,21 @@ class ChatLoop:
                                                     stage = "internal"
 
                                         stage = "llm"  # the next chunk comes from the provider
+                        except ModelSwitched:
+                            # The request was not sent. It is made anew, for the other model.
+                            switched = True
+                            iteration_n -= 1
+                            self.context.allowance = Allowance(self.config.max_iterations)
+                            continue
                         except ContextOverflow as refusal:
+                            self._unsent = False
                             self.facts.request_ended(admitted.epoch)
                             stage = "llm"
                             verdict = await self.context.requests.refused(refusal, revision)
                             continue
 
                         stage = "internal"
+                        self._unsent = False
 
                         # Some models pack multiple parallel tool calls into one entry
                         # with concatenated JSON args (e.g. '{...}{...}{...}'). Expand
@@ -1064,20 +1082,21 @@ class ChatLoop:
                         tool_call_count = len(normalized_tool_calls)
                         elapsed_ms = int((time.perf_counter() - iter_started) * 1000)
                         # Guarded: a failing event must not replace the turn's outcome.
-                        self._guarded(
-                            "iteration event",
-                            lambda: emit_event(
-                                "llm", "iteration",
-                                n=iteration_n,
-                                model=self.config.model,
-                                content_len=content_len,
-                                reasoning_len=reasoning_len,
-                                tool_calls=tool_call_count,
-                                hist_tokens=self._total_tokens,
-                                ms=elapsed_ms,
-                                **self._correlation(),
-                            ),
-                        )
+                        if not switched:
+                            self._guarded(
+                                "iteration event",
+                                lambda: emit_event(
+                                    "llm", "iteration",
+                                    n=iteration_n,
+                                    model=self.config.model,
+                                    content_len=content_len,
+                                    reasoning_len=reasoning_len,
+                                    tool_calls=tool_call_count,
+                                    hist_tokens=self._total_tokens,
+                                    ms=elapsed_ms,
+                                    **self._correlation(),
+                                ),
+                            )
             except asyncio.CancelledError as exc:
                 failed_stage = self._failure_stage(stage)
                 if _cancel_requested():
@@ -1144,7 +1163,7 @@ class ChatLoop:
             self.error = self.outcome.message
             self.conversation.close_request()
             self._skill_stays()
-            self._no_tools = False
+            self._no_tools = self._unsent = False
             retry_notice.reset(notice_token)
 
     # -- Tool execution ------------------------------------------------------

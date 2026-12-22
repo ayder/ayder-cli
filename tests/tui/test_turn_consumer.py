@@ -2,6 +2,7 @@
 
 import asyncio
 import contextlib
+from types import SimpleNamespace
 from unittest.mock import AsyncMock, MagicMock
 import pytest
 
@@ -13,6 +14,13 @@ from tests.conversations import conversation, history
 @pytest.fixture
 def anyio_backend():
     return "asyncio"
+
+
+class _Loop:
+    """What the app asks of a loop: nothing waits for its limits, and no summary is written."""
+
+    facts = FactsSession(MagicMock(), "m")
+    context = SimpleNamespace(summarizing=False)
 
 
 def _app(monkeypatch):
@@ -77,7 +85,7 @@ async def test_interrupt_is_serialized(monkeypatch):
     order = []
     a_in = asyncio.Event()
 
-    class FakeLoop:
+    class FakeLoop(_Loop):
         async def run(self, *, no_tools=False):
             if not a_in.is_set():
                 a_in.set()
@@ -162,9 +170,7 @@ async def test_ctrl_c_cancels_active_turn_but_preserves_queue(monkeypatch):
     started = []
     a_in = asyncio.Event()
 
-    class FakeLoop:
-        facts = FactsSession(MagicMock(), "m")  # nothing waits for its limits
-
+    class FakeLoop(_Loop):
         async def run(self, *, no_tools=False):
             started.append("turn")
             if len(started) == 1:

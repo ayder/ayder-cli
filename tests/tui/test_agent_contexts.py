@@ -449,8 +449,7 @@ async def test_idle_clear_tool_keeps_agents(tmp_path, monkeypatch):
 
 
 @pytest.mark.asyncio
-@pytest.mark.parametrize("shortcut", [False, True])
-async def test_clear_drains_all_generations(tmp_path, monkeypatch, shortcut):
+async def test_clear_drains_all_generations(tmp_path, monkeypatch):
     from tests.agents.test_integration import HoldCancellation
 
     working, temp = Stall(), Stall()
@@ -477,10 +476,7 @@ async def test_clear_drains_all_generations(tmp_path, monkeypatch, shortcut):
         stopping = asyncio.create_task(hold.stopping.wait())
         cleared = asyncio.create_task(finished.wait())
         try:
-            if shortcut:
-                await pilot.press("ctrl+l")
-            else:
-                app._handle_command("/clear")
+            app._handle_command("/clear")
             app.request_turn(prepare=finished.set, run_loop=False)
             await asyncio.wait([stopping, cleared], return_when=asyncio.FIRST_COMPLETED)
             assert hold.stopping.is_set() and not finished.is_set()

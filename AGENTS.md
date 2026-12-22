@@ -489,7 +489,14 @@ A session, a one-shot run and an agent context each have one `Conversation` (`co
 
 Before each request the turn asks `Requests.prepare()` (`context/recovery.py`) whether it can go out. Once the server has counted a request and named a limit, a conversation that leaves too little room for the reply is compacted first. When the server refuses a request for its length, the turn compacts and sends it once more; if that is refused too, the prompt leaves the view and the turn ends. Summaries and the second request count towards `max_iterations`.
 
-`/compact` asks the model in use for the summary. It waits in the queue like a turn and can be cancelled like one. With `context(action="clear")` the model hands in its own summary, which takes effect once every call of the batch has its result. Neither touches the agents or their results. `/clear` starts the conversation over and drops the kept agent contexts.
+`/compact` asks the model in use for the summary. It waits in the queue like a turn and can be cancelled like one. With `context(action="clear")` the model hands in its own summary, which takes effect once every call of the batch has its result. Neither touches the agents or their results.
+
+In the TUI everything the user asks for goes through one queue (`AyderApp.request_turn`), in the order it came. Its `RequestKind` decides the two exceptions:
+
+- `/clear` ends what runs, drops what was queued for the conversation, starts it over and drops the kept agent contexts. Queued switches and settings stay.
+- A switch of the provider or model goes before queued prompts while the turn that runs waits for the model's limits and has sent nothing. That turn goes on with the new model.
+
+Esc, Ctrl+C and Ctrl+X take back a prompt whose request is not out, because the limits or a summary come first: it stays in the conversation and leaves the view.
 
 ### Context and Reply Caps
 

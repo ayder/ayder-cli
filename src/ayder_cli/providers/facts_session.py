@@ -27,6 +27,11 @@ logger = get_logger("llm")
 _NOTHING_REPORTED = Usage(None, None, None, None, None)
 
 
+class ModelSwitched(Exception):
+    """The session left the model while a request to it still waited for its limits. Nothing was
+    sent."""
+
+
 @dataclass(frozen=True)
 class FactsSnapshot:
     """The facts at one moment. The reply has a count of its own: a lookup never touches it."""
@@ -112,6 +117,10 @@ class FactsSession:
         finally:
             self._waiting.discard(task)
         return self._snapshot.limits if self._snapshot.epoch == epoch else UNKNOWN_LIMITS
+
+    def left(self, epoch: int) -> bool:
+        """Whether the session goes on with another model than that of ``epoch``."""
+        return self._running and epoch != self._snapshot.epoch
 
     def is_waiting(self, task: asyncio.Task[Any]) -> bool:
         """Whether ``task`` is held up by a lookup right now."""
@@ -209,5 +218,8 @@ async def request_limits(
     if bound := _bound.get():
         session, epoch = bound
         if epoch != session.snapshot.epoch or session.looks_up(driver, model):
-            return await session.wait(epoch)
+            limits = await session.wait(epoch)
+            if session.left(epoch):
+                raise ModelSwitched
+            return limits
     return await lookup(model)
