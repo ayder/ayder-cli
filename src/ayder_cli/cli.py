@@ -576,7 +576,7 @@ def main():
             safe_mode=sess.safe_mode,
             permissions=set(sess.permissions),
             system_prompt_override=sess.system_prompt_override,
-            initial_messages=sess.messages,
+            resume_conversation=sess.conversation,
             resume_session_id=sess.session_id,
             resume_scratch_dir=sess.scratch_dir,
             resume_added_directories=sess.added_directories,

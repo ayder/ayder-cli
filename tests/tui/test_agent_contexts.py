@@ -555,20 +555,24 @@ def exit_project(tmp_path, monkeypatch):
     return env
 
 
-def headless(monkeypatch, child, scenario, *, resume=None, hold=None, after_unmount=None):
-    """Drive the actual run_tui constructor, app lifecycle and exit writer."""
+def headless(
+    monkeypatch, child, scenario, *, resume=None, hold=None, after_unmount=None, main=None
+):
+    """Drive the actual run_tui constructor, app lifecycle and exit writer. ``child`` is the
+    agents' provider, or what makes it from its config."""
     from ayder_cli import tui
     from ayder_cli.tui.app import AyderApp
     from tests.test_cli_agent import resume_cli
 
-    main = ScriptedProvider([chunk("ack")])
+    main = main or ScriptedProvider([chunk("ack")])
     constructed = []
 
     class Headless(AyderApp):
         def run(self, **kwargs):
             constructed.append(self)
             self.chat_loop.llm = main
-            mp.setattr(provider_orchestrator, "create", lambda cfg: child)
+            create = child if callable(child) else lambda cfg: child
+            mp.setattr(provider_orchestrator, "create", create)
 
             async def run_app():
                 async with self.run_test() as pilot:
@@ -644,6 +648,7 @@ def test_quit_settles_before_snapshot(tmp_path, monkeypatch):
     assert [run["status"] for run in app._agent_registry.snapshot()] == ["cancelled"] * 2
     path = saved(env, app)
     history = json.loads(path.read_text())["agent_contexts"][0]["messages"]
+    assert history[0]["role"] == "user"  # the system prompt is kept beside them
     check_pairs(history)
     assert "marker" in history[-1]["content"]
     assert [msg["content"] for msg in history if msg["role"] == "user"] == ["first"]
@@ -652,7 +657,7 @@ def test_quit_settles_before_snapshot(tmp_path, monkeypatch):
     async def again(app, pilot):
         assert await dispatch(app, task="again", context_id=keys[0]) == keys[0]
         await wait_for_child(app, pilot, 1)
-        assert follow.requests[0][1:-1] == history[1:]
+        assert follow.requests[0][1:-1] == history
 
     headless(monkeypatch, follow, again, resume=path.stem)
 
@@ -680,7 +685,7 @@ def test_agent_only_exit_and_resume(tmp_path, monkeypatch, case):
         (folder / "a.md").unlink()
     if case != "session":
         history = data["agent_contexts"][0]
-        history["messages"][0]["content"] = "STALE_ROLE"
+        history["system_prompt"] = "STALE_ROLE"
         path.write_text(json.dumps(data))
     metadata_only(env)
     original = path.read_bytes()
@@ -869,7 +874,7 @@ def test_quit_snapshots_cancelled_run_before_tool_returns(
     app = headless(monkeypatch, child, start, after_unmount=check_snapshot)
     assert control.returned.is_set()
     kept = json.loads(saved(env, app).read_text())["agent_contexts"][0]["messages"]
-    assert kept == history(app.settled_contexts[0])
+    assert kept == history(app.settled_contexts[0])[1:]
 
 
 def test_quit_abandons_waiting_destroy(tmp_path, monkeypatch):

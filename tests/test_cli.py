@@ -8,6 +8,7 @@ from io import StringIO
 from ayder_cli.core.config import Config
 from ayder_cli.core.context import ProjectContext
 from tests.cli_harness import process_hook_isolation, session_factory
+from tests.conversations import conversation
 
 
 def _close_coro(coro):
@@ -920,8 +921,8 @@ class TestMainResume:
 
         monkeypatch.chdir(tmp_path)
         sid = save_session(
-            [{"role": "system", "content": "SYS"},
-             {"role": "user", "content": "hi"}],
+            conversation([{"role": "system", "content": "SYS"},
+             {"role": "user", "content": "hi"}]),
             model="qwen", permissions={"r", "w", "x", "http"},
         )
 
@@ -934,7 +935,7 @@ class TestMainResume:
 
         kwargs = mock_run_tui.call_args[1]
         assert kwargs['resume_session_id'] == sid
-        assert kwargs['initial_messages'][1]['content'] == "hi"
+        assert kwargs['resume_conversation'].snapshot.messages()[1]['content'] == "hi"
         assert 'agent_mode' not in kwargs
         assert kwargs['permissions'] == {"r", "w", "x", "http"}
 
@@ -945,8 +946,8 @@ class TestMainResume:
         from ayder_cli.core.session import save_session
 
         monkeypatch.chdir(tmp_path)
-        sid = save_session([{"role": "system", "content": "SYS"},
-                            {"role": "user", "content": "hi"}], provider="anthropic")
+        sid = save_session(conversation([{"role": "system", "content": "SYS"},
+                            {"role": "user", "content": "hi"}]), provider="anthropic")
         with patch.object(sys, 'argv', ['ayder', '--resume', sid]), \
              patch.object(sys.stdin, 'isatty', return_value=True), \
              patch('ayder_cli.core.config.load_config', return_value=Config()), \
@@ -964,8 +965,8 @@ class TestMainResume:
         from ayder_cli.core.session import save_session
 
         monkeypatch.chdir(tmp_path)
-        sid = save_session([{"role": "system", "content": "SYS"},
-                            {"role": "user", "content": "hi"}],
+        sid = save_session(conversation([{"role": "system", "content": "SYS"},
+                            {"role": "user", "content": "hi"}]),
                            scratch_dir="/tmp/ayder-1/proj-abc/20261125-151818-271ec0")
         with patch.object(sys, 'argv', ['ayder', '--resume', sid]), \
              patch.object(sys.stdin, 'isatty', return_value=True), \
@@ -985,8 +986,8 @@ class TestMainResume:
         from ayder_cli.core.session import save_session
 
         monkeypatch.chdir(tmp_path)
-        sid = save_session([{"role": "system", "content": "SYS"},
-                            {"role": "user", "content": "hi"}], provider="gone")
+        sid = save_session(conversation([{"role": "system", "content": "SYS"},
+                            {"role": "user", "content": "hi"}]), provider="gone")
         with patch.object(sys, 'argv', ['ayder', '--resume', sid]), \
              patch.object(sys.stdin, 'isatty', return_value=True), \
              patch('ayder_cli.core.config.load_config', return_value=Config()), \
@@ -1004,8 +1005,8 @@ class TestMainResume:
         from ayder_cli.core.session import save_session
 
         monkeypatch.chdir(tmp_path)
-        sid = save_session([{"role": "system", "content": "SYS"},
-                            {"role": "user", "content": "hi"}],
+        sid = save_session(conversation([{"role": "system", "content": "SYS"},
+                            {"role": "user", "content": "hi"}]),
                            system_prompt_override="CUSTOM")
         with patch.object(sys, 'argv', ['ayder', '--resume', sid]), \
              patch.object(sys.stdin, 'isatty', return_value=True), \
@@ -1074,7 +1075,7 @@ class TestLoggingIsConfiguredEarly:
         from ayder_cli.core.session import save_session
 
         monkeypatch.chdir(tmp_path)
-        sid = save_session([{"role": "system", "content": "S"}], model="m",
+        sid = save_session(conversation([{"role": "system", "content": "S"}]), model="m",
                            permissions={"r"})
         order = []
         with patch.object(sys, "argv", ["ayder", "--resume", sid]), \
@@ -1093,7 +1094,7 @@ class TestLoggingIsConfiguredEarly:
         from ayder_cli.core.session import save_session
 
         monkeypatch.chdir(tmp_path)
-        sid = save_session([{"role": "system", "content": "S"}], model="m",
+        sid = save_session(conversation([{"role": "system", "content": "S"}]), model="m",
                            permissions={"r"})
         seen = []
 

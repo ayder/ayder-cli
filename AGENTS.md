@@ -482,7 +482,7 @@ class TestFeature:
 
 A session, a one-shot run and an agent context each have one `Conversation` (`context/conversation.py`), and everything that adds a message does it there, on the event loop. `ask()` appends what the user asked for, `note()` what the harness writes in the user's name, `append()` the rest. Messages are never rewritten or removed one by one:
 
-- `snapshot.messages()` is the whole conversation; the session file holds it.
+- `snapshot.messages()` is the whole conversation. The session file (schema version 2, `core/session.py`) holds what `Conversation.capture()` returns: these messages, what the view leaves out of them, the checkpoint, the last count and the model it was for. Kept agent contexts are saved the same way. `Conversation.restore()` reads it back; what was counted is an estimate from then on. A version 1 file has the messages alone.
 - `snapshot.view()` is what the model is sent. After a compaction one message with the summary stands for the messages before it.
 - The `context` and `skill` tools run on worker threads and read a snapshot, which never changes.
 - The results of a batch go in together, in the order of the calls (`context/settlement.py`). One that does not fit beside what every request carries is replaced by a notice that says whether the call ran; the chat shows it all the same. Until the server has counted a request and named a limit, `max_result_chars` and the default cut apply. A skill counts as loaded or unloaded from there on, and only then does a new generation of agent results begin.
@@ -496,7 +496,7 @@ In the TUI everything the user asks for goes through one queue (`AyderApp.reques
 - `/clear` ends what runs, drops what was queued for the conversation, starts it over and drops the kept agent contexts. Queued switches and settings stay.
 - A switch of the provider or model goes before queued prompts while the turn that runs waits for the model's limits and has sent nothing. That turn goes on with the new model.
 
-Esc, Ctrl+C and Ctrl+X take back a prompt whose request is not out, because the limits or a summary come first: it stays in the conversation and leaves the view.
+Esc, Ctrl+C and Ctrl+X take back a prompt whose request is not out, because the limits or a summary come first: it stays in the conversation and leaves the view. Quitting does the same, and ends the turn before the session is saved.
 
 ### Context and Reply Caps
 

@@ -506,11 +506,11 @@ class Conversation:
         return True
 
     def capture(self) -> dict[str, Any]:
-        """Everything a session file has to keep, as JSON values. The system prompt is not part
-        of it: a resumed session builds its own."""
+        """Everything a session file has to keep, as JSON values."""
         now = self._now
         held, measured, size = now.checkpoint, now.measured, now.progress.last_compacted_size
         return {
+            "system_prompt": now.system,
             "messages": [message for _, message in now.read()],
             "requests": [[i, *span] for i, span in now.requests.items()],
             "latest_request": now.latest,
@@ -530,8 +530,9 @@ class Conversation:
         }
 
     @classmethod
-    def restore(cls, saved: Mapping[str, Any], system: str | None = None) -> Conversation:
-        """The conversation ``capture`` described. No turn of it is open."""
+    def restore(cls, saved: Mapping[str, Any]) -> Conversation:
+        """The conversation ``capture`` described. No turn of it is open, and what was counted is
+        an estimate until the server counts again."""
         held, measured = saved["checkpoint"], saved["measurement"]
         progress = {**saved["progress"]}
         if key := progress["hard_failed_key"]:
@@ -540,7 +541,7 @@ class Conversation:
         if size is not None:
             exact = Fraction(*size) if isinstance(size, list) else Fraction(size)
             progress["last_compacted_size"] = exact
-        conversation = cls(system)
+        conversation = cls(saved["system_prompt"])
         conversation._set(
             _raw=tuple(_copy(message) for message in saved["messages"]),
             target=_target_in(saved["target"]),

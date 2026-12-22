@@ -34,7 +34,7 @@ class AgentContext:
             "id": self.id,
             "names": sorted(self.names),
             "branch": self.branch,
-            "messages": self.conversation.snapshot.messages(),
+            **self.conversation.capture(),
             **({"last_agent": self.last_agent} if self.last_agent else {}),
         }
 
@@ -136,6 +136,26 @@ def _valid_name(name: object) -> bool:
     return isinstance(name, str) and AGENT_NAME.fullmatch(name) is not None
 
 
+def load_conversation(record: dict, version: object, label: str = "") -> Conversation:
+    """A saved conversation, the main one or an agent's. Version 1 kept its messages alone."""
+    messages = record.get("messages")
+    if not isinstance(messages, list) or not all(
+        isinstance(message, dict)
+        and message.get("role") in ("system", "assistant", "user", "tool")
+        for message in messages
+    ):
+        raise ValueError(f"{label}messages must be an array of messages")
+    if version == 1:
+        return conversation_of(messages)
+    try:
+        conversation = Conversation.restore(record)
+        now = conversation.snapshot
+        now.view(), now.skills()  # a damaged file fails here and not in every turn
+    except (ArithmeticError, AttributeError, LookupError, TypeError, ValueError) as exc:
+        raise ValueError(f"{label}messages cannot be restored: {exc!r}") from exc
+    return conversation
+
+
 def load_contexts(data: dict) -> list[AgentContext]:
     """Read known fields only. Scratch is derived later from a trusted parent."""
     contexts: dict[str, AgentContext] = {}
@@ -164,19 +184,11 @@ def load_contexts(data: dict) -> list[AgentContext]:
                     f"{label}.branch {branch} is shared by {branches[branch]} and {key}"
                 )
             branches[branch] = key
-        messages = record.get("messages")
-        if not isinstance(messages, list) or not all(
-            isinstance(message, dict)
-            and message.get("role") in ("system", "assistant", "user", "tool")
-            for message in messages
-        ):
-            raise ValueError(f"{label}.messages must be an array of messages")
+        conversation = load_conversation(record, data.get("schema_version", 1), f"{label}.")
         last_agent = record.get("last_agent")
         if "last_agent" in record and not _valid_name(last_agent):
             raise ValueError(f"{label}.last_agent is invalid")
-        contexts[key] = AgentContext(
-            key, set(names), branch, None, conversation_of(messages), last_agent
-        )
+        contexts[key] = AgentContext(key, set(names), branch, None, conversation, last_agent)
     return list(contexts.values())
 
 

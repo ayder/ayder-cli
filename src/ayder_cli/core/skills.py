@@ -23,7 +23,7 @@ from dataclasses import dataclass, replace
 from pathlib import Path
 from typing import Any, Callable, Literal
 
-from ayder_cli.context.conversation import Conversation, Skill, SkillText, Target
+from ayder_cli.context.conversation import Conversation, Skill, SkillText
 from ayder_cli.core.context import PathOutsideSandboxError, ProjectContext
 from ayder_cli.core.result import ToolError
 from ayder_cli.log import get_logger
@@ -536,13 +536,10 @@ def unloaded_names(content: str) -> list[str]:
     return _UNLOADED_RE.findall(content) if content.startswith(UNLOADED_MARKER) else []
 
 
-def conversation_of(
-    messages: list[dict[str, Any]], system: str | None = None, target: Target | None = None
-) -> Conversation:
+def conversation_of(messages: list[dict[str, Any]]) -> Conversation:
     """The conversation that was kept as its messages alone. They do not say what the user asked
-    for, so every user message counts as a request, without the text of a skill it loads.
-    ``system`` replaces the prompt they begin with."""
-    conversation = Conversation(system, target)
+    for, so every user message counts as a request, without the text of a skill it loads."""
+    conversation = Conversation()
     for message in messages:
         role, content = message.get("role"), message.get("content")
         if role == "system":

@@ -14,6 +14,7 @@ from pathlib import Path
 
 from ayder_cli.agents.contexts import AgentContext
 from ayder_cli.agents.definition import AgentDefinition
+from ayder_cli.context.conversation import Conversation
 from ayder_cli.tui.types import MessageType, ConfirmResult
 from ayder_cli.tui.screens import (
     CLIConfirmScreen,
@@ -95,7 +96,7 @@ def run_tui(
     permissions: set | None = None,
     system_prompt_override: str | None = None,
     provider: str | None = None,
-    initial_messages: list[dict] | None = None,
+    resume_conversation: Conversation | None = None,
     resume_session_id: str | None = None,
     resume_scratch_dir: str | None = None,
     session_name: str | None = None,
@@ -116,8 +117,7 @@ def run_tui(
             instead of the built-in prompts.py prompt (ayder --system-prompt FILE).
         provider: When resuming, the provider profile the session last used;
             None uses the config's default provider.
-        initial_messages: When resuming, the restored conversation (incl. the
-            saved system prompt) to seed the app with.
+        resume_conversation: When resuming, the restored conversation.
         resume_session_id: When resuming, the id of the session being continued
             so save-on-exit updates the same file.
         resume_scratch_dir: When resuming, the scratch directory saved with the
@@ -142,7 +142,8 @@ def run_tui(
         app = AyderApp(
             model=model, safe_mode=safe_mode, permissions=permissions,
             system_prompt_override=system_prompt_override,
-            provider=provider, initial_messages=initial_messages, resume_session_id=resume_session_id,
+            provider=provider, resume_conversation=resume_conversation,
+            resume_session_id=resume_session_id,
             resume_scratch_dir=resume_scratch_dir,
             resume_added_directories=resume_added_directories,
             agent_contexts=agent_contexts,
@@ -177,7 +178,7 @@ def run_tui(
         # Auto-save the conversation so it can be resumed later.
         try:
             persist_and_announce(
-                app.conversation.snapshot.messages(),
+                app.conversation,
                 agent_contexts=app.settled_contexts,
                 session_agents=app.settled_agents,
                 added_directories=(

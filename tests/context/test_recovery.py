@@ -376,9 +376,7 @@ def test_refused_replay_rolls_back_only_pending(history, fused):
     assert loop.turn("Hi.") is None
     view = str(talk.now.view())
     assert "do it" not in view and "kkkk" not in view
-    restored = part("conversation").Conversation.restore(
-        talk.conversation.capture(), talk.now.system
-    )
+    restored = part("conversation").Conversation.restore(talk.conversation.capture())
     assert restored.snapshot.view() == talk.now.view()
 
 

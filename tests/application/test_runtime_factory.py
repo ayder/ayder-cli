@@ -7,7 +7,7 @@ and that composition parity is maintained between both interfaces.
 from unittest.mock import ANY, Mock, patch
 
 from tests.cli_harness import session_factory
-from tests.conversations import history
+from tests.conversations import conversation, history
 from dataclasses import fields
 from pathlib import Path
 
@@ -210,15 +210,14 @@ class TestFactoryTUIIntegration:
             mock_components.system_prompt = "saved-model system prompt"
             mock_create_runtime.side_effect = session_factory(mock_components)
 
-            app = AyderApp(model="saved-model", initial_messages=[
-                {"role": "system", "content": "saved system"},
-            ])
+            saved = conversation([{"role": "system", "content": "saved system"}])
+            app = AyderApp(model="saved-model", resume_conversation=saved)
 
             mock_create_runtime.assert_called_once_with(
                 config=None,
                 model_name="saved-model",
                 system_prompt_override=None,
-                resume_messages=[{"role": "system", "content": "saved system"}],
+                resume_conversation=saved,
                 resume_scratch_dir=None,
                 prepare_session=ANY,
             )

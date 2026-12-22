@@ -235,7 +235,7 @@ def test_progress_is_compared_exactly():
     assert conversation.snapshot.progress.room_suppressed
 
     saved = json.loads(json.dumps(conversation.capture()))
-    resumed = module.Conversation.restore(saved, "system")
+    resumed = module.Conversation.restore(saved)
     assert resumed.snapshot.progress == conversation.snapshot.progress
     resumed.measure(usage(99_999_999, request_chars=399_999_997 * chars), 0, resumed.revision)
     assert not budget.Budget(resumed, body_chars).completed(None, 0).room_suppressed

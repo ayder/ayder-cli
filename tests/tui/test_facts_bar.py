@@ -155,14 +155,14 @@ async def test_resume_starts_unmeasured(profile, tmp_path, monkeypatch):
     models = Models(monkeypatch, local=(_reply(14975),))
     async with models.mounted(WIDE) as (app, pilot):
         await _send(app, pilot, "hi")
-        saved = save_session(history(app), root=tmp_path, model="m", provider="local")
+        saved = save_session(app.conversation, root=tmp_path, model="m", provider="local")
     session = load_session(saved, tmp_path)
 
-    resumed = AyderApp(model="m", initial_messages=session.messages, resume_session_id=saved)
+    resumed = AyderApp(model="m", resume_conversation=session.conversation, resume_session_id=saved)
     before = len(models.asked)
     async with resumed.run_test(size=WIDE) as pilot:
         await pilot.pause()
-        assert (_bar(resumed), len(history(resumed))) == ("—", len(session.messages))
+        assert (_bar(resumed), len(history(resumed))) == ("—", 3)
         for position in range(before, len(models.asked)):
             await models.answer(position, 4096)
         await _until(pilot, lambda: not resumed.chat_loop.facts.snapshot.pending)

@@ -1,9 +1,10 @@
 """Save and restore TUI chat sessions under .ayder/sessions/.
 
 A session file stores the conversation verbatim (including the system prompt
-and all tool calls/results) plus the settings needed to resume it without any
-CLI flags. Ids are short `xxxx-xxxx` hex strings; resume matches by exact id or
-unique prefix.
+and all tool calls/results), what the model is sent of it (its checkpoint, what
+is left out) and the settings needed to resume it without any CLI flags. A
+version 1 file has the messages alone. Ids are short `xxxx-xxxx` hex strings;
+resume matches by exact id or unique prefix.
 """
 
 from __future__ import annotations
@@ -18,9 +19,11 @@ from ayder_cli.agents.contexts import (
     AgentContext,
     definition_record,
     load_contexts,
+    load_conversation,
     load_definitions,
 )
 from ayder_cli.agents.definition import AgentDefinition
+from ayder_cli.context.conversation import Conversation
 
 
 class SessionError(Exception):
@@ -38,7 +41,7 @@ class SessionAmbiguous(SessionError):
 @dataclass(frozen=True)
 class SessionData:
     session_id: str
-    messages: list[dict]
+    conversation: Conversation
     model: str | None
     safe_mode: bool
     permissions: set[str]
@@ -78,7 +81,7 @@ def list_sessions(root: Path | None = None) -> list[str]:
 
 
 def save_session(
-    messages: list[dict],
+    conversation: Conversation,
     *,
     root: Path | None = None,
     session_id: str | None = None,
@@ -92,7 +95,7 @@ def save_session(
     session_agents: list[AgentDefinition] | None = None,
     added_directories: tuple[Path, ...] = (),
 ) -> str:
-    """Write *messages* + settings to .ayder/sessions/<id>.json; return the id.
+    """Write *conversation* + settings to .ayder/sessions/<id>.json; return the id.
 
     Reusing an existing *session_id* updates that file in place, preserving its
     original ``created_at`` and bumping ``updated_at``.
@@ -115,7 +118,7 @@ def save_session(
 
     base = root if root is not None else Path.cwd()
     payload = {
-        "schema_version": 1,
+        "schema_version": 2,
         "session_id": session_id,
         "created_at": created_at,
         "updated_at": now,
@@ -126,8 +129,8 @@ def save_session(
         "system_prompt_override": system_prompt_override,
         "cwd": str(base.resolve()),
         "scratch_dir": str(scratch_dir) if scratch_dir else None,
-        "message_count": len(messages),
-        "messages": messages,
+        "message_count": len(conversation.snapshot),
+        **conversation.capture(),
     }
     if added_directories:
         payload["added_directories"] = [str(path) for path in added_directories]
@@ -181,6 +184,7 @@ def load_session(token: str, root: Path | None = None) -> SessionData:
             f"invalid session {sid}: added_directories must be a list of absolute paths"
         )
     try:
+        conversation = load_conversation(data, data.get("schema_version", 1))
         contexts = load_contexts(data)
         agents = load_definitions(data)
     except ValueError as exc:
@@ -189,7 +193,7 @@ def load_session(token: str, root: Path | None = None) -> SessionData:
         agent_contexts=contexts,
         session_agents=agents,
         session_id=data.get("session_id", sid),
-        messages=data.get("messages", []),
+        conversation=conversation,
         model=data.get("model"),
         safe_mode=bool(data.get("safe_mode", False)),
         permissions=set(data.get("permissions", [])),
@@ -204,14 +208,14 @@ def load_session(token: str, root: Path | None = None) -> SessionData:
 
 
 def should_save_session(
-    messages: list[dict],
+    conversation: Conversation,
     *,
     agent_contexts: list[AgentContext] | None = None,
     session_agents: list[AgentDefinition] | None = None,
 ) -> bool:
     """Keep sessions with a user turn, a conversation or a session agent."""
     return bool(agent_contexts or session_agents) or any(
-        m.get("role") == "user" for m in messages
+        m.get("role") == "user" for m in conversation.snapshot.messages()
     )
 
 
@@ -221,7 +225,7 @@ def resume_hint(session_id: str) -> str:
 
 
 def persist_and_announce(
-    messages: list[dict],
+    conversation: Conversation,
     *,
     root: Path | None = None,
     session_id: str | None = None,
@@ -241,14 +245,14 @@ def persist_and_announce(
     Returns the session id, or None when there is nothing worth saving.
     """
     if not should_save_session(
-        messages, agent_contexts=agent_contexts, session_agents=session_agents
+        conversation, agent_contexts=agent_contexts, session_agents=session_agents
     ):
         # Nothing to resume from an empty conversation — don't write a useless
         # file, but don't exit silently either (the user expects feedback).
         out("No conversation to save this session.")
         return None
     sid = save_session(
-        messages,
+        conversation,
         root=root,
         session_id=session_id,
         model=model,

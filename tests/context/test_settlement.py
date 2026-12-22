@@ -215,9 +215,7 @@ def test_persistent_load_strict_fit(checkpoint, skill_chars, fits):
     conversation.append(result("big", text), load=module.SkillText("big", 0, len(text)))
     conversation.append(result("sibling", "ok"))
     calibrate(conversation)
-    conversation = module.Conversation.restore(
-        json.loads(json.dumps(conversation.capture())), conversation.snapshot.system
-    )
+    conversation = module.Conversation.restore(json.loads(json.dumps(conversation.capture())))
     budget = budget_module.Budget(conversation, body_chars)
     assert settlement.drop_unfitting(budget) == []
     conversation.learn(_window(8192))

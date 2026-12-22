@@ -14,6 +14,7 @@ from ayder_cli.core.session import (
     save_session,
     sessions_dir,
 )
+from tests.conversations import conversation, history
 
 
 def _msgs():
@@ -39,53 +40,64 @@ def test_new_session_id_format(tmp_path):
 
 
 def test_new_session_id_unique_vs_existing(tmp_path):
-    sid1 = save_session(_msgs(), root=tmp_path)
+    sid1 = save_session(conversation(_msgs()), root=tmp_path)
     sid2 = new_session_id(tmp_path)
     assert sid2 != sid1
 
 
 def test_save_load_roundtrip(tmp_path):
     sid = save_session(
-        _msgs(), root=tmp_path, model="qwen",
+        conversation(_msgs()), root=tmp_path, model="qwen",
         safe_mode=False, permissions={"r", "w", "x", "http"},
     )
     data = load_session(sid, root=tmp_path)
     assert data.session_id == sid
-    assert data.messages == _msgs()              # verbatim, incl. system + tool_calls
+    assert history(data) == _msgs()              # verbatim, incl. system + tool_calls
     assert data.model == "qwen"
-    assert "agent_mode" not in json.loads(data.path.read_text())
+    raw = json.loads(data.path.read_text())
+    assert raw["schema_version"] == 2 and "agent_mode" not in raw
     assert data.permissions == {"r", "w", "x", "http"}
 
 
+def test_version_1_loads_as_messages(tmp_path):
+    """New interface (A4): nothing is known of a version 1 file but its messages, so each user
+    message counts as a request."""
+    data = load_session(session_file(tmp_path, messages=_msgs()).stem, tmp_path)
+    now = data.conversation.snapshot
+    assert history(data) == _msgs()
+    assert (list(now.requests), now.latest, now.request_text(0)) == ([0], 0, "fix the bug")
+    assert (now.checkpoint, now.measured, now.target, now.excluded) == (None, None, None, frozenset())
+
+
 def test_resolve_exact_and_prefix(tmp_path):
-    sid = save_session(_msgs(), root=tmp_path)
+    sid = save_session(conversation(_msgs()), root=tmp_path)
     assert resolve_session_id(sid, root=tmp_path) == sid
     assert resolve_session_id(sid[:4], root=tmp_path) == sid          # prefix
     assert resolve_session_id(sid.replace("-", ""), root=tmp_path) == sid  # dash-insensitive
 
 
 def test_resolve_not_found(tmp_path):
-    save_session(_msgs(), root=tmp_path)
+    save_session(conversation(_msgs()), root=tmp_path)
     with pytest.raises(SessionNotFound):
         resolve_session_id("zzzz", root=tmp_path)
 
 
 def test_resolve_ambiguous(tmp_path):
     # Two ids sharing a prefix -> ambiguous on that prefix.
-    save_session(_msgs(), root=tmp_path, session_id="abcd-0001")
-    save_session(_msgs(), root=tmp_path, session_id="abcd-0002")
+    save_session(conversation(_msgs()), root=tmp_path, session_id="abcd-0001")
+    save_session(conversation(_msgs()), root=tmp_path, session_id="abcd-0002")
     with pytest.raises(SessionAmbiguous):
         resolve_session_id("abcd", root=tmp_path)
 
 
 def test_resave_preserves_created_at(tmp_path):
-    sid = save_session(_msgs(), root=tmp_path)
+    sid = save_session(conversation(_msgs()), root=tmp_path)
     created = json.loads((sessions_dir(tmp_path) / f"{sid}.json").read_text())["created_at"]
-    save_session(_msgs() + [{"role": "user", "content": "more"}],
+    save_session(conversation(_msgs() + [{"role": "user", "content": "more"}]),
                  root=tmp_path, session_id=sid)
     reread = json.loads((sessions_dir(tmp_path) / f"{sid}.json").read_text())
     assert reread["created_at"] == created
-    assert reread["message_count"] == 5
+    assert reread["message_count"] == 4  # the system prompt is not one of them
 
 
 from ayder_cli.core.session import (
@@ -97,9 +109,9 @@ from ayder_cli.core.session import (
 
 
 def test_should_save_session():
-    assert should_save_session([{"role": "system", "content": "s"}]) is False
+    assert should_save_session(conversation([{"role": "system", "content": "s"}])) is False
     assert should_save_session(
-        [{"role": "system", "content": "s"}, {"role": "user", "content": "hi"}]
+        conversation([{"role": "system", "content": "s"}, {"role": "user", "content": "hi"}])
     ) is True
 
 
@@ -112,7 +124,7 @@ def test_resume_hint_mentions_id_and_command():
 def test_persist_and_announce_notes_when_nothing_to_save(tmp_path):
     printed = []
     result = persist_and_announce(
-        [{"role": "system", "content": "s"}], root=tmp_path, out=printed.append
+        conversation([{"role": "system", "content": "s"}]), root=tmp_path, out=printed.append
     )
     assert result is None
     # No file created for an empty conversation...
@@ -124,7 +136,7 @@ def test_persist_and_announce_notes_when_nothing_to_save(tmp_path):
 def test_persist_and_announce_saves_and_prints(tmp_path):
     printed = []
     result = persist_and_announce(
-        [{"role": "system", "content": "s"}, {"role": "user", "content": "hi"}],
+        conversation([{"role": "system", "content": "s"}, {"role": "user", "content": "hi"}]),
         root=tmp_path, out=printed.append,
     )
     assert result is not None
@@ -134,7 +146,7 @@ def test_persist_and_announce_saves_and_prints(tmp_path):
 
 def test_persist_and_announce_reuses_id(tmp_path):
     result = persist_and_announce(
-        [{"role": "user", "content": "hi"}],
+        conversation([{"role": "user", "content": "hi"}]),
         root=tmp_path, session_id="a1b2-c3d4", out=lambda _x: None,
     )
     assert result == "a1b2-c3d4"
@@ -159,13 +171,13 @@ def test_messages_to_replay_items():
 
 def test_custom_system_prompt_roundtrip(tmp_path):
     """Baseline regression (review): resume rebuilt a --system-prompt session with the built-in prompt."""
-    sid = save_session(_msgs(), root=tmp_path, system_prompt_override="CUSTOM")
+    sid = save_session(conversation(_msgs()), root=tmp_path, system_prompt_override="CUSTOM")
     assert load_session(sid, root=tmp_path).system_prompt_override == "CUSTOM"
 
 
 def test_legacy_session_has_no_custom_prompt(tmp_path):
     """Preservation: files saved before the field load with None."""
-    sid = save_session(_msgs(), root=tmp_path)
+    sid = save_session(conversation(_msgs()), root=tmp_path)
     path = sessions_dir(tmp_path) / f"{sid}.json"
     data = json.loads(path.read_text(encoding="utf-8"))
     data.pop("system_prompt_override", None)
@@ -175,13 +187,13 @@ def test_legacy_session_has_no_custom_prompt(tmp_path):
 
 def test_provider_roundtrip(tmp_path):
     """Baseline regression (live test): resume started the default provider."""
-    sid = save_session(_msgs(), root=tmp_path, provider="anthropic")
+    sid = save_session(conversation(_msgs()), root=tmp_path, provider="anthropic")
     assert load_session(sid, root=tmp_path).provider == "anthropic"
 
 
 def test_legacy_session_has_no_provider(tmp_path):
     """Preservation: files saved before the field load with None."""
-    sid = save_session(_msgs(), root=tmp_path)
+    sid = save_session(conversation(_msgs()), root=tmp_path)
     path = sessions_dir(tmp_path) / f"{sid}.json"
     data = json.loads(path.read_text(encoding="utf-8"))
     data.pop("provider", None)
@@ -193,20 +205,20 @@ def test_scratch_dir_roundtrip(tmp_path):
     """Baseline regression (live session): a resumed session got a new scratch directory,
     and the file tools refused the one its history kept using."""
     scratch = tmp_path / "scratch" / "20261125-151818-271ec0"
-    sid = save_session(_msgs(), root=tmp_path, scratch_dir=scratch)
+    sid = save_session(conversation(_msgs()), root=tmp_path, scratch_dir=scratch)
     assert load_session(sid, root=tmp_path).scratch_dir == str(scratch)
 
 
 def test_persist_and_announce_saves_the_scratch_dir(tmp_path):
     """Baseline regression: the exit-time save is what a resume reads."""
     scratch = tmp_path / "scratch" / "20261125-151818-271ec0"
-    sid = persist_and_announce(_msgs(), root=tmp_path, scratch_dir=scratch, out=lambda *_: None)
+    sid = persist_and_announce(conversation(_msgs()), root=tmp_path, scratch_dir=scratch, out=lambda *_: None)
     assert load_session(sid, root=tmp_path).scratch_dir == str(scratch)
 
 
 def test_legacy_session_has_no_scratch_dir(tmp_path):
     """Preservation: files saved before the field load with None."""
-    sid = save_session(_msgs(), root=tmp_path)
+    sid = save_session(conversation(_msgs()), root=tmp_path)
     path = sessions_dir(tmp_path) / f"{sid}.json"
     data = json.loads(path.read_text(encoding="utf-8"))
     data.pop("scratch_dir", None)
@@ -232,14 +244,23 @@ DEFINITION = {
 }
 
 
-def session_file(root, **extra):
+def session_file(root, version=1, **extra):
     path = sessions_dir(root) / "aaaa-bbbb.json"
     path.parent.mkdir(parents=True, exist_ok=True)
     path.write_text(json.dumps({
-        "schema_version": 1, "session_id": path.stem,
-        "messages": _msgs()[:1], **extra,
+        "schema_version": version, "session_id": path.stem,
+        **in_version(version, {"messages": _msgs()[:1]}), **extra,
     }))
     return path
+
+
+def in_version(version, record):
+    """The record as that version of the file keeps its messages."""
+    if version == 1 or not isinstance(record, dict) or not isinstance(record.get("messages"), list):
+        return record
+    if not all(isinstance(message, dict) for message in record["messages"]):
+        return record
+    return {**record, **conversation(record["messages"]).capture()}
 
 
 @pytest.mark.parametrize("history,definition", [(True, False), (False, True), (True, True)])
@@ -255,15 +276,16 @@ def test_agent_only_save_round_trip(tmp_path, history, definition):
     ] if history else []
     agents = [AgentDefinition(**DEFINITION)] if definition else []
     sid = persist_and_announce(
-        _msgs()[:1], root=tmp_path, session_id="aaaa-bbbb",
+        conversation(_msgs()[:1]), root=tmp_path, session_id="aaaa-bbbb",
         agent_contexts=contexts, session_agents=agents,
     )
     assert sid == "aaaa-bbbb"
     data = load_session(sid, tmp_path)
     raw = json.loads(data.path.read_text())
-    assert raw["schema_version"] == 1
-    expected = [AGENT_RECORD, {"id": "2345-bcde", "names": ["a"], "branch": None,
-                               "messages": []}] if history else []
+    assert raw["schema_version"] == 2
+    expected = [in_version(2, record) for record in (
+        AGENT_RECORD, {"id": "2345-bcde", "names": ["a"], "branch": None, "messages": []}
+    )] if history else []
     assert raw.get("agent_contexts", []) == expected
     assert raw.get("session_agents", []) == ([DEFINITION] if definition else [])
     assert data.session_agents == agents
@@ -272,6 +294,7 @@ def test_agent_only_save_round_trip(tmp_path, history, definition):
     ]
 
 
+@pytest.mark.parametrize("version", [1, 2])
 @pytest.mark.parametrize("field,bad", [
     *((section, value) for section in ("agent_contexts", "session_agents")
       for value in ({}, None, [1])),
@@ -287,19 +310,43 @@ def test_agent_only_save_round_trip(tmp_path, history, definition):
     ("session_agents", [dict(DEFINITION, tools="broken")]),
     ("session_agents", [{"name": "a"}]),
 ])
-def test_invalid_agent_sections(tmp_path, field, bad):
+def test_invalid_agent_sections(tmp_path, field, bad, version):
     from ayder_cli.core.session import SessionError
 
-    path = session_file(tmp_path, **{field: bad})
+    if isinstance(bad, list) and field == "agent_contexts":
+        bad = [in_version(version, record) for record in bad]
+    path = session_file(tmp_path, version, **{field: bad})
     original = path.read_bytes()
     with pytest.raises(SessionError, match=field):
         load_session(path.stem, tmp_path)
     assert path.read_bytes() == original
 
 
-def test_unknown_agent_record_key(tmp_path):
+@pytest.mark.parametrize("damage", [
+    {"checkpoint": 7}, {"requests": [[0]]}, {"measurement": {"prompt_tokens": 1}}, {"skill_loads": [[9, "a", 0, 1]]},
+    {"progress": None}, {"target": 7},
+], ids=lambda damage: next(iter(damage)))
+@pytest.mark.parametrize("whose", ["main", "agent"])
+def test_damaged_conversation_refuses_resume(tmp_path, damage, whose):
+    """New interface: it is named when the file is read, and the file stays as it is."""
+    from ayder_cli.core.session import SessionError
+
+    record = in_version(2, {**AGENT_RECORD, "names": ["a"]}) | damage
+    extra = {"agent_contexts": [record]} if whose == "agent" else {
+        key: value for key, value in record.items() if key not in ("id", "names", "branch")
+    }
+    path = session_file(tmp_path, 2, **extra)
+    original = path.read_bytes()
+    with pytest.raises(SessionError, match="messages cannot be restored"):
+        load_session(path.stem, tmp_path)
+    assert path.read_bytes() == original
+
+
+@pytest.mark.parametrize("version", [1, 2])
+def test_unknown_agent_record_key(tmp_path, version):
+    record = in_version(version, dict(AGENT_RECORD, future=1, scratch_dir="/bad"))
     path = session_file(
-        tmp_path, agent_contexts=[dict(AGENT_RECORD, future=1, scratch_dir="/bad")],
+        tmp_path, version, agent_contexts=[record],
         session_agents=[dict(DEFINITION, provider="gone", future=1)],
     )
     data = load_session(path.stem, tmp_path)
@@ -314,15 +361,17 @@ def test_empty_resume_does_not_overwrite(tmp_path):
 
     path = session_file(tmp_path, agent_contexts=[AGENT_RECORD])
     original = path.read_bytes()
-    assert persist_and_announce(_msgs()[:1], root=tmp_path, session_id=path.stem) is None
+    assert persist_and_announce(conversation(_msgs()[:1]), root=tmp_path, session_id=path.stem) is None
     assert path.read_bytes() == original
 
 
+@pytest.mark.parametrize("version", [1, 2])
 @pytest.mark.parametrize("bad", [7, "bad/name"])
-def test_invalid_last_agent_refuses_resume(tmp_path, bad):
+def test_invalid_last_agent_refuses_resume(tmp_path, bad, version):
     from ayder_cli.core.session import SessionError
 
-    path = session_file(tmp_path, agent_contexts=[dict(AGENT_RECORD, last_agent=bad)])
+    record = in_version(version, dict(AGENT_RECORD, last_agent=bad))
+    path = session_file(tmp_path, version, agent_contexts=[record])
     original = path.read_bytes()
     with pytest.raises(SessionError, match="last_agent"):
         load_session(path.stem, tmp_path)

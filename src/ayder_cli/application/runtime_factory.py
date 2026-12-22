@@ -23,7 +23,7 @@ if TYPE_CHECKING:
     from ayder_cli.agents.tool import OutcomeRecorder
 from ayder_cli.context.conversation import Conversation
 from ayder_cli.core.context import ProjectContext, new_scratch_dir, reusable_scratch_dir
-from ayder_cli.core.skills import LoadedPlugin, build_scope, conversation_of
+from ayder_cli.core.skills import LoadedPlugin, build_scope
 from ayder_cli.providers import AIProvider, evren, provider_orchestrator
 from ayder_cli.providers.request_slots import slots_for
 from ayder_cli.providers.retry import RetryConfig, RetryingProvider
@@ -124,7 +124,7 @@ def create_runtime(
     project_root: str = ".",
     model_name: str | None = None,
     system_prompt_override: str | None = None,
-    resume_messages: list[dict[str, Any]] | None = None,
+    resume_conversation: Conversation | None = None,
     resume_scratch_dir: Path | str | None = None,
     prepare_session: PrepareSession | None = None,
 ) -> RuntimeComponents:
@@ -138,7 +138,7 @@ def create_runtime(
             instead of prompts.get_system_prompt (ayder --system-prompt FILE). Tool
             prompts are still appended.
         prepare_session: Register session tools and return their effective tags.
-        resume_messages: The messages of a resumed session. They get the new system prompt.
+        resume_conversation: That of a resumed session. It gets the new system prompt.
         resume_scratch_dir: The scratch directory saved with a resumed session;
             reused when it still exists and belongs to this project (see
             core.context.reusable_scratch_dir), otherwise a new one is made.
@@ -179,6 +179,10 @@ def create_runtime(
         cfg, system_prompt_override, environment_prompt, tool_registry, tool_tags
     )
 
+    conversation = Conversation() if resume_conversation is None else resume_conversation
+    conversation.set_system(system_prompt)
+    conversation.retarget((cfg.provider, cfg.model))
+
     return RuntimeComponents(
         config=cfg,
         llm_provider=_maybe_wrap_with_retry(llm_provider, cfg),
@@ -186,9 +190,7 @@ def create_runtime(
         project_ctx=project_ctx,
         tool_registry=tool_registry,
         system_prompt=system_prompt,
-        conversation=conversation_of(
-            resume_messages or [], system_prompt, (cfg.provider, cfg.model)
-        ),
+        conversation=conversation,
         environment_prompt=environment_prompt,
         tool_tags=tool_tags,
         started_at=started_at,

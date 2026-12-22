@@ -19,7 +19,7 @@ def _restored():
 def test_init_restores_history_and_rebuilds_system():
     app = AyderApp(
         model="test",
-        initial_messages=_restored(),
+        resume_conversation=conversation(_restored()),
         resume_session_id="a1b2-c3d4",
     )
     assert app._resuming is True
@@ -38,7 +38,7 @@ def test_resume_rebuilds_environment():
         },
         *_restored()[1:],
     ]
-    app = AyderApp(model="test", initial_messages=old, resume_session_id="a1b2-c3d4")
+    app = AyderApp(model="test", resume_conversation=conversation(old), resume_session_id="a1b2-c3d4")
     system = history(app)[0]["content"]
     assert app._environment_prompt and app._environment_prompt in system
     assert "/tmp/ayder-x/old" not in system
@@ -60,7 +60,7 @@ async def test_model_switch_keeps_capability_prompts(
     setup_case(tmp_path, monkeypatch, "tag")
     provider = ScriptedProvider([chunk("ok")])
     with patch.object(provider_orchestrator, "create", return_value=provider):
-        app = AyderApp(initial_messages=_restored(), resume_session_id="a1b2-c3d4")
+        app = AyderApp(resume_conversation=conversation(_restored()), resume_session_id="a1b2-c3d4")
         app.chat_loop.llm = provider
         async with app.run_test() as pilot:
             for command in ("", "/model updated", "/plugin demo"):
@@ -81,7 +81,7 @@ def test_init_without_resume_builds_system_prompt():
 
 def test_replay_history_dispatches_to_chat_view():
     app = AyderApp(
-        model="test", initial_messages=_restored(), resume_session_id="a1b2-c3d4"
+        model="test", resume_conversation=conversation(_restored()), resume_session_id="a1b2-c3d4"
     )
     chat_view = MagicMock()
     app._replay_history(chat_view)
@@ -96,7 +96,7 @@ class _FakeApp:
         self.kwargs = kwargs
         self.settled_contexts = []
         self.settled_agents = []
-        self.conversation = conversation(kwargs.get("initial_messages") or [
+        self.conversation = kwargs.get("resume_conversation") or conversation([
             {"role": "system", "content": "s"},
             {"role": "user", "content": "hi"},
         ])
@@ -127,10 +127,10 @@ def test_run_tui_reuses_resume_session_id(tmp_path, monkeypatch):
     from ayder_cli.tui import run_tui
 
     run_tui(
-        initial_messages=[
+        resume_conversation=conversation([
             {"role": "system", "content": "s"},
             {"role": "user", "content": "hi"},
-        ],
+        ]),
         resume_session_id="a1b2-c3d4",
     )
     assert (tmp_path / ".ayder" / "sessions" / "a1b2-c3d4.json").exists()
@@ -153,7 +153,7 @@ def test_resumed_custom_prompt_survives_rebuild():
     """Preservation: a resumed app given the override keeps it in messages[0]."""
     app = AyderApp(
         model="test",
-        initial_messages=_restored(),
+        resume_conversation=conversation(_restored()),
         resume_session_id="a1b2-c3d4",
         system_prompt_override="CUSTOM PERSONA",
     )

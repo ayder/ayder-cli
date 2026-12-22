@@ -50,6 +50,7 @@ from ayder_cli.tui.types import ConfirmResult, RequestKind
 from ayder_cli.tui.screens import CLIConfirmScreen, CLIHelpScreen
 from ayder_cli.agents.catalog import AgentCatalog
 from ayder_cli.agents.contexts import AgentContext
+from ayder_cli.context.conversation import Conversation
 from ayder_cli.agents.definition import AgentDefinition
 from ayder_cli.agents.registry import AgentRegistry
 from ayder_cli.agents.tool import register_agent_tool
@@ -232,7 +233,7 @@ class AyderApp(App):
         permissions: set | None = None,
         system_prompt_override: str | None = None,
         provider: str | None = None,
-        initial_messages: list[dict] | None = None,
+        resume_conversation: Conversation | None = None,
         resume_session_id: str | None = None,
         resume_scratch_dir: str | None = None,
         log_settings=None,
@@ -310,10 +311,11 @@ class AyderApp(App):
         self._session_name: str = session_name
         self._log_settings = log_settings
         self._first_run = first_run
-        self._resuming = bool(initial_messages)
+        self._resuming = resume_conversation is not None
 
         self._requests: asyncio.Queue[TurnRequest] = asyncio.Queue()
         self._run_task: asyncio.Task | None = None
+        self._engine_task: asyncio.Task | None = None
         # The prompt a confirmation waits on: its dialog and a resolver that answers the wait with
         # no result. Set only while the wait lasts (R14).
         self._pending_confirmation: tuple[CLIConfirmScreen, Callable[[], None]] | None = None
@@ -432,7 +434,7 @@ class AyderApp(App):
             config=load_config_for_provider(provider) if provider else None,
             model_name=None if model == "default" else model,
             system_prompt_override=system_prompt_override,
-            resume_messages=initial_messages,
+            resume_conversation=resume_conversation,
             resume_scratch_dir=resume_scratch_dir,
             prepare_session=prepare_session,
         )
@@ -844,7 +846,8 @@ class AyderApp(App):
         next request. This is the single point of serialization that replaces
         Textual's non-awaiting ``exclusive=True`` worker.
         """
-        while True:
+        consumer = cast(asyncio.Task, asyncio.current_task())
+        while not consumer.cancelling():  # a turn that fails as it is cancelled keeps that to itself
             req = await self._requests.get()
             revision, prepared = self.conversation.revision, False
             with self._reporting_a_failed_preparation():
@@ -874,8 +877,7 @@ class AyderApp(App):
                 # A cancel targeting the consumer itself (e.g. app shutdown) must
                 # terminate the loop; a cancel that only targeted the active turn
                 # (Ctrl+C / interrupt) is swallowed so queued requests still run.
-                consumer_task = asyncio.current_task()
-                if consumer_task is not None and consumer_task.cancelling():
+                if consumer.cancelling():
                     raise
             except Exception as e:  # noqa: BLE001 - turn-execution boundary: a failed turn is reported and the consumer stays alive for the next one
                 logger.opt(exception=True).error("Turn execution failed")
@@ -1160,8 +1162,12 @@ class AyderApp(App):
         return self._agent_registry.cleanup_after_loop()
 
     async def on_unmount(self) -> None:
-        """Snapshot settled agents before the loop closes, remove the inbox, end the lookups."""
+        """End the turn, snapshot settled agents before the loop closes, remove the inbox, end the
+        lookups."""
         try:
+            self._stop_turns()
+            if self._engine_task is not None:
+                await asyncio.wait([self._engine_task])
             self.settled_contexts, self.settled_agents = await self._agent_registry.finish_session()
         finally:
             try:
@@ -1170,6 +1176,17 @@ class AyderApp(App):
                     self._inbox = None
             finally:
                 await self.chat_loop.facts.aclose()
+
+    def exit(self, *args: Any, **kwargs: Any) -> None:
+        """End the turn first, while there is a screen to say so on."""
+        self._stop_turns()
+        super().exit(*args, **kwargs)
+
+    def _stop_turns(self) -> None:
+        """End the turn as Ctrl+C does, and start none of those that are queued."""
+        if self._engine_task is not None and not self._engine_task.cancelling():
+            self._cancel_turn()
+            self._engine_task.cancel()
 
     def _on_peer_message(self, text: str) -> None:
         """Run a prompt received from a peer as an ordinary user turn.
