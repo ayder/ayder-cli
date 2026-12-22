@@ -5,12 +5,16 @@ import json
 import re
 import shutil
 import uuid
-from dataclasses import dataclass, field
+from dataclasses import dataclass, field, replace
 from pathlib import Path
 
 from ayder_cli.agents.definition import AGENT_NAME, AgentDefinition
 from ayder_cli.agents.worktree import Checkout
+from ayder_cli.context.budget import Budget
+from ayder_cli.context.conversation import Conversation, Message
 from ayder_cli.core.context import _owned_private_dir, new_scratch_dir
+from ayder_cli.core.skills import conversation_of
+from ayder_cli.providers.base import rendered_chars
 
 
 @dataclass
@@ -19,8 +23,32 @@ class AgentContext:
     names: set[str]
     branch: str | None
     scratch_dir: Path | None
-    messages: list[dict] = field(default_factory=list)
+    conversation: Conversation = field(default_factory=Conversation)
     last_agent: str | None = None
+    # The view that the agent's driver counted last, and what it came to beside the JSON of the
+    # messages. See ``count``.
+    counted: tuple[list[Message], int] = field(default_factory=lambda: ([], 0))
+
+    def count(self, view: list[Message], chars: object) -> None:
+        """Take in how long the driver at work says a request with ``view`` is. The sizes shown
+        and the session file go by it later, so they need no driver. A plugin's may say anything,
+        and None where it fails: only a length counts."""
+        if type(chars) is int and chars >= 0:
+            self.counted = view, chars - rendered_chars(view)
+        else:
+            self.counted = [], 0
+
+    @property
+    def added_chars(self) -> int:
+        """What a request has beside the JSON of the messages, such as the agent's tools: less
+        than nothing where its driver needs fewer characters. It holds for the view that was
+        counted. For any other, which a compaction or a message makes, nothing is known: 0."""
+        view, added = self.counted
+        return added if view == self.conversation.snapshot.view() else 0
+
+    def copy(self) -> "AgentContext":
+        """What there is now, for the session file."""
+        return replace(self, names=set(self.names), conversation=self.conversation.copy())
 
     def to_record(self) -> dict:
         """Keep the session schema independent of filesystem and runner state."""
@@ -28,8 +56,9 @@ class AgentContext:
             "id": self.id,
             "names": sorted(self.names),
             "branch": self.branch,
-            "messages": self.messages,
+            **self.conversation.capture(),
             **({"last_agent": self.last_agent} if self.last_agent else {}),
+            **({"added_chars": added} if (added := self.added_chars) else {}),
         }
 
     def restore_scratch(self, parent: Path | None) -> None:
@@ -72,12 +101,13 @@ class AgentContext:
             pass  # A tool may already have removed the directory.
 
     def summary(self, run_id: int | None) -> dict:
-        """Measure the full history before any provider-specific trimming."""
-        encoded = json.dumps(self.messages, ensure_ascii=False, separators=(",", ":"))
+        """Measure the full history, folded or not."""
+        messages = self.conversation.snapshot.messages()
+        encoded = json.dumps(messages, ensure_ascii=False, separators=(",", ":"))
         return {
             "id": self.id,
             "branch": self.branch,
-            "message_count": len(self.messages),
+            "message_count": len(messages),
             "characters": len(encoded),
             "run_id": run_id,
         }
@@ -95,6 +125,17 @@ class LiveContext:
     setting_up: str | None = None
     restored_branch: bool = False
     checkout: Checkout | None = None
+
+    @property
+    def tokens(self) -> str:
+        """The size of the conversation for the model it was last used with, as the status bar
+        shows it: ``~`` before an estimate, and a dash before the first count."""
+
+        added = self.history.added_chars
+        used, estimated = Budget(
+            self.history.conversation, lambda view: rendered_chars(view) + added
+        ).used()
+        return "—" if used is None else f"{'~' if estimated else ''}{used:,}"
 
 
 def new_context(
@@ -129,6 +170,26 @@ def _valid_name(name: object) -> bool:
     return isinstance(name, str) and AGENT_NAME.fullmatch(name) is not None
 
 
+def load_conversation(record: dict, version: object, label: str = "") -> Conversation:
+    """A saved conversation, the main one or an agent's. Version 1 kept its messages alone."""
+    messages = record.get("messages")
+    if not isinstance(messages, list) or not all(
+        isinstance(message, dict)
+        and message.get("role") in ("system", "assistant", "user", "tool")
+        for message in messages
+    ):
+        raise ValueError(f"{label}messages must be an array of messages")
+    if version == 1:
+        return conversation_of(messages)
+    try:
+        conversation = Conversation.restore(record)
+        now = conversation.snapshot
+        now.view(), now.skills()  # a damaged file fails here and not in every turn
+    except (ArithmeticError, AttributeError, LookupError, TypeError, ValueError) as exc:
+        raise ValueError(f"{label}messages cannot be restored: {exc!r}") from exc
+    return conversation
+
+
 def load_contexts(data: dict) -> list[AgentContext]:
     """Read known fields only. Scratch is derived later from a trusted parent."""
     contexts: dict[str, AgentContext] = {}
@@ -157,17 +218,19 @@ def load_contexts(data: dict) -> list[AgentContext]:
                     f"{label}.branch {branch} is shared by {branches[branch]} and {key}"
                 )
             branches[branch] = key
-        messages = record.get("messages")
-        if not isinstance(messages, list) or not all(
-            isinstance(message, dict)
-            and message.get("role") in ("system", "assistant", "user", "tool")
-            for message in messages
-        ):
-            raise ValueError(f"{label}.messages must be an array of messages")
+        conversation = load_conversation(record, data.get("schema_version", 1), f"{label}.")
         last_agent = record.get("last_agent")
         if "last_agent" in record and not _valid_name(last_agent):
             raise ValueError(f"{label}.last_agent is invalid")
-        contexts[key] = AgentContext(key, set(names), branch, None, messages, last_agent)
+        added = record.get("added_chars", 0)
+        if type(added) is not int:
+            raise ValueError(f"{label}.added_chars must be a whole number")
+        view = conversation.snapshot.view()
+        if rendered_chars(view) + added < 0:
+            raise ValueError(f"{label}.added_chars takes away more than the messages have")
+        contexts[key] = AgentContext(
+            key, set(names), branch, None, conversation, last_agent, (view, added)
+        )
     return list(contexts.values())
 
 

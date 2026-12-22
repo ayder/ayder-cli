@@ -30,7 +30,7 @@ driver = "openai"
 base_url = "http://10.0.0.5:1234/v1"
 api_key = "sk-test"
 model = "big-model"
-num_ctx = 131072
+max_context_tokens = 131072
 skills = "none"
 
 [llm.anthropic]
@@ -77,6 +77,7 @@ class Host(App):
         self.push_screen(self._make_screen(), self.results.append)
 
 
+CAPS = ("adv-max_context_tokens", "adv-max_output_tokens")
 # The retry layer reads these for every driver, so every form offers them.
 REQUEST_LIMITS = ("adv-max_concurrent_requests", "adv-request_timeout_seconds")
 
@@ -131,9 +132,8 @@ async def test_claude_preset_form(config_path):
         assert screen.query_one("#api-key", Input).password is True
         assert not screen.query("#host")
         assert not screen.query("#fetch")
-        assert screen.query_one("#adv-num_ctx", Input).value == str(DEFAULTS["anthropic"]["num_ctx"])
         assert {w.id for w in screen.query(".advanced-field")} == {
-            "adv-num_ctx", "adv-max_output_tokens", "adv-stop_sequences", *REQUEST_LIMITS,
+            *CAPS, "adv-stop_sequences", *REQUEST_LIMITS,
         }
 
 
@@ -149,7 +149,7 @@ async def test_ollama_preset_form(config_path):
         assert not screen.query("#api-key")
         assert "OLLAMA_API_KEY" in text_of(screen, "#ollama-key-note")
         assert {w.id for w in screen.query(".advanced-field")} == {
-            "adv-num_ctx", "adv-think", "adv-reasoning_effort", *REQUEST_LIMITS,
+            *CAPS, "adv-stop_sequences", "adv-think", "adv-reasoning_effort", *REQUEST_LIMITS,
         }
 
 
@@ -184,7 +184,6 @@ async def test_valid_save_writes_the_profile(config_path):
         "driver": "ollama",
         "base_url": "http://localhost:11434",
         "model": "gemma4:31b",
-        "num_ctx": DEFAULTS["openai"]["num_ctx"],
     }
     assert data(config_path)["app"]["provider"] == "local"
 
@@ -218,7 +217,7 @@ async def test_empty_advanced_fields_are_not_written(config_path):
         await pilot.pause()
         screen = app.screen
         screen.query_one("#api-key", Input).value = "sk-ant"
-        screen.query_one("#adv-num_ctx", Input).value = ""
+        screen.query_one("#adv-max_context_tokens", Input).value = ""
         await save(pilot, screen)
 
     assert data(config_path)["llm"]["claude2"] == {
@@ -241,7 +240,8 @@ async def test_edit_prefills_and_clearing_a_field_removes_the_key(config_path):
             screen.query_one("#path", Input).value,
         ) == ("http://10.0.0.5", "1234", "/v1")
         assert screen.query_one("#api-key", Input).value == "sk-test"
-        screen.query_one("#adv-num_ctx", Input).value = ""
+        assert screen.query_one("#adv-max_context_tokens", Input).value == "131072"
+        screen.query_one("#adv-max_context_tokens", Input).value = ""
         screen.query_one("#adv-stop_sequences", Input).value = "</s>, END"
         await save(pilot, screen)
 
@@ -1128,8 +1128,7 @@ async def test_evren_form_writes_the_request_limits(config_path):
         await pilot.pause()
         screen = app.screen
         assert {w.id for w in screen.query(".advanced-field")} == {
-            "adv-num_ctx", "adv-max_output_tokens", "adv-reasoning_effort",
-            "adv-stop_sequences", *REQUEST_LIMITS,
+            *CAPS, "adv-reasoning_effort", "adv-stop_sequences", *REQUEST_LIMITS,
         }
         screen.query_one("#api-key", Input).value = "k"
         screen.query_one("#adv-max_concurrent_requests", Input).value = "4"

@@ -136,7 +136,7 @@ workflow_schedule_to_close_seconds = "2h"
 
     data = tomllib.loads(config_path.read_text(encoding="utf-8"))
     assert data["llm"]["openai"]["model"] == "legacy-model"
-    assert data["llm"]["openai"]["num_ctx"] == 12345
+    assert "num_ctx" not in data["llm"]["openai"]
     assert data["app"]["editor"] == "nano"
     assert data["logging"]["file_path"] == "logs/custom.log"
     assert "temporal" not in data

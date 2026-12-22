@@ -25,6 +25,7 @@ from ayder_cli.prompts import (
     build_environment_prompt,
 )
 from ayder_cli.tools.builtins.skill_definitions import SKILL_TOOL_PROMPT
+from tests.conversations import history
 
 
 def _runtime(tmp_path, monkeypatch, config=None, **kwargs):
@@ -167,9 +168,9 @@ def test_tui_prompt_builds_carry_the_markdown_line(tmp_path, monkeypatch):
     monkeypatch.chdir(tmp_path)
     monkeypatch.setattr(runtime_factory.provider_orchestrator, "create", lambda c: MagicMock())
     app = AyderApp()
-    assert app.messages[0]["content"].count(MARKDOWN_LINE) == 1
+    assert history(app)[0]["content"].count(MARKDOWN_LINE) == 1
     app.update_system_prompt_model()
-    assert app.messages[0]["content"].count(MARKDOWN_LINE) == 1
+    assert history(app)[0]["content"].count(MARKDOWN_LINE) == 1
 
 
 def test_retired_tier_uses_standard(tmp_path, monkeypatch):

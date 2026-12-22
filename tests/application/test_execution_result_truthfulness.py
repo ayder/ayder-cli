@@ -9,7 +9,9 @@ from ayder_cli.application.execution_policy import (
     ExecutionResult,
     ToolRequest,
 )
+from ayder_cli.context.conversation import Conversation
 from ayder_cli.core.result import ToolError, ToolSuccess
+from tests.conversations import history
 
 ALL = {"r", "w", "x"}
 
@@ -91,7 +93,7 @@ def _shell_app():
     app._requests = asyncio.Queue()
     app._run_task = None
     app._agent_registry = None
-    app.messages = []
+    app.conversation = Conversation()
     app._callbacks = _FakeCallbacks()
     app.registry = MagicMock()
     app.chat_loop = MagicMock()
@@ -120,5 +122,5 @@ async def test_failed_shell_shortcut_still_appends_its_output_to_history(monkeyp
     assert proceed is False
     expected = "Shell command executed:\n$ nope\n\nResult:\nbash: nope: command not found"
     assert expected == app._format_shell_context_message("nope", str(failure))
-    assert app.messages == [{"role": "user", "content": expected}]
+    assert history(app) == [{"role": "user", "content": expected}]
     app._test_chat.add_system_message.assert_called_once_with(str(failure))

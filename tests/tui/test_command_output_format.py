@@ -67,11 +67,9 @@ async def test_context_stats_reads_as_a_list(app):
     """Baseline regression: the stats were the tool's JSON."""
     async with app.run_test(size=(120, 50)) as pilot:
         text = "\n".join(row.strip() for row in await _type(app, pilot, "/context stats"))
-    assert "{" not in text and '"total_tokens"' not in text
+    assert "{" not in text and '"message_count"' not in text
     assert "Context" in text
-    assert "• Tokens: 0 of 65,536 (0.0%)" in text
-    assert "• Messages: 0 · compactions: 0 (0 messages compacted)" in text
-    assert "• Cache: n/a" in text
+    assert "• Messages: 0" in text
     assert "• Saved contexts: 1" in text
 
 

@@ -25,7 +25,6 @@ This document provides coding standards, tool configurations, and workflows for 
 | **rich** | Rich text and beautiful formatting | >=13.0.0 |
 | **textual** | Terminal User Interface (TUI) framework | ==8.2.8 |
 | **python-dotenv** | Environment variable management | >=1.0.0 |
-| **tiktoken** | Token counting for context management | >=0.7.0 |
 | **tomlkit** | Comment-preserving `config.toml` edits (config wizard) | >=0.13 |
 
 Optional extras: `anthropic`, `google` (google-genai), `qwen` (dashscope), `glm` (zhipuai>=2, with pydantic<2.14 because zhipuai holds mcp at 1.19.0), `all` (the four provider extras), `libcst` (for plugins that do CST code transforms); `mcp` is an empty compatibility extra.
@@ -70,7 +69,7 @@ ayder-cli/
 │   ├── parser.py               # Unified LLM output parser (ContentProcessor)
 │   ├── process_manager.py      # Background processes (own process group, group kill)
 │   ├── prompts.py              # System prompt templates + environment section
-│   ├── ui.py                   # Rich terminal UI helpers
+│   ├── ui.py                   # The line that says what a tool call will do (confirm dialog)
 │   │
 │   ├── core/                   # Core infrastructure
 │   │   ├── config.py           # Pydantic config with validation
@@ -81,11 +80,15 @@ ayder-cli/
 │   │   ├── session.py          # TUI history, grants, added directories, roles and contexts
 │   │   ├── skills.py           # Skill discovery, scope, load blocks, active set
 │   │   ├── reasoning.py        # Reasoning settings (think / reasoning_effort)
-│   │   ├── context_manager.py  # ContextManager protocol + shared helpers
-│   │   ├── context_manager_factory.py  # Picks the context manager per provider
-│   │   ├── default_context_manager.py  # Token-budget trimming (non-Ollama)
-│   │   ├── ollama_context_manager.py   # Cache-aware stable-prefix manager (Ollama)
-│   │   └── cache_monitor.py    # KV-cache hit detection
+│   │   └── tool_results.py     # Default cut of a tool result while the window is not known
+│   │
+│   ├── context/                # Context facts and policy (no imports from the rest of ayder)
+│   │   ├── facts.py            # Usage, Limits, Stop, ContextOverflow: what a server reports
+│   │   ├── conversation.py     # Conversation: raw messages, checkpoint, what the model is sent
+│   │   ├── budget.py           # Budget: size of a request, limits, when to compact
+│   │   ├── settlement.py       # Which tool results and skills fit in the context
+│   │   ├── compaction.py       # Compactor: a summary takes the place of older messages
+│   │   └── recovery.py         # Requests: checks before a request, one recovery from a refusal
 │   │
 │   ├── agents/                 # Multi-agent system
 │   │   ├── definition.py       # AgentDefinition (files and session agents)
@@ -100,6 +103,7 @@ ayder-cli/
 │   │   └── tool.py             # Main `agent`, `create_agent` and agent-only `report_outcome`
 │   │
 │   ├── application/            # Shared application layer (CLI + TUI)
+│   │   ├── context_runtime.py  # ContextRuntime: the context engine over the model in use
 │   │   ├── execution_policy.py # ExecutionPolicy, PermissionDeniedError
 │   │   ├── message_contract.py # LLM message format contracts
 │   │   ├── runtime_factory.py  # create_runtime() + create_agent_runtime()
@@ -112,6 +116,7 @@ ayder-cli/
 │   │   ├── base.py             # AIProvider protocol, NormalizedStreamChunk
 │   │   ├── orchestrator.py     # Factory: create(config) → provider
 │   │   ├── retry.py            # Retry wrapper (backoff, mid-stream recovery, stall timeout)
+│   │   ├── facts_session.py    # FactsSession (a session's limits lookups and last reply)
 │   │   ├── evren.py            # evren gateway terms-of-use acceptance (/model)
 │   │   └── impl/               # Individual provider drivers
 │   │       ├── openai.py       # OpenAIProvider (base for most drivers)
@@ -433,7 +438,7 @@ Plans and reviews use these values.
   - `unit` — a function or class, without a Textual app.
   - `tui` — a Textual app driven under `App.run_test()`.
 - **Environment**
-  - `local-faked` — the only one. No network: HTTP is faked with `httpx.MockTransport` passed to the SDK client; other I/O uses `unittest.mock`. No test reaches a real provider.
+  - `local-faked` — the only one. No network: HTTP is faked with `httpx.MockTransport` passed to the SDK client; other I/O uses `unittest.mock`. No test reaches a real provider: the autouse fixture `provider_guard` (`tests/offline_guard.py`) answers metadata requests of the SDKs' default clients (`httpx`, `httpx2`, `aiohttp`, `requests`) and fails the test on any other request.
 
 The gate procedure lives in [docs/GATE.md](docs/GATE.md).
 
@@ -466,7 +471,44 @@ class TestFeature:
 
 ### Runtime Factory
 
-`application/runtime_factory.py` provides `create_runtime()` — the single composition root used by both CLI and TUI. It assembles a `RuntimeComponents` dataclass containing: `config`, `llm_provider`, `process_manager`, `project_ctx`, `tool_registry`, `system_prompt`, `context_manager`, `environment_prompt`.
+`application/runtime_factory.py` provides `create_runtime()` — the single composition root used by both CLI and TUI. It assembles a `RuntimeComponents` dataclass containing: `config`, `llm_provider`, `process_manager`, `project_ctx`, `tool_registry`, `system_prompt`, `conversation`, `environment_prompt`.
+
+### Conversation
+
+A session, a one-shot run and an agent context each have one `Conversation` (`context/conversation.py`), and everything that adds a message does it there, on the event loop. `ask()` appends what the user asked for, `note()` what the harness writes in the user's name, `append()` the rest. Messages are never rewritten or removed one by one:
+
+- `snapshot.messages()` is the whole conversation. The session file (schema version 2, `core/session.py`) holds what `Conversation.capture()` returns: these messages, what the view leaves out of them, the checkpoint, the last count and the model it was for. Kept agent contexts are saved the same way, with the characters that the agent's tools add to a request (`added_chars`), so that their size is right before anything is sent after a resume. The agent's driver says how many at the end of each run and compaction; the list and the save do not ask it. The number holds only for the view it was counted for. Any other view shows the size of its messages alone. `Conversation.restore()` reads it back; what was counted is an estimate from then on. A version 1 file has the messages alone.
+- `snapshot.view()` is what the model is sent. After a compaction one message with the summary stands for the messages before it.
+- The `context` and `skill` tools run on worker threads and read a snapshot, which never changes.
+- The results of a batch go in together, in the order of the calls (`context/settlement.py`). One that does not fit beside what every request carries is replaced by a notice that says whether the call ran; the chat shows it all the same. Until the server has counted a request and named a limit, `max_result_chars` and the default cut apply. A skill counts as loaded or unloaded from there on, and only then does a new generation of agent results begin.
+
+Before each request the turn asks `Requests.prepare()` (`context/recovery.py`) whether it can go out. Once the server has counted a request and named a limit, a conversation that leaves too little room for the reply is compacted first. When the server refuses a request for its length, the turn compacts and sends it once more; if that is refused too, the prompt leaves the view and the turn ends. Summaries and the second request count towards `max_iterations`. What cannot be summarized for its length makes way for a note, once a count, a refusal or a reply cut off by the window has shown that there is no room for it.
+
+Messages at the start may be shorter than any summary of them. If a count shows that a batch further on is too long even by itself, that batch makes way for a note, and the messages before it stay word for word in the checkpoint. If not, the compaction looks for a longer piece that still fits, by the counts or, without them, by what the server refuses. No note replaces messages that cannot be quoted, calls that cannot be named, or content that is neither text nor a list of parts, as a file from elsewhere may have.
+
+A driver runs in a task of its own (`Target.stream`), so a cancelled turn ends as cancelled whatever the driver makes of it. A request counts once a driver has it. While it waits for a slot or for another attempt, only cancelling the turn's task ends the wait. Whether the reply is still wanted (`ContextRuntime.wanted`: not cancelled by the flag, same conversation, same model) is asked when the wait is over, before anything is sent. If that question itself fails, the turn does, and nothing is tried again. After each stream has closed the turn asks once more. Up to there nothing of the reply is stored, and no more of it is shown after the turn was cancelled or its conversation cleared; text that was on the screen before stays there. A reply that is still wanted then is complete and stays, whatever happens next.
+
+`/compact` asks the model in use for the summary. It waits in the queue like a turn and can be cancelled like one. With `context(action="clear")` the model hands in its own summary, which takes effect once every call of the batch has its result. Neither touches the agents or their results.
+
+In the TUI everything the user asks for goes through one queue (`AyderApp.request_turn`), in the order it came. Its `RequestKind` decides the two exceptions:
+
+- `/clear` ends what runs, drops what was queued for the conversation, starts it over and drops the kept agent contexts. Queued switches and settings stay.
+- A switch of the provider or model goes before queued prompts while the turn that runs waits for the model's limits and has sent nothing. That turn goes on with the new model.
+
+Esc, Ctrl+C and Ctrl+X take back a prompt whose request is not out, because the limits or a summary come first: it stays in the conversation and leaves the view. Quitting does the same, and ends the turn before the session is saved.
+
+The status bar shows the prompt of the last reply over the context window, as in `ctx: 15K/33K (46%)`. After a compaction, a switch or a resume the first figure is an estimate, marked `~`, until the next reply; an unknown figure is `—`. `/context` and the `context` tool's `stats` also say where the window and the room for a reply come from, how many compactions there were, and what the last summary request cost. Both show a `Reading` (`ContextRuntime.reading()`), whose figures are all of one moment.
+
+### Context and Reply Caps
+
+Two optional settings of an `[llm.<name>]` profile, which an agent file's header can override:
+
+- `max_context_tokens`: the user's cap on the model's context. Ollama receives it as `num_ctx`.
+- `max_output_tokens`: the cap on one reply. `[app]` may hold a default for all profiles.
+
+Neither has a built-in value: an unset cap is left out of the request, and the provider's own limit applies. Claude's API requires a reply cap, so its driver then sends the model's reported maximum. A `num_ctx` in an old config or agent file is ignored, and so are a config's `[context_manager]` table and `[app] max_history_messages`, whatever their values.
+
+The config wizard shows both caps as they stand in the profile. A field left blank removes only its own key, and saving a profile drops its old `num_ctx` line.
 
 ### Pluggable Tool System
 
@@ -514,6 +556,8 @@ TOOL_DEFINITIONS: tuple[ToolDefinition, ...] = (
 [Dynamic Agents](docs/README_AGENTS.md) describes agent files and run results. `ayder agent import` reads legacy tables and writes to `~/.ayder/agents/` by default. The `--project` option writes to the project's `.ayder/agents/`. Lookup order is project, user, then session.
 
 The main session can use `create_agent` to define an agent for this session (`r`) or save a new project file (`save=true`, `w`). Only session definitions can be replaced. Supplying `task` dispatches the agent immediately.
+
+`agent(action="compact", name=…)` compacts the agent's kept contexts, or with `context_id` the one, as its next run would find them: with its own model, prompt, tools and limits. `AgentRegistry` reserves an idle context for that by its identity, so that no owner can run on it, destroy it or compact it meanwhile. The task ends with the main model's call, with `/clear` and with the session. `ToolRegistry.around` is what makes that call's lifetime known to the registry: the chat loop enters it in the turn's own task, which does not wait for the worker of a tool it cancels.
 
 Each agent also has a private `report_outcome` tool to report `refused` or `error` before its final message. It is outside the main session's tool table.
 

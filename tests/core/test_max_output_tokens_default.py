@@ -1,9 +1,7 @@
-"""The built-in max_output_tokens default is 32768.
+"""There is no built-in max_output_tokens: without a value the provider decides.
 
-4096 was too small for agent work: reasoning models spend output tokens on
-thinking, and one large ``write_file`` call needs 10-15K tokens. A response
-that hits the cap cuts the tool-call arguments off, and write tools refuse
-repaired arguments. Explicit values in ``[app]``, ``[llm.<name>]`` and
+A response that hits a cap cuts the tool-call arguments off, and write tools
+refuse repaired arguments. Explicit values in ``[app]``, ``[llm.<name>]`` and
 the header of ``.ayder/agents/<name>.md`` still win.
 """
 
@@ -18,8 +16,6 @@ from ayder_cli.core import config as config_module
 from ayder_cli.core.config import Config, load_config_for_provider
 from ayder_cli.loops.chat_loop import ChatLoopConfig
 from ayder_cli.providers.impl.claude import ClaudeProvider
-
-DEFAULT = 32768
 
 
 def _write_config(tmp_path, monkeypatch, body: str) -> None:
@@ -51,19 +47,19 @@ max_output_tokens = 8192
 
 
 def test_config_default():
-    """Baseline regression: the default is 4096 today."""
-    assert Config().max_output_tokens == DEFAULT
+    """Baseline regression: the default is 32768."""
+    assert Config().max_output_tokens is None
 
 
 def test_chat_loop_config_default():
-    """Baseline regression: ChatLoopConfig defaults to 4096 today."""
-    assert ChatLoopConfig().max_output_tokens == DEFAULT
+    """Baseline regression: ChatLoopConfig defaults to 32768."""
+    assert ChatLoopConfig().max_output_tokens is None
 
 
 def test_profile_without_the_key_gets_the_default(tmp_path, monkeypatch):
-    """Baseline regression: a profile that sets no cap resolves to 4096 today."""
+    """Baseline regression: a profile that sets no cap resolves to 32768."""
     _write_config(tmp_path, monkeypatch, _PROFILES.format(app_extra=""))
-    assert load_config_for_provider("plain").max_output_tokens == DEFAULT
+    assert load_config_for_provider("plain").max_output_tokens is None
 
 
 class _RecordingStream:
@@ -81,9 +77,12 @@ class _RecordingStream:
         yield
 
 
-def test_claude_stream_fallback_uses_the_default():
-    """Baseline regression: a config without the attribute sends 4096 today."""
+def test_claude_stream_without_a_cap_uses_the_models_maximum():
+    """Baseline regression: a config without the attribute sends 32768 today."""
     seen: dict = {}
+
+    async def retrieve(model):
+        return SimpleNamespace(id=model, max_tokens=64000)
 
     def stream(**kwargs):
         seen.update(kwargs)
@@ -92,7 +91,9 @@ def test_claude_stream_fallback_uses_the_default():
     provider = ClaudeProvider.__new__(ClaudeProvider)
     provider.config = SimpleNamespace()
     provider.interaction_sink = None
-    provider.client = SimpleNamespace(messages=SimpleNamespace(stream=stream))
+    provider.client = SimpleNamespace(
+        messages=SimpleNamespace(stream=stream), models=SimpleNamespace(retrieve=retrieve)
+    )
 
     async def drain():
         async for _ in provider.stream_with_tools(
@@ -101,7 +102,7 @@ def test_claude_stream_fallback_uses_the_default():
             pass
 
     asyncio.run(drain())
-    assert seen["max_tokens"] == DEFAULT
+    assert seen["max_tokens"] == 64000
 
 
 def test_explicit_values_still_win(tmp_path, monkeypatch):

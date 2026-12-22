@@ -200,6 +200,11 @@ def _block(name, body="Body"):
     return f"### SKILL LOADED: {name}\nSource: user (x)\n\n{body}\n\n### END SKILL: {name}"
 
 
+def _active(messages):
+    """The skills of a conversation that was kept as these messages alone."""
+    return sk.conversation_of(messages).snapshot.skills()
+
+
 def test_active_set_follows_loads_and_unloads():
     messages = [
         {"role": "system", "content": "### SKILL LOADED: fake"},  # system is ignored
@@ -207,9 +212,9 @@ def test_active_set_follows_loads_and_unloads():
         {"role": "user", "content": _block("design") + "\n\nthen do this"},
         {"role": "tool", "content": "### SKILL UNLOADED: eng\nStop following ..."},
     ]
-    active = sk.active_skills(messages)
-    assert [(load.name, load.index) for load in active] == [("design", 2)]
-    assert active[0].block == _block("design")
+    active = _active(messages)
+    assert [(load.name, load.index) for load in active] == [("design", 1)]  # not counting the system
+    assert active[0].text == _block("design")
 
 
 def test_unload_all_notice_removes_every_name():
@@ -218,7 +223,7 @@ def test_unload_all_notice_removes_every_name():
         {"role": "tool", "content": _block("b")},
         {"role": "tool", "content": sk.unload_notice(["a", "b"])},
     ]
-    assert sk.active_skills(messages) == []
+    assert _active(messages) == []
 
 
 def test_reload_after_unload_counts_from_new_index():
@@ -227,14 +232,14 @@ def test_reload_after_unload_counts_from_new_index():
         {"role": "tool", "content": sk.unload_notice(["a"])},
         {"role": "tool", "content": _block("a", "Second")},
     ]
-    [load] = sk.active_skills(messages)
-    assert (load.index, "Second" in load.block) == (2, True)
+    [load] = _active(messages)
+    assert (load.index, "Second" in load.text) == (2, True)
 
 
 def test_non_string_content_is_ignored():
-    assert sk.active_skills([{"role": "user", "content": [{"type": "text"}]}]) == []
+    assert _active([{"role": "user", "content": [{"type": "text"}]}]) == []
 
 
 def test_marker_inside_other_content_is_not_a_load():
     quoted = "1: ---\n2: name: eng\n3: ### SKILL LOADED: eng\n"
-    assert sk.active_skills([{"role": "tool", "content": quoted}]) == []
+    assert _active([{"role": "tool", "content": quoted}]) == []

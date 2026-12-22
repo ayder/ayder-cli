@@ -9,6 +9,7 @@ the project's files on any greeting.
 from unittest.mock import MagicMock, patch
 
 from ayder_cli.core.config import Config
+from tests.conversations import history
 
 
 def _app():
@@ -27,16 +28,15 @@ def _app():
         app.registry.excluded_tools = set()
         rt = create_runtime(config=app.config)
     app._environment_prompt = rt.environment_prompt
-    app.messages = [{"role": "system", "content": rt.system_prompt}]
+    app.conversation = rt.conversation
     app.chat_loop = MagicMock()
     app.chat_loop.config.tool_tags = frozenset({"core"})
-    app.context_manager = MagicMock()
     return app
 
 
 def test_startup_prompt_has_no_project_structure():
     app = _app()
-    content = app.messages[0]["content"]
+    content = history(app)[0]["content"]
     assert content.endswith("[TOOLS]")
     assert "PROJECT STRUCTURE" not in content
     app.registry.execute.assert_not_called()
@@ -45,15 +45,15 @@ def test_startup_prompt_has_no_project_structure():
 def test_startup_and_rebuild_keep_the_environment_section():
     """Baseline regression: both builds carry the session's frozen environment section."""
     app = _app()
-    assert app._environment_prompt and app._environment_prompt in app.messages[0]["content"]
+    assert app._environment_prompt and app._environment_prompt in history(app)[0]["content"]
     app.update_system_prompt_model()
-    assert app._environment_prompt and app._environment_prompt in app.messages[0]["content"]
+    assert app._environment_prompt and app._environment_prompt in history(app)[0]["content"]
 
 
 def test_model_switch_rebuild_has_no_project_structure():
     app = _app()
-    app.messages = [{"role": "system", "content": "old"}]
+    app.conversation.set_system("old")
     app.update_system_prompt_model()
-    assert app.messages[0]["content"].endswith("[TOOLS]")
-    assert "PROJECT STRUCTURE" not in app.messages[0]["content"]
+    assert history(app)[0]["content"].endswith("[TOOLS]")
+    assert "PROJECT STRUCTURE" not in history(app)[0]["content"]
     app.registry.execute.assert_not_called()

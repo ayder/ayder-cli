@@ -52,7 +52,8 @@ max_output_tokens=256
 thinking=false
 [agents.b]
 skills=["review"]
-num_ctx=8192
+num_ctx=65536
+max_context_tokens=8192
 max_iterations=7
 reasoning_effort="default"
 [agents.c]
@@ -74,7 +75,7 @@ system_prompt="C"
         reasoning_effort=None,
     )
     assert b.skills == ["review"] and b.max_iterations == 7
-    assert b.overrides() == dict(num_ctx=8192, reasoning_effort=None)
+    assert b.overrides() == dict(max_context_tokens=8192, reasoning_effort=None)
     assert c == AgentDefinition(name="c", system_prompt="C")
 
 

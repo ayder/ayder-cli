@@ -11,6 +11,7 @@ from ayder_cli.core.config import Config
 from ayder_cli.loops.chat_loop import ChatLoop, ChatLoopConfig
 from ayder_cli.tui import app as app_module
 from ayder_cli.tui.app import AyderApp
+from tests.conversations import conversation, history
 
 DEMO = dict(name="demo", tags=("demo",), skills=("demo-skill",))
 CORE_ONLY = ["core", "metadata"]
@@ -52,10 +53,9 @@ def test_the_skill_tool_follows_the_chat_loops_tags(install_global_plugins, tmp_
     loop = ChatLoop(
         llm=MagicMock(),
         registry=rt.tool_registry,
-        messages=[{"role": "system", "content": "s"}],
+        conversation=conversation([{"role": "system", "content": "s"}]),
         config=ChatLoopConfig(tool_tags=frozenset(CORE_ONLY + ["demo"])),
         callbacks=MagicMock(),
-        context_manager=MagicMock(),
     )
     assert "- plugin:demo-skill (plugin:demo)" in _listed(rt.tool_registry)
 
@@ -74,7 +74,7 @@ def test_the_first_prompt_lists_an_installed_plugins_skill(
 
     app = AyderApp(model="test", provider="test")
 
-    assert "- plugin:demo-skill:" in _skills_section(app.messages[0]["content"])
+    assert "- plugin:demo-skill:" in _skills_section(history(app)[0]["content"])
 
 
 def test_a_skills_only_plugin_is_listed_whatever_the_tags(install_global_plugins, tmp_path):
@@ -117,17 +117,16 @@ def test_after_a_provider_switch_skills_still_follow_the_loops_tags(
     rt = _runtime(tmp_path, CORE_ONLY)
     app = MagicMock()
     app.registry = rt.tool_registry
-    app.messages = [{"role": "system", "content": "s"}]
     app._agent_registry = None
     app.request_turn = lambda prepare=None, **kwargs: prepare()
-    app.chat_loop = ChatLoop(
+    app.chat_loop = loop = ChatLoop(
         llm=MagicMock(),
         registry=rt.tool_registry,
-        messages=app.messages,
+        conversation=conversation([{"role": "system", "content": "s"}]),
         config=ChatLoopConfig(tool_tags=frozenset(CORE_ONLY + ["demo"])),
         callbacks=MagicMock(),
-        context_manager=MagicMock(),
     )
+    app.conversation = loop.conversation
     monkeypatch.setattr(commands, "load_config_for_provider", lambda provider: Config())
     monkeypatch.setattr(commands.provider_orchestrator, "create", lambda c: MagicMock())
 

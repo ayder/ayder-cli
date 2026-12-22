@@ -7,6 +7,7 @@ and that composition parity is maintained between both interfaces.
 from unittest.mock import ANY, Mock, patch
 
 from tests.cli_harness import session_factory
+from tests.conversations import conversation, history
 from dataclasses import fields
 from pathlib import Path
 
@@ -33,7 +34,7 @@ class TestRuntimeFactoryAssembly:
         Validates the factory creates a complete RuntimeComponents object
         with all dependencies properly initialized.
         """
-        create_runtime()
+        components = create_runtime()
 
         # Verify all expected fields exist
         expected_fields = {
@@ -43,10 +44,11 @@ class TestRuntimeFactoryAssembly:
             'project_ctx',
             'tool_registry',
             'system_prompt',
-            'context_manager',
+            'conversation',
         }
         actual_fields = {f.name for f in fields(RuntimeComponents)}
         assert expected_fields.issubset(actual_fields), f"Missing fields: {expected_fields - actual_fields}"
+        assert history(components) == [{"role": "system", "content": components.system_prompt}]
 
     def test_factory_components_not_none(self):
         """All assembled components are non-None."""
@@ -64,7 +66,7 @@ class TestRuntimeFactoryAssembly:
             base_url="http://custom:8080/v1",
             api_key="custom-key",
             model="custom-model",
-            num_ctx=8192,
+            max_context_tokens=8192,
             verbose=True,
         )
 
@@ -72,6 +74,7 @@ class TestRuntimeFactoryAssembly:
 
         assert components.config == mock_config
         assert components.config.model == "custom-model"
+        assert components.conversation.snapshot.target == ("openai", "custom-model")
 
     def test_factory_accepts_project_root(self):
         """Factory accepts custom project root."""
@@ -134,7 +137,6 @@ class TestFactoryTUIIntegration:
             mock_components.config = Mock()
             mock_components.config.base_url = None  # a real config holds a str or None
             mock_components.config.model = "test-model"
-            mock_components.config.num_ctx = 65536
             mock_components.config.max_iterations = 50
             mock_components.config.max_background_processes = 5
             mock_components.config.max_output_tokens = 4096
@@ -173,6 +175,7 @@ class TestFactoryTUIIntegration:
             assert app.llm is not None
             assert app.registry is not None
             assert app.chat_loop is not None
+            assert app.conversation is app.chat_loop.conversation is mock_components.conversation
 
     def test_tui_passes_explicit_model_to_runtime_factory(self, tmp_path):
         """AyderApp(model=...) must override config model, used by --resume."""
@@ -182,7 +185,6 @@ class TestFactoryTUIIntegration:
             mock_components.config.base_url = None  # a real config holds a str or None
             mock_components.config.model = "saved-model"
             mock_components.config.provider = "openai"
-            mock_components.config.num_ctx = 65536
             mock_components.config.max_output_tokens = 4096
             mock_components.config.stop_sequences = []
             mock_components.config.tool_tags = ["core", "metadata"]
@@ -190,7 +192,6 @@ class TestFactoryTUIIntegration:
             mock_components.project_ctx = ProjectContext(str(tmp_path))
             mock_components.config.agent_timeout = 600
             mock_components.config.max_concurrent_agents = 5
-            mock_components.config.max_history_messages = 0
             mock_components.config.logging_level = None
             mock_components.config.logging_channels = {}
             mock_components.config.logging_trace_enabled = False
@@ -206,18 +207,17 @@ class TestFactoryTUIIntegration:
             mock_components.tool_registry.get_system_prompts.return_value = ""
             mock_components.tool_registry.project_plugins = []
             mock_components.environment_prompt = ""
-            mock_components.context_manager = Mock()
             mock_components.system_prompt = "saved-model system prompt"
             mock_create_runtime.side_effect = session_factory(mock_components)
 
-            app = AyderApp(model="saved-model", initial_messages=[
-                {"role": "system", "content": "saved system"},
-            ])
+            saved = conversation([{"role": "system", "content": "saved system"}])
+            app = AyderApp(model="saved-model", resume_conversation=saved)
 
             mock_create_runtime.assert_called_once_with(
                 config=None,
                 model_name="saved-model",
                 system_prompt_override=None,
+                resume_conversation=saved,
                 resume_scratch_dir=None,
                 prepare_session=ANY,
             )
@@ -231,7 +231,6 @@ class TestFactoryTUIIntegration:
             mock_components.config = Mock()
             mock_components.config.base_url = None  # a real config holds a str or None
             mock_components.config.model = "test-model"
-            mock_components.config.num_ctx = 65536
             mock_components.config.max_iterations = 50
             mock_components.config.max_background_processes = 5
             mock_components.config.max_output_tokens = 4096
@@ -261,6 +260,7 @@ class TestFactoryTUIIntegration:
                     rt.config, kwargs["system_prompt_override"], rt.environment_prompt,
                     rt.tool_registry, rt.tool_tags,
                 )
+                rt.conversation.set_system(rt.system_prompt)
                 return rt
 
             mock_components.environment_prompt = ""
@@ -270,7 +270,7 @@ class TestFactoryTUIIntegration:
 
             # prompts.py base prompt is not consulted
             mock_get_prompt.assert_not_called()
-            sys_msg = app.messages[0]
+            sys_msg = history(app)[0]
             assert sys_msg["role"] == "system"
             assert sys_msg["content"].startswith("TUI_CUSTOM")
             assert "[TOOLS]" in sys_msg["content"]
@@ -436,13 +436,13 @@ def test_agent_prompt_uses_final_message_contract_not_summary_block():
     fake_reg.get_system_prompts.return_value = "\n[tools]\n"
     fake_reg.get_schemas.return_value = []
     with patch.object(runtime_factory.provider_orchestrator, "create", return_value=MagicMock()), \
-         patch.object(runtime_factory.context_manager_factory, "create", return_value=MagicMock()), \
          patch.object(runtime_factory, "create_default_registry", return_value=fake_reg):
         rt = runtime_factory.create_agent_runtime(
             agent_config=agent_cfg, parent_config=parent, project_ctx=MagicMock(),
             process_manager=MagicMock(), permissions=set())
     assert rt.system_prompt.count(agent_cfg.system_prompt) == 1
     assert rt.system_prompt.count("[tools]") == 1
+    assert history(rt) == [{"role": "system", "content": rt.system_prompt}]
 
 
 class TestMaybeWrapWithRetryTimeout:
@@ -454,7 +454,7 @@ class TestMaybeWrapWithRetryTimeout:
 
         retry = RetryConfigSection(enabled=config.pop("retry_enabled", True))
         provider = MagicMock()
-        return provider, _maybe_wrap_with_retry(provider, Config(retry=retry, **config), None)
+        return provider, _maybe_wrap_with_retry(provider, Config(retry=retry, **config))
 
     def test_the_profiles_timeout_is_passed_to_the_wrapper(self):
         from ayder_cli.providers.retry import RetryingProvider

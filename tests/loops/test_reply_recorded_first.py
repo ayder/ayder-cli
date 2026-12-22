@@ -5,14 +5,14 @@ thinking stop, the cooperative cancel check and token accounting. A turn that st
 them left a reply the user had already seen missing from history, and its tool calls with no
 tool message. Now a reply with content or tool calls is appended first, and each of its calls
 that never reaches the batch gets a tool message: the cancel text on a cancellation, the failure
-text on a failure.
+text on a failure. A turn that was cancelled before the reply was complete keeps nothing of it
+(Context 2).
 
 Kind: baseline regression unless a docstring says preservation. Environment: local-faked (no
-network; the provider, callbacks and context are the fakes in ``turn_fakes``). Layer: unit.
+network; the provider and callbacks are the fakes in ``turn_fakes``). Layer: unit.
 
-Every case is a real input: a callback that sets the cooperative cancel flag, a context manager
-whose ``update_from_response`` raises, a callback whose ``on_token_usage`` or second
-``on_thinking_stop`` raises, driven by scripted provider chunks. Each red test asserts one history
+Every case is a real input: a callback that sets the cooperative cancel flag, or one whose
+``on_token_usage`` or second ``on_thinking_stop`` raises, driven by scripted provider chunks. Each red test asserts one history
 claim; the outcome each scenario already has on the parent is pinned by a preservation test.
 """
 
@@ -21,8 +21,8 @@ from __future__ import annotations
 import pytest
 
 from ayder_cli.loops.chat_loop import TurnOutcome
+from tests.conversations import history
 from tests.loops.turn_fakes import (
-    FakeContext,
     RecordingCallbacks,
     ScriptedProvider,
     assistant_calls,
@@ -43,7 +43,7 @@ def _tool_texts(loop) -> dict[str, str]:
 
 
 def _assistant_contents(loop) -> list[str]:
-    return [m["content"] for m in loop.messages if m["role"] == "assistant"]
+    return [m["content"] for m in history(loop) if m["role"] == "assistant"]
 
 
 def _the_flag_is_set_during_the_stream():
@@ -54,11 +54,15 @@ def _the_flag_is_set_during_the_stream():
     return make_loop(provider, callbacks=callbacks)
 
 
-def _accounting_raises_after_a_text_reply():
-    """E12: ``update_from_response`` raises after a text reply that carries usage."""
-    context = FakeContext(raises={"update_from_response": RuntimeError("accounting exploded")})
-    provider = ScriptedProvider([chunk(content="hello", usage={"total_tokens": 5})])
-    return make_loop(provider, context=context)
+def _the_flag_is_set_once_the_reply_is_recorded():
+    """The same reply with reasoning after its call, and a callback that sets the flag when that
+    phase stops."""
+    callbacks = RecordingCallbacks()
+    callbacks.raises["on_thinking_stop"] = lambda: setattr(
+        callbacks, "cancelled", len(callbacks.of("on_thinking_stop")) == 2
+    )
+    call = chunk(calls=[delta("c1", "read_file", _READ)])
+    return make_loop(ScriptedProvider([call, chunk(reasoning="hm")]), callbacks=callbacks)
 
 
 def _token_usage_raises_after_a_tool_call_reply():
@@ -85,37 +89,28 @@ def _the_reopened_phases_stop_raises():
 # -- The reply is in history (red) -----------------------------------------------
 
 
-def test_a_cancel_flag_set_during_the_stream_leaves_the_reply_in_history():
-    """Baseline regression, E10: the cancel check returns before the append (P1).
+def test_a_cancel_flag_set_during_the_stream_keeps_nothing_of_the_reply():
+    """Baseline regression, Context 2: the reply is appended although the turn was cancelled.
 
-    After: the reply with its one tool call is appended.
+    After: history is as it was, and the call that was shown is finished with the cancel text.
     """
     loop = _the_flag_is_set_during_the_stream()
+    before = history(loop)
+
+    run_turn(loop)
+
+    assert history(loop) == before
+    assert loop.cb.completes_by_key() == {"c1": [_CANCEL_TEXT]}
+
+
+def test_a_cancel_flag_set_after_the_reply_gives_its_call_the_cancel_text():
+    """Preservation, E10: without the repeat note or the repaired prefix."""
+    loop = _the_flag_is_set_once_the_reply_is_recorded()
 
     run_turn(loop)
 
     assert [call["id"] for call in assistant_calls(loop)] == ["c1"]
-
-
-def test_a_cancel_flag_set_during_the_stream_gives_the_reply_its_call_the_cancel_text():
-    """Baseline regression, E10: the reply's call has no tool message today.
-
-    After: it gets the cancel text, without the repeat note or the repaired prefix.
-    """
-    loop = _the_flag_is_set_during_the_stream()
-
-    run_turn(loop)
-
     assert _tool_texts(loop) == {"c1": _CANCEL_TEXT}
-
-
-def test_accounting_that_raises_after_a_text_reply_leaves_the_reply_in_history():
-    """Baseline regression, E12: the reply the user saw is missing from history (P1 F9)."""
-    loop = _accounting_raises_after_a_text_reply()
-
-    run_turn(loop)
-
-    assert _assistant_contents(loop) == ["hello"]
 
 
 def test_a_token_usage_callback_that_raises_leaves_the_reply_in_history():
@@ -156,10 +151,7 @@ def test_a_closing_stop_that_raises_after_a_clean_stream_leaves_the_reply_in_his
     [
         pytest.param(_the_flag_is_set_during_the_stream, TurnOutcome("cancelled"), id="E10"),
         pytest.param(
-            _accounting_raises_after_a_text_reply,
-            # Step 9 (D4): a raising accounting call is a guard warning, not a failure.
-            TurnOutcome("completed"),
-            id="E12-accounting",
+            _the_flag_is_set_once_the_reply_is_recorded, TurnOutcome("cancelled"), id="E10-later"
         ),
         pytest.param(
             _token_usage_raises_after_a_tool_call_reply,
@@ -178,8 +170,7 @@ def test_a_closing_stop_that_raises_after_a_clean_stream_leaves_the_reply_in_his
 def test_the_turn_keeps_its_outcome_when_the_reply_is_recorded_first(scenario, outcome):
     """Preservation: recording the reply first changes history, not how the turn ends.
 
-    Step 3 gave each of these its outcome; step 9 changed the accounting case from
-    ``failed``/``context`` to ``completed`` (the reply is still in history).
+    Step 3 gave each of these its outcome.
     """
     loop = scenario()
 

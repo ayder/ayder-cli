@@ -7,6 +7,7 @@ from unittest.mock import AsyncMock, MagicMock, patch
 from ayder_cli.agents.definition import AgentDefinition
 from ayder_cli.agents.runner import AgentRunner, AgentRunOutcome
 from ayder_cli.loops.chat_loop import TurnOutcome
+from tests.conversations import conversation
 
 # Longer than the 200-character slice the pre-redaction call logged, so a
 # regression that reinstates `[:200]` still leaks the head and fails.
@@ -21,12 +22,10 @@ class TestAgentRunner:
         parent_cfg = MagicMock()
         parent_cfg.model_copy.return_value = parent_cfg
         parent_cfg.model = "test-model"
-        parent_cfg.num_ctx = 4096
         parent_cfg.max_output_tokens = 2048
         parent_cfg.stop_sequences = []
         parent_cfg.tool_tags = ["core"]
         parent_cfg.provider = "openai"
-        parent_cfg.max_history_messages = 30
 
         defaults = dict(
             agent_config=agent_cfg,
@@ -67,6 +66,7 @@ class TestAgentRunner:
             "When asked for your agent name, report this configured name exactly.\n\n"
             "You are a filesystem specialist."
         )
+        mock_rt.conversation = conversation([{"role": "system", "content": mock_rt.system_prompt}])
 
         with patch("ayder_cli.agents.runner.create_agent_runtime", return_value=mock_rt), \
              patch("ayder_cli.agents.runner.ChatLoop") as MockLoop:
@@ -75,7 +75,7 @@ class TestAgentRunner:
 
             result = await runner.run("What is your configured agent name?")
 
-        messages = MockLoop.call_args.kwargs["messages"]
+        messages = MockLoop.call_args.kwargs["conversation"].snapshot.messages()
         assert messages[0] == {"role": "system", "content": mock_rt.system_prompt}
         assert "specialized agent named 'file_lister'" in messages[0]["content"]
         assert messages[1] == {"role": "user", "content": "What is your configured agent name?"}
@@ -101,6 +101,7 @@ class TestAgentRunner:
         mock_rt.llm_provider = MagicMock()
         mock_rt.tool_registry = MagicMock()
         mock_rt.system_prompt = "test"
+        mock_rt.conversation = conversation([{"role": "system", "content": mock_rt.system_prompt}])
 
         with patch("ayder_cli.agents.runner.create_agent_runtime", return_value=mock_rt), \
              patch("ayder_cli.agents.runner.ChatLoop") as MockLoop:
@@ -109,7 +110,7 @@ class TestAgentRunner:
             await runner.run(task)
 
         # Point 1: prove the secret genuinely reached AgentRunner.run's input.
-        messages = MockLoop.call_args.kwargs["messages"]
+        messages = MockLoop.call_args.kwargs["conversation"].snapshot.messages()
         assert any(secret in m.get("content", "") for m in messages), (
             "test setup didn't actually exercise run() with the secret"
         )
@@ -133,6 +134,7 @@ class TestAgentRunner:
         mock_rt.llm_provider = MagicMock()
         mock_rt.tool_registry = MagicMock()
         mock_rt.system_prompt = "test"
+        mock_rt.conversation = conversation([{"role": "system", "content": mock_rt.system_prompt}])
 
         async def slow_run(**kwargs):
             await asyncio.sleep(5)
@@ -156,8 +158,9 @@ class TestAgentRunner:
 def _fake_rt():
     rt = MagicMock()
     rt.system_prompt = "sys"
-    rt.config = MagicMock(model="m", provider="p", num_ctx=1, max_output_tokens=1,
-                          stop_sequences=[], tool_tags=None, max_history_messages=30)
+    rt.config = MagicMock(model="m", provider="p", max_context_tokens=None, max_output_tokens=1,
+                          stop_sequences=[], tool_tags=None)
+    rt.conversation = conversation([{"role": "system", "content": rt.system_prompt}])
     return rt
 
 
@@ -171,13 +174,13 @@ async def test_run_returns_final_message_not_transcript(tmp_path):
     )
 
     def loop_ctor(**kwargs):
-        msgs = kwargs["messages"]
+        owner = kwargs["conversation"]
         m = MagicMock()
         async def _run(*a, **k):
-            msgs.append({"role": "assistant", "content": "Let me check the files."})
-            msgs.append({"role": "assistant", "content": "", "tool_calls": [{"id": "1"}]})
-            msgs.append({"role": "tool", "content": "file contents"})
-            msgs.append({"role": "assistant", "content": "# Final Report\nAll done."})
+            owner.append({"role": "assistant", "content": "Let me check the files."})
+            owner.append({"role": "assistant", "content": "", "tool_calls": [{"id": "1"}]})
+            owner.append({"role": "tool", "content": "file contents"})
+            owner.append({"role": "assistant", "content": "# Final Report\nAll done."})
         m.run = _run
         return m
 
@@ -204,10 +207,10 @@ async def test_run_reports_error_when_stream_fails_after_text(loguru_caplog):
 
     def loop_ctor(**kwargs):
         cb = kwargs["callbacks"]
-        msgs = kwargs["messages"]
+        owner = kwargs["conversation"]
         m = MagicMock()
         async def _run(*a, **k):
-            msgs.append({"role": "assistant", "content": "intermediate text"})
+            owner.append({"role": "assistant", "content": "intermediate text"})
             cb.last_content = "intermediate text"          # cumulative, non-empty
             # Sentinel-bearing: the turn's failure message is arbitrary upstream
             # text (model/provider prose), so it must never reach a log message.
@@ -317,10 +320,10 @@ async def test_run_flags_echo_only_deliverable_as_error(tmp_path):
     )
 
     def loop_ctor(**kwargs):
-        msgs = kwargs["messages"]
+        owner = kwargs["conversation"]
         m = MagicMock()
         async def _run(*a, **k):
-            msgs.append({"role": "assistant", "content": "task_id: none"})
+            owner.append({"role": "assistant", "content": "task_id: none"})
         m.run = _run
         return m
 
@@ -344,7 +347,7 @@ async def test_run_reports_an_empty_provider_response_as_the_agents_error(tmp_pa
     ``error`` with the loop's own message.
     """
     from ayder_cli.core.context import ProjectContext
-    from tests.loops.turn_fakes import FakeContext, RecordingRegistry, ScriptedProvider
+    from tests.loops.turn_fakes import RecordingRegistry, ScriptedProvider
 
     cfg = AgentDefinition(name="coder", system_prompt="x")
     runner = AgentRunner(
@@ -356,7 +359,6 @@ async def test_run_reports_an_empty_provider_response_as_the_agents_error(tmp_pa
     rt = _fake_rt()
     rt.llm_provider = provider
     rt.tool_registry = RecordingRegistry()
-    rt.context_manager = FakeContext()
 
     import ayder_cli.agents.runner as rm
     with patch.object(rm, "create_agent_runtime", return_value=rt):
@@ -380,7 +382,7 @@ async def test_run_times_out_when_the_stream_stalls_past_the_deadline(tmp_path):
     deadline fires, and the runner settles ``timeout`` with its timeout text.
     """
     from ayder_cli.core.context import ProjectContext
-    from tests.loops.turn_fakes import FakeContext, RecordingRegistry, ScriptedProvider, Stall
+    from tests.loops.turn_fakes import RecordingRegistry, ScriptedProvider, Stall
 
     cfg = AgentDefinition(name="coder", system_prompt="x")
     runner = AgentRunner(
@@ -391,7 +393,6 @@ async def test_run_times_out_when_the_stream_stalls_past_the_deadline(tmp_path):
     rt = _fake_rt()
     rt.llm_provider = ScriptedProvider([Stall()])  # waits until it is cancelled
     rt.tool_registry = RecordingRegistry()
-    rt.context_manager = FakeContext()
 
     import ayder_cli.agents.runner as rm
     with patch.object(rm, "create_agent_runtime", return_value=rt):

@@ -21,7 +21,8 @@ description = "Review"
 provider = "remote"
 model = "M"
 temperature = "0.2"
-num_ctx = "8192"
+max_context_tokens = "8192"
+num_ctx = 65536
 max_output_tokens = "256"
 max_iterations = "7"
 thinking = false
@@ -48,7 +49,7 @@ def test_header_and_overrides(tmp_path):
     assert definition.overrides() == {
         "model": "M",
         "temperature": 0.2,
-        "num_ctx": 8192,
+        "max_context_tokens": 8192,
         "max_output_tokens": 256,
         "think": False,
         "reasoning_effort": None,
@@ -73,6 +74,8 @@ INVALID = [
             "api_key": '"SECRET"',
             "driver": '"openai"',
             "unknown": "true",
+            "max_context_tokens": "0",
+            "max_output_tokens": "-1",
             "model": '["x"]',
             "context": '"forever"',
             "name": '"x"',

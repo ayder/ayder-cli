@@ -1,7 +1,7 @@
 """Shared types for the TUI package."""
 
 from dataclasses import dataclass
-from enum import Enum
+from enum import Enum, auto
 
 
 class MessageType(Enum):
@@ -12,6 +12,16 @@ class MessageType(Enum):
     THINKING = "thinking"
     TOOL_CALL = "tool_call"
     SYSTEM = "system"
+
+
+class RequestKind(Enum):
+    """What a request in the queue is about."""
+
+    PROMPT = auto()  # a turn for a prompt of the user
+    OTHER = auto()  # anything else that belongs to the conversation
+    SWITCH = auto()  # another provider or model
+    SETTING = auto()  # nothing in the conversation, so that it outlives a /clear
+    CLEAR = auto()
 
 
 @dataclass

@@ -6,17 +6,28 @@ import re
 import sys
 from unittest.mock import MagicMock
 
+import httpx2
 import pytest
 
 from ayder_cli.agents.catalog import AgentCatalog
 from ayder_cli.agents.registry import AgentRegistry
 from ayder_cli.agents.tool import create_agent_handler
+from ayder_cli.context.facts import ContextOverflow
 from ayder_cli.core import config
 from ayder_cli.core.config import load_config, load_config_for_provider
 from ayder_cli.core.result import ToolError
 from ayder_cli.providers import provider_orchestrator
+from ayder_cli.providers.orchestrator import ProviderOrchestrator
 from tests.agents.test_catalog import matrix, setup_project
+from tests.conversations import history
 from tests.loops.turn_fakes import ScriptedProvider, Stall, chunk, delta
+from tests.providers.facts_suite import ChatServer
+from tests.providers.llm_http_fakes import (
+    anthropic_call,
+    anthropic_model,
+    patch_anthropic,
+    stream_ok,
+)
 
 
 @pytest.fixture(autouse=True)
@@ -262,6 +273,7 @@ async def test_preserved_defaults_start_independent_histories(tmp_path, monkeypa
 
 
 ECHO = "task_id: TASK-1\ntask_preview: inspect"
+TOO_LONG = "this prompt does not fit into what the server has room for"
 
 
 def calls(*tools, text=""):
@@ -540,6 +552,116 @@ async def test_report_survives_blank_or_failed_final(
 
 
 @pytest.mark.asyncio
+async def test_overflow_is_run_local(tmp_path, monkeypatch, loguru_caplog):
+    """Baseline regression: a request too long for the model counts as a failed provider, which
+    refuses the agent's next task."""
+    folder, _, provider, request = session(
+        tmp_path, monkeypatch, [ContextOverflow(TOO_LONG)], [chunk("fixed")]
+    )
+    role(folder)
+    await dispatch(request)
+    payload = await result_of(request)
+
+    assert (payload["status"], payload["error_kind"]) == ("error", "run")
+    assert TOO_LONG in payload["error"]
+    problems = loguru_caplog.at_level("WARNING")
+    assert (len(problems), problems.channels) == (1, {"llm"})
+    await dispatch(request, 2)
+    await collect(request, 2, "fixed")
+    assert provider.calls == 2
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("status", ["refused", "error"])
+async def test_report_precedes_overflow(tmp_path, monkeypatch, status):
+    """Preservation (R5): the agent's own report decides the run; the refusal is added to it."""
+    folder, _, _, request = session(
+        tmp_path, monkeypatch,
+        [calls(report(status), text="working")], [ContextOverflow(TOO_LONG)], [chunk("fixed")],
+    )
+    role(folder)
+    await dispatch(request)
+    payload = await result_of(request)
+
+    assert (payload["status"], payload["error_kind"]) == (status, "run")
+    assert payload["error"].startswith("needs edits\n")
+    assert "the request is too long for the model" in payload["error"]
+    await dispatch(request, 2)
+    await collect(request, 2, "fixed")
+
+
+class ClaudeServer(ChatServer):
+    """One role's model: its entry is served when the test says so, and a lookup that ends without
+    an answer is noted. ``asked`` is set when the first lookup arrives, ``chatting`` when the first
+    chat request does."""
+
+    def __init__(self, maximum, *replies):
+        super().__init__(httpx2, *replies, listing=self._entry)
+        self._maximum = maximum
+        self.trace = []
+        self.release, self.asked, self.chatting = asyncio.Event(), asyncio.Event(), asyncio.Event()
+
+    async def _entry(self):
+        self.trace.append("asked")
+        self.asked.set()
+        try:
+            await self.release.wait()
+        except asyncio.CancelledError:
+            self.trace.append("ended")
+            raise
+        return anthropic_model(max_tokens=self._maximum)
+
+    def __call__(self, request):
+        if request.method == "POST":
+            self.chatting.set()
+        return super().__call__(request)
+
+
+@pytest.mark.asyncio
+async def test_agent_lookups_are_isolated(tmp_path, monkeypatch):
+    """Baseline regression: a role without a cap looks one up for each request, and a role that
+    sets its own never does. Now each run has one lookup of its own, which ends with that run."""
+    folder, registry, _, request = session(tmp_path, monkeypatch, [chunk("unused")], slots=2)
+    with config.CONFIG_PATH.open("a") as file:
+        file.write('[llm.claude]\ndriver="anthropic"\nmodel="base"\napi_key="k"\n')
+
+    async def never(body):
+        await asyncio.Event().wait()
+
+    servers = {
+        "open": ClaudeServer(64000, lambda body: anthropic_call(*READ), lambda body: stream_ok("anthropic")),
+        "capped": ClaudeServer(8000, never),
+    }
+    build = ProviderOrchestrator().create
+
+    def connected(cfg):
+        with pytest.MonkeyPatch.context() as patched:
+            patch_anthropic(patched, servers[cfg.model])
+            return build(cfg)
+
+    monkeypatch.setattr(provider_orchestrator, "create", connected)
+    role(folder, 'provider="claude"\nmodel="open"', "a")
+    role(folder, 'provider="claude"\nmodel="capped"\nmax_output_tokens=2048', "b")
+    await dispatch(request, 1, "a")
+    await dispatch(request, 2, "b")
+    cold, capped = servers["open"], servers["capped"]
+    await cold.asked.wait()
+    await capped.asked.wait()
+    await capped.chatting.wait()
+
+    registry.cancel("b")
+    assert (await result_of(request, 2))["status"] == "cancelled"
+    waited = list(cold.chats)
+    cold.release.set()
+    await collect(request, 1, "ok")
+
+    assert {"waited": waited, "cold": ([body["max_tokens"] for body in cold.chats], cold.trace),
+            "capped": ([body["max_tokens"] for body in capped.chats], capped.trace)} == {
+        "waited": [], "cold": ([64000, 64000], ["asked"]), "capped": ([2048], ["asked", "ended"]),
+    }
+
+
+@pytest.mark.asyncio
 @pytest.mark.parametrize("stop", [True, False])
 async def test_stop_and_timeout_override_report(tmp_path, monkeypatch, stop):
     stall = Stall()
@@ -601,30 +723,22 @@ def tool_results(provider, i=1):
 async def test_file_patterns_control_offers_and_execution(
     tmp_path, monkeypatch, install_global_plugins
 ):
+    from ayder_cli.agents import runner
     from ayder_cli.agents.definition import AgentDefinition
     from ayder_cli.application.runtime_factory import create_agent_runtime
-    from ayder_cli.core.context_manager_factory import context_manager_factory
     from ayder_cli.tools.definition import TOOL_DEFINITIONS_BY_NAME
 
     install_global_plugins(
         dict(name="demo", tags=("demo",), system_prompt="DEMO_BLOCK"),
         dict(name="bad", tags=("bad",), system_prompt="BAD_BLOCK"),
     )
-    frozen = []
-    create = context_manager_factory.create
+    made = []
 
-    def record(cfg):
-        manager = create(cfg)
-        freeze = manager.freeze_system_prompt
+    def capture(**kwargs):
+        made.append(create_agent_runtime(**kwargs))
+        return made[-1]
 
-        def capture(prompt, schemas):
-            frozen.append((prompt, schemas))
-            return freeze(prompt, schemas)
-
-        manager.freeze_system_prompt = capture
-        return manager
-
-    monkeypatch.setattr(context_manager_factory, "create", record)
+    monkeypatch.setattr(runner, "create_agent_runtime", capture)
     rejected = [
         write("victim"),
         ("bad_tool", {}),
@@ -642,9 +756,12 @@ async def test_file_patterns_control_offers_and_execution(
     result = await result_of(request)
     expected = {"file_explorer", "read_file", "demo_tool", "skill", "report_outcome"}
     assert offered(provider) == offered(provider, 1) == expected
-    assert provider.schemas[0] == provider.schemas[1] == frozen[0][1]
+    assert provider.schemas[0] == provider.schemas[1]
     prompt = provider.requests[0][0]["content"]
-    assert prompt == frozen[0][0] == provider.requests[1][0]["content"]
+    assert prompt == provider.requests[1][0]["content"]
+    [run] = made
+    assert history(run)[0]["content"] == prompt
+    assert run.tool_registry.get_schemas(run.tool_tags) == provider.schemas[0]
     block = TOOL_DEFINITIONS_BY_NAME["skill"].system_prompt
     assert block and block in prompt
     assert "DEMO_BLOCK" in prompt and "BAD_BLOCK" not in prompt
@@ -1712,7 +1829,7 @@ async def test_context_listing_matches_history(tmp_path, monkeypatch):
         for row, peer in zip(rows, ["b", "a"], strict=True):
             assert row.get("contexts") == [{
                 "id": key, "branch": None, "message_count": len(messages),
-                "characters": size, "other_agents": [peer], "run_id": 2,
+                "characters": size, "tokens": "—", "other_agents": [peer], "run_id": 2,
             }]
     finally:
         stall.release.set()

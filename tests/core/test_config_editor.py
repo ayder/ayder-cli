@@ -194,7 +194,7 @@ def test_load_seeds_a_missing_file(config_path):
 def test_upsert_merges_into_an_existing_profile(config_path):
     doc = editor.load_document()
     editor.upsert_profile(
-        doc, "cloud", {"model": "bigger-model", "max_output_tokens": 4096}, remove=("num_ctx",)
+        doc, "cloud", {"model": "bigger-model", "max_output_tokens": 4096}, remove=("skills",)
     )
     editor.save_document(doc)
 
@@ -204,9 +204,15 @@ def test_upsert_merges_into_an_existing_profile(config_path):
         "base_url": "https://api.example.com/v1",
         "api_key": "sk-test",
         "model": "bigger-model",
-        "skills": "none",
         "max_output_tokens": 4096,
     }
+
+
+def _without_num_ctx(text: str, *values: int) -> str:
+    """``text`` as an edit of the profiles that had these ``num_ctx`` lines leaves it."""
+    for value in values:
+        text = _without(text, f"num_ctx = {value}\n")
+    return text
 
 
 def test_upsert_keeps_comments_inside_the_table(config_path):
@@ -215,17 +221,18 @@ def test_upsert_keeps_comments_inside_the_table(config_path):
     editor.upsert_profile(doc, "cloud", {"model": "other"})
     editor.save_document(doc)
 
-    assert config_path.read_text(encoding="utf-8") == HAND_WRITTEN.replace(
+    edited = HAND_WRITTEN.replace(
         'model = "qwen3:latest"  # pulled 2026-11-01', 'model = "qwen3:32b"  # pulled 2026-11-01'
     ).replace('# keep this model pinned\nmodel = "big-model"', '# keep this model pinned\nmodel = "other"')
+    assert config_path.read_text(encoding="utf-8") == _without_num_ctx(edited, 65536, 131072)
 
 
 def test_upsert_leaves_unchanged_values_untouched(config_path):
     doc = editor.load_document()
-    editor.upsert_profile(doc, "local", {"model": "qwen3:latest", "num_ctx": 65536})
+    editor.upsert_profile(doc, "local", {"model": "qwen3:latest"})
     editor.save_document(doc)
 
-    assert config_path.read_text(encoding="utf-8") == HAND_WRITTEN
+    assert config_path.read_text(encoding="utf-8") == _without_num_ctx(HAND_WRITTEN, 65536)
 
 
 def test_upsert_adds_a_profile_between_interleaved_tables(config_path):
@@ -273,9 +280,7 @@ def test_upsert_rejects_names_that_are_not_bare_keys(config_path, name):
 def test_validate_returns_the_profile_config(config_path):
     cfg = editor.validate(editor.load_document(), active="cloud")
 
-    assert (cfg.provider, cfg.driver, cfg.model, cfg.num_ctx) == (
-        "cloud", "openai", "big-model", 131072,
-    )
+    assert (cfg.provider, cfg.driver, cfg.model) == ("cloud", "openai", "big-model")
 
 
 def test_validate_reports_field_errors_without_input_values(config_path):
@@ -441,15 +446,11 @@ def test_presets_come_from_defaults():
     assert (p["anthropic"].label, p["anthropic"].driver, p["anthropic"].base_url) == (
         "Claude", "anthropic", None,
     )
-    assert (p["anthropic"].model, p["anthropic"].num_ctx) == (
-        DEFAULTS["anthropic"]["model"], DEFAULTS["anthropic"]["num_ctx"],
-    )
-    assert (p["gemini"].driver, p["gemini"].model, p["gemini"].num_ctx) == (
-        "google", DEFAULTS["gemini"]["model"], DEFAULTS["gemini"]["num_ctx"],
-    )
+    assert p["anthropic"].model == DEFAULTS["anthropic"]["model"]
+    assert (p["gemini"].driver, p["gemini"].model) == ("google", DEFAULTS["gemini"]["model"])
     evren = DEFAULTS["extra_llm_profiles"]["evren"]
-    assert (p["evren"].driver, p["evren"].base_url, p["evren"].model, p["evren"].num_ctx) == (
-        "openai", evren["base_url"], evren["model"], evren["num_ctx"],
+    assert (p["evren"].driver, p["evren"].base_url, p["evren"].model) == (
+        "openai", evren["base_url"], evren["model"],
     )
     assert (p["ollama"].driver, p["ollama"].base_url) == ("ollama", "http://localhost:11434")
     assert p["openai"].driver == "openai"
@@ -459,21 +460,20 @@ def test_presets_come_from_defaults():
 def test_driver_fields():
     f = editor.driver_fields
     limits = ("max_concurrent_requests", "request_timeout_seconds")  # every driver
+    caps = ("max_context_tokens", "max_output_tokens")
     assert f("openai") == editor.DriverFields(
-        True, True,
-        ("num_ctx", "max_output_tokens", "reasoning_effort", "stop_sequences", *limits), True,
+        True, True, (*caps, "reasoning_effort", "stop_sequences", *limits), True,
     )
     assert f("ollama") == editor.DriverFields(
-        True, False, ("num_ctx", "think", "reasoning_effort", *limits), True
+        True, False, (*caps, "stop_sequences", "think", "reasoning_effort", *limits), True
     )
     assert f("anthropic") == editor.DriverFields(
-        False, True, ("num_ctx", "max_output_tokens", "stop_sequences", *limits), False
+        False, True, (*caps, "stop_sequences", *limits), False
     )
-    assert f("google") == editor.DriverFields(
-        False, True, ("num_ctx", "max_output_tokens", *limits), False
-    )
-    for other in ("deepseek", "qwen", "glm", "dashscope", "zhipu"):
-        assert f(other) == editor.DriverFields(True, True, ("num_ctx", *limits), False)
+    assert f("google") == editor.DriverFields(False, True, (*caps, *limits), False)
+    assert f("deepseek") == editor.DriverFields(True, True, (*caps, *limits), False)
+    for other in ("qwen", "glm", "dashscope", "zhipu"):
+        assert f(other) == editor.DriverFields(True, True, ("max_context_tokens", *limits), False)
 
 
 @pytest.mark.parametrize(

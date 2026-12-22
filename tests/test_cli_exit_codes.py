@@ -17,13 +17,24 @@ import sys
 import threading
 from unittest.mock import MagicMock, patch
 
+import httpx2
 import pytest
 
 from tests.cli_harness import session_factory
 from ayder_cli.cli_runner import _run_loop, run_command
+from ayder_cli.context.facts import ContextOverflow
+from ayder_cli.core import config as config_module
 from ayder_cli.providers.base import NormalizedStreamChunk
 from tests.loops.test_chat_loop_errors import _Raising
-from tests.loops.test_chat_loop_guards import _Context, _Provider, _Registry
+from tests.loops.test_chat_loop_guards import _Provider, _Registry
+from tests.loops.turn_fakes import ScriptedProvider, chunk, turn_tasks
+from tests.providers.facts_suite import ChatServer
+from tests.providers.llm_http_fakes import (
+    anthropic_call,
+    anthropic_model,
+    patch_anthropic,
+    stream_ok,
+)
 
 
 @pytest.fixture(autouse=True)
@@ -40,19 +51,17 @@ def _runtime(provider) -> MagicMock:
     rt.config.max_concurrent_agents = 5
     rt.config.model = "m"
     rt.config.provider = "ollama"
-    rt.config.num_ctx = 4096
+    rt.config.max_context_tokens = None
     rt.config.max_output_tokens = 2048
     rt.config.stop_sequences = []
     rt.config.verbose = False
     rt.config.tool_tags = None
-    rt.config.max_history_messages = 0
     rt.config.max_iterations = 0
     rt.system_prompt = "system"
     rt.llm_provider = provider
     rt.tool_registry = _Registry()
     rt.tool_registry.register_dynamic_tool = MagicMock()
     rt.tool_registry.project_plugins = []  # as the real registry has
-    rt.context_manager = _Context()
     return rt
 
 
@@ -65,6 +74,72 @@ def test_a_stream_error_exits_1(capsys):
     """Baseline regression: exit 0 today."""
     assert _exit_code(_Raising(RuntimeError("boom"))) == 1
     assert "Error: boom" in capsys.readouterr().err
+
+
+def test_overflow_exit_and_single_line(capsys):
+    """Baseline regression: the refusal's line breaks and the notice print several lines."""
+    refusal = ContextOverflow("the prompt is too long\nshorten it")
+
+    assert _exit_code(ScriptedProvider([chunk(content="half"), refusal])) == 1
+
+    printed = capsys.readouterr()
+    assert printed.err.splitlines() == [
+        "Error: the request is too long for the model: the prompt is too long shorten it. "
+        "The partial reply above was not saved."
+    ]
+    assert printed.out == "half\n"
+
+
+_CLAUDE = """config_version = "2.0"
+[app]
+provider = "claude"
+[llm.claude]
+driver = "anthropic"
+model = "m"
+api_key = "k"
+"""
+
+
+@pytest.mark.parametrize("cap", [None, 2048])
+def test_one_shot_lookup_lifetime(tmp_path, monkeypatch, cap):
+    """Baseline regression, a real profile and runtime. Without a cap, each request looks one up of
+    its own. With one no request needs a lookup, and none is made.
+
+    Now the session makes one, for all its requests, and a lookup that nobody waited for ends with
+    the run, before its event loop does. A second request would wait for it: the first one's count
+    has to be held against a limit."""
+    monkeypatch.setattr(config_module, "CONFIG_PATH", tmp_path / "config.toml")
+    monkeypatch.setattr(config_module, "CONFIG_DIR", tmp_path)
+    (tmp_path / "config.toml").write_text(_CLAUDE + (f"max_output_tokens = {cap}\n" if cap else ""))
+    (tmp_path / "a.py").write_text("x = 1\n")
+    lookups, turns = [], turn_tasks(monkeypatch)
+    asked = asyncio.Event()
+
+    async def models():
+        lookups.append("asked")
+        asked.set()
+        if cap is None:
+            return anthropic_model(max_tokens=64000)
+        try:
+            await asyncio.Event().wait()
+        except asyncio.CancelledError:
+            lookups.append("ended after the run" if turns[0].done() else "ended with the run")
+            raise
+
+    async def chat(reply):
+        await asked.wait()
+        return reply
+
+    replies = [lambda body: chat(stream_ok("anthropic"))]
+    if cap is None:
+        replies.insert(0, lambda body: chat(anthropic_call("read_file", {"file_path": "a.py"})))
+    server = ChatServer(httpx2, *replies, listing=models)
+    patch_anthropic(monkeypatch, server)
+
+    assert _run_loop("hello", permissions={"r"}) == 0
+
+    assert [body["max_tokens"] for body in server.chats] == [cap or 64000] * len(replies)
+    assert lookups == (["asked"] if cap is None else ["asked", "ended with the run"])
 
 
 def test_the_max_iterations_stop_exits_1():

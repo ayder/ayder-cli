@@ -23,7 +23,9 @@ class TestDefinition:
 
     def test_action_enum_and_required(self):
         props = AGENT_TOOL_DEFINITION.parameters["properties"]
-        assert set(props["action"]["enum"]) == {"call", "list", "status", "read_result", "stop", "destroy"}
+        assert set(props["action"]["enum"]) == {
+            "call", "list", "status", "read_result", "stop", "compact", "destroy"
+        }
         assert AGENT_TOOL_DEFINITION.parameters["required"] == ["action"]
         assert props["context_id"]["type"] == "string"
         assert props["context"]["enum"] == ["temp", "preserved"]

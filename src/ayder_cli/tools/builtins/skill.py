@@ -1,17 +1,15 @@
 """The ``skill`` tool: list, load, read and unload skills.
 
-Kept from the old file, unchanged, so the log-argument baseline (keyed by
-qualname) does not move: ``_new_agent_generation`` with its logger call and
-broad handler. (The status bar shows no skill since 2.5.13.)
+It only says what is loaded or unloaded. That counts once the loop has put the
+result in the conversation.
 """
 
 from __future__ import annotations
 
 from pathlib import Path
-from typing import Any
 
 from ayder_cli.core.context import PathOutsideSandboxError, ProjectContext
-from ayder_cli.core.context_manager import truncate_tool_result
+from ayder_cli.core.tool_results import truncate_tool_result
 from ayder_cli.core.result import ToolError, ToolSuccess
 from ayder_cli.core.skills import (
     SkillInfo,
@@ -22,9 +20,6 @@ from ayder_cli.core.skills import (
     resolve_resource,
     unload_notice,
 )
-from ayder_cli.log import get_logger
-
-logger = get_logger("tool")
 
 __all__ = ["SkillInfo", "discover_skills", "skill"]
 
@@ -32,29 +27,6 @@ __all__ = ["SkillInfo", "discover_skills", "skill"]
 def discover_skills(project_ctx: ProjectContext) -> list[SkillInfo]:
     """Every discovered skill, unfiltered (the user's ``/skill`` view)."""
     return discover_all(Path(project_ctx.root))
-
-
-def _new_agent_generation(app: Any) -> None:
-    agent_registry = getattr(app, "_agent_registry", None)
-    if agent_registry is not None:
-        try:
-            agent_registry.new_generation()
-        except Exception:  # noqa: BLE001 - agent registry callback: failing to advance the generation must not fail the skill invocation
-            logger.opt(exception=True).warning("Failed to advance agent generation")
-
-
-def _after_change(app: Any) -> None:
-    if app is None:
-        return
-    _new_agent_generation(app)
-
-
-def _default_scope(project_ctx: ProjectContext, app: Any) -> SkillScope:
-    """Scope for a call without an injected one (direct calls and tests)."""
-    return SkillScope(
-        project_root=Path(project_ctx.root),
-        messages=getattr(app, "messages", None),
-    )
 
 
 def _marked(line: str, active: bool) -> str:
@@ -72,11 +44,10 @@ def skill(
     action: str,
     name: str | None = None,
     path: str | None = None,
-    app: Any = None,
     skill_scope: SkillScope | None = None,
 ) -> ToolSuccess | ToolError:
     """List, load, read or unload skills."""
-    scope = skill_scope if skill_scope is not None else _default_scope(project_ctx, app)
+    scope = skill_scope or SkillScope(project_root=Path(project_ctx.root))
     name = name.strip() if name else None
     active_names = [load.name for load in scope.active()]
 
@@ -106,7 +77,6 @@ def skill(
             block = render_skill_block(info)
             if isinstance(block, ToolError):
                 return block
-            _after_change(app)
             return ToolSuccess(block)
 
         case "read":
@@ -138,7 +108,6 @@ def skill(
             targets = [name] if name else active_names
             if not targets:
                 return ToolSuccess("No active skill to unload.")
-            _after_change(app)
             return ToolSuccess(unload_notice(targets))
 
         case _:

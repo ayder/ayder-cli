@@ -27,7 +27,8 @@ logger = get_logger("tool")
 
 
 _INJECTED_PARAMS = frozenset(
-    {"project_ctx", "process_manager", "context_manager", "app", "skill_scope", "web_state"}
+    {"project_ctx", "process_manager", "app", "skill_scope", "web_state", "read_facts",
+     "read_conversation"}
 )
 
 
@@ -38,10 +39,11 @@ def execute_tool(
     hook_manager: HookManager,
     project_ctx: ProjectContext,
     process_manager: Any = None,
-    context_manager: Any = None,
     app: Any = None,
     skill_scope: Any = None,
     web_state: Any = None,
+    read_facts: Optional[Callable[[], Any]] = None,
+    read_conversation: Optional[Callable[[], Any]] = None,
 ) -> ToolResult:
     """Execute a tool through the full pipeline.
 
@@ -66,9 +68,10 @@ def execute_tool(
         hook_manager: Manages middleware and callbacks.
         project_ctx: Project context for path sandboxing.
         process_manager: Optional process manager injected for shell tools.
-        context_manager: Optional context manager injected for context tools.
-        app: Optional TUI app handle injected for context tools.
+        app: Optional TUI app handle, for a tool that asks for it.
         web_state: Optional per-agent fetch_web state (cookie jar, scratch dir).
+        read_facts: Optional reader of the figures of the session's context.
+        read_conversation: Optional reader of the session's conversation.
 
     Returns:
         ``ToolSuccess`` or ``ToolError``.
@@ -111,14 +114,17 @@ def execute_tool(
         call_args["project_ctx"] = project_ctx
     if "process_manager" in sig.parameters and process_manager is not None:
         call_args["process_manager"] = process_manager
-    if "context_manager" in sig.parameters and context_manager is not None:
-        call_args["context_manager"] = context_manager
     if "app" in sig.parameters and app is not None:
         call_args["app"] = app
     if "skill_scope" in sig.parameters and skill_scope is not None:
         call_args["skill_scope"] = skill_scope
     if "web_state" in sig.parameters and web_state is not None:
         call_args["web_state"] = web_state
+    # These two also when there is none: never the model's value.
+    if "read_facts" in sig.parameters:
+        call_args["read_facts"] = read_facts
+    if "read_conversation" in sig.parameters:
+        call_args["read_conversation"] = read_conversation
 
     # Step 6b: Reject arguments the tool cannot accept.
     # Models improvise parameter names. Without this they reach

@@ -7,6 +7,7 @@ pins the other half — what the inbox callback does to the app.
 import asyncio
 
 import pytest
+from tests.conversations import conversation, history
 
 
 @pytest.fixture
@@ -23,7 +24,7 @@ def _app(monkeypatch):
     app._agent_registry = None
     app._inbox = None
     app._transcript_id = "0000-0000"
-    app.messages = []
+    app.conversation = conversation([])
     monkeypatch.setattr(app, "query_one", lambda *a, **k: _Boom(), raising=False)
     return app
 
@@ -42,9 +43,9 @@ def test_peer_message_enqueues_a_turn_even_if_echo_fails(monkeypatch):
     assert app._requests.qsize() == 1
     req = app._requests.get_nowait()
     # The append is deferred into prepare, matching a typed submission.
-    assert app.messages == []
+    assert history(app) == []
     req.prepare()
-    assert app.messages == [
+    assert history(app) == [
         {"role": "user", "content": "run the mysql post-mortem"}
     ]
     assert req.run_loop is True

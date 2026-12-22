@@ -57,9 +57,11 @@ def test_builtin_classification(name, args, expected):
 
 
 @pytest.mark.parametrize("action,expected", [
-    ("list", True), ("status", True), ("read_result", True), ("call", False), ("stop", False), ("destroy", False)])
+    ("list", True), ("status", True), ("read_result", True), ("call", False), ("stop", False),
+    ("compact", False), ("destroy", False)])
 def test_agent_classification(monkeypatch, action, expected):
-    """New interface: agent call dispatches a run, so it is a barrier."""
+    """New interface: agent call dispatches a run, so it is a barrier. Preservation: the case
+    ``compact``, since every action the definition does not name is one."""
     monkeypatch.setitem(TOOL_DEFINITIONS_BY_NAME, "agent", AGENT_TOOL_DEFINITION)
     assert is_parallel_safe("agent", {"action": action}) is expected
 

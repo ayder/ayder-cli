@@ -28,6 +28,8 @@ from anthropic.types import (
 from ayder_cli.loops.chat_loop import ChatLoop, ChatLoopConfig
 from ayder_cli.providers.impl.claude import ClaudeProvider
 
+from tests.conversations import conversation, history
+
 
 # --- fakes -------------------------------------------------------------------
 
@@ -62,7 +64,7 @@ class _FakeMessages:
 
 def _provider(*scripts) -> ClaudeProvider:
     provider = ClaudeProvider.__new__(ClaudeProvider)
-    provider.config = SimpleNamespace(max_output_tokens=1024)
+    provider.config = SimpleNamespace()
     provider.interaction_sink = None
     provider.client = SimpleNamespace(messages=_FakeMessages(scripts))
     return provider
@@ -103,7 +105,8 @@ def _json_delta(index: int, partial: str):
 async def _collect(provider):
     chunks = []
     async for chunk in provider.stream_with_tools(
-        [{"role": "user", "content": "hi"}], "claude-test", tools=[]
+        [{"role": "user", "content": "hi"}], "claude-test", tools=[],
+        options={"max_output_tokens": 1024},
     ):
         chunks.append(chunk)
     return chunks
@@ -163,32 +166,19 @@ class _Callbacks:
         return False
 
 
-class _PassThroughContext:
-    session_id = None
-    run_id = None
-
-    def prepare_messages(self, messages, max_history=0):
-        return list(messages)
-
-    def update_from_response(self, usage):
-        pass
-
-
 def _run_loop(provider):
     registry = MagicMock()
     registry.get_schemas.return_value = []
     registry.execute.return_value = "ok"
-    messages = [{"role": "user", "content": "go"}]
     loop = ChatLoop(
         llm=provider,
         registry=registry,
-        messages=messages,
-        config=ChatLoopConfig(model="claude-test", provider="anthropic"),
+        conversation=conversation([{"role": "user", "content": "go"}]),
+        config=ChatLoopConfig(model="claude-test", provider="anthropic", max_output_tokens=1024),
         callbacks=_Callbacks(),
-        context_manager=_PassThroughContext(),
     )
     _run(loop.run())
-    return messages, registry
+    return history(loop), registry
 
 
 def test_chat_loop_assembles_one_named_call_from_claude_stream():

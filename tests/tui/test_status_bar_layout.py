@@ -96,5 +96,5 @@ async def test_a_plugin_badge_still_shows_and_no_skill_label(make_app, tmp_path,
     async with app.run_test(size=(120, 24)) as pilot:
         await _type(app, pilot, "/skill alpha")
         row = _status_row(app)
-    assert "| ctx: — | MCP: news" in row
+    assert "| ctx: —/— | MCP: news" in row
     assert "skill" not in row and "alpha" not in row

@@ -8,6 +8,8 @@ import inspect
 import asyncio
 from unittest.mock import MagicMock, patch
 
+from tests.conversations import conversation
+
 
 # ---------------------------------------------------------------------------
 # Helpers
@@ -61,7 +63,7 @@ class TestExecutionPolicyCalledAtRuntime:
         loop = TuiChatLoop(
             llm=MagicMock(),
             registry=registry,
-            messages=[],
+            conversation=conversation([]),
             config=TuiLoopConfig(permissions={"r", "w"}),
             callbacks=MagicMock(is_cancelled=MagicMock(return_value=False)),
         )

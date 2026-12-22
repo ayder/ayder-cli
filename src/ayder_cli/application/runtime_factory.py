@@ -16,12 +16,12 @@ from typing import TYPE_CHECKING, Any, Callable, Literal
 from ayder_cli.application.execution_policy import permission_flags
 from ayder_cli.core.config import Config, load_config, load_config_for_provider
 from ayder_cli.core.reasoning import validate_effort
-from ayder_cli.core.context_manager_factory import context_manager_factory
 
 if TYPE_CHECKING:
     from ayder_cli.agents.contexts import LiveContext
     from ayder_cli.agents.definition import AgentDefinition
     from ayder_cli.agents.tool import OutcomeRecorder
+from ayder_cli.context.conversation import Conversation
 from ayder_cli.core.context import ProjectContext, new_scratch_dir, reusable_scratch_dir
 from ayder_cli.core.skills import LoadedPlugin, build_scope
 from ayder_cli.providers import AIProvider, evren, provider_orchestrator
@@ -49,7 +49,7 @@ class RuntimeComponents:
     project_ctx: ProjectContext
     tool_registry: ToolRegistry
     system_prompt: str
-    context_manager: Any = field(default=None)  # ContextManagerProtocol
+    conversation: Conversation
     environment_prompt: str = ""
     tool_tags: frozenset[str] | None = None
     started_at: datetime = field(default_factory=lambda: datetime.now().astimezone())
@@ -69,14 +69,13 @@ def apply_skill_setting(
     tool_registry: ToolRegistry,
     project_ctx: ProjectContext,
     setting: Any,
-    messages: list[dict] | None = None,
     tool_tags: Callable[[], frozenset[str] | None] | None = None,
     include_project: bool = True,
 ) -> None:
     """Scope the registry's skills; hide the skill tool for "none", show it otherwise.
 
-    Called at runtime construction and again on a provider switch, where
-    ``messages`` is the live history (ChatLoop binds it only once).
+    Called at runtime construction and again on a provider switch, where the
+    new scope reads the loop's conversation as the previous one did.
     ``tool_tags`` returns the tags plugin skills follow; without it a new
     scope keeps the previous scope's (the loop's, on a provider switch), or
     follows every tag.
@@ -90,11 +89,11 @@ def apply_skill_setting(
     tool_registry.skill_scope.has_agent_tool = (
         "agent" in tool_registry.get_registered_tools()
     )
-    if tool_tags is None and previous is not None:
-        tool_tags = previous.tool_tags
+    if previous is not None:
+        tool_registry.skill_scope.loaded = previous.loaded
+        tool_tags = tool_tags or previous.tool_tags
     if tool_tags is not None:
         tool_registry.skill_scope.tool_tags = tool_tags
-    tool_registry.skill_scope.messages = messages
     if setting == "none":
         tool_registry.excluded_tools.add("skill")
     else:
@@ -125,6 +124,7 @@ def create_runtime(
     project_root: str = ".",
     model_name: str | None = None,
     system_prompt_override: str | None = None,
+    resume_conversation: Conversation | None = None,
     resume_scratch_dir: Path | str | None = None,
     prepare_session: PrepareSession | None = None,
 ) -> RuntimeComponents:
@@ -138,6 +138,7 @@ def create_runtime(
             instead of prompts.get_system_prompt (ayder --system-prompt FILE). Tool
             prompts are still appended.
         prepare_session: Register session tools and return their effective tags.
+        resume_conversation: That of a resumed session. It gets the new system prompt.
         resume_scratch_dir: The scratch directory saved with a resumed session;
             reused when it still exists and belongs to this project (see
             core.context.reusable_scratch_dir), otherwise a new one is made.
@@ -161,13 +162,7 @@ def create_runtime(
         project_ctx.scratch_dir = scratch_dir.resolve()
     process_manager = ProcessManager(max_processes=cfg.max_background_processes)
 
-    # Create context manager before registry so tools can receive it via DI.
-    context_mgr = context_manager_factory.create(cfg)
-    tool_registry = create_default_registry(
-        project_ctx,
-        process_manager=process_manager,
-        context_manager=context_mgr,
-    )
+    tool_registry = create_default_registry(project_ctx, process_manager=process_manager)
     tool_tags = _config_tags(cfg)
     if prepare_session is not None:
         tool_tags = prepare_session(cfg, project_ctx, process_manager, tool_registry, tool_tags)
@@ -184,36 +179,30 @@ def create_runtime(
         cfg, system_prompt_override, environment_prompt, tool_registry, tool_tags
     )
 
-    # Freeze system prompt after tool schemas are known.
-    tool_schemas = tool_registry.get_schemas(tags=tool_tags)
-    context_mgr.freeze_system_prompt(system_prompt, tool_schemas)
-
-    llm_provider = _maybe_wrap_with_retry(llm_provider, cfg, context_mgr)
+    conversation = Conversation() if resume_conversation is None else resume_conversation
+    conversation.set_system(system_prompt)
+    conversation.retarget((cfg.provider, cfg.model))
 
     return RuntimeComponents(
         config=cfg,
-        llm_provider=llm_provider,
+        llm_provider=_maybe_wrap_with_retry(llm_provider, cfg),
         process_manager=process_manager,
         project_ctx=project_ctx,
         tool_registry=tool_registry,
         system_prompt=system_prompt,
-        context_manager=context_mgr,
+        conversation=conversation,
         environment_prompt=environment_prompt,
         tool_tags=tool_tags,
         started_at=started_at,
     )
 
 
-def _maybe_wrap_with_retry(
-    provider: AIProvider, cfg: Config, context_mgr: Any
-) -> AIProvider:
+def _maybe_wrap_with_retry(provider: AIProvider, cfg: Config) -> AIProvider:
     """Wrap provider with RetryingProvider when cfg.retry.enabled, or when a stall
     timeout (cfg.request_timeout_seconds > 0) is set.
 
     With retry off, a timeout still wraps: the stream is guarded and a stall
-    surfaces after one attempt. Wires CacheMonitor.reset() as the on_reconnect
-    hook for drivers whose context manager exposes ``_cache_monitor`` (currently
-    OllamaContextManager).
+    surfaces after one attempt.
     """
     # An evren profile always gets a pool, so the limit evren reports in a
     # concurrency refusal can shrink it (unlimited until then).
@@ -234,14 +223,9 @@ def _maybe_wrap_with_retry(
         jitter=cfg.retry.jitter,
         retry_on_names=cfg.retry.retry_on_names,
     )
-    on_reconnect = None
-    monitor = getattr(context_mgr, "_cache_monitor", None)
-    if monitor is not None and hasattr(monitor, "reset"):
-        on_reconnect = monitor.reset
     return RetryingProvider(
         provider,
         retry_cfg,
-        on_reconnect=on_reconnect,
         request_timeout_seconds=cfg.request_timeout_seconds,
         slots=(
             slots_for(cfg.provider, cfg.max_concurrent_requests)
@@ -278,7 +262,7 @@ def create_agent_runtime(
 
     Does NOT call create_runtime() — assembles components directly.
     Shares ProcessManager and ProjectContext with parent; isolates
-    AIProvider, ToolRegistry, and ContextManager.
+    AIProvider and ToolRegistry. The conversation is the kept context's, or new.
 
     Args:
         agent_config: Agent-specific configuration.
@@ -309,12 +293,10 @@ def create_agent_runtime(
     # 3. Create isolated AIProvider
     llm_provider = provider_orchestrator.create(cfg)
 
-    # 4. Create isolated context manager and ToolRegistry (shared PM/ProjectContext)
-    context_mgr = context_manager_factory.create(cfg)
+    # 4. Create isolated ToolRegistry (shared PM/ProjectContext)
     tool_registry = create_default_registry(
         project_ctx,
         process_manager=process_manager,
-        context_manager=context_mgr,
         include_project=not worktree,
     )
     tool_tags = _config_tags(cfg) if isinstance(session_tags, str) else session_tags
@@ -372,30 +354,29 @@ def create_agent_runtime(
         + tool_prompts + deliverable_directive
     )
 
-    # Freeze agent system prompt after tool schemas are known.
-    tool_schemas = tool_registry.get_schemas(tags=tool_tags)
+    conversation = context.history.conversation if context else Conversation()
     if context is not None:
         # Environment time changes independently of the actual prompt inputs.
         inputs = (
-            identity_prefix, agent_config.system_prompt, tool_schemas, tool_prompts,
+            identity_prefix, agent_config.system_prompt,
+            tool_registry.get_schemas(tags=tool_tags), tool_prompts,
             skills_setting, permission_flags(permissions), project_ctx.root, agent_scratch,
             added_paths,
         )
-        if context.prompt_inputs == inputs and context.history.messages:
-            system_prompt = context.history.messages[0]["content"]
+        if context.prompt_inputs == inputs:
+            system_prompt = conversation.snapshot.system or system_prompt
         context.prompt_inputs = inputs
-    context_mgr.freeze_system_prompt(system_prompt, tool_schemas)
-
-    llm_provider = _maybe_wrap_with_retry(llm_provider, cfg, context_mgr)
+    conversation.set_system(system_prompt)
+    conversation.retarget((cfg.provider, cfg.model))
 
     return RuntimeComponents(
         config=cfg,
-        llm_provider=llm_provider,
+        llm_provider=_maybe_wrap_with_retry(llm_provider, cfg),
         process_manager=process_manager,
         project_ctx=project_ctx,
         tool_registry=tool_registry,
         system_prompt=system_prompt,
-        context_manager=context_mgr,
+        conversation=conversation,
         environment_prompt=environment_prompt,
         tool_tags=tool_tags,
         started_at=started_at,

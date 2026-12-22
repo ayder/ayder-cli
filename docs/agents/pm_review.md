@@ -2,7 +2,6 @@
 provider = "ollama_cloud"
 model = "deepseek-v4-pro:cloud"
 temperature = 0.2
-max_output_tokens = 4096
 reasoning_effort = "high"
 tools = ["read_file", "file_explorer", "search_codebase"]
 ---

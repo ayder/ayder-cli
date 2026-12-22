@@ -215,22 +215,11 @@ TASK_EXECUTION_ALL_PROMPT_TEMPLATE = """Find all pending tasks with `task(action
 If you encounter errors, fix them and continue. Only stop when all tasks are marked as done."""
 
 
-# =============================================================================
-# CONVERSATION MANAGEMENT PROMPTS
-# =============================================================================
-# Used by: tui/commands.py::handle_compact()
-# REASON: Combine summary, save, clear, and reload into a single operation
-# to prevent context window overflow while maintaining continuity.
-
-COMPACT_COMMAND_PROMPT_TEMPLATE = """I am compacting our conversation. Please do the following:
-
-1. SUMMARIZE this conversation:
-{conversation_text}
-2. SAVE the summary to `.ayder/current_memory.md` using file_editor (operation "write")
-3. CONFIRM the conversation has been reset
-4. ACKNOWLEDGE the saved context so we can continue
-
-Provide a brief summary, save it, confirm reset, and acknowledge the context."""
+# What the app tells the model when agents have finished.
+AGENT_RESULTS_UNREAD = (
+    "[system] {n} agent result(s) are ready and unread. "
+    'Call agent(action="status") then agent(action="read_result", run_id=...) to collect.'
+)
 
 
 # =============================================================================

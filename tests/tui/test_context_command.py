@@ -11,14 +11,22 @@ the real ``context`` tool over the temporary project's slots.
 
 from __future__ import annotations
 
+import json
+
 import pytest
 
+from ayder_cli.context.facts import Stop, Usage
+from ayder_cli.core import config as config_module
 from ayder_cli.core.config import Config
+from ayder_cli.providers import provider_orchestrator
+from ayder_cli.providers.orchestrator import DriverCapability
 from ayder_cli.tui import app as app_module
 from ayder_cli.tui.app import AyderApp
 from ayder_cli.tui.commands import COMMAND_MAP
 from ayder_cli.tui.widgets import _SubmitTextArea
+from tests.conversations import history
 from tests.loops.turn_fakes import ScriptedProvider, chunk
+from tests.tui.test_facts_lifecycle import _PROFILE, Models, _until
 
 
 @pytest.fixture
@@ -74,7 +82,7 @@ async def test_context_load_puts_the_slot_into_the_conversation(app):
     async with app.run_test(size=(120, 50)) as pilot:
         text = "\n".join(await _type(app, pilot, "/context load handoff"))
     assert "Loaded context from slot 'handoff'." in text
-    assert any("Where we left off." in str(m.get("content", "")) for m in app.messages)
+    assert any("Where we left off." in str(m.get("content", "")) for m in history(app))
 
 
 @pytest.mark.anyio
@@ -85,7 +93,7 @@ async def test_context_save_starts_the_summary_turn(app):
         text = "\n".join(await _type(app, pilot, "/context save notes"))
     assert "Saving context to slot 'notes'..." in text
     assert any("Summarize the following conversation" in str(m.get("content", ""))
-               for m in app.messages)
+               for m in history(app))
 
 
 @pytest.mark.anyio
@@ -96,6 +104,95 @@ async def test_context_alone_or_stats_shows_the_stats(app, command):
         text = "\n".join(await _type(app, pilot, command))
     assert "Unknown command" not in text
     assert "Saved contexts" in text or "saved_contexts_count" in text
+
+
+def _stats(app) -> dict:
+    """The context tool's own answer, as the model gets it."""
+    return json.loads(str(app.registry.execute("context", {"action": "stats"})))
+
+
+@pytest.fixture
+def profile(tmp_path, monkeypatch):
+    path = tmp_path / "config.toml"
+    monkeypatch.setattr(config_module, "CONFIG_PATH", path)
+    monkeypatch.setattr(config_module, "CONFIG_DIR", tmp_path)
+    monkeypatch.chdir(tmp_path)
+    path.write_text(_PROFILE)
+    return path
+
+
+@pytest.mark.anyio
+async def test_stats_and_command_agree_across_switch(profile, monkeypatch):
+    """Baseline regression: neither shows the server's figures. After a switch both show only the
+    new profile's, also when a lookup of the old one answers late."""
+    reply = chunk("ok")
+    reply.facts = Usage(14975, 120, None, 0, Stop.OUTPUT_CAP)
+    models = Models(monkeypatch, local=([reply],))
+    async with models.mounted(size=(120, 60)) as (app, pilot):
+        await _type(app, pilot, "hi")
+        assert _stats(app).get("last_reply") == {
+            "prompt_tokens": 14975, "cached_tokens": 0, "completion_tokens": 120,
+            "reasoning_tokens": None, "stop": "output_cap"}
+        await models.answer(1, 4096)  # the lookup after an Ollama server's first reply
+        await _until(pilot, lambda: not app.chat_loop.facts.snapshot.pending)
+        assert _stats(app)["limits"] == {
+            "window": 4096, "max_input": None, "max_output": None,
+            "source": {"window": "loaded by the server"}}
+        for command in ("/context", "/context stats"):
+            shown = "\n".join(await _type(app, pilot, command))
+            for line in (
+                "Prompt tokens: 14,975 · from cache: 0",
+                "Reply tokens: 120 · reasoning: not reported",
+                "Stopped: output cap",
+                "Window: 4,096 (loaded by the server)",
+                "Prompt: unknown",
+                "Reply: unknown",
+            ):
+                assert line in shown, shown
+
+        await _type(app, pilot, "/model m2")
+        await _type(app, pilot, "/provider other")
+        await models.answer(2, 1111)
+        await pilot.pause()
+        stats = _stats(app)
+        assert (stats["last_reply"], stats["limits"]["window"]) == (None, None)
+        shown = "\n".join(await _type(app, pilot, "/context"))
+        assert "No reply yet" in shown and "Window: unknown" in shown, shown
+
+        await models.answer(3, 8192)
+        await _until(pilot, lambda: not app.chat_loop.facts.snapshot.pending)
+        assert _stats(app)["limits"]["window"] == 8192
+
+
+@pytest.mark.anyio
+@pytest.mark.parametrize("retry", ["true", "false"], ids=["wrapped", "bare"])
+async def test_plugin_stats_unknown(profile, monkeypatch, retry):
+    """New interface. A registered driver of an earlier version, which does not inherit from
+    AIProvider and has none of the newer methods, replies as before; its facts are unknown."""
+    profile.write_text(
+        'config_version = "2.0"\n[app]\nprovider = "p"\n[llm.p]\ndriver = "openai"\nmodel = "m"\n'
+        f'api_key = "k"\n[retry]\nenabled = {retry}\n'
+    )
+    monkeypatch.setitem(
+        provider_orchestrator._capabilities, "openai",
+        DriverCapability("tests.providers.test_facts_contract.RegisteredProvider"),
+    )
+    app = AyderApp()
+    async with app.run_test(size=(120, 60)) as pilot:
+        await _type(app, pilot, "hi")
+        assert (history(app)[-1]["content"], app.chat_loop.total_tokens) == ("hello", 7)
+
+        stats = _stats(app)
+        assert stats.get("last_reply") == {
+            "prompt_tokens": None, "cached_tokens": None, "completion_tokens": None,
+            "reasoning_tokens": None, "stop": None}
+        assert stats["limits"] == {
+            "window": None, "max_input": None, "max_output": None, "source": {}}
+        assert (stats["message_count"], len(history(app))) == (2, 3)  # the system prompt is no message
+        shown = "\n".join(await _type(app, pilot, "/context"))
+        for line in ("Prompt tokens: not reported · from cache: not reported",
+                     "Stopped: not reported", "Window: unknown"):
+            assert line in shown, shown
 
 
 @pytest.mark.anyio
@@ -121,7 +218,7 @@ async def test_a_removed_command_names_its_context_form(app, old, new):
     async with app.run_test(size=(120, 50)) as pilot:
         text = "\n".join(await _type(app, pilot, old))
     assert f"Unknown command: {old.split()[0]}. Use {new}." in text
-    assert not any("Where we left off." in str(m.get("content", "")) for m in app.messages)
+    assert not any("Where we left off." in str(m.get("content", "")) for m in history(app))
 
 
 def test_help_lists_context_and_not_the_removed_commands():

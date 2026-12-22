@@ -151,6 +151,20 @@ def repo_log_redirect(tmp_path_factory):
         yield root
 
 
+@pytest.fixture(autouse=True)
+def provider_guard(monkeypatch):
+    """No test reaches a provider over the network, whatever profile it runs under.
+
+    See ``tests.offline_guard``. A test that means to be refused names this fixture and takes
+    the refusal.
+    """
+    from tests.offline_guard import install
+
+    guard = install(monkeypatch)
+    yield guard
+    guard.check()
+
+
 def pytest_configure(config):
     config.addinivalue_line(
         "markers",

@@ -6,6 +6,7 @@ from unittest.mock import AsyncMock, MagicMock, patch
 from ollama._types import Message as OllamaMessage
 
 from ayder_cli.providers.impl.ollama import OllamaProvider
+from tests.providers.ollama_http import OllamaServer, call, event, stream
 
 
 def make_config(**overrides):
@@ -19,55 +20,29 @@ def make_config(**overrides):
     return cfg
 
 
-def make_chat_response(content="", thinking="", tool_calls=None, done=False, **timing):
-    """Create a mock ollama ChatResponse."""
-    msg = MagicMock()
-    msg.content = content
-    msg.thinking = thinking
-    msg.tool_calls = tool_calls or []
-
-    resp = MagicMock()
-    resp.message = msg
-    resp.done = done
-    resp.prompt_eval_count = timing.get("prompt_eval_count")
-    resp.prompt_eval_duration = timing.get("prompt_eval_duration")
-    resp.eval_count = timing.get("eval_count")
-    resp.eval_duration = timing.get("eval_duration")
-    resp.load_duration = timing.get("load_duration")
-    return resp
+async def _stream(monkeypatch, server, content, **kwargs):
+    """Every chunk of one streamed request to ``server``."""
+    server.patch(monkeypatch)
+    provider = OllamaProvider(make_config())
+    return [
+        chunk
+        async for chunk in provider.stream_with_tools(
+            messages=[{"role": "user", "content": content}], model="test:latest", **kwargs
+        )
+    ]
 
 
 @pytest.mark.asyncio
-async def test_stream_yields_content_chunks():
+async def test_stream_yields_content_chunks(monkeypatch):
     """Native streaming should yield content from each ChatResponse."""
-    chunks = [
-        make_chat_response(content="Hello"),
-        make_chat_response(content=" world"),
-        make_chat_response(content="!", done=True, prompt_eval_count=10,
-                          prompt_eval_duration=5000, eval_count=3, eval_duration=1000,
-                          load_duration=0),
-    ]
+    server = OllamaServer(stream(
+        event("Hello"),
+        event(" world"),
+        event("!", done=True, prompt_eval_count=10, prompt_eval_duration=5000, eval_count=3,
+              eval_duration=1000, load_duration=0),
+    ))
 
-    cfg = make_config()
-
-    async def mock_stream(*args, **kwargs):
-        for c in chunks:
-            yield c
-
-    with patch("ayder_cli.providers.impl.ollama.AsyncClient") as MockClient:
-        instance = AsyncMock()
-        instance.chat.return_value = mock_stream()
-        MockClient.return_value = instance
-
-        provider = OllamaProvider(cfg)
-        results = []
-        async for chunk in provider.stream_with_tools(
-            messages=[{"role": "user", "content": "hi"}],
-            model="test:latest",
-            tools=None,
-            options={"num_ctx": 8192},
-        ):
-            results.append(chunk)
+    results = await _stream(monkeypatch, server, "hi", tools=None, options={"max_context_tokens": 8192})
 
     assert len(results) == 3
     assert results[0].content == "Hello"
@@ -79,72 +54,33 @@ async def test_stream_yields_content_chunks():
 
 
 @pytest.mark.asyncio
-async def test_stream_extracts_thinking():
+async def test_stream_extracts_thinking(monkeypatch):
     """Native thinking via message.thinking field should map to reasoning."""
-    chunks = [
-        make_chat_response(thinking="Let me think..."),
-        make_chat_response(content="The answer is 42", done=True,
-                          prompt_eval_count=5, eval_count=6,
-                          prompt_eval_duration=100, eval_duration=200,
-                          load_duration=0),
-    ]
+    server = OllamaServer(stream(
+        event(thinking="Let me think..."),
+        event("The answer is 42", done=True, prompt_eval_count=5, eval_count=6,
+              prompt_eval_duration=100, eval_duration=200, load_duration=0),
+    ))
 
-    cfg = make_config()
-
-    async def mock_stream(*args, **kwargs):
-        for c in chunks:
-            yield c
-
-    with patch("ayder_cli.providers.impl.ollama.AsyncClient") as MockClient:
-        instance = AsyncMock()
-        instance.chat.return_value = mock_stream()
-        MockClient.return_value = instance
-
-        provider = OllamaProvider(cfg)
-        results = []
-        async for chunk in provider.stream_with_tools(
-            messages=[{"role": "user", "content": "think"}],
-            model="test:latest",
-        ):
-            results.append(chunk)
+    results = await _stream(monkeypatch, server, "think")
 
     assert results[0].reasoning == "Let me think..."
     assert results[1].content == "The answer is 42"
 
 
 @pytest.mark.asyncio
-async def test_stream_extracts_native_tool_calls():
+async def test_stream_extracts_native_tool_calls(monkeypatch):
     """Native tool calls from Message.tool_calls should map to ToolCallDef."""
-    tool_call = MagicMock()
-    tool_call.function.name = "read_file"
-    tool_call.function.arguments = {"file_path": "/tmp/test.py"}
+    server = OllamaServer(stream(
+        event(calls=[call("read_file", {"file_path": "/tmp/test.py"})], done=True,
+              prompt_eval_count=20, eval_count=10, prompt_eval_duration=500, eval_duration=300,
+              load_duration=0),
+    ))
 
-    chunks = [
-        make_chat_response(tool_calls=[tool_call], done=True,
-                          prompt_eval_count=20, eval_count=10,
-                          prompt_eval_duration=500, eval_duration=300,
-                          load_duration=0),
-    ]
-
-    cfg = make_config()
-
-    async def mock_stream(*args, **kwargs):
-        for c in chunks:
-            yield c
-
-    with patch("ayder_cli.providers.impl.ollama.AsyncClient") as MockClient:
-        instance = AsyncMock()
-        instance.chat.return_value = mock_stream()
-        MockClient.return_value = instance
-
-        provider = OllamaProvider(cfg)
-        results = []
-        async for chunk in provider.stream_with_tools(
-            messages=[{"role": "user", "content": "read"}],
-            model="test:latest",
-            tools=[{"type": "function", "function": {"name": "read_file"}}],
-        ):
-            results.append(chunk)
+    results = await _stream(
+        monkeypatch, server, "read",
+        tools=[{"type": "function", "function": {"name": "read_file"}}],
+    )
 
     final = results[-1]
     assert len(final.tool_calls) == 1
@@ -193,64 +129,25 @@ async def test_list_models_failure_returns_empty():
 
 
 @pytest.mark.asyncio
-async def test_keep_alive_set_to_infinite():
+async def test_keep_alive_set_to_infinite(monkeypatch):
     """Every chat call should set keep_alive=-1."""
-    cfg = make_config()
+    server = OllamaServer(stream(event("ok", done=True)))
 
-    async def mock_stream(*args, **kwargs):
-        yield make_chat_response(content="ok", done=True,
-                                prompt_eval_count=1, eval_count=1,
-                                prompt_eval_duration=10, eval_duration=10,
-                                load_duration=0)
+    await _stream(monkeypatch, server, "test", options={"max_context_tokens": 4096})
 
-    with patch("ayder_cli.providers.impl.ollama.AsyncClient") as MockClient:
-        instance = AsyncMock()
-        instance.chat.return_value = mock_stream()
-        MockClient.return_value = instance
-
-        provider = OllamaProvider(cfg)
-        async for _ in provider.stream_with_tools(
-            messages=[{"role": "user", "content": "test"}],
-            model="test:latest",
-            options={"num_ctx": 4096},
-        ):
-            pass
-
-        call_kwargs = instance.chat.call_args
-        assert call_kwargs.kwargs.get("keep_alive") == -1 or call_kwargs[1].get("keep_alive") == -1
+    assert [body["keep_alive"] for body in server.chats] == [-1]
 
 
 @pytest.mark.asyncio
-async def test_native_stream_does_not_force_num_ctx():
-    """Provider must let Ollama derive context from the model, not force num_ctx.
+async def test_native_stream_does_not_force_num_ctx(monkeypatch):
+    """Without a cap of the user's the server sizes the context from the model itself. The old
+    option's name is no cap."""
+    server = OllamaServer(stream(event("ok", done=True)))
 
-    Recent Ollama versions size the context window from the model itself, so the
-    provider should not override it via options.
-    """
-    cfg = make_config()
+    await _stream(monkeypatch, server, "test", tools=None, options={"num_ctx": 4096})
 
-    async def mock_stream(*args, **kwargs):
-        yield make_chat_response(content="ok", done=True,
-                                prompt_eval_count=1, eval_count=1,
-                                prompt_eval_duration=10, eval_duration=10,
-                                load_duration=0)
-
-    with patch("ayder_cli.providers.impl.ollama.AsyncClient") as MockClient:
-        instance = AsyncMock()
-        instance.chat.return_value = mock_stream()
-        MockClient.return_value = instance
-
-        provider = OllamaProvider(cfg)
-        async for _ in provider.stream_with_tools(
-            messages=[{"role": "user", "content": "test"}],
-            model="test:latest",
-            tools=None,
-            options={"num_ctx": 4096},
-        ):
-            pass
-
-        sent_options = instance.chat.call_args.kwargs.get("options")
-        assert not (sent_options and "num_ctx" in sent_options)
+    [body] = server.chats
+    assert "num_ctx" not in (body.get("options") or {})
 
 
 # =============================================================================

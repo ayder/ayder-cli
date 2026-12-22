@@ -43,10 +43,7 @@ BATCHES: dict[str, list[str]] = {
     ],
     "loops-core": [
         "loops/chat_loop.py",
-        "core/ollama_context_manager.py",
-        "core/default_context_manager.py",
         "core/config.py",
-        "core/cache_monitor.py",
     ],
     "tools-root": [
         "tools/plugin_manager.py", "tools/definition.py",
@@ -333,9 +330,6 @@ CHANNELS: dict[str, str] = {
     "providers/impl/ollama_drivers/registry.py": "llm",
     "providers/impl/ollama_drivers/generic_xml.py": "llm",
     "loops/chat_loop.py": "llm|tool",
-    "core/ollama_context_manager.py": "context",
-    "core/default_context_manager.py": "context",
-    "core/cache_monitor.py": "context",
     "core/config.py": "core",
     "tools/plugin_manager.py": "plugin",
     "tools/plugin_github.py": "plugin",
@@ -366,7 +360,7 @@ NO_LOGGER = {
 # log calls, has lost or gained a record — which every `-M` step forbids.
 CENSUS: dict[str, tuple[int, int]] = {      # batch -> (files, calls)
     "providers": (8, 35),
-    "loops-core": (5, 38),
+    "loops-core": (2, 25),
     "tools-root": (13, 27),
     "agents-tui": (6, 23),
 }

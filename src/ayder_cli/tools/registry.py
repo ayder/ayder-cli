@@ -7,6 +7,7 @@ Responsibilities (after Phase 2 decomposition):
 """
 
 import importlib
+from contextlib import AbstractAsyncContextManager
 from pathlib import Path
 from typing import Any, Callable, Dict, List
 
@@ -22,6 +23,8 @@ from ayder_cli.tools.normalization import normalize_arguments as normalize_argum
 
 logger = get_logger("tool")
 
+Around = Callable[[Callable[[], bool]], AbstractAsyncContextManager[None]]
+
 
 class ToolRegistry:
     """Registry for tool functions with schema queries and execution dispatch."""
@@ -30,20 +33,26 @@ class ToolRegistry:
         self,
         project_ctx: ProjectContext,
         process_manager: Any = None,
-        context_manager: Any = None,
         app: Any = None,
     ) -> None:
         self.project_ctx = project_ctx
         self.process_manager = process_manager
-        self.context_manager = context_manager
         self.app = app
         self.skill_scope: Any = None  # SkillScope; the runtime factory sets it
+        # Return the figures of the session's context, a Reading, and its conversation's Snapshot,
+        # from any thread; the chat loop sets them.
+        self.read_facts: Callable[[], Any] | None = None
+        self.read_conversation: Callable[[], Any] | None = None
         # Imported here: loading curl_cffi with the module would slow every import of it.
         from ayder_cli.tools.builtins.web import WebState
 
         self.web_state = WebState()  # this agent's fetch_web cookie jar and scratch dir
         self.excluded_tools: set[str] = set()  # names hidden from the model
         self.project_plugins: list[LoadedPlugin] = []  # loaded project plugins, in order
+        # What a chat loop enters around a call of a tool, in the task of its turn. It gets what
+        # tells whether the turn still waits for the result. For a call that is not parallel-safe:
+        # of others that run side by side, only the first is asked for.
+        self.around: dict[str, Around] = {}
         self._registry: Dict[str, Callable] = {}
         self._dynamic_definitions: list = []
         self._agent_tools: dict[str, ToolDefinition] | None = None
@@ -53,7 +62,9 @@ class ToolRegistry:
     def register(self, name: str, func: Callable) -> None:
         self._registry[name] = func
 
-    def register_dynamic_tool(self, tool_def: Any, handler: Callable) -> None:
+    def register_dynamic_tool(
+        self, tool_def: Any, handler: Callable, around: Around | None = None
+    ) -> None:
         """Register a tool dynamically at runtime (e.g., agent).
 
         Adds the ToolDefinition to a per-instance list (included in schema
@@ -66,6 +77,8 @@ class ToolRegistry:
 
         self._dynamic_definitions.append(tool_def)
         self._registry[tool_def.name] = handler
+        if around:
+            self.around[tool_def.name] = around
         register_dynamic_definition(tool_def)
         TOOL_PERMISSIONS[tool_def.name] = tool_def.permission
 
@@ -129,10 +142,11 @@ class ToolRegistry:
             hook_manager=self.hooks,
             project_ctx=self.project_ctx,
             process_manager=self.process_manager,
-            context_manager=self.context_manager,
             app=self.app,
             skill_scope=self.skill_scope,
             web_state=self.web_state,
+            read_facts=self.read_facts,
+            read_conversation=self.read_conversation,
         )
 
     def get_system_prompts(self, tags: frozenset | None = None) -> str:
@@ -198,7 +212,6 @@ def _resolve_func_ref(func_ref: str) -> Callable:
 def create_default_registry(
     project_ctx: ProjectContext,
     process_manager: Any = None,
-    context_manager: Any = None,
     app: Any = None,
     *,
     include_project: bool = True,
@@ -209,7 +222,6 @@ def create_default_registry(
     reg = ToolRegistry(
         project_ctx,
         process_manager=process_manager,
-        context_manager=context_manager,
         app=app,
     )
     for td in TOOL_DEFINITIONS:

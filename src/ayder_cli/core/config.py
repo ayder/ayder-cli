@@ -1,6 +1,13 @@
 import tomllib
 from pathlib import Path
-from pydantic import BaseModel, ConfigDict, Field, field_validator, model_validator
+from pydantic import (
+    BaseModel,
+    ConfigDict,
+    Field,
+    ValidationInfo,
+    field_validator,
+    model_validator,
+)
 from typing import Any, Callable, Dict, Literal
 
 from ayder_cli.core.reasoning import ReasoningEffort, ThinkOption, validate_effort
@@ -31,19 +38,16 @@ DEFAULTS: Dict[str, Any] = {
         "base_url": "http://localhost:11434/v1",
         "api_key": "ollama",
         "model": "qwen3-coder:latest",
-        "num_ctx": 65536,
     },
     "anthropic": {
         "driver": "anthropic",
         "api_key": "",
         "model": "claude-sonnet-5-5",
-        "num_ctx": 200000,
     },
     "gemini": {
         "driver": "google",
         "api_key": "",
         "model": "gemini-3-flash",
-        "num_ctx": 65536,
     },
     # Extra [llm.<name>] profiles written into a freshly created config.toml.
     "extra_llm_profiles": {
@@ -52,7 +56,6 @@ DEFAULTS: Dict[str, Any] = {
             "base_url": "https://evren-llmapi.ssyz.org.tr/v1",
             "api_key": "",
             "model": "deepseek-v4-flash",
-            "num_ctx": 131072,
         },
     },
     "editor": "vim",
@@ -110,7 +113,6 @@ driver = "openai"
 base_url = "{openai_base_url}"
 api_key = "{openai_api_key}"
 model = "{openai_model}"
-num_ctx = {openai_num_ctx}
 # Use the model default unless an explicit effort is selected.
 reasoning_effort = "default"
 
@@ -118,13 +120,11 @@ reasoning_effort = "default"
 driver = "anthropic"
 api_key = "{anthropic_api_key}"
 model = "{anthropic_model}"
-num_ctx = {anthropic_num_ctx}
 
 [llm.gemini]
 driver = "google"
 api_key = "{gemini_api_key}"
 model = "{gemini_model}"
-num_ctx = {gemini_num_ctx}
 
 # Ollama profile example:
 # [llm.ollama]
@@ -133,40 +133,6 @@ num_ctx = {gemini_num_ctx}
 # model = "gpt-oss:20b"
 # reasoning_effort = "medium"
 """
-
-
-class ContextManagerConfigSection(BaseModel):
-    """Context manager configuration section."""
-    model_config = ConfigDict(frozen=True)
-
-    enabled: bool = Field(default=True)
-    # Optional: when unset, the context manager derives the budget from the
-    # model's num_ctx. The old fixed 8192 default predates large-context models.
-    max_context_tokens: int | None = Field(default=None)
-    reserve_ratio: float = Field(default=0.30)
-    compaction_threshold: float = Field(default=0.70)
-    tool_result_compress_age: int = Field(default=5)
-    max_tool_result_length: int = Field(default=2048)
-    compress_tool_results: bool = Field(default=True)
-    # Master switch for destructive tool-result compression. Compression is
-    # known to be too aggressive (it summarizes old tool results in place and
-    # thrashes the KV cache), so it is OPT-IN: disabled unless explicitly set.
-    # Eviction will replace it in a later phase.
-    enable_compression: bool = Field(default=False)
-
-    @field_validator("reserve_ratio", "compaction_threshold")
-    @classmethod
-    def validate_ratio(cls, v: float) -> float:
-        if not 0.0 < v < 1.0:
-            raise ValueError("ratio must be between 0 and 1")
-        return v
-
-    @field_validator("max_context_tokens")
-    @classmethod
-    def validate_positive(cls, v: int | None) -> int | None:
-        if v is not None and v <= 0:
-            raise ValueError("max_context_tokens must be positive")
-        return v
 
 
 class RetryConfigSection(BaseModel):
@@ -261,7 +227,6 @@ class Config(BaseModel):
     base_url: str | None = Field(default="http://localhost:11434/v1")
     api_key: str = Field(default="ollama")
     model: str = Field(default="qwen3-coder:latest")
-    num_ctx: int = Field(default=65536)
     editor: str = Field(default="vim")
     # Default to the terminal-respecting ayder layout (ANSI passthrough) so a
     # fresh install honours the user's own terminal background/palette out of the
@@ -287,17 +252,18 @@ class Config(BaseModel):
     max_background_processes: int = Field(default=5)
     # Local Unix-socket inbox that accepts prompts from peer processes.
     messaging_enabled: bool = Field(default=True)
-    max_output_tokens: int = Field(default=32768)
-    # 0 = unlimited: let the context manager's token budget + compaction be the
-    # bound. The old fixed 30 predates large-context models and thrashes a tiny
-    # history window on a big context.
-    max_history_messages: int = Field(default=0)
+    # The user's caps on the model's context and on one reply. Unset: the provider's
+    # own. A profile or an agent sets either; [app] may hold a default for the reply's.
+    max_context_tokens: int | None = Field(default=None)
+    max_output_tokens: int | None = Field(default=None)
     # LLM calls per user turn before the loop stops; 0 = unlimited (default).
     max_iterations: int = Field(default=0)
     # Seconds the LLM stream may stay silent (before its first chunk or between
-    # chunks) before the attempt fails and is retried. 0 = no timeout (default):
-    # the cap is the user's choice. Set per [llm.<provider>] profile, or in [app]
-    # as a default for every profile.
+    # chunks) before the attempt fails and is retried. It also bounds one whole
+    # lookup of the model's limits, however many requests that takes; a lookup
+    # that runs out leaves the limits unknown and is not retried. 0 = no timeout
+    # for either (default): the cap is the user's choice. Set per
+    # [llm.<provider>] profile, or in [app] as a default for every profile.
     request_timeout_seconds: float = Field(default=0.0)
     # LLM requests this profile may have in flight at once, shared by the main
     # chat and its agents. 0 = unlimited (default): the number is the user's
@@ -318,7 +284,6 @@ class Config(BaseModel):
     # it. Agents read their file's skills, then their own profile_skills.
     skills: list[str] | Literal["none"] | None = Field(default=None)
     profile_skills: list[str] | Literal["none"] | None = Field(default=None)
-    context_manager: ContextManagerConfigSection = Field(default_factory=ContextManagerConfigSection)
     retry: RetryConfigSection = Field(default_factory=RetryConfigSection)
     agent_timeout: int = Field(default=600)
     max_concurrent_agents: int = Field(default=5)
@@ -335,7 +300,10 @@ class Config(BaseModel):
         app_section = data.get("app")
         if isinstance(app_section, dict):
             new_data.pop("app", None)
-            new_data.update(app_section)
+            # A context cap belongs to one profile.
+            new_data.update({
+                key: value for key, value in app_section.items() if key != "max_context_tokens"
+            })
 
         # [ui] section: 'theme' (layout) and 'palette' (App.theme) map to fields.
         ui_section = data.get("ui")
@@ -432,13 +400,6 @@ class Config(BaseModel):
             raise ValueError(f"driver must be one of: {', '.join(valid)}")
         return v
 
-    @field_validator("num_ctx")
-    @classmethod
-    def validate_num_ctx(cls, v: int) -> int:
-        if v <= 0:
-            raise ValueError("num_ctx must be positive")
-        return v
-
     @field_validator("max_background_processes")
     @classmethod
     def validate_max_background_processes(cls, v: int) -> int:
@@ -446,18 +407,11 @@ class Config(BaseModel):
             raise ValueError("max_background_processes must be between 1 and 20")
         return v
 
-    @field_validator("max_output_tokens")
+    @field_validator("max_context_tokens", "max_output_tokens")
     @classmethod
-    def validate_max_output_tokens(cls, v: int) -> int:
-        if v <= 0:
-            raise ValueError("max_output_tokens must be positive")
-        return v
-
-    @field_validator("max_history_messages")
-    @classmethod
-    def validate_max_history_messages(cls, v: int) -> int:
-        if v < 0:
-            raise ValueError("max_history_messages must be non-negative (0 = unlimited)")
+    def validate_cap(cls, v: int | None, info: ValidationInfo) -> int | None:
+        if v is not None and v <= 0:
+            raise ValueError(f"{info.field_name} must be positive")
         return v
 
     @field_validator("max_iterations")
@@ -622,7 +576,7 @@ def load_config(
         try:
             data = tomllib.load(f)
             return Config(**data)
-        except Exception:  # noqa: BLE001 - config-read boundary: parse plus Config(**data) over arbitrary user keys
+        except Exception:  # noqa: BLE001 - config-read boundary: parse plus validation over arbitrary user keys
             logger.opt(exception=True).warning(
                 "Failed to load config at {}; using defaults",
                 CONFIG_PATH,

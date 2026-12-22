@@ -137,7 +137,7 @@ def test_retry_max_delay_alone_caps_default_initial_delay():
     assert cfg.retry.initial_delay_seconds == 5.0
     assert cfg.retry.max_attempts == 6
 
-    wrapped = _maybe_wrap_with_retry(MagicMock(), cfg, None)
+    wrapped = _maybe_wrap_with_retry(MagicMock(), cfg)
     assert wrapped._retry.initial_delay_seconds == 5.0  # type: ignore[attr-defined]
     assert wrapped._retry.max_delay_seconds == 5.0  # type: ignore[attr-defined]
 

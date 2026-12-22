@@ -2,14 +2,17 @@
 
 from __future__ import annotations
 
+import asyncio
 from pathlib import Path
-from unittest.mock import MagicMock
 
 from ayder_cli.core.context import ProjectContext
 from ayder_cli.core.result import ToolError, ToolSuccess
-from ayder_cli.core.skills import SkillScope, active_skills
+from ayder_cli.core.skills import SkillScope, conversation_of
 from ayder_cli.tools.builtins.skill import discover_skills, skill
 from ayder_cli.tools.definition import TOOL_DEFINITIONS_BY_NAME
+from ayder_cli.tools.registry import create_default_registry
+from tests.agents.test_integration import calls
+from tests.loops.turn_fakes import ScriptedProvider, chunk, make_loop
 
 
 def _ctx(tmp_path):
@@ -27,7 +30,12 @@ def _write_skill(tmp_path, name, content="---\ndescription: Does X\n---\n## Doma
 
 
 def _scope(tmp_path, messages=None, enabled=None):
-    return SkillScope(project_root=Path(tmp_path), enabled=enabled, messages=messages)
+    loaded = conversation_of(messages or []).snapshot.skills
+    return SkillScope(project_root=Path(tmp_path), enabled=enabled, loaded=loaded)
+
+
+def _active(messages):
+    return [skill.name for skill in conversation_of(messages).snapshot.skills()]
 
 
 def _run(tmp_path, action, messages=None, enabled=None, **kwargs):
@@ -103,7 +111,7 @@ def test_two_skills_can_be_active(tmp_path):
     _write_skill(tmp_path, "beta")
     history = [{"role": "tool", "content": str(_run(tmp_path, "load", name="alpha"))}]
     history.append({"role": "tool", "content": str(_run(tmp_path, "load", messages=history, name="beta"))})
-    assert [load.name for load in active_skills(history)] == ["alpha", "beta"]
+    assert _active(history) == ["alpha", "beta"]
 
 
 def test_read_returns_resource(tmp_path):
@@ -142,10 +150,10 @@ def test_unload_by_name_and_all(tmp_path):
     ]
     one = _run(tmp_path, "unload", messages=history, name="alpha")
     assert one.startswith("### SKILL UNLOADED: alpha\n")
-    assert [load.name for load in active_skills(history + [{"role": "tool", "content": str(one)}])] == ["beta"]
+    assert _active(history + [{"role": "tool", "content": str(one)}]) == ["beta"]
 
     every = _run(tmp_path, "unload", messages=history)
-    assert active_skills(history + [{"role": "tool", "content": str(every)}]) == []
+    assert _active(history + [{"role": "tool", "content": str(every)}]) == []
 
 
 def test_unload_without_active_skill_is_a_noop(tmp_path):
@@ -159,12 +167,26 @@ def test_unknown_action(tmp_path):
     assert "list, load, read, unload" in result
 
 
-def test_load_with_app_advances_the_agent_generation(tmp_path):
+def test_a_load_counts_once_the_conversation_holds_it(tmp_path):
+    """The tool only answers; the loop says that the skills changed, once per batch."""
     _write_skill(tmp_path, "alpha")
-    app = MagicMock()
-    app.messages = []
-    skill(_ctx(tmp_path), "load", name="alpha", app=app)
-    app._agent_registry.new_generation.assert_called_once()
+    registry = create_default_registry(_ctx(tmp_path))
+    registry.skill_scope = SkillScope(project_root=tmp_path)
+    changed = []
+    loop = make_loop(
+        ScriptedProvider(
+            [calls(("skill", {"action": "load", "name": "alpha"}), ("skill", {"action": "list"}))],
+            [calls(("skill", {"action": "load", "name": "alpha"}))],  # active already
+            [calls(("skill", {"action": "unload"}))],
+            [chunk("Done.")],
+        ),
+        registry=registry,
+        skills_changed=lambda: changed.append(
+            [skill.name for skill in loop.conversation.snapshot.skills()]
+        ),
+    )
+    asyncio.run(loop.run())
+    assert changed == [["alpha"], []]
 
 
 def test_discover_skills_is_unfiltered(tmp_path):

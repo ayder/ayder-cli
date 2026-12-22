@@ -3,15 +3,21 @@ Qwen Native Provider implementation using DashScope SDK.
 """
 
 import asyncio
+import copy
 import os
+import re
 from typing import TYPE_CHECKING, Any, AsyncGenerator, Dict, List, Optional, cast
 
+from ayder_cli.context.facts import ContextOverflow
 from ayder_cli.core.config import Config
 from ayder_cli.log import get_logger
 from ayder_cli.providers.base import (
+    CHAT_COMPLETION_STOPS,
     AIProvider,
     NormalizedStreamChunk,
+    RequestFacts,
     ToolCallDef,
+    field_at,
 )
 
 if TYPE_CHECKING:
@@ -20,6 +26,36 @@ if TYPE_CHECKING:
     from dashscope import GenerationResponse, Message
 
 logger = get_logger("llm")
+
+# The server names the accepted range for an input that is too long and for one that is too
+# short, so only a length named beside it says which of the two it refused.
+_INPUT_RANGE = re.compile(
+    r"Range of input length should be \[\d+, ?(\d+)\],? (?:but )?(?:got|is|was) (\d+)"
+)
+
+
+def _length_refusal(response: Any, request_chars: int) -> ContextOverflow | None:
+    """A non-200 response as a refusal for length, or None when it is any other error."""
+    message = response.message
+    named = _INPUT_RANGE.search(message) if isinstance(message, str) else None
+    if response.status_code != 400 or named is None or int(named[2]) <= int(named[1]):
+        return None
+    return ContextOverflow(
+        message, window=int(named[1]), request=int(named[2]), request_chars=request_chars
+    )
+
+
+def _read_facts(facts: RequestFacts, response: Any, tool_calls: List[ToolCallDef]) -> None:
+    """Take in one stream event or one whole response."""
+    usage = getattr(response, "usage", None)
+    reason = getattr(response.output.choices[0], "finish_reason", None)
+    facts.add(
+        # The SDK fills in 0 for a count the server did not send.
+        prompt=(field_at(usage, "input_tokens") or None,),
+        completion=(field_at(usage, "output_tokens") or None,),
+        reason=None if reason == "null" else reason,  # "null" while the reply is written
+        calls=tool_calls,
+    )
 
 
 class QwenStreamError(Exception):
@@ -62,6 +98,9 @@ class QwenNativeProvider(AIProvider):
         # dashscope types `messages` as List[Message] (a dict subclass; plain
         # dicts are accepted at runtime) and returns a response|generator
         # union with no overload on `stream`, so narrow at the boundary.
+        # The SDK reads its arguments in a worker thread: it gets a copy of its own.
+        messages, tools = copy.deepcopy(messages), copy.deepcopy(tools)
+        request_chars = self.request_chars(model, messages, tools, options)
         response = cast(
             "GenerationResponse",
             await asyncio.to_thread(
@@ -75,9 +114,15 @@ class QwenNativeProvider(AIProvider):
         )
         
         if response.status_code != 200:
+            if refusal := _length_refusal(response, request_chars):
+                raise refusal
             raise RuntimeError(f"Qwen API failed: {response.message}")
-            
-        return self._normalize_response(response)
+
+        reply = self._normalize_response(response)
+        facts = RequestFacts(CHAT_COMPLETION_STOPS, request_chars)
+        _read_facts(facts, response, reply.tool_calls)
+        reply.facts = facts.usage()
+        return reply
 
     async def stream_with_tools(
         self,
@@ -89,6 +134,9 @@ class QwenNativeProvider(AIProvider):
     ) -> AsyncGenerator[NormalizedStreamChunk, None]:
         from dashscope import Generation
         
+        messages, tools = copy.deepcopy(messages), copy.deepcopy(tools)
+        request_chars = self.request_chars(model, messages, tools, options)
+        facts = RequestFacts(CHAT_COMPLETION_STOPS, request_chars)
         responses = cast(
             "Generator[GenerationResponse, None, None]",
             await asyncio.to_thread(
@@ -105,6 +153,8 @@ class QwenNativeProvider(AIProvider):
 
         for response in responses:
             if response.status_code != 200:
+                if refusal := _length_refusal(response, request_chars):
+                    raise refusal
                 # Read once: the message is arbitrary upstream text, so only
                 # its size reaches the log. `is None`, not truthiness — a
                 # falsy-but-present message still has a real length.
@@ -119,7 +169,10 @@ class QwenNativeProvider(AIProvider):
                 raise QwenStreamError(
                     response.status_code, "" if message is None else str(message)
                 )
-            yield self._normalize_chunk(response)
+            normalized = self._normalize_chunk(response)
+            _read_facts(facts, response, normalized.tool_calls)
+            yield normalized
+        yield NormalizedStreamChunk(facts=facts.usage())
 
     def _normalize_response(self, response: Any) -> NormalizedStreamChunk:
         msg = response.output.choices[0].message

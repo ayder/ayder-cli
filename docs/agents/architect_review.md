@@ -2,7 +2,6 @@
 provider = "ollama_cloud"
 model = "kimi-k2.7-code:cloud"
 temperature = 0.2
-max_output_tokens = 8192
 reasoning_effort = "high"
 tools = ["read_file", "file_explorer", "search_codebase"]
 ---

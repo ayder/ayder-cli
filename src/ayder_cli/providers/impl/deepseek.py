@@ -2,8 +2,10 @@
 DeepSeek Provider implementation.
 """
 
+from contextlib import aclosing
 from typing import Any, AsyncGenerator, Dict, List, Optional
 
+from ayder_cli.context.facts import Limits
 from ayder_cli.core.config import Config
 from ayder_cli.providers.base import (
     AIProvider,
@@ -24,6 +26,18 @@ class DeepSeekProvider(AIProvider):
         # DeepSeek uses OpenAI-compatible API with legacy max_tokens
         self.base_provider = OpenAIProvider(config, interaction_sink=interaction_sink)
         self.base_provider.MAX_TOKENS_PARAM = "max_tokens"
+
+    async def limits(self, model: str) -> Limits:
+        return await self.base_provider.limits(model)
+
+    def request_chars(
+        self,
+        model: str,
+        messages: List[Dict[str, Any]],
+        tools: Optional[List[Dict[str, Any]]] = None,
+        options: Optional[Dict[str, Any]] = None,
+    ) -> int:
+        return self.base_provider.request_chars(model, messages, tools, options)
 
     async def chat(
         self,
@@ -48,9 +62,10 @@ class DeepSeekProvider(AIProvider):
             messages, model, tools, options, verbose
         )
 
-        async for chunk in async_stream:
-            # DeepSeek might put reasoning in reasoning_content or within <think> tags in content.
-            # OpenAIProvider already captures reasoning_content.
-            # If it's in <think> tags, we might want to split it here or let the UI handle it.
-            # For now, we trust the OpenAIProvider's base normalization.
-            yield chunk
+        async with aclosing(async_stream):
+            async for chunk in async_stream:
+                # DeepSeek might put reasoning in reasoning_content or within <think> tags in content.
+                # OpenAIProvider already captures reasoning_content.
+                # If it's in <think> tags, we might want to split it here or let the UI handle it.
+                # For now, we trust the OpenAIProvider's base normalization.
+                yield chunk

@@ -3,6 +3,7 @@
 from unittest.mock import MagicMock
 
 from ayder_cli.agents.run import AgentRun
+from tests.conversations import conversation, history
 
 
 class FakeReg:
@@ -25,7 +26,7 @@ def _app(reg, processing=False):
     app = AyderApp.__new__(AyderApp)            # bypass __init__/Textual
     app._agent_registry = reg
     app._run_task = object() if processing else None   # property derives _is_processing
-    app.messages = []
+    app.conversation = conversation([])
     # _maybe_nudge defers the message append into request_turn's prepare; run it
     # immediately so the test can observe the effect (mirrors the serial consumer).
     def _run_prepare(prepare=None, **kw):
@@ -40,7 +41,7 @@ def test_nudges_once_when_idle_with_unread():
     app = _app(FakeReg([run]))
     app._maybe_nudge()
     assert app.request_turn.call_count == 1
-    assert "unread" in app.messages[0]["content"]   # nudge text appended via prepare
+    assert "unread" in history(app)[0]["content"]   # nudge text appended via prepare
     app._maybe_nudge()                          # already nudged -> no second wake (no loop)
     assert app.request_turn.call_count == 1
 
@@ -64,7 +65,7 @@ def test_do_clear_bumps_generation():
     from ayder_cli.tui.commands import do_clear
     app = MagicMock()
     app._agent_registry = MagicMock(clear_session=AsyncMock())
-    app.messages = []
+    app.conversation = conversation([])
     # do_clear now enqueues via request_turn(prepare=...); run the captured prepare.
     app.request_turn.side_effect = lambda prepare, **kw: asyncio.run(prepare())
     with patch("ayder_cli.tools.builtins.context.snapshot_conversation_for_clear", return_value=None):

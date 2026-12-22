@@ -200,6 +200,16 @@ class Checkout:
         ):
             raise ValueError(f"{expected}: no matching Git worktree registration")
 
+    def problem(self) -> str | None:
+        """Why nothing can work here now, or None. Nothing is made again."""
+        try:
+            self.verify()
+        except (ValueError, OSError, RuntimeError, subprocess.SubprocessError) as exc:
+            return str(exc)
+        if not branch_head(self.root, self.branch):
+            return f"branch not found: {self.branch}"
+        return None
+
     def remove(self, *, inspect: bool = False) -> Removal:
         """Count losses at last release, and report them only on success."""
         count = None

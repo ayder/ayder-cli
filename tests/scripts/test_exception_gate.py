@@ -374,9 +374,29 @@ def test_full_tree_census_is_frozen():
     # file set) drops its `tree` subprocess boundary (one fewer).
     # tools/utils.py (2.5.11, the dead prepare_new_content) leaves: one module
     # and one handler fewer.
+    # context/__init__.py and context/facts.py (Context 1, the facts contract)
+    # add two modules and no handler.
+    # providers/facts_session.py (Context 1, a session's limits lookups) adds one
+    # module and one handler: a plugin's own fault inside a lookup.
+    # The Claude driver's chat() (Context 1) collects its stream, which logs its
+    # own errors: one handler fewer.
+    # context/conversation.py, budget.py, settlement.py, compaction.py and
+    # recovery.py (Context 2, the owner of a conversation and its policy) add
+    # five modules and no broad handler, like every module of that package.
+    # application/context_runtime.py (Context 2, that engine in a running session)
+    # adds one module and no handler. With the conversation in one owner (Context 2)
+    # three guards go: both around the retry layer's reconnect callback, which reset
+    # a cache monitor, and the status bar's read of the old context manager.
+    # tools/builtins/skill.py (Context 2) no longer starts a generation of the agents
+    # itself, which was guarded: one handler fewer.
+    # agents/registry.py (Context 2) compacts kept contexts one after the other, and what one
+    # context's driver raises is that context's answer: one handler more.
+    # The old context managers, their factory and the cache monitor are gone (Context 2):
+    # four modules and two handlers fewer. So are the helpers of ui.py that nothing
+    # called, with three.
     code, out = _run()
-    assert "broad=127" in out, out
-    assert "files=126/126" in out, out
+    assert "broad=119" in out, out
+    assert "files=131/131" in out, out
     code, out = _run("--expect-broad", "137")
     assert code == 1
-    assert "census: found 127" in out
+    assert "census: found 119" in out

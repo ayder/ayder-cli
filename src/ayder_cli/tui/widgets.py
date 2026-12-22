@@ -1094,6 +1094,11 @@ class _SubmitTextArea(TextArea):
         self._file_picker_index = min(self._file_picker_index, len(suggestions) - 1)
         self._render_file_picker()
 
+    @property
+    def takes_escape(self) -> bool:
+        """Whether Esc has something to do in this box: close the picker or drop a paste."""
+        return self._file_picker_active() or bool(self._pastes)
+
     def _file_picker_active(self) -> bool:
         """Return True when @ suggestions are visible."""
         return bool(self._file_picker_suggestions and self._file_picker_token)
@@ -1501,7 +1506,7 @@ class StatusBar(Horizontal):
         self.token_count = 0
         self.active_files: list[str] = []
         self._permissions = permissions or {"r"}
-        self._ctx_text = " | ctx: —"
+        self._ctx_text = " | ctx: —/—"
         self._badges: tuple[dict[str, tuple[str, str]], "frozenset | set | None"] = ({}, None)
         # Minimal version: the last folder, effort only when set, no hint,
         # the MCP badge as a count. Chosen by _fit() whenever the full one
@@ -1583,15 +1588,21 @@ class StatusBar(Horizontal):
         self.query_one("#model-label", Label).update(self._model_text())
         self._fit()
 
-    def update_context_usage(self, used: int, total: int) -> None:
+    def update_context_usage(
+        self, used: int | None, total: int | None, *, estimated: bool = False
+    ) -> None:
         """Update the live context-window usage: current tokens / window size.
 
-        Shows how full the MAIN LLM's context is right now (drives compaction),
-        not a cumulative session counter.
+        Shows how full the MAIN LLM's context is right now, not a cumulative session counter.
+        An ``estimated`` figure, one the server did not count, is marked with ``~``, and an
+        unknown one is a dash.
         """
-        self.token_count = used
-        pct = (used / total * 100.0) if total > 0 else 0.0
-        self._ctx_text = f" | ctx: {self._fmt_tokens(used)}/{self._fmt_tokens(total)} ({pct:.0f}%)"
+        self.token_count = used or 0
+        shown = "—" if used is None else f"{'~' if estimated else ''}{self._fmt_tokens(used)}"
+        shown += f"/{'—' if total is None else self._fmt_tokens(total)}"
+        if used is not None and total:
+            shown += f" ({used / total * 100:.0f}%)"
+        self._ctx_text = f" | ctx: {shown}"
         self.query_one("#token-label", Label).update(self._ctx_text)
         self._fit()
 

@@ -2,18 +2,29 @@
 from __future__ import annotations
 
 import asyncio
+import copy
 import enum
 import math
 import random
-from contextlib import AbstractAsyncContextManager, nullcontext
+from contextlib import AbstractAsyncContextManager, aclosing, asynccontextmanager, nullcontext
 from contextvars import ContextVar
 from dataclasses import dataclass, field
 from datetime import datetime, timezone
 from email.utils import parsedate_to_datetime
-from typing import Any, AsyncGenerator, Callable, Dict, Iterable, List, Optional
+from typing import (
+    Any, AsyncGenerator, AsyncIterator, Awaitable, Callable, Dict, Iterable, List, Optional,
+)
 
+from ayder_cli.context.facts import UNKNOWN_LIMITS, ContextOverflow, Limits
 from ayder_cli.log import get_logger
-from ayder_cli.providers.base import AIProvider, NormalizedStreamChunk
+from ayder_cli.providers.base import (
+    AIProvider,
+    NormalizedStreamChunk,
+    PreparedDriver,
+    prepared_provider,
+    provider_limits,
+    provider_request_chars,
+)
 from ayder_cli.providers.request_slots import LimitFrom, RequestSlots
 
 logger = get_logger("llm")
@@ -24,6 +35,50 @@ logger = get_logger("llm")
 retry_notice: ContextVar[Optional[Callable[[str], None]]] = ContextVar(
     "ayder_retry_notice", default=None
 )
+
+
+async def nothing_to_recheck() -> None:
+    pass
+
+
+class RequestCheck:
+    """Asked wherever a request may have lost whoever waits for it: before and after a retry is
+    told and waited for, and with ``attempt`` right before a driver gets the request, once there
+    is a slot for it. What ``ask`` raises ends the request here. ``ended`` tells it from an error
+    of the provider, which another attempt might not have.
+
+    ``recheck`` is awaited before each attempt, for what takes time to find out. ``ask`` comes
+    after it, with True, and nothing comes between that and the driver.
+    """
+
+    def __init__(
+        self,
+        ask: Callable[[bool], None],
+        recheck: Callable[[], Awaitable[None]] = nothing_to_recheck,
+    ) -> None:
+        self._ask = ask
+        self._recheck = recheck
+        self.ended = False
+
+    def __call__(self) -> None:
+        self.ended = True
+        self._ask(False)
+        self.ended = False
+
+    async def attempt(self) -> None:
+        self.ended = True
+        await self._recheck()
+        self._ask(True)
+        self.ended = False
+
+
+request_check: ContextVar[Optional[RequestCheck]] = ContextVar("ayder_request_check", default=None)
+
+
+def _check() -> None:
+    check = request_check.get()
+    if check is not None:
+        check()
 
 
 class RetryVerdict(enum.Enum):
@@ -122,6 +177,9 @@ def classify_error(
     retry_on_names: Iterable[str] = (),
 ) -> RetryVerdict:
     """Return RETRYABLE if `exc` matches a known transient failure."""
+    # A request refused for its length is refused again, whatever the settings name.
+    if isinstance(exc, ContextOverflow):
+        return RetryVerdict.FATAL
     # An absent Ollama model cannot recover by retrying, even by configured name.
     if getattr(exc, "status_code", None) == 404 and any(
         cls.__name__ == "ResponseError" and cls.__module__.split(".", 1)[0] == "ollama"
@@ -205,19 +263,70 @@ def _is_meaningful(chunk: NormalizedStreamChunk) -> bool:
     return bool(chunk.content) or bool(chunk.reasoning) or bool(chunk.tool_calls)
 
 
+def _final_records(chunks: List[NormalizedStreamChunk]) -> List[NormalizedStreamChunk]:
+    """What an empty reply still reports: the last chunk with the old mapping and the last
+    with the facts, in stream order; the very last chunk when none has either."""
+    usage = [c for c in chunks if c.usage is not None][-1:]
+    # A plugin's own chunk type may be older than the facts.
+    facts = [c for c in chunks if getattr(c, "facts", None) is not None][-1:]
+    kept = usage + facts or chunks[-1:]
+    return [c for c in chunks if any(c is k for k in kept)]
+
+
+def _keep_until_ended(lookup: asyncio.Task[Limits], left: set[asyncio.Task[Limits]]) -> None:
+    def ended(_: asyncio.Task[Limits]) -> None:
+        left.discard(lookup)
+        if not lookup.cancelled():
+            # Taken, or asyncio reports an error that nobody waits for now. Bound first, as in
+            # ChatLoop._reap_task: the logging gate cannot tell this from a logger's call.
+            retrieve_outcome = lookup.exception
+            retrieve_outcome()
+
+    left.add(lookup)
+    lookup.add_done_callback(ended)
+
+
+async def limits_within(
+    provider: Any, model: str, seconds: float, left: set[asyncio.Task[Limits]],
+    entered: Callable[[], None] = lambda: None,
+) -> Limits:
+    """`provider`'s limits for `model`; unknown when the whole lookup takes longer than
+    `seconds`. 0 = no limit. Only this timer's expiry is unknown: a TimeoutError the
+    driver raised itself is not ours to relabel.
+
+    The lookup is a task of its own, so one that ignores its cancellation holds nobody
+    up: what it comes to goes nowhere, and `left` keeps it until it ends. That task calls
+    `entered` as it goes into the driver."""
+
+    async def ask() -> Limits:
+        entered()
+        return await provider_limits(provider, model)
+
+    lookup = asyncio.create_task(ask())
+    guard = asyncio.timeout(seconds if seconds > 0 else None)
+    try:
+        async with guard:
+            return await asyncio.shield(lookup)
+    except TimeoutError:
+        if guard.expired():
+            return UNKNOWN_LIMITS
+        raise
+    finally:
+        if not lookup.done():
+            lookup.cancel()
+            _keep_until_ended(lookup, left)
+
+
 async def _stall_guarded(
     stream: AsyncGenerator[NormalizedStreamChunk, None], seconds: float
 ) -> AsyncGenerator[NormalizedStreamChunk, None]:
     """Yield from `stream`; raise ProviderStallTimeout when no chunk arrives
-    within `seconds` (time to the first chunk, then between chunks). 0 = off."""
-    if seconds <= 0:
-        async for chunk in stream:
-            yield chunk
-        return
+    within `seconds` (time to the first chunk, then between chunks). 0 = off.
+    Closes `stream` on every exit; a plugin's iterator may have nothing to close."""
     iterator = stream.__aiter__()
     try:
         while True:
-            guard = asyncio.timeout(seconds)
+            guard = asyncio.timeout(seconds if seconds > 0 else None)
             try:
                 async with guard:
                     chunk = await anext(iterator)
@@ -234,9 +343,19 @@ async def _stall_guarded(
             await aclose()
 
 
-class RetryingProvider(AIProvider):
+def unwrapped(provider: Any) -> tuple[Any, float]:
+    """The driver inside every retry wrapper around it, and the shortest of the wrappers'
+    timeouts; 0 when none of them has one. A registered driver may bring its own wrapper."""
+    timeouts = []
+    while isinstance(provider, RetryingProvider):
+        timeouts.append(provider._request_timeout)
+        provider = provider._inner
+    return provider, min((seconds for seconds in timeouts if seconds > 0), default=0.0)
+
+
+class RetryingProvider(PreparedDriver, AIProvider):
     """Decorator that wraps an inner AIProvider with retry + empty-response
-    recovery. Transparent w.r.t. chat / list_models.
+    recovery. Transparent w.r.t. chat / list_models / limits / request_chars.
 
     Retry invariant: we only retry while no meaningful chunk has been emitted
     to the outer consumer. Once a meaningful chunk passes through, the stream
@@ -248,7 +367,6 @@ class RetryingProvider(AIProvider):
         inner: AIProvider,
         retry_config: RetryConfig,
         *,
-        on_reconnect: Optional[Callable[[], None]] = None,
         sleep: Callable[[float], Any] = asyncio.sleep,
         request_timeout_seconds: float = 0.0,
         slots: Optional[RequestSlots] = None,
@@ -259,8 +377,8 @@ class RetryingProvider(AIProvider):
         self._slots = slots
         self._limit_from = limit_from
         self._request_timeout = request_timeout_seconds
+        self._left_lookups: set[asyncio.Task[Limits]] = set()
         self._retry = retry_config
-        self._on_reconnect = on_reconnect
         self._sleep = sleep
 
     def _hold(self) -> AbstractAsyncContextManager[None]:
@@ -282,6 +400,12 @@ class RetryingProvider(AIProvider):
         except Exception:  # noqa: BLE001 - notice boundary: a chat that cannot show the notice must not abort the retry
             logger.opt(exception=True).warning("Retry notice callback raised")
 
+    async def _back_off(self, reason: str, delay: float, attempt: int) -> None:
+        self._announce(reason, delay, attempt)
+        _check()  # the notice may have ended the turn
+        await self._sleep(delay)
+        _check()
+
     def _reason(self, exc: BaseException) -> str:
         limit = self._limit_from(exc) if self._limit_from is not None else None
         if limit:
@@ -292,9 +416,73 @@ class RetryingProvider(AIProvider):
     async def list_models(self) -> List[str]:
         return await self._inner.list_models()
 
+    async def limits(self, model: str) -> Limits:
+        """The driver's limits, once: no request slot and no retry, one timer for it all."""
+        driver, seconds = unwrapped(self)
+        return await limits_within(driver, model, seconds, self._left_lookups)
+
+    def request_chars(
+        self,
+        model: str,
+        messages: List[Dict[str, Any]],
+        tools: Optional[List[Dict[str, Any]]] = None,
+        options: Optional[Dict[str, Any]] = None,
+    ) -> int:
+        return provider_request_chars(self._inner, model, messages, tools, options)
+
+    async def prepare(
+        self,
+        model: str,
+        lookup: Callable[[str], Awaitable[Limits]],
+        options: Optional[Dict[str, Any]] = None,
+    ) -> RetryingProvider:
+        """This wrapper with its driver prepared, for a wrapper around it that is about to
+        take a slot and start a timer of its own."""
+        driver = await prepared_provider(self._inner, model, lookup, options)
+        if driver is self._inner:
+            return self
+        ready = copy.copy(self)
+        ready._inner = driver
+        return ready
+
+    async def _prepared(self, model: str, options: Optional[Dict[str, Any]]) -> Any:
+        """The driver for one request and all its attempts. Outside the slot and the stall
+        guard: the driver may have to wait for the model's limits."""
+        return await prepared_provider(self._inner, model, self.limits, options)
+
+    @asynccontextmanager
+    async def _attempt(
+        self,
+        driver: Any,
+        messages: List[Dict[str, Any]],
+        model: str,
+        tools: Optional[List[Dict[str, Any]]],
+        options: Optional[Dict[str, Any]],
+        verbose: bool,
+    ) -> AsyncIterator[AsyncGenerator[NormalizedStreamChunk, None]]:
+        """One request's guarded stream. Leaving the block closes it at once, the driver's
+        own stream included, so a slot held around the block is free only after that."""
+        if isinstance(driver, RetryingProvider):  # that one asks before each attempt of its own
+            _check()
+        elif check := request_check.get():
+            await check.attempt()
+        stream = _stall_guarded(
+            driver.stream_with_tools(
+                messages, model, tools=tools, options=options, verbose=verbose
+            ),
+            self._request_timeout,
+        )
+        async with aclosing(stream):
+            yield stream
+
     async def chat(self, *args, **kwargs) -> NormalizedStreamChunk:
+        # As the interface has them: messages, model, tools, options.
+        driver = await self._prepared(
+            args[1] if len(args) > 1 else kwargs["model"],
+            args[3] if len(args) > 3 else kwargs.get("options"),
+        )
         async with self._hold():
-            return await self._inner.chat(*args, **kwargs)
+            return await driver.chat(*args, **kwargs)
 
     async def stream_with_tools(
         self,
@@ -304,14 +492,13 @@ class RetryingProvider(AIProvider):
         options: Optional[Dict[str, Any]] = None,
         verbose: bool = False,
     ) -> AsyncGenerator[NormalizedStreamChunk, None]:
+        driver = await self._prepared(model, options)
         if not self._retry.enabled:
-            async with self._hold():
-                async for chunk in _stall_guarded(
-                    self._inner.stream_with_tools(
-                        messages, model, tools=tools, options=options, verbose=verbose
-                    ),
-                    self._request_timeout,
-                ):
+            async with (
+                self._hold(),
+                self._attempt(driver, messages, model, tools, options, verbose) as stream,
+            ):
+                async for chunk in stream:
                     yield chunk
             return
 
@@ -322,13 +509,11 @@ class RetryingProvider(AIProvider):
             try:
                 # One slot per attempt, taken before the stall guard starts (waiting
                 # for a slot is not a stall) and given back before any backoff sleep.
-                async with self._hold():
-                    async for chunk in _stall_guarded(
-                        self._inner.stream_with_tools(
-                            messages, model, tools=tools, options=options, verbose=verbose
-                        ),
-                        self._request_timeout,
-                    ):
+                async with (
+                    self._hold(),
+                    self._attempt(driver, messages, model, tools, options, verbose) as stream,
+                ):
+                    async for chunk in stream:
                         if _is_meaningful(chunk):
                             committed = True
                             # Flush any usage-only prelude from this attempt first,
@@ -354,28 +539,26 @@ class RetryingProvider(AIProvider):
                         "{} attempts; yielding final usage-only chunk",
                         attempt + 1,
                     )
-                    # Yield the final usage-only chunk so token accounting survives.
-                    if usage_only_this_attempt:
-                        yield usage_only_this_attempt[-1]
+                    # Yield the final usage-only chunks so token accounting survives.
+                    for pending in _final_records(usage_only_this_attempt):
+                        yield pending
                     return
+                _check()
                 delay = compute_delay(self._retry, attempt)
                 logger.info(
                     "Empty response from provider; retrying in {:.2f}s "
                     "({} attempts left)",
                     delay, remaining,
                 )
-                self._announce("Empty response", delay, attempt)
-                await self._sleep(delay)
-                if self._on_reconnect is not None:
-                    try:
-                        self._on_reconnect()
-                    except Exception:  # noqa: BLE001 - reconnect boundary: user-supplied on_reconnect hook must not abort the retry
-                        logger.opt(exception=True).warning("on_reconnect hook raised")
+                await self._back_off("Empty response", delay, attempt)
                 continue
 
+            except ContextOverflow:
+                raise  # an expected outcome: never sent again, and not logged here
             except Exception as exc:  # noqa: BLE001 — we re-classify below
                 logger.opt(exception=True).debug("Provider stream raised; evaluating retry")
-                if committed:
+                check = request_check.get()
+                if committed or (check is not None and check.ended):
                     raise
                 verdict = classify_error(exc, self._retry.retry_on_names)
                 if verdict is RetryVerdict.FATAL:
@@ -389,6 +572,7 @@ class RetryingProvider(AIProvider):
                         attempt + 1, type(exc).__name__,
                     )
                     raise
+                _check()
                 # The server's Retry-After wins over ayder's own backoff.
                 server_delay = retry_after_seconds(exc)
                 delay = (
@@ -400,13 +584,7 @@ class RetryingProvider(AIProvider):
                     "retrying in {:.2f}s ({} attempts left)",
                     type(exc).__name__, delay, remaining,
                 )
-                self._announce(self._reason(exc), delay, attempt)
-                await self._sleep(delay)
-                if self._on_reconnect is not None:
-                    try:
-                        self._on_reconnect()
-                    except Exception:  # noqa: BLE001 - reconnect boundary: user-supplied on_reconnect hook must not abort the retry
-                        logger.opt(exception=True).warning("on_reconnect hook raised")
+                await self._back_off(self._reason(exc), delay, attempt)
                 continue
 
         if last_error is not None:

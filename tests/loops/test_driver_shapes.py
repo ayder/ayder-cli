@@ -16,8 +16,8 @@ that the extraction and the identity rules (R9a, R9e) cannot change a shape a dr
 Kind: preservation (the first six rows pass before and after step 13; the GLM and Qwen rows are
 baseline regressions of step 14). Environment: local-faked. Layer: unit.
 No request leaves the process: the OpenAI and DeepSeek rows build their SDK stream with
-``httpx2.MockTransport`` passed to the SDK client, and the others use the fake SDK stream their
-provider's own tests use.
+``httpx2.MockTransport`` passed to the SDK client, the Ollama rows with ``httpx.MockTransport``, and
+the others use the fake SDK stream their provider's own tests use.
 """
 
 from __future__ import annotations
@@ -50,6 +50,8 @@ from tests.loops.turn_fakes import (
     run_turn,
     tool_messages,
 )
+from tests.providers import ollama_http
+from tests.providers.ollama_http import OllamaServer
 from tests.providers.test_claude_stream_tool_calls import (
     _FakeMessages,
     _json_delta,
@@ -74,7 +76,7 @@ class _EchoRegistry(RecordingRegistry):
 
 def _history_of(provider):
     """Run one turn over ``provider`` and return the calls and results history ended with."""
-    loop = make_loop(provider, registry=_EchoRegistry())
+    loop = make_loop(provider, registry=_EchoRegistry(), max_output_tokens=1024)
     run_turn(loop)
     calls = {
         c["id"]: (c["function"]["name"], c["function"]["arguments"]) for c in assistant_calls(loop)
@@ -152,7 +154,6 @@ def _config() -> Config:
         base_url="http://localhost:11434/v1",
         api_key="test",
         model="m",
-        num_ctx=8192,
     )
 
 
@@ -201,7 +202,7 @@ def test_claude_argument_deltas_keyed_by_their_tool_use_block():
     """Claude: ``input_json_delta`` events carry only the block index; the provider maps each back
     to its ``tool_use`` id, so two sequential blocks become two calls."""
     provider = ClaudeProvider.__new__(ClaudeProvider)
-    provider.config = SimpleNamespace(max_output_tokens=1024)
+    provider.config = SimpleNamespace()
     provider.interaction_sink = None
     provider.client = SimpleNamespace(
         messages=_FakeMessages(
@@ -252,7 +253,7 @@ def test_gemini_thought_signature_travels_with_its_call():
         [response(types.Part(text="done"))],
     ]
     provider = GeminiProvider.__new__(GeminiProvider)
-    provider.config = SimpleNamespace(max_output_tokens=1024)
+    provider.config = SimpleNamespace()
     provider.interaction_sink = None
 
     async def generate_content_stream(**kwargs):
@@ -277,42 +278,17 @@ def test_gemini_thought_signature_travels_with_its_call():
 # -- Ollama: complete calls, one per chunk ------------------------------------------------------------------------
 
 
-def _ollama_chunk(content: str = "", tool_calls=None, done: bool = False):
-    return SimpleNamespace(
-        message=SimpleNamespace(content=content, thinking="", tool_calls=tool_calls),
-        done=done,
-        prompt_eval_count=0, eval_count=0, prompt_eval_duration=0,
-        eval_duration=0, load_duration=0,
-    )
-
-
-def _ollama_call(name: str, arguments: str):
-    return SimpleNamespace(function=SimpleNamespace(name=name, arguments=arguments))
-
-
-class _OllamaClient:
-    def __init__(self, chunks):
-        self._chunks = chunks
-
-    async def chat(self, **kwargs):
-        chunks = self._chunks
-
-        async def gen():
-            for c in chunks:
-                yield c
-
-        return gen()
-
-
 def test_ollama_complete_calls_one_per_chunk():
     """Ollama: each call arrives complete, with ids the driver numbers across the whole stream."""
     provider = OllamaProvider.__new__(OllamaProvider)
-    provider._client = _OllamaClient(
-        [
-            _ollama_chunk(tool_calls=[_ollama_call("read_file", _A)]),
-            _ollama_chunk(tool_calls=[_ollama_call("file_explorer", _DIR)], done=True),
-        ]
-    )
+    provider._client = OllamaServer(
+        ollama_http.stream(
+            ollama_http.event(calls=[ollama_http.call("read_file", json.loads(_A))]),
+            ollama_http.event(
+                calls=[ollama_http.call("file_explorer", json.loads(_DIR))], done=True
+            ),
+        )
+    ).client()
 
     async def first(messages, model, tools, options):
         async for chunk in provider._stream_native_once(messages, model, tools, options, False):
@@ -334,7 +310,9 @@ def test_complete_calls_parsed_out_of_content():
         "<tool_call><function=read_file><parameter=file_path>a.py</parameter></function></tool_call>"
         "<tool_call><function=file_explorer><parameter=path>.</parameter></function></tool_call>"
     )
-    provider._client = _OllamaClient([_ollama_chunk(content=content, done=True)])
+    provider._client = OllamaServer(
+        ollama_http.stream(ollama_http.event(content, done=True))
+    ).client()
 
     async def first(messages, model, tools, options):
         async for chunk in provider._stream_in_content_once(

@@ -1,8 +1,8 @@
 """Shared fakes for the chat-loop turn tests (environment: local-faked).
 
-A scripted provider, recording callbacks, a recording registry and a context
-manager stand in for everything ``ChatLoop`` talks to, so a whole turn runs
-without a network, a UI or a real tool. The turn-integrity plan reuses these
+A scripted provider, recording callbacks and a recording registry stand in for
+everything ``ChatLoop`` talks to, so a whole turn runs without a network, a UI
+or a real tool. The turn-integrity plan reuses these
 in every step, so they stay general: tests choose what each piece does.
 
 The provider replays one scripted list per LLM call. A script item is a stream
@@ -17,10 +17,19 @@ import asyncio
 import copy
 import threading
 from types import SimpleNamespace
+from math import ceil
 from typing import Any, Awaitable, Callable
 
+from ayder_cli.context.facts import UNKNOWN_LIMITS, ContextOverflow, Limits, Usage
 from ayder_cli.loops.chat_loop import ChatLoop, ChatLoopConfig
-from ayder_cli.providers.base import NormalizedStreamChunk, ToolCallDef
+from ayder_cli.providers.request_slots import RequestSlots
+from ayder_cli.providers.base import (
+    NormalizedStreamChunk,
+    ToolCallDef,
+    available_size_refusal,
+    rendered_chars,
+)
+from tests.conversations import conversation, history
 
 DEFAULT_PERMISSIONS = frozenset({"r", "w", "x", "http"})
 TURN_TIMEOUT = 5.0
@@ -73,12 +82,35 @@ class Stall:
         self.release = asyncio.Event()
 
 
+class Late(asyncio.Event):
+    """A reply on its way whose server does not heed the cancellation, but answers after it."""
+
+    async def wait(self):
+        try:
+            return await super().wait()
+        except asyncio.CancelledError:
+            return await super().wait()
+
+
+class Pool(RequestSlots):
+    """A pool of one slot. ``parked`` is set when a request finds it taken and waits."""
+
+    def __init__(self) -> None:
+        super().__init__(1)
+        self.parked = asyncio.Event()
+
+    def hold(self, limit_from=None):
+        if self.in_use:
+            self.parked.set()
+        return super().hold(limit_from)
+
+
 class ScriptedProvider:
     """Replays one scripted item list per LLM call; the last list repeats.
 
     ``iterations`` are lists of ``NormalizedStreamChunk``, exceptions and
-    ``Stall`` objects. ``calls`` counts the LLM calls made and ``requests``
-    keeps a copy of the messages each call was given.
+    ``Stall`` objects. ``calls`` counts the LLM calls made, ``requests``
+    keeps a copy of the messages each call was given and ``options`` its options.
     """
 
     def __init__(self, *iterations: list[Any]) -> None:
@@ -89,17 +121,22 @@ class ScriptedProvider:
         self.requests: list[list[dict]] = []
         self.schemas: list[list[dict]] = []
         self.models: list[str | None] = []
+        self.options: list[dict] = []
+
+    def answer(self, messages, tools) -> list[Any]:
+        """The items that come back for the request just noted."""
+        return self.iterations[min(self.calls, len(self.iterations)) - 1]
 
     async def stream_with_tools(self, messages, model=None, tools=None, options=None, verbose=False):
-        index = min(self.calls, len(self.iterations) - 1)
         self.calls += 1
         self.requests.append(copy.deepcopy(list(messages)))
         self.schemas.append(copy.deepcopy(tools or []))
         self.models.append(model)
+        self.options.append(copy.deepcopy(options or {}))
         # Yield to the event loop, so a loop that never ends still lets the
         # test's wait_for time out instead of hanging the suite.
         await asyncio.sleep(0)
-        for item in self.iterations[index]:
+        for item in self.answer(messages, tools):
             if isinstance(item, BaseException):
                 raise item
             if isinstance(item, Stall):
@@ -107,6 +144,93 @@ class ScriptedProvider:
                 await item.release.wait()
                 continue
             yield item
+
+
+class CountingProvider(ScriptedProvider):
+    """Also counts as a server does, from request ``counts_from`` on: a token for every ``per``
+    characters, and 500 for each reply. Whoever asks for its limits waits until ``serve`` names
+    the window."""
+
+    REPLY = 500
+    per = 4
+
+    def __init__(self, *iterations: list[Any], counts_from: int = 0) -> None:
+        super().__init__(*iterations)
+        self._counts_from = counts_from
+        self._served: Limits | None = None
+        self._known = asyncio.Event()
+
+    def serve(self, window: int) -> None:
+        self._served = Limits(window, None, None, {"window": "model list"})
+        self._known.set()
+
+    async def limits(self, model: str) -> Limits:
+        await self._known.wait()
+        return self._served
+
+    async def stream_with_tools(self, messages, model=None, tools=None, options=None, verbose=False):
+        tokens, per = ceil(rendered_chars(messages, tools) / self.per), self.per
+        async for item in super().stream_with_tools(messages, model, tools, options, verbose):
+            yield item
+        if self.calls > self._counts_from:
+            yield NormalizedStreamChunk(
+                facts=Usage(tokens, self.REPLY, None, None, None, request_chars=per * tokens)
+            )
+
+
+class LimitedProvider(CountingProvider):
+    """The same server with ``limits`` that it names at once, or with None those of ``serve``, and
+    its model, which also answers a summary request, with the next of ``summaries``: a text, or
+    items as in a script. The server
+    refuses a prompt of more than ``holds`` tokens, with its figures unless ``numbered`` is False.
+
+    ``kinds`` says what came in, in order: "request", "summary", or "refused ..." for either, and
+    ``sizes`` how many tokens long it was.
+    """
+
+    def __init__(
+        self, *iterations: list[Any], limits: Limits | None = UNKNOWN_LIMITS,
+        holds: int | None = None, numbered: bool = True, summaries: tuple[Any, ...] = (), counts_from: int = 0,
+    ) -> None:
+        super().__init__(*iterations, counts_from=counts_from)
+        self.named, self.holds, self.numbered = limits, holds, numbered
+        self.summaries = list(summaries)
+        self.kinds: list[str] = []
+        self.sizes: list[int] = []
+
+    async def limits(self, model: str) -> Limits:
+        return self.named or await super().limits(model)
+
+    def of(self, kind: str) -> list[list[dict]]:
+        return [view for what, view in zip(self.kinds, self.requests) if what == kind]
+
+    def answer(self, messages, tools) -> list[Any]:
+        size = ceil(rendered_chars(messages, tools) / self.per)
+        kind = "request"
+        if str(messages[-1]["content"]).startswith("A summary is about to"):
+            kind = "summary"
+        too_long = self.holds is not None and size > self.holds
+        self.sizes.append(size)
+        self.kinds.append(f"refused {kind}" if too_long else kind)
+        if too_long:
+            words = (
+                f"request ({size} tokens) exceeds the available context size ({self.holds} tokens)"
+            )
+            if self.numbered:
+                return [available_size_refusal(words, self.per * size)]
+            return [ContextOverflow("the prompt is too long")]
+        if kind == "summary":
+            given = self.summaries.pop(0) if self.summaries else "They read the files."
+            return [chunk(given)] if isinstance(given, str) else given
+        return self.iterations[min(self.kinds.count("request"), len(self.iterations)) - 1]
+
+
+def window_with(loop: ChatLoop, space: int) -> int:
+    """The window that leaves ``space`` tokens for the results of the batch that ``loop`` runs,
+    beside what no fold can take away and the room for a reply."""
+    now = loop.conversation.snapshot
+    size = loop.context.budget.size([*now.prefix(), now.view()[-1]])
+    return ceil(size) + CountingProvider.REPLY + space
 
 
 # -- Recording callbacks -------------------------------------------------------
@@ -246,58 +370,40 @@ class RecordingRegistry:
         return []
 
 
-class FakeContext:
-    """A context manager that trims nothing and records the usage it is given.
-
-    ``raises`` maps ``prepare_messages`` or ``update_from_response`` to an
-    exception raised when that method is called.
-    """
-
-    session_id = None
-    run_id = None
-
-    def __init__(self, *, raises: dict[str, BaseException] | None = None) -> None:
-        self.raises = dict(raises or {})
-        self.usage: list[Any] = []
-
-    def prepare_messages(self, messages, max_history=0):
-        if "prepare_messages" in self.raises:
-            raise self.raises["prepare_messages"]
-        return list(messages)
-
-    def update_from_response(self, usage) -> None:
-        self.usage.append(usage)
-        if "update_from_response" in self.raises:
-            raise self.raises["update_from_response"]
-
-
-# -- Building and running a turn -----------------------------------------------
-
-
 def make_loop(
     provider: Any,
     *,
     registry: RecordingRegistry | None = None,
     callbacks: RecordingCallbacks | None = None,
-    context: FakeContext | None = None,
     messages: list[dict] | None = None,
     permissions: set[str] | frozenset[str] = DEFAULT_PERMISSIONS,
     **config: Any,
 ) -> ChatLoop:
-    """A ``ChatLoop`` over the fakes. Read them back as ``loop.registry``,
-    ``loop.cb`` and ``loop.context_manager``; ``config`` goes to ``ChatLoopConfig``."""
+    """A ``ChatLoop`` over the fakes. Read them back as ``loop.registry`` and
+    ``loop.cb``; ``config`` goes to ``ChatLoopConfig``."""
     return ChatLoop(
         llm=provider,
         registry=registry or RecordingRegistry(),
-        messages=(
+        conversation=conversation(
             messages
             if messages is not None
             else [{"role": "system", "content": "sys"}, {"role": "user", "content": "go"}]
         ),
         config=ChatLoopConfig(permissions=set(permissions), **config),
         callbacks=callbacks or RecordingCallbacks(),
-        context_manager=context or FakeContext(),
     )
+
+
+def turn_tasks(monkeypatch) -> list[asyncio.Task]:
+    """The task of each turn from now on, in the order they start. A driver runs in another."""
+    tasks, run = [], ChatLoop.run
+
+    async def noted(self, *args: Any, **kwargs: Any) -> None:
+        tasks.append(asyncio.current_task())
+        await run(self, *args, **kwargs)
+
+    monkeypatch.setattr(ChatLoop, "run", noted)
+    return tasks
 
 
 def run_turn(loop: ChatLoop, *, timeout: float = TURN_TIMEOUT, **kwargs: Any) -> None:
@@ -307,12 +413,12 @@ def run_turn(loop: ChatLoop, *, timeout: float = TURN_TIMEOUT, **kwargs: Any) ->
 
 def tool_messages(loop: ChatLoop) -> list[dict]:
     """The ``tool`` messages in the loop's history, in order."""
-    return [m for m in loop.messages if m["role"] == "tool"]
+    return [m for m in history(loop) if m["role"] == "tool"]
 
 
 def assistant_calls(loop: ChatLoop) -> list[dict]:
     """Every tool call recorded on an assistant message, in history order."""
-    return [call for m in loop.messages if m["role"] == "assistant" for call in m.get("tool_calls", [])]
+    return [call for m in history(loop) if m["role"] == "assistant" for call in m.get("tool_calls", [])]
 
 
 # -- Parking a turn, and what leaves a call ------------------------------------

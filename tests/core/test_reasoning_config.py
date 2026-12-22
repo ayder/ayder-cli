@@ -96,7 +96,6 @@ def test_agent_runtime_inheritance(tmp_path, monkeypatch, agent_values, expected
     monkeypatch.setattr(runtime_factory, "load_config_for_provider", lambda name: other)
     factory = MagicMock()
     monkeypatch.setattr(runtime_factory.provider_orchestrator, "create", factory)
-    monkeypatch.setattr(runtime_factory.context_manager_factory, "create", MagicMock())
     monkeypatch.setattr(runtime_factory, "create_default_registry", MagicMock())
     runtime = runtime_factory.create_agent_runtime(
         agent_config=AgentDefinition(name="reviewer", **agent_values),

@@ -2,9 +2,7 @@
 provider = "ollama_cloud"
 model = "minimax-m3:cloud"
 temperature = 0.1
-max_output_tokens = 4096
 reasoning_effort = "high"
-num_ctx = 262144
 tools = ["read_file", "file_explorer", "search_codebase"]
 ---
 You are the Acceptance Gate — the final, independent check before "done".

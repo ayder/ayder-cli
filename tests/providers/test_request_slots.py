@@ -76,8 +76,8 @@ async def _run(provider, label: str, events: list[str]) -> None:
 async def test_main_chat_and_agents_share_the_profile_limit():
     cfg = _config(2)
     tracker = _tracker()
-    main = _maybe_wrap_with_retry(FakeProvider(tracker, hold=0.05), cfg, None)
-    agent = _maybe_wrap_with_retry(FakeProvider(tracker, hold=0.05), cfg, None)
+    main = _maybe_wrap_with_retry(FakeProvider(tracker, hold=0.05), cfg)
+    agent = _maybe_wrap_with_retry(FakeProvider(tracker, hold=0.05), cfg)
 
     await asyncio.gather(*(_run(p, "r", tracker["events"]) for p in (main, main, agent)))
 
@@ -89,8 +89,8 @@ async def test_a_request_waiting_to_retry_gives_its_slot_back():
     cfg = _config(1, retry_on_names=["Busy"], initial_delay_seconds=0.3,
                   max_delay_seconds=0.3, jitter=False)
     tracker = _tracker()
-    first = _maybe_wrap_with_retry(FakeProvider(tracker, fail_first=True, label="A"), cfg, None)
-    second = _maybe_wrap_with_retry(FakeProvider(tracker, label="B"), cfg, None)
+    first = _maybe_wrap_with_retry(FakeProvider(tracker, fail_first=True, label="A"), cfg)
+    second = _maybe_wrap_with_retry(FakeProvider(tracker, label="B"), cfg)
 
     async def second_after_first_failed():
         await asyncio.sleep(0.05)
@@ -107,8 +107,8 @@ async def test_waiting_for_a_slot_is_not_a_stall():
     # still applies (the provider is wrapped for the pool alone).
     cfg = _config(1, enabled=False).model_copy(update={"request_timeout_seconds": 0.2})
     tracker = _tracker()
-    streaming = _maybe_wrap_with_retry(FakeProvider(tracker, hold=0.15, chunks=3), cfg, None)
-    waiting = _maybe_wrap_with_retry(FakeProvider(tracker, hold=0.01), cfg, None)
+    streaming = _maybe_wrap_with_retry(FakeProvider(tracker, hold=0.15, chunks=3), cfg)
+    waiting = _maybe_wrap_with_retry(FakeProvider(tracker, hold=0.01), cfg)
 
     async def waiting_after_first_started():
         await asyncio.sleep(0.02)

@@ -51,6 +51,7 @@ ayder-cli is an AI agent chat client with a modular, layered architecture:
 │  │  application/execution_policy.py   (ExecutionPolicy)      │  │
 │  │  application/validation.py         (ValidationAuthority)  │  │
 │  │  application/runtime_factory.py    (create_runtime())     │  │
+│  │  application/context_runtime.py    (ContextRuntime)       │  │
 │  │  loops/chat_loop.py                (ChatLoop)             │  │
 │  └───────────────────────────────────────────────────────────┘  │
 └─────────────────────────────────────────────────────────────────┘
@@ -73,11 +74,14 @@ ayder-cli is an AI agent chat client with a modular, layered architecture:
 │  core/context.py             (ProjectContext, sandboxing)      │
 │  core/result.py              (ToolSuccess, ToolError)          │
 │  core/skills.py              (skill discovery, delivery)       │
-│  core/context_manager.py     (ContextManagerProtocol)          │
-│  core/default_context_manager.py                               │
-│  core/ollama_context_manager.py  (KV-cache-aware)              │
-│  core/context_manager_factory.py (driver → manager factory)    │
-│  core/cache_monitor.py       (timing-based KV-cache detection) │
+│  core/tool_results.py        (cut of a long tool result)       │
+├────────────────────────────────────────────────────────────────┤
+│  context/conversation.py     (Conversation, Snapshot)          │
+│  context/budget.py           (Budget: size, limits, room)      │
+│  context/compaction.py       (Compactor: summary, checkpoint)  │
+│  context/recovery.py         (Requests: check, one recovery)   │
+│  context/settlement.py       (results and skills that fit)     │
+│  context/facts.py            (Usage, Limits, ContextOverflow)  │
 └────────────────────────────────────────────────────────────────┘
                             │
                             ▼
@@ -158,14 +162,10 @@ cli.py:main()
 | `core/config_editor.py` | Comment-preserving edits of `[llm.<name>]` profiles (tomlkit) for the config wizard | `load_document()`, `save_document()`, `upsert_profile()`, `delete_profile()`, `set_default()`, `validate()`, `check_buildable()`, `PRESETS` |
 | `core/context.py` | Project sandboxing | `ProjectContext` |
 | `core/result.py` | Tool result types | `ToolSuccess`, `ToolError` |
-| `core/skills.py` | Skill discovery (built-in, user, project and plugin skills), delivery, built-in sync and the session filter | `SkillInfo`, `SkillScope`, `LoadedPlugin`, `discover_all()`, `plugin_skills()`, `plugin_available()`, `render_skill_block()`, `active_skills()`, `builtin_skills_root()`, `build_scope()`, `format_catalog()` |
-| `core/session.py` | TUI transcript, provider, grants, added directories, session agents and preserved contexts | `save_session()`, `load_session()` |
+| `core/skills.py` | Skill discovery (built-in, user, project and plugin skills), delivery, built-in sync and the session filter | `SkillInfo`, `SkillScope`, `LoadedPlugin`, `discover_all()`, `plugin_skills()`, `plugin_available()`, `render_skill_block()`, `conversation_of()`, `builtin_skills_root()`, `build_scope()`, `format_catalog()` |
+| `core/session.py` | TUI conversation with its checkpoint and last count (schema version 2; version 1 still loads), provider, grants, added directories, session agents and preserved contexts | `save_session()`, `load_session()` |
 | `skills/<name>/SKILL.md` | Packaged `development-workflow` and `agentic-usage` skills (data only, shipped in the wheel); synced to `~/.ayder/builtin/skills` when `~/.ayder/builtin/STAMP` (version + SHA-256) differs | - |
-| `core/context_manager.py` | ContextManager Protocol + shared utilities | `ContextManagerProtocol`, `ContextStats`, `truncate_tool_result()` |
-| `core/default_context_manager.py` | Tiered context manager for non-Ollama providers | `DefaultContextManager`, `TokenCounter`, `MessageTier` |
-| `core/ollama_context_manager.py` | KV-cache-aware context manager for Ollama | `OllamaContextManager`, `OllamaContextStats` |
-| `core/context_manager_factory.py` | Registry-based factory (OCP) | `ContextManagerFactory`, `context_manager_factory` |
-| `core/cache_monitor.py` | Timing-based KV-cache hit detection | `CacheMonitor`, `CacheStatus`, `CacheSample` |
+| `core/tool_results.py` | The cut of a tool result while the model's window is not known | `truncate_tool_result()`, `DEFAULT_TOOL_RESULT_MAX_CHARS` |
 | `console.py` | Rich console singleton | `console` |
 | `log.py` | Channel-scoped loguru facade; leaf module so `logging_config.py` and `core/config.py` can both depend on it | `get_logger()`, `LOG_LEVELS`, `CHANNELS`, `level_no()`, `flush()` |
 | `logging_config.py` | Logger setup (loguru + stdlib bridge) | `setup_logging()`, `LoggingSettings` |
@@ -178,9 +178,25 @@ cli.py:main()
 | `cli.py` | Entry point, argument parsing | `main()`, `create_parser()` |
 | `cli_runner.py` | Command execution | `CommandRunner`, `TaskRunner`, `run_command()` |
 | `cli_callbacks.py` | `ChatCallbacks` adapter for one-shot CLI mode | `CliCallbacks` |
-| `ui.py` | Rich-based non-TUI rendering helpers | progress, panels, confirmations |
+| `ui.py` | The line that says what a tool call will do, for the confirmation dialog | `describe_tool_action()` |
 | `__main__.py` | `python -m ayder_cli` entry | delegates to `cli.main()` |
 
+### Context Modules (`context/`)
+
+The package imports nothing from the rest of ayder. It knows no provider, no UI and no
+message format of a skill; its callers hand those in.
+
+| Module | Purpose | Key Classes/Functions |
+|--------|---------|----------------------|
+| `context/facts.py` | What a server reports about a request and a model; "not reported" is `None` | `Usage`, `Limits`, `Stop`, `ContextOverflow` |
+| `context/conversation.py` | Every message since the conversation began, and the view of them the model is sent: system prompt, checkpoint, the messages after it | `Conversation`, `Snapshot`, `Checkpoint`, `Measurement` |
+| `context/budget.py` | The size of the next request from the server's own counts, the limits, the room for a reply, and whether to compact | `Budget`, `Caps`, `Reading`, `Trigger` |
+| `context/compaction.py` | A compaction: the model in use writes a summary, and a checkpoint takes the place of the messages before it | `Compactor`, `Compaction`, `Summary`, `Status` |
+| `context/recovery.py` | One request from the check before it to the last word on a refusal for its length | `Requests`, `Verdict`, `Next` |
+| `context/settlement.py` | Which results of a batch and which skills fit in what is left | `settle()`, `load_refusal()`, `drop_unfitting()`, `ToolResult` |
+
+The rules are described in [AGENTS.md](../AGENTS.md), "Conversation" and "Context and
+Reply Caps".
 
 ### Agent System Modules (`agents/`)
 
@@ -189,10 +205,10 @@ cli.py:main()
 | `agents/definition.py` | `AgentDefinition` parses Markdown files and validates role settings and tool patterns |
 | `agents/catalog.py` | `AgentCatalog` resolves project, user and session definitions, including broken files and missing owners |
 | `agents/importer.py` | `import_agents` converts legacy tables on explicit CLI request |
-| `agents/contexts.py` | `AgentContext` stores a conversation, owners and scratch location. `LiveContext` adds the lock and checkout |
+| `agents/contexts.py` | `AgentContext` stores a conversation with its checkpoint, owners and scratch location. `LiveContext` adds the lock and checkout |
 | `agents/registry.py` | `AgentRegistry` admits runs on the event loop, queues work, owns branch claims and settles results |
 | `agents/run.py` | `AgentRun` tracks one dispatch, denied operations, assignment and unread result |
-| `agents/runner.py` | `AgentRunner` builds an isolated runtime and runs one `ChatLoop` |
+| `agents/runner.py` | `AgentRunner` builds an isolated runtime and runs one `ChatLoop`, or compacts an idle context |
 | `agents/callbacks.py` | `AgentCallbacks` forwards progress, tool events and token usage to the TUI |
 | `agents/worktree.py` | Checks Git branches, manages checkouts and measures changes |
 | `agents/tool.py` | Binds the main `agent` and `create_agent` handlers and the private child `report_outcome` handler |
@@ -213,6 +229,7 @@ See [Dynamic Agents](README_AGENTS.md) for the file format and lifecycle.
 | `application/execution_policy.py` | Shared tool permission + execution policy | `ExecutionPolicy`, `PermissionDeniedError`, `ToolRequest`, `ConfirmationRequirement` |
 | `application/validation.py` | Single validation path (schema only) | `ValidationAuthority`, `SchemaValidator`, `ToolRequest` |
 | `application/runtime_factory.py` | Single composition root | `create_runtime()`, `create_agent_runtime()`, `RuntimeComponents` |
+| `application/context_runtime.py` | The context engine in a running session: the request sizes and summaries of the driver in use, its limits, and the notices of a compaction | `ContextRuntime`, `Target`, `Allowance` |
 | `application/message_contract.py` | LLM message format contracts | DTOs for message interchange |
 
 ### Loop Module (`loops/`)
@@ -254,11 +271,12 @@ All LLM provider implementations live here. Previously some sat under `services/
 | `providers/__init__.py` | Re-exports | `AIProvider`, `NormalizedStreamChunk`, `ToolCallDef`, `provider_orchestrator` |
 | `providers/base.py` | Provider protocol + shared DTOs | `AIProvider`, `NormalizedStreamChunk`, `ToolCallDef`, `_ToolCall`, `_FunctionCall` |
 | `providers/orchestrator.py` | Driver-keyed provider factory | `ProviderOrchestrator`, `provider_orchestrator` |
-| `providers/retry.py` | Retry wrapper: backoff with jitter, mid-stream recovery, the server's `Retry-After`, the stall timeout (`request_timeout_seconds`) and a slot per attempt from the profile's pool | `RetryingProvider`, `RetryConfig`, `ProviderStallTimeout`, `classify_error` |
+| `providers/retry.py` | Retry wrapper: backoff with jitter, mid-stream recovery, the server's `Retry-After`, the stall timeout (`request_timeout_seconds`, which also bounds one whole lookup of the model's limits; when it runs out they stay unknown, without a retry) and a slot per attempt from the profile's pool | `RetryingProvider`, `RetryConfig`, `ProviderStallTimeout`, `classify_error` |
+| `providers/facts_session.py` | One session's limits lookups, ordered so that a late answer never replaces a newer one, and its last reply's facts | `FactsSession`, `FactsSnapshot` |
 | `providers/request_slots.py` | Per-profile pools of request slots shared by the main chat and its agents (`max_concurrent_requests`) | `RequestSlots`, `slots_for` |
 | `providers/evren.py` | evren gateway: terms-of-use acceptance (used by `/model`), concurrency refusals (read by the request pool) and the quota (`/quota`) | `EVREN_HOST`, `EvrenTerms`, `is_evren_url`, `is_evren_terms_error`, `fetch_terms`, `accept_terms`, `concurrency_limit_from`, `fetch_quota`, `format_quota` |
 | `providers/impl/ollama.py` | Native Ollama provider (ollama SDK) | `OllamaProvider` |
-| `providers/impl/ollama_inspector.py` | Ollama model introspection | `OllamaInspector`, `ModelInfo`, `RuntimeState` |
+| `providers/impl/ollama_inspector.py` | Ollama model introspection | `OllamaInspector`, `ModelInfo` |
 | `providers/impl/openai.py` | OpenAI / OpenAI-compatible backend | `OpenAIProvider` |
 | `providers/impl/claude.py` | Anthropic Claude backend | `ClaudeProvider` |
 | `providers/impl/gemini.py` | Google Gemini backend | `GeminiProvider` |
@@ -436,8 +454,10 @@ Each handler receives `(app: AyderApp, args: str, chat_view: ChatView)`.
 from ayder_cli.core.config import load_config, Config
 from ayder_cli.core.context import ProjectContext
 from ayder_cli.core.result import ToolSuccess, ToolError
-from ayder_cli.core.context_manager import ContextManagerProtocol, truncate_tool_result
-from ayder_cli.core.context_manager_factory import context_manager_factory
+
+# Context engine (imports nothing from the rest of ayder)
+from ayder_cli.context.budget import Budget, Caps
+from ayder_cli.context.conversation import Conversation
 
 # Console + logging
 from ayder_cli.console import console
@@ -581,7 +601,7 @@ The TUI module provides a clean, terminal-like interface with:
 - Simple text output with prefixes
 - Minimal borders and chrome design
 - Slash command auto-completion
-- Status bar with contextual information, starting with the working directory (home shown as `~`; a long path is shortened from the left to at most a third of the bar, never below `…/<last component>`, regardless of the other items, which may overflow the bar's right edge)
+- Status bar with contextual information, starting with the working directory (home shown as `~`; a long path is shortened from the left to at most a third of the bar, never below `…/<last component>`, regardless of the other items, which may overflow the bar's right edge). `ctx:` is the last reply's prompt as the server counted it, over the context window; `~` marks an estimate, as after a compaction, a switch or a resume, and `—` a figure that is not known, as after a start or `/clear`
 - Keyboard-first operation, with mouse support enabled
 
 It exposes key components like AyderApp, widgets (ChatView, CLIInputBar), and screens (CLIConfirmScreen) for building the terminal interface.
@@ -590,7 +610,7 @@ It exposes key components like AyderApp, widgets (ChatView, CLIInputBar), and sc
 
 AyderApp is the main Textual application implementing a chat-style interface:
 - **Layout**: ChatView (messages plus the thinking, tool and agent items, so the chat never shrinks while a turn runs), ActivityBar, CLIInputBar, StatusBar. The app runs full-screen (`app.run(inline=False)`).
-- **Keybindings**: Ctrl+Q (quit), Ctrl+C (copy the mouse selection, else cancel), Ctrl+X (cancel), Esc (clear the selection), Ctrl+L (clear), Ctrl+O (expand tool and agent items), Ctrl+T (expand thinking), Ctrl+G (expand agent items)
+- **Keybindings**: Ctrl+Q (quit), Ctrl+C (copy the mouse selection, else cancel), Ctrl+X (cancel), Esc (clear the selection, else cancel a compaction or a turn that waits for the model's limits), Ctrl+L (redraw the screen; `/clear` starts the conversation over), Ctrl+O (expand tool and agent items), Ctrl+T (expand thinking), Ctrl+G (expand agent items)
 - **Stray output**: `run_tui` always captures fds 1 and 2 into `<log dir>/stderr.log` and gives Textual a private dup of the terminal (`_StderrCapture`), restored before the exit path; a stdio MCP server's stderr goes to `<log dir>/mcp-<server>.log`. A crash leaves a one-line notice pointing at `stderr.log`.
 - **Features**:
   - Async processing with worker threads
@@ -614,7 +634,7 @@ The application manages:
 - Tracks the turn's final text, errors and cancellations through `TurnOutcome`
 - Communicates with UI exclusively through the `ChatCallbacks` protocol; no Textual imports
 - Extracts and emits `<think>` blocks separately from display content
-- Routes *every* LLM response through the injected `ContextManagerProtocol` (`prepare_messages()` / `update_from_response()`); tool outputs are truncated at insertion time via `truncate_tool_result()` so the KV-cache prefix remains stable
+- Asks `Requests.prepare()` (`context/recovery.py`) before each request, which compacts the conversation first when it leaves too little room for the reply, and records what the server counted after it. A refusal for the request's length is answered with one compaction and one more request. The results of a batch go into the conversation together (`context/settlement.py`), and no message changes afterwards, so the prompt prefix stays the same
 
 Key features:
 - Tool calls run in emission order. Consecutive calls that are parallel-safe (`ToolDefinition.parallel_safe`, default False) and auto-approved run concurrently (`asyncio.as_completed`). Every other call runs alone, after confirmation if required. Once the user answers a confirmation with instructions, no later call in the batch runs. MCP tools default to parallel-safe; `.ayder/mcp.json` `"parallel"` and the tools' annotations override that
@@ -728,28 +748,13 @@ Runtime additions include `agent` and `create_agent` in main sessions, `report_o
 
 `services/llm.py` retired. All provider implementations moved to `providers/impl/*.py`, with a shared base at `providers/base.py` and a driver-keyed factory at `providers/orchestrator.py` (singleton `provider_orchestrator`). Adding a new provider is a one-file drop plus a factory registration.
 
-### Phase — Ollama KV-Cache-Aware Context Management
+### Phase — One Context Manager
 
-`ContextManagerProtocol` extracted in `core/context_manager.py`; concrete implementations split into:
-- `DefaultContextManager` (`core/default_context_manager.py`) — tiered/heuristic compaction for estimator-driven providers.
-- `OllamaContextManager` (`core/ollama_context_manager.py`) — stable-prefix + real-token accounting, uses `prompt_eval_count` / `prompt_eval_duration` directly.
-- `CacheMonitor` (`core/cache_monitor.py`) — timing-based KV-cache hit detection driving adaptive compaction thresholds.
+The two managers that trimmed and rewrote the history by estimates, one for Ollama and one for the other drivers, were replaced by the `context/` package, which every driver, the CLI, the TUI and the agents share. It counts with the figures the servers report, sends the conversation unchanged until the window is full, and then lets the model write a summary. `max_context_tokens` and `max_output_tokens` are the only settings.
 
-Both managers re-supply active skills that a trim or compaction removed (`core/skills.py` `active_skills`).
+### Phase — Ollama usage on an empty last chunk (2026-04-16)
 
-Selection lives in `core/context_manager_factory.py` (driver → class path registry). `create_runtime()` owns instantiation and calls `freeze_system_prompt()` once.
-
-### Phase — opus47 critical fixes (2026-04-16)
-
-Landed on main after an audit of context / KV-cache wiring. See `opus47.md` for the full report. Headline fixes:
-
-| Finding | File | Fix |
-|---------|------|-----|
-| #1 Tool results stored untruncated | `loops/chat_loop.py` | Truncate at the single source of truth — overwrite `rd["result"]` before both UI notification and history append |
-| #2 `CacheMonitor` never instantiated | `core/ollama_context_manager.py` | Instantiated in `__init__`; `cache_hit_ratio` populated; adaptive hot-cache threshold wired |
-| #3 `max_history` ignored by Ollama manager | `core/ollama_context_manager.py` | Honored after compaction, trimming from the head on unit boundaries |
-| #5 XML fallback dropped usage on empty done chunk | `providers/impl/ollama.py` | Yield unconditionally when `chunk.done`, attaching usage |
-| #6 `should_compact` used estimator over real tokens | `core/default_context_manager.py` | Prefer `_last_prompt_tokens` when present |
+`providers/impl/ollama.py` yields the last chunk of a stream even when it is empty, because it carries the token counts.
 
 ### Phase — Plugin System
 

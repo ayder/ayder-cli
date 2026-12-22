@@ -60,7 +60,7 @@ from ayder_cli.tui.screens import AnswerOnceScreen, EvrenTermsScreen
 
 _THINK_CHOICES = ("true", "false", "low", "medium", "high")
 _ADVANCED_LABELS = {
-    "num_ctx": "Context window (num_ctx)",
+    "max_context_tokens": "Context cap",
     "max_output_tokens": "Max output tokens",
     "reasoning_effort": "Reasoning effort",
     "think": "Thinking (think)",
@@ -68,8 +68,10 @@ _ADVANCED_LABELS = {
     "max_concurrent_requests": "Max concurrent requests (0 = unlimited)",
     "request_timeout_seconds": "Request timeout, seconds (0 = none)",
 }
-# Placeholders for empty numeric fields: what the built-in default means.
+# What an empty numeric field means.
 _ADVANCED_PLACEHOLDERS = {
+    "max_context_tokens": "the model's own",
+    "max_output_tokens": "the [app] default, or the provider's own",
     "max_concurrent_requests": "unlimited",
     "request_timeout_seconds": "no timeout",
 }
@@ -111,7 +113,6 @@ def preset_values(preset: Preset) -> dict[str, Any]:
         values["base_url"] = preset.base_url
     if driver_fields(preset.driver).uses_api_key:
         values["api_key"] = ""
-    values["num_ctx"] = preset.num_ctx
     return values
 
 
@@ -205,13 +206,12 @@ class ProfileFormScreen(ModalScreen[SaveResult | None]):
     def _advanced_widget(self, key: str) -> Input | Select[str]:
         value = self._values.get(key)
         widget_id = f"adv-{key}"
-        if key in ("num_ctx", "max_output_tokens", "max_concurrent_requests",
-                   "request_timeout_seconds"):
+        if key in _ADVANCED_PLACEHOLDERS:
             return Input(
                 "" if value is None else str(value),
                 id=widget_id,
                 type="number" if key == "request_timeout_seconds" else "integer",
-                placeholder=_ADVANCED_PLACEHOLDERS.get(key, "built-in default"),
+                placeholder=_ADVANCED_PLACEHOLDERS[key],
                 classes="advanced-field",
             )
         if key == "stop_sequences":

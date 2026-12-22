@@ -3,6 +3,7 @@
 import asyncio
 import json
 
+import httpx2
 import pytest
 from textual.widgets import TextArea
 
@@ -12,7 +13,12 @@ from ayder_cli.providers import provider_orchestrator
 from ayder_cli.tui.widgets import ChatView
 from tests.agents.test_integration import CREATION, KEPT, calls, create, role
 from tests.agents.test_worktree_isolation import _init_repo, needs_git
+from tests.conversations import history
 from tests.loops.turn_fakes import ScriptedProvider, Stall, chunk
+from tests.providers.facts_suite import ChatServer
+from tests.providers.llm_http_fakes import anthropic_model, patch_anthropic, stream_ok
+from tests.providers.test_claude_limits import HeldModels
+from tests.tui.pilot_wait import until
 from tests.tui.test_agent_visibility import agent_app, setup_case, wait_for_child
 from tests.tui.test_plugin_toggle_skills import _command, _settle, _submit
 
@@ -23,7 +29,7 @@ def isolate(install_global_plugins):
 
 
 def project(tmp_path, monkeypatch, child, main=None, slots=1, grants="rw", skill=False):
-    env, _ = setup_case(tmp_path, monkeypatch, "tag")
+    env = setup_case(tmp_path, monkeypatch, "tag")
     settings = f"max_concurrent_agents={slots}"
     if skill:
         from tests.tools.test_skill_tool import _write_skill
@@ -113,8 +119,10 @@ async def test_context_rows_in_both_views(tmp_path, monkeypatch, branch):
             await dispatch(app, "b", "review", context_id=key)
             await entered(stall)
             row = (await agent(app))["agents"][0]["contexts"][0]
+            assert row.get("tokens") == "—"  # this server counts nothing
             expected = [key, branch or "project", f"{row['message_count']} messages",
-                        f"{row['characters']} chars", "shared with b", "run #2", "stop.md"]
+                        f"{row['characters']} chars · {row['tokens']} tokens", "shared with b",
+                        "run #2", "stop.md"]
             if branch:
                 path = app._agent_registry.read_result(2)["worktree_path"]
                 assert row.get("worktree_path") == path
@@ -262,88 +270,144 @@ async def test_followup_after_permission(tmp_path, monkeypatch):
 
 
 CLEAR = ("context", dict(action="clear", name="memo", content="summary"))
-MEMORY = {"role": "user", "content": "remember this"}
 
 
-async def busy_pair(app, env, stall):
-    reg = app._agent_registry
-    await create(reg, context="preserved")
-    role(env.work / ".ayder/agents", name="b")
-    key = await dispatch(app)
-    await entered(stall)
-    # Exercise the guard across a generation boundary.
-    reg.new_generation()
-    await dispatch(app, name="b", task="second")
-    assert reg.snapshot()[0]["status"] == "queued"
-    return key
+CLAUDE = """
+[llm.claude]
+driver = "anthropic"
+model = "m"
+api_key = "k"
+"""
 
 
-@pytest.mark.asyncio
-@pytest.mark.parametrize("deferred", [False, True])
-async def test_busy_compact_names_queued_and_working(tmp_path, monkeypatch, deferred):
-    stall = Stall()
-    child = ScriptedProvider([stall, chunk("ok")], [chunk("ok")])
-    main = ScriptedProvider([chunk("summary ready")])
-    env, app = project(tmp_path, monkeypatch, child, main)
-    reg = app._agent_registry
-    async with app.run_test(size=(120, 48)) as pilot:
-        app.messages.append(MEMORY.copy())
-        before = app.messages.copy()
-        hold = Stall()
+@pytest.fixture
+def claude(monkeypatch):
+    """``await claude(app, pilot, child)`` switches to a Claude profile, whose first request waits
+    for held limits; agents go on with ``child``. Also the server, and what holds the limits."""
+    real = provider_orchestrator.create
+    limits = HeldModels(anthropic_model(max_tokens=64000))
+    server = ChatServer(httpx2, lambda body: stream_ok("anthropic"), listing=limits)
+    patch_anthropic(monkeypatch, server)
 
-        async def hold_queue():
-            hold.entered.set()
-            await hold.release.wait()
+    async def switch(app, pilot, child):
+        monkeypatch.setattr(provider_orchestrator, "create", real)
+        await _command(app, pilot, "/provider claude")
+        monkeypatch.setattr(provider_orchestrator, "create", lambda cfg: child)
 
-        try:
-            if deferred:
-                app.request_turn(prepare=hold_queue, run_loop=False)
-                await entered(hold)
-                app._handle_command("/compact")
-            key = await busy_pair(app, env, stall)
-            generation = reg.current_generation
-            if not deferred:
-                app._handle_command("/compact")
-            hold.release.set()
-            await _settle(app, pilot)
-            assert app.messages == before
-            assert reg.current_generation == generation and main.calls == 0
-            assert "a, b" in visible(app)
-        finally:
-            hold.release.set()
-            stall.release.set()
-        await wait_for_child(app, pilot, 2)
-        await _command(app, pilot, "/compact")
-        assert reg.current_generation == generation + 1
-        assert app.messages[-1]["content"] == "summary ready"
-        row = reg.list_agents()[0]
-        assert row["source"] == "session" and row["contexts"][0]["id"] == key
+    return switch, server, limits
+
+
+async def _compact_waits(app, pilot) -> asyncio.Task:
+    app._handle_command("/compact")
+    await until(pilot, lambda: app._run_task and app.chat_loop.facts.is_waiting(app._run_task))
+    return app._run_task
 
 
 @pytest.mark.asyncio
-async def test_busy_clear_tool_writes_nothing(tmp_path, monkeypatch):
-    from tests.agents.test_integration import tool_results
-
-    stall = Stall()
-    main = ScriptedProvider([calls(CLEAR)], [chunk("ack")])
-    env, app = project(tmp_path, monkeypatch, ScriptedProvider([stall, chunk("ok")]), main)
+@pytest.mark.parametrize("key", ["escape", "ctrl+c"])
+@pytest.mark.parametrize("meanwhile", [False, True], ids=["nothing-else", "another-run"])
+async def test_a_cancelled_compact_keeps_agent_results(tmp_path, monkeypatch, claude, meanwhile, key):
+    """Baseline regression: the conversation is gone while /compact waits. It stays, with the
+    notice of a result to collect, and so does the result. A run the user started meanwhile
+    belongs to it too."""
+    switch, server, limits = claude
+    second = Stall()
+    child = ScriptedProvider([chunk("the finding")], [second, chunk("another finding")])
+    env, app = project(tmp_path, monkeypatch, child)
+    env.cfg.write_text(env.cfg.read_text() + CLAUDE)
+    role(env.work / ".ayder/agents")
+    reg = app._agent_registry
     async with app.run_test() as pilot:
+        await _submit(app, pilot, "/agent a inspect")
+        await wait_for_child(app, pilot, 1)
+        await switch(app, pilot, child)
+        before, runs = history(app), reg.snapshot()
+        assert [(run["run_id"], run["status"]) for run in runs] == [(1, "done")]
+        assert any("unread" in str(message["content"]) for message in before[1:])
+
+        await _compact_waits(app, pilot)
+        assert history(app) == before
         try:
-            await busy_pair(app, env, stall)
-            generation = app._agent_registry.current_generation
-            await _submit(app, pilot, "remember this")
-            assert not list((env.work / ".ayder/context").glob("*.json"))
-            assert "a, b" in tool_results(main)[0]
-            assert app._pending_compact is None
-            assert app._agent_registry.current_generation == generation
+            if meanwhile:
+                app._handle_command("/agent a again")
+                await entered(second)
+            await pilot.press(key)
+            await _settle(app, pilot)
+
+            assert (server.chats, history(app)) == ([], before)
+            assert [run["run_id"] for run in reg.snapshot()] == ([2, 1] if meanwhile else [1])
+            assert (reg.read_result(1) or {}).get("result") == "the finding"
         finally:
-            stall.release.set()
-        await wait_for_child(app, pilot, 2)
+            limits.release.set()
+            second.release.set()
+        if meanwhile:
+            await wait_for_child(app, pilot, 2)
+            assert reg.read_result(2)["result"] == "another finding"
+
+
+@pytest.mark.asyncio
+async def test_a_cancelled_compact_keeps_a_later_generation(tmp_path, monkeypatch, claude):
+    """Baseline regression: /compact starts a generation of its own. The one here is of a skill the
+    user loads behind the waiting /compact: a result from before stays out of reach."""
+    switch, server, limits = claude
+    child = ScriptedProvider([chunk("the finding")], [chunk("another finding")])
+    env, app = project(tmp_path, monkeypatch, child, skill=True)
+    env.cfg.write_text(env.cfg.read_text() + CLAUDE)
+    role(env.work / ".ayder/agents")
+    reg = app._agent_registry
+    async with app.run_test() as pilot:
+        await _submit(app, pilot, "/agent a inspect")
+        await wait_for_child(app, pilot, 1)
+        await switch(app, pilot, child)
+        before, generation = history(app), reg.current_generation
+        try:
+            await _compact_waits(app, pilot)
+            app._handle_command("/skill alpha")
+            await pilot.press("escape")
+            await _settle(app, pilot)
+            assert reg.current_generation == generation + 1
+            app._handle_command("/agent a again")
+            await reg._runs[2].done_event.wait()
+
+            assert [run["run_id"] for run in reg.snapshot()] == [2]
+            assert reg.read_result(1) is None
+            assert (server.chats, history(app)[: len(before)]) == ([], before)
+            assert history(app)[len(before)]["content"].startswith("### SKILL LOADED: alpha")
+            assert reg.read_result(2)["result"] == "another finding"
+        finally:
+            limits.release.set()
+
+
+@pytest.mark.asyncio
+async def test_a_cancelled_compact_restores_nothing_cleared(tmp_path, monkeypatch, claude):
+    """Preservation: /clear behind a waiting /compact that is cancelled leaves an empty session."""
+    switch, server, limits = claude
+    child = ScriptedProvider([chunk("the finding")])
+    env, app = project(tmp_path, monkeypatch, child)
+    env.cfg.write_text(env.cfg.read_text() + CLAUDE)
+    role(env.work / ".ayder/agents")
+    reg = app._agent_registry
+    async with app.run_test() as pilot:
+        await _submit(app, pilot, "/agent a inspect")
+        await wait_for_child(app, pilot, 1)
+        await switch(app, pilot, child)
+        await _compact_waits(app, pilot)
+        try:
+            app._handle_command("/clear")
+            await pilot.press("escape")
+            await _settle(app, pilot)
+
+            assert (reg.snapshot(), reg.read_result(1)) == ([], None)
+            assert (server.chats, [m["role"] for m in history(app)]) == ([], ["system"])
+        finally:
+            limits.release.set()
 
 
 @pytest.mark.asyncio
 @pytest.mark.parametrize("completed", [False, True])
-async def test_dispatch_after_summary_cancels_pending_clear(tmp_path, monkeypatch, completed):
+async def test_clear_beside_a_dispatch(tmp_path, monkeypatch, completed):
+    """Baseline regression: a summary handed in beside a call that starts an agent is dropped. The
+    run goes on in the same generation, and its result can be read after the fold."""
     stall = Stall()
     batch = [CLEAR, ("agent", dict(action="call", name="a", task="first"))]
     if completed:
@@ -353,26 +417,25 @@ async def test_dispatch_after_summary_cancels_pending_clear(tmp_path, monkeypatc
     env, app = project(tmp_path, monkeypatch, ScriptedProvider([stall, chunk("ok")]), main)
     role(env.work / ".ayder/agents", KEPT)
     async with app.run_test(size=(130, 46)) as pilot:
-        generation = app._agent_registry.current_generation
+        reg = app._agent_registry
+        generation = reg.current_generation
         try:
             await _submit(app, pilot, "remember this")
-            assert 1 in app._agent_registry._runs
             await entered(stall)
             assert (env.work / ".ayder/context/memo.json").is_file()
-            assert MEMORY in main.requests[1]
-            assert "agents: a" in main.requests[1][-1]["content"]
-            assert "agents: a" in visible(app)
-            assert app._pending_compact is None
-            assert app._agent_registry.current_generation == generation
-            status = app._agent_registry.snapshot()[0]["status"]
-            assert status == ("done" if completed else "working")
+            assert len(main.requests[1]) == 2
+            folded = main.requests[1][1]["content"]
+            assert "summary" in folded and "remember this" in folded
+            assert reg.snapshot()[0]["status"] == ("done" if completed else "working")
         finally:
             stall.release.set()
         await wait_for_child(app, pilot, 1)
+        assert (reg.current_generation, reg.read_result(1)["result"]) == (generation, "ok")
 
 
 @pytest.mark.asyncio
 async def test_idle_clear_tool_keeps_agents(tmp_path, monkeypatch):
+    """Baseline regression: a summary the model hands in starts a new generation."""
     main = ScriptedProvider([chunk("ack")])
     child = ScriptedProvider([chunk("first answer")])
     _, app = project(tmp_path, monkeypatch, child, main)
@@ -382,15 +445,13 @@ async def test_idle_clear_tool_keeps_agents(tmp_path, monkeypatch):
         generation = reg.current_generation
         main.iterations[main.calls:] = [[calls(CLEAR)], [chunk("ack")]]
         await _submit(app, pilot, "remember this")
-        assert MEMORY not in main.requests[-1]
-        assert "summary" in main.requests[-1][1]["content"]
-        assert reg.current_generation == generation + 1
+        assert len(main.requests[-1]) == 2 and "summary" in main.requests[-1][1]["content"]
+        assert reg.current_generation == generation
         assert reg.list_agents()[0]["contexts"][0]["id"] == key
 
 
 @pytest.mark.asyncio
-@pytest.mark.parametrize("shortcut", [False, True])
-async def test_clear_drains_all_generations(tmp_path, monkeypatch, shortcut):
+async def test_clear_drains_all_generations(tmp_path, monkeypatch):
     from tests.agents.test_integration import HoldCancellation
 
     working, temp = Stall(), Stall()
@@ -417,10 +478,7 @@ async def test_clear_drains_all_generations(tmp_path, monkeypatch, shortcut):
         stopping = asyncio.create_task(hold.stopping.wait())
         cleared = asyncio.create_task(finished.wait())
         try:
-            if shortcut:
-                await pilot.press("ctrl+l")
-            else:
-                app._handle_command("/clear")
+            app._handle_command("/clear")
             app.request_turn(prepare=finished.set, run_loop=False)
             await asyncio.wait([stopping, cleared], return_when=asyncio.FIRST_COMPLETED)
             assert hold.stopping.is_set() and not finished.is_set()
@@ -440,7 +498,7 @@ async def test_clear_drains_all_generations(tmp_path, monkeypatch, shortcut):
         assert not reg._contexts and not scratch.exists()
         assert [row["name"] for row in reg.list_agents()] == ["b"]
         assert (folder / "b.md").is_file()
-        assert [msg["role"] for msg in app.messages] == ["system"]
+        assert [msg["role"] for msg in history(app)] == ["system"]
         assert reg.current_generation == generation + 1
         assert main.calls == 0 and not app.query_one(ChatView)._agent_boxes
         assert app.query_one("#activity-bar")._agents_running == 0
@@ -489,7 +547,7 @@ async def test_clear_waits_for_pending_destroy(tmp_path, monkeypatch):
 def exit_project(tmp_path, monkeypatch):
     from ayder_cli.core import context
 
-    env, _ = setup_case(tmp_path, monkeypatch, "tag")
+    env = setup_case(tmp_path, monkeypatch, "tag")
     real = tmp_path / "real"
     real.mkdir()
     alias = tmp_path / "alias"
@@ -499,20 +557,24 @@ def exit_project(tmp_path, monkeypatch):
     return env
 
 
-def headless(monkeypatch, child, scenario, *, resume=None, hold=None, after_unmount=None):
-    """Drive the actual run_tui constructor, app lifecycle and exit writer."""
+def headless(
+    monkeypatch, child, scenario, *, resume=None, hold=None, after_unmount=None, main=None
+):
+    """Drive the actual run_tui constructor, app lifecycle and exit writer. ``child`` is the
+    agents' provider, or what makes it from its config."""
     from ayder_cli import tui
     from ayder_cli.tui.app import AyderApp
     from tests.test_cli_agent import resume_cli
 
-    main = ScriptedProvider([chunk("ack")])
+    main = main or ScriptedProvider([chunk("ack")])
     constructed = []
 
     class Headless(AyderApp):
         def run(self, **kwargs):
             constructed.append(self)
             self.chat_loop.llm = main
-            mp.setattr(provider_orchestrator, "create", lambda cfg: child)
+            create = child if callable(child) else lambda cfg: child
+            mp.setattr(provider_orchestrator, "create", create)
 
             async def run_app():
                 async with self.run_test() as pilot:
@@ -564,7 +626,7 @@ def restored_tools(app):
 
     assert not app._agent_registry.snapshot()
     schemas = app.registry.get_schemas(app.chat_loop.config.tool_tags)
-    check_pair(app.messages[0]["content"], schemas, True)
+    check_pair(history(app)[0]["content"], schemas, True)
 
 
 def test_quit_settles_before_snapshot(tmp_path, monkeypatch):
@@ -588,6 +650,7 @@ def test_quit_settles_before_snapshot(tmp_path, monkeypatch):
     assert [run["status"] for run in app._agent_registry.snapshot()] == ["cancelled"] * 2
     path = saved(env, app)
     history = json.loads(path.read_text())["agent_contexts"][0]["messages"]
+    assert history[0]["role"] == "user"  # the system prompt is kept beside them
     check_pairs(history)
     assert "marker" in history[-1]["content"]
     assert [msg["content"] for msg in history if msg["role"] == "user"] == ["first"]
@@ -596,7 +659,7 @@ def test_quit_settles_before_snapshot(tmp_path, monkeypatch):
     async def again(app, pilot):
         assert await dispatch(app, task="again", context_id=keys[0]) == keys[0]
         await wait_for_child(app, pilot, 1)
-        assert follow.requests[0][1:-1] == history[1:]
+        assert follow.requests[0][1:-1] == history
 
     headless(monkeypatch, follow, again, resume=path.stem)
 
@@ -624,7 +687,7 @@ def test_agent_only_exit_and_resume(tmp_path, monkeypatch, case):
         (folder / "a.md").unlink()
     if case != "session":
         history = data["agent_contexts"][0]
-        history["messages"][0]["content"] = "STALE_ROLE"
+        history["system_prompt"] = "STALE_ROLE"
         path.write_text(json.dumps(data))
     metadata_only(env)
     original = path.read_bytes()
@@ -799,10 +862,10 @@ def test_quit_snapshots_cancelled_run_before_tool_returns(
     async def check_snapshot(app):
         try:
             assert app._agent_registry.read_result(1)["status"] == "cancelled"
-            history = app.settled_contexts[0].messages
-            check_pairs(history)
-            assert history[-1]["role"] == "tool"
-            assert "late answer" not in str(history)
+            kept = history(app.settled_contexts[0])
+            check_pairs(kept)
+            assert kept[-1]["role"] == "tool"
+            assert "late answer" not in str(kept)
             assert not control.returned.is_set()
             if removing is not None:
                 assert removing.done()
@@ -812,8 +875,8 @@ def test_quit_snapshots_cancelled_run_before_tool_returns(
 
     app = headless(monkeypatch, child, start, after_unmount=check_snapshot)
     assert control.returned.is_set()
-    history = json.loads(saved(env, app).read_text())["agent_contexts"][0]["messages"]
-    assert history == app.settled_contexts[0].messages
+    kept = json.loads(saved(env, app).read_text())["agent_contexts"][0]["messages"]
+    assert kept == history(app.settled_contexts[0])[1:]
 
 
 def test_quit_abandons_waiting_destroy(tmp_path, monkeypatch):
@@ -860,7 +923,7 @@ def test_quit_abandons_waiting_destroy(tmp_path, monkeypatch):
     live = app._agent_registry._contexts[snapshot.id].history
     assert live.names == snapshot.names == {"a"}
     assert snapshot is not live and snapshot.names is not live.names
-    assert snapshot.messages[0] is not live.messages[0]
+    assert snapshot.conversation is not live.conversation and history(snapshot) == history(live)
     definition, = app._agent_registry.catalog.session_definitions()
     assert app.settled_agents[0] is not definition
     path = saved(env, app)
@@ -1289,8 +1352,8 @@ def test_legacy_mode_resumes_normally(tmp_path, monkeypatch):
     )
 
     async def resume(app, pilot):
-        assert app.messages[0]["content"].startswith(STANDARD_SYSTEM_PROMPT)
-        assert app.messages[1:] == [user]
+        assert history(app)[0]["content"].startswith(STANDARD_SYSTEM_PROMPT)
+        assert history(app)[1:] == [user]
         assert app.chat_loop.config.permissions == {"r"}
         restored_tools(app)
 

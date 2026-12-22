@@ -1,13 +1,26 @@
 """Unit tests for the unified context tool."""
 
+import asyncio
 import json
-from unittest.mock import MagicMock
+import threading
+from contextlib import asynccontextmanager
 
 import pytest
 
+from ayder_cli.context.budget import Budget
+from ayder_cli.context.facts import UNKNOWN_LIMITS, Limits, Stop, Usage
+from ayder_cli.core.config import Config
 from ayder_cli.core.context import ProjectContext
-from ayder_cli.core.result import ToolError, ToolSuccess
-from ayder_cli.tools.builtins.context import context
+from ayder_cli.core.result import SuppliedSummary, ToolError, ToolSuccess
+from ayder_cli.tools.builtins.context import (
+    RECOVERY_SLOT_NAME,
+    context,
+    snapshot_conversation_for_clear,
+)
+from ayder_cli.tools.registry import create_default_registry
+from tests.conversations import conversation, history
+from tests.loops.turn_fakes import LimitedProvider, ScriptedProvider, chunk, delta, make_loop
+from tests.providers.test_facts_session import HeldDriver, _served
 
 
 @pytest.fixture
@@ -233,16 +246,13 @@ def test_recovery_snapshot_save_error_logs_metadata_only(project_ctx, loguru_cap
     """
     from unittest.mock import patch
 
-    from ayder_cli.tools.builtins.context import snapshot_conversation_for_clear
-
     failure = ToolError(
         "could not write snapshot: SNAPSHOTCANARY-hunter2", category="filesystem"
     )
-    app = MagicMock()
-    app.messages = [{"role": "user", "content": "hello"}]
+    messages = [{"role": "user", "content": "hello"}]
 
     with patch("ayder_cli.tools.builtins.context._save", return_value=failure):
-        assert snapshot_conversation_for_clear(project_ctx, app) is None
+        assert snapshot_conversation_for_clear(project_ctx, messages) is None
 
     hits = [r for r in loguru_caplog.records
             if r["message"].startswith("Recovery snapshot save returned error:")]
@@ -256,81 +266,193 @@ def test_recovery_snapshot_save_error_logs_metadata_only(project_ctx, loguru_cap
     assert "hunter2" not in loguru_caplog.text
 
 
-def test_stats_returns_token_and_cache_fields(project_ctx):
-    from ayder_cli.core.context_manager import ContextStats
+def test_stats_returns_message_count_without_a_model_reply(project_ctx):
+    owner = conversation([{"role": "system", "content": "s"}, {"role": "user", "content": "x"}])
 
-    fake_mgr = MagicMock()
-    fake_mgr.get_stats.return_value = ContextStats(
-        total_tokens=1000,
-        available_tokens=9000,
-        utilization_percent=10.0,
-        message_count=5,
-        compaction_count=0,
-        messages_compacted=0,
-    )
-    fake_mgr._cache_monitor.last_status = MagicMock(state="hot", hit_ratio=0.87)
-
-    result = context(project_ctx=project_ctx, action="stats", context_manager=fake_mgr)
-    payload = json.loads(str(result))
-
-    assert payload["total_tokens"] == 1000
-    assert payload["available_tokens"] == 9000
-    assert payload["cache_state"] == "hot"
-    assert payload["cache_hit_ratio"] == 0.87
-    assert payload["saved_contexts_count"] == 0
-
-
-def test_stats_cache_na_when_monitor_absent(project_ctx):
-    from ayder_cli.core.context_manager import ContextStats
-
-    fake_mgr = MagicMock(spec=["get_stats"])
-    fake_mgr.get_stats.return_value = ContextStats(
-        total_tokens=100,
-        available_tokens=900,
-        utilization_percent=10.0,
-        message_count=1,
-        compaction_count=0,
-        messages_compacted=0,
+    result = context(
+        project_ctx=project_ctx, action="stats",
+        read_facts=lambda: Budget(owner, len).reading(None, UNKNOWN_LIMITS),
     )
 
-    result = context(project_ctx=project_ctx, action="stats", context_manager=fake_mgr)
-    payload = json.loads(str(result))
-
-    assert payload["cache_state"] == "n/a"
-    assert payload["cache_hit_ratio"] is None
+    assert json.loads(str(result)) == {
+        "message_count": 1, "saved_contexts_count": 0, "last_reply": None,
+        "limits": {"window": None, "max_input": None, "max_output": None, "source": {}},
+        "reply_room": {"tokens": None, "source": None}, "compactions": 0, "last_summary": None,
+    }
 
 
 def test_stats_counts_saved_contexts(project_ctx):
-    from ayder_cli.core.context_manager import ContextStats
-
     context(project_ctx=project_ctx, action="save", name="a", content="x")
     context(project_ctx=project_ctx, action="save", name="b", content="y")
-    fake_mgr = MagicMock(spec=["get_stats"])
-    fake_mgr.get_stats.return_value = ContextStats()
 
-    result = context(project_ctx=project_ctx, action="stats", context_manager=fake_mgr)
+    result = context(project_ctx=project_ctx, action="stats")
     payload = json.loads(str(result))
 
     assert payload["saved_contexts_count"] == 2
 
 
-def test_stats_no_context_manager_returns_error(project_ctx):
-    result = context(project_ctx=project_ctx, action="stats")
-    assert isinstance(result, ToolError)
-    assert "context_manager" in str(result).lower()
+def _figures(prompt=None, cached=None, completion=None, reasoning=None, stop=None) -> dict:
+    return {"prompt_tokens": prompt, "cached_tokens": cached, "completion_tokens": completion,
+            "reasoning_tokens": reasoning, "stop": stop}
+
+
+class ServedModel(ScriptedProvider):
+    async def limits(self, model):
+        return Limits(32768, None, 4096, {"window": "context_window", "max_output": "max_output_tokens"})
+
+
+@pytest.mark.asyncio
+async def test_stats_reads_one_reply_and_limits(project_ctx):
+    """Baseline regression: the statistics know neither the last reply nor the served limits.
+
+    In a real turn the model asks for them after each of three replies: with figures, with zeros
+    and with none. The older mapping has other figures on purpose."""
+    registry = create_default_registry(project_ctx)
+    context(project_ctx=project_ctx, action="save", name="kept", content="x")
+
+    def asks(facts):
+        reply = chunk(usage={"prompt_tokens": 500, "completion_tokens": 7, "total_tokens": 507},
+                      calls=[delta("c1", "context", '{"action": "stats"}')])
+        reply.facts = facts
+        return [reply]
+
+    provider = ServedModel(
+        asks(Usage(14975, 120, 30, 9000, Stop.TOOL_CALLS)),
+        asks(Usage(0, 0, 0, 0, Stop.OUTPUT_CAP)),
+        asks(None),
+        [chunk("done")],
+    )
+    loop = make_loop(provider, registry=registry, model="m")
+    async with loop.session_facts(Config(driver="openai", model="m")):
+        await loop.facts.wait(loop.facts.snapshot.epoch)
+        await loop.run()
+        now = json.loads(str(registry.execute("context", {"action": "stats"})))
+
+    # The third identical call in a row has the loop's note after its result.
+    answers = [json.JSONDecoder().raw_decode(m["content"])[0]
+               for m in history(loop) if m["role"] == "tool"]
+    assert [answer.get("last_reply") for answer in answers] == [
+        _figures(14975, 9000, 120, 30, "tool_calls"), _figures(0, 0, 0, 0, "output_cap"), _figures(),
+    ]
+    assert [answer["limits"] for answer in answers] == [{
+        "window": 32768, "max_input": None, "max_output": 4096,
+        "source": {"window": "context_window", "max_output": "max_output_tokens"},
+    }] * 3
+    # The request and each reply with the result of its call.
+    assert [answer["message_count"] for answer in answers] == [2, 4, 6]
+    assert (now["message_count"], now["saved_contexts_count"]) == (8, 1)
+
+
+@asynccontextmanager
+async def _held_stats(registry):
+    """Statistics in a worker thread, which has read the facts and goes on after the block."""
+    running, read, go_on = asyncio.get_running_loop(), asyncio.Event(), threading.Event()
+    facts = registry.read_facts
+
+    def reader():
+        now = facts()
+        running.call_soon_threadsafe(read.set)
+        go_on.wait()
+        return now
+
+    registry.read_facts = reader
+    stats = asyncio.create_task(asyncio.to_thread(registry.execute, "context", {"action": "stats"}))
+    reading = asyncio.create_task(read.wait())
+    try:
+        await asyncio.wait({stats, reading}, return_when=asyncio.FIRST_COMPLETED)
+        yield stats
+    finally:
+        registry.read_facts = facts
+        go_on.set()
+        reading.cancel()
+
+
+@pytest.mark.asyncio
+async def test_stats_snapshot_during_replacement(project_ctx):
+    """Baseline regression: the statistics have the reply of one moment and the messages of a later
+    one. The worker has read when the conversation is compacted and answered anew."""
+    registry = create_default_registry(project_ctx)
+    provider = LimitedProvider(
+        [chunk("Sorted. " + "s" * 400)], [chunk("Done.")],
+        limits=Limits(32768, None, None, {"window": "model list"}),
+    )
+    loop = make_loop(provider, registry=registry, model="m")
+    async with loop.session_facts(Config(driver="openai", model="m")):
+        await loop.facts.wait(loop.facts.snapshot.epoch)
+        await loop.run()
+        async with _held_stats(registry) as held:
+            await loop.context.compact()
+            loop.conversation.ask("And now?")
+            await loop.run()
+        then = json.loads(str(await held))
+        now = json.loads(str(registry.execute("context", {"action": "stats"})))
+
+    first, summary, second = provider.sizes
+    assert (then["message_count"], then["last_reply"]["prompt_tokens"]) == (2, first)
+    assert (now["message_count"], now["last_reply"]["prompt_tokens"]) == (4, second)
+    assert [(stats["compactions"], stats["last_summary"]) for stats in (then, now)] == [
+        (0, None), (1, {"prompt_tokens": summary, "cached_tokens": None}),
+    ]
+    for stats in (then, now):
+        assert stats["limits"]["window"] == 32768
+        assert stats["reply_room"] == {
+            "tokens": provider.REPLY, "source": "longest reply since the last compaction"}
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("change, window", [("switch", 8192), ("answer", None)])
+async def test_stats_thread_sees_coherent_snapshot(project_ctx, change, window):
+    """Baseline regression: no facts at all. The worker thread has read them when the model is
+    switched, or when its lookup answers: the statistics are of one moment, the one they read."""
+    driver, registry = HeldDriver(stubborn=False), create_default_registry(project_ctx)
+    loop = make_loop(driver, registry=registry, model="m")
+    session, profile = loop.facts, Config(driver="openai", model="m")
+    loop.start_facts(profile)
+    lookup, epoch = await driver.entered.get(), session.snapshot.epoch
+    if change == "switch":
+        await lookup.release(_served(8192))
+        await session.wait(epoch)
+    session.record_reply(epoch, Usage(900, 20, None, 300, Stop.END))
+    async with _held_stats(registry) as stats:
+        if change == "switch":
+            loop.switch_facts(profile)
+        else:
+            await lookup.release(_served(8192))
+            await session.wait(epoch)
+    payload = json.loads(str(await stats))
+    await session.aclose()
+
+    assert payload.get("last_reply") == _figures(900, 300, 20, None, "end")
+    assert payload["limits"]["window"] == window
+
+
+def test_a_model_cannot_supply_the_facts(project_ctx):
+    """New interface. The reader is the harness's: the model's value for it is never used, and the
+    hint about valid arguments does not name it."""
+    registry = create_default_registry(project_ctx)
+
+    for reader in ("read_facts", "read_conversation"):
+        answer = registry.execute("context", {"action": "stats", reader: "mine"})
+        assert isinstance(answer, ToolSuccess), answer
+        assert (json.loads(answer)["last_reply"], json.loads(answer)["message_count"]) == (None, 0)
+    refused = registry.execute("context", {"action": "stats", "verbose": True})
+    assert refused.category == "validation"
+    assert "read_facts" not in refused and "read_conversation" not in refused
+
+
+def _clear(project_ctx, *messages, **arguments):
+    """The tool's answer while a conversation of these messages runs."""
+    owner = conversation(list(messages))
+    return context(
+        project_ctx=project_ctx, action="clear", read_conversation=lambda: owner.snapshot, **arguments
+    )
+
+
+ASKED = {"role": "user", "content": "x"}
 
 
 def test_clear_creates_auto_compact_slot(project_ctx):
-    fake_app = MagicMock(_agent_registry=None)
-    fake_app._pending_compact = None
-    fake_app.messages = [{"role": "user", "content": "x"}]
-
-    result = context(
-        project_ctx=project_ctx,
-        action="clear",
-        content="summary text",
-        app=fake_app,
-    )
+    result = _clear(project_ctx, ASKED, content="summary text")
 
     assert isinstance(result, ToolSuccess)
     slots = list((project_ctx.root / ".ayder" / "context").glob("auto-compact-*.json"))
@@ -339,130 +461,72 @@ def test_clear_creates_auto_compact_slot(project_ctx):
     assert payload["content"] == "summary text"
 
 
-def test_clear_sets_pending_compact_on_app(project_ctx):
-    fake_app = MagicMock(_agent_registry=None)
-    fake_app._pending_compact = None
-    fake_app.messages = [{"role": "user", "content": "x"}] * 5
+def test_clear_hands_in_the_summary(project_ctx):
+    """New interface: what the loop folds with once the batch has every result."""
+    result = _clear(project_ctx, *[ASKED] * 5, content="summary", keep_last_n=2)
 
-    result = context(
-        project_ctx=project_ctx,
-        action="clear",
-        content="summary",
-        keep_last_n=2,
-        app=fake_app,
-    )
-
-    assert isinstance(result, ToolSuccess)
-    assert fake_app._pending_compact["keep_last_n"] == 2
-    assert fake_app._pending_compact["summary_content"] == "summary"
-    assert fake_app._pending_compact["summary_name"].startswith("auto-compact-")
+    assert isinstance(result, SuppliedSummary)
+    assert (result.summary, result.keep) == ("summary", 2)
+    payload = json.loads(str(result))
+    assert (payload["messages_before"], payload["kept_last_n"]) == (5, 2)
+    assert payload["saved_as"].startswith("auto-compact-")
+    assert payload["recovery_slot"] == RECOVERY_SLOT_NAME
 
 
 def test_clear_uses_explicit_name_when_provided(project_ctx):
-    fake_app = MagicMock(_agent_registry=None, _pending_compact=None, messages=[])
-
-    context(
-        project_ctx=project_ctx,
-        action="clear",
-        name="my-checkpoint",
-        content="summary",
-        app=fake_app,
-    )
+    _clear(project_ctx, name="my-checkpoint", content="summary")
 
     assert (project_ctx.root / ".ayder" / "context" / "my-checkpoint.json").exists()
 
 
-def test_clear_requires_content(project_ctx):
-    fake_app = MagicMock()
-    fake_app._pending_compact = None
+def _no_slot_is_written(project_ctx) -> bool:
+    folder = project_ctx.root / ".ayder" / "context"
+    return not folder.exists() or not any(folder.iterdir())
 
-    result = context(project_ctx=project_ctx, action="clear", app=fake_app)
+
+def test_clear_requires_content(project_ctx):
+    result = _clear(project_ctx, ASKED)
 
     assert isinstance(result, ToolError)
     assert result.category == "validation"
-    # No side effects: pending_compact stays unset, no slot was written.
-    assert fake_app._pending_compact is None
-    ctx_dir = project_ctx.root / ".ayder" / "context"
-    assert not ctx_dir.exists() or not any(ctx_dir.iterdir())
+    assert _no_slot_is_written(project_ctx)
 
 
-def test_clear_requires_app(project_ctx):
+def test_clear_requires_a_running_conversation(project_ctx):
     result = context(project_ctx=project_ctx, action="clear", content="summary")
+
     assert isinstance(result, ToolError)
-    assert "tui session" in str(result).lower() or "app" in str(result).lower()
-    # No side effects: no slot file was written even though content was supplied.
-    ctx_dir = project_ctx.root / ".ayder" / "context"
-    assert not ctx_dir.exists() or not any(ctx_dir.iterdir())
+    assert "requires a running conversation" in result
+    assert _no_slot_is_written(project_ctx)
 
 
-def test_clear_writes_recovery_snapshot_with_live_messages(project_ctx):
-    """`context(action='clear')` must auto-save the conversation to
-    `latest-context-before-clear` BEFORE the deferred wipe so recovery is
-    possible without relying on the summary content alone."""
-    fake_app = MagicMock(_agent_registry=None)
-    fake_app._pending_compact = None
-    fake_app.messages = [
+def _recovered(project_ctx) -> dict:
+    # Exactly one recovery file: a later clear leaves no versioned predecessor.
+    [path] = (project_ctx.root / ".ayder" / "context").glob(f"{RECOVERY_SLOT_NAME}*")
+    return json.loads(json.loads(path.read_text())["content"])
+
+
+def test_recovery_snapshot_has_the_live_messages(project_ctx):
+    """Before a clear the conversation is saved to `latest-context-before-clear`, so recovery does
+    not rely on the summary alone."""
+    messages = [
         {"role": "system", "content": "You are Claude"},
         {"role": "user", "content": "do the smoke test"},
         {"role": "assistant", "content": "ok starting"},
     ]
 
-    result = context(
-        project_ctx=project_ctx,
-        action="clear",
-        content="LLM-supplied summary",
-        app=fake_app,
-    )
-    assert isinstance(result, ToolSuccess)
-    payload = json.loads(str(result))
-    assert payload["recovery_slot"] == "latest-context-before-clear"
+    assert snapshot_conversation_for_clear(project_ctx, messages) == RECOVERY_SLOT_NAME
 
-    recovery_path = project_ctx.root / ".ayder" / "context" / "latest-context-before-clear.json"
-    assert recovery_path.exists()
-    saved = json.loads(recovery_path.read_text())["content"]
-    snapshot = json.loads(saved)
+    snapshot = _recovered(project_ctx)
     assert snapshot["message_count"] == 3
-    roles = [m["role"] for m in snapshot["messages"]]
-    assert roles == ["system", "user", "assistant"]
-    assert "do the smoke test" in snapshot["messages"][1]["content"]
+    assert snapshot["messages"] == messages
 
 
-def test_clear_recovery_snapshot_overwrites_previous(project_ctx):
-    """A second clear must overwrite the recovery slot, not version it."""
-    fake_app = MagicMock(_agent_registry=None)
-    fake_app._pending_compact = None
-    fake_app.messages = [{"role": "user", "content": "first"}]
+def test_recovery_snapshot_overwrites_the_previous(project_ctx):
+    for content in ("first", "second"):
+        snapshot_conversation_for_clear(project_ctx, [{"role": "user", "content": content}])
 
-    context(project_ctx=project_ctx, action="clear", content="s1", app=fake_app)
-
-    fake_app.messages = [{"role": "user", "content": "second"}]
-    context(project_ctx=project_ctx, action="clear", content="s2", app=fake_app)
-
-    ctx_dir = project_ctx.root / ".ayder" / "context"
-    # Exactly ONE recovery file — no versioned predecessor for the recovery slot.
-    matches = list(ctx_dir.glob("latest-context-before-clear*"))
-    assert len(matches) == 1
-    snapshot = json.loads(json.loads(matches[0].read_text())["content"])
-    assert snapshot["messages"][-1]["content"] == "second"
-
-
-def test_clear_returns_projected_counts(project_ctx):
-    fake_app = MagicMock(_agent_registry=None)
-    fake_app._pending_compact = None
-    fake_app.messages = [{"role": "user", "content": "x"}] * 10
-
-    result = context(
-        project_ctx=project_ctx,
-        action="clear",
-        content="summary",
-        keep_last_n=3,
-        app=fake_app,
-    )
-    payload = json.loads(str(result))
-
-    assert payload["messages_before"] == 10
-    assert payload["kept_last_n"] == 3
-    assert payload["saved_as"].startswith("auto-compact-")
+    assert _recovered(project_ctx)["messages"][-1]["content"] == "second"
 
 
 def test_context_tool_is_registered():

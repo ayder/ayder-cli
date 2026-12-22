@@ -256,6 +256,32 @@ Run probe (method 1) or curl test A (method 2).
     → If unmatched: propagate (the retry layer will decide).
 ```
 
+## The context a model is loaded with
+
+ayder sends `num_ctx` only when the profile or the agent file sets
+`max_context_tokens`, and `num_predict` only for a `max_output_tokens`. Otherwise
+the server decides: `OLLAMA_CONTEXT_LENGTH`, or its own default, which can be as
+small as 4,096 tokens. Before the first request ayder asks `/api/ps` for the context
+the model is loaded with, and `/api/show` for the model's maximum if it is not
+loaded. After the first request it asks again, since that request loads the model.
+
+Requests carry `"truncate": false` and `"shift": false`, so Ollama refuses a prompt
+that is too long instead of dropping its beginning without a word. ayder's system
+prompt and tools can fill a small context alone, and then the first prompt is
+refused:
+
+```text
+Error: the request is too long for the model: <the server's reason>
+```
+
+Set `OLLAMA_CONTEXT_LENGTH` for the server, or `max_context_tokens` in the profile.
+`ollama ps` shows the context in use. The probe above sends neither the system
+prompt nor `num_ctx`, so its verdict does not depend on this.
+
+Ollama's MLX runner does not refuse a long prompt. There a conversation is kept
+within the context by the server's token counts alone, see
+[Context Management](../README.md#context-management).
+
 ## Currently-verified routing
 
 | Model / family | Verdict | Driver | Notes |

@@ -39,15 +39,42 @@ _ANTHROPIC_EVENTS: list[dict[str, Any]] = [
      "usage": {"output_tokens": 1}},
     {"type": "message_stop"},
 ]
-ANTHROPIC_SSE = "".join(
-    f"event: {e['type']}\ndata: {json.dumps(e)}\n\n" for e in _ANTHROPIC_EVENTS
-)
+
+
+def anthropic_model(**limits: Any) -> httpx.Response:
+    """The models endpoint's entry for model ``m``; a limit left out is not reported."""
+    return httpx.Response(200, json={
+        "type": "model", "id": "m", "display_name": "M", "lifecycle": "active",
+        "created_at": "2026-01-01T00:00:00Z", **limits,
+    })
+
+
+def anthropic_sse(*events: dict[str, Any]) -> str:
+    return "".join(
+        f"event: {e['type']}\ndata: {json.dumps(e, ensure_ascii=False)}\n\n" for e in events
+    )
 
 
 def stream_ok(driver: str) -> httpx.Response:
     """A complete one-reply ("ok") stream in ``driver``'s wire format."""
-    body = OPENAI_SSE if driver == "openai" else ANTHROPIC_SSE
+    body = OPENAI_SSE if driver == "openai" else anthropic_sse(*_ANTHROPIC_EVENTS)
     return httpx.Response(200, text=body, headers={"content-type": "text/event-stream"})
+
+
+def anthropic_call(name: str, arguments: dict) -> httpx.Response:
+    """A complete streamed reply that makes one tool call."""
+    start, *_, end = _ANTHROPIC_EVENTS
+    return httpx.Response(200, headers={"content-type": "text/event-stream"}, text=anthropic_sse(
+        start,
+        {"type": "content_block_start", "index": 0, "content_block": {
+            "type": "tool_use", "id": "toolu_1", "name": name, "input": {}}},
+        {"type": "content_block_delta", "index": 0, "delta": {
+            "type": "input_json_delta", "partial_json": json.dumps(arguments)}},
+        {"type": "content_block_stop", "index": 0},
+        {"type": "message_delta", "delta": {"stop_reason": "tool_use", "stop_sequence": None},
+         "usage": {"output_tokens": 1}},
+        end,
+    ))
 
 
 def status(code: int, body: dict | None = None, headers: dict | None = None) -> httpx.Response:

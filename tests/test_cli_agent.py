@@ -10,7 +10,8 @@ from ayder_cli.core import config
 from ayder_cli.providers import provider_orchestrator
 from tests.agents.test_catalog import CONFIG
 from tests.cli_harness import make_cli_env, process_hook_isolation
-from tests.tui.test_agent_visibility import CASES, setup_case, check_pair
+from tests.tui.test_agent_visibility import CASES, check_pair, owner_pair, setup_case
+from tests.conversations import history
 from tests.loops.turn_fakes import ScriptedProvider, chunk
 
 
@@ -37,6 +38,21 @@ def turn(env, monkeypatch, provider, *args, child=None, profiles=None):
     if profiles is not None:
         profiles.extend(call.args[0].provider for call in factory.call_args_list)
     return exc.value.code
+
+
+def runtimes(monkeypatch):
+    """The runtimes a turn makes for the session, in order."""
+    from ayder_cli import cli_runner
+
+    made = []
+    factory = cli_runner.create_runtime
+
+    def capture(**kwargs):
+        made.append(factory(**kwargs))
+        return made[-1]
+
+    monkeypatch.setattr(cli_runner, "create_runtime", capture)
+    return made
 
 
 def test_turn_restores_process_hooks(tmp_path, monkeypatch, default_sigint_handler):
@@ -138,36 +154,28 @@ def test_removed_agent_flag(tmp_path, monkeypatch, capsys):
 
 @pytest.mark.parametrize("case", CASES)
 def test_one_shot_agent_visibility(tmp_path, monkeypatch, case):
-    env, frozen = setup_case(tmp_path, monkeypatch, case)
+    env = setup_case(tmp_path, monkeypatch, case)
+    made = runtimes(monkeypatch)
     provider = ScriptedProvider([chunk("ok")])
     flags = []
     if case == "custom":
         (env.work / "custom.txt").write_text("CUSTOM_872")
         flags = ["--system-prompt", "custom.txt"]
     assert turn(env, monkeypatch, provider, *flags, "hello") == 0
-    prompt = provider.requests[0][0]["content"]
-    check_pair(*frozen[0], True)
-    check_pair(prompt, provider.schemas[0], True)
+    prompt, schemas = provider.requests[0][0]["content"], provider.schemas[0]
+    check_pair(prompt, schemas, True)
+    [rt] = made
+    assert owner_pair(rt, rt.tool_registry, rt.tool_tags) == (prompt, schemas)
     if case == "custom":
         assert prompt.startswith("CUSTOM_872")
 
 
 def test_one_shot_empty_registry_offers_pair(tmp_path, monkeypatch):
-    from ayder_cli import cli_runner
-
-    env, _ = setup_case(tmp_path, monkeypatch, "empty")
+    env = setup_case(tmp_path, monkeypatch, "empty")
     provider = ScriptedProvider([chunk("ok")])
-    registries = []
-    factory = cli_runner.create_runtime
-
-    def capture(**kwargs):
-        rt = factory(**kwargs)
-        registries.append(rt.tool_registry)
-        return rt
-
-    monkeypatch.setattr(cli_runner, "create_runtime", capture)
+    made = runtimes(monkeypatch)
     assert turn(env, monkeypatch, provider, "hello") == 0
-    assert {"agent", "create_agent"} <= set(registries[0].get_registered_tools())
+    assert {"agent", "create_agent"} <= set(made[0].tool_registry.get_registered_tools())
     check_pair(provider.requests[0][0]["content"], provider.schemas[0], True)
 
 
@@ -179,7 +187,7 @@ def test_task_offers_agent_without_files(tmp_path, monkeypatch, flags):
         TASK_EXECUTION_PROMPT_TEMPLATE,
     )
 
-    env, _ = setup_case(tmp_path, monkeypatch, "empty")
+    env = setup_case(tmp_path, monkeypatch, "empty")
     task = ".ayder/tasks/TASK-001-test.md"
     (env.work / task).parent.mkdir(parents=True)
     (env.work / task).write_text("# Test\n")
@@ -199,7 +207,7 @@ def test_task_offers_agent_without_files(tmp_path, monkeypatch, flags):
 def test_one_shot_provider_block_lasts_through_retry(tmp_path, monkeypatch):
     from tests.agents.test_integration import CALL_A, WAIT_A, calls, role
 
-    env, _ = setup_case(tmp_path, monkeypatch, "default")
+    env = setup_case(tmp_path, monkeypatch, "default")
     role(env.work / ".ayder/agents")
     main = ScriptedProvider(
         [calls(CALL_A)], [calls(WAIT_A)], [calls(CALL_A)], [chunk("ack")]
@@ -226,7 +234,7 @@ def test_one_shot_agent_permissions(tmp_path, monkeypatch, args, full):
         write,
     )
 
-    env, _ = setup_case(tmp_path, monkeypatch, "default")
+    env = setup_case(tmp_path, monkeypatch, "default")
     role(env.work / ".ayder/agents")
     task = env.work / ".ayder/tasks/TASK-001-test.md"
     task.parent.mkdir(parents=True)
@@ -248,7 +256,7 @@ def test_one_shot_agent_permissions(tmp_path, monkeypatch, args, full):
 def test_one_shot_main_still_approves(tmp_path, monkeypatch):
     from tests.agents.test_integration import calls, write
 
-    env, _ = setup_case(tmp_path, monkeypatch, "default")
+    env = setup_case(tmp_path, monkeypatch, "default")
     main = ScriptedProvider([calls(write("main"))], [chunk("ack")])
     assert turn(env, monkeypatch, main, "-r", "inspect") == 0
     assert (env.work / "main").read_text() == "mark"
@@ -278,7 +286,7 @@ def test_create_then_call_one_batch(tmp_path, monkeypatch, install_global_plugin
     )
 
     install_global_plugins()
-    env, _ = setup_case(tmp_path, monkeypatch, "default")
+    env = setup_case(tmp_path, monkeypatch, "default")
     fields = CREATION | dict(provider="remote", model="M-unknown", tools=["*"])
     main = ScriptedProvider(
         [calls(("create_agent", fields), CALL_A)], [calls(WAIT_A)], [chunk("ack")]
@@ -322,7 +330,7 @@ def test_one_shot_create_save(tmp_path, monkeypatch):
     from ayder_cli.agents.definition import AgentDefinition
     from tests.agents.test_integration import CREATION, calls, tool_results
 
-    env, _ = setup_case(tmp_path, monkeypatch, "default")
+    env = setup_case(tmp_path, monkeypatch, "default")
     main = ScriptedProvider(
         [calls(("create_agent", CREATION | {"save": True}))],
         [calls(("agent", {"action": "list"}))],
@@ -352,20 +360,20 @@ def resume_cli(sid):
 def test_resume_passes_agent_state(tmp_path, monkeypatch):
     from tests.core.test_session import AGENT_RECORD, DEFINITION, session_file
 
-    env, _ = setup_case(tmp_path, monkeypatch, "tag")
+    env = setup_case(tmp_path, monkeypatch, "tag")
     path = session_file(env.work, agent_contexts=[AGENT_RECORD], session_agents=[DEFINITION])
     with patch("ayder_cli.tui.run_tui") as launch:
         resume_cli(path.stem)
     opts = launch.call_args.kwargs
     assert opts.get("agent_contexts") and opts.get("session_agents")
-    assert opts["agent_contexts"][0].messages == AGENT_RECORD["messages"]
+    assert history(opts["agent_contexts"][0]) == AGENT_RECORD["messages"]
     assert opts["session_agents"][0].name == "a"
 
 
 def test_resume_rejects_bad_agent_section(tmp_path, monkeypatch, capsys):
     from tests.core.test_session import AGENT_RECORD, session_file
 
-    env, _ = setup_case(tmp_path, monkeypatch, "tag")
+    env = setup_case(tmp_path, monkeypatch, "tag")
     path = session_file(env.work, agent_contexts=[AGENT_RECORD, AGENT_RECORD])
     original = path.read_bytes()
     with patch("ayder_cli.tui.run_tui") as launch, pytest.raises(SystemExit) as exc:
@@ -381,7 +389,7 @@ def test_one_shot_kept_call_writes_no_session(tmp_path, monkeypatch, install_glo
     )
 
     install_global_plugins()
-    env, _ = setup_case(tmp_path, monkeypatch, "tag")
+    env = setup_case(tmp_path, monkeypatch, "tag")
     role(env.work / ".ayder/agents", KEPT)
     main = ScriptedProvider([calls(CALL_A)], [calls(WAIT_A)], [chunk("ack")])
     child = ScriptedProvider([chunk("done")])
@@ -395,7 +403,7 @@ def test_one_shot_kept_call_writes_no_session(tmp_path, monkeypatch, install_glo
 def test_resume_duplicate_context_branch(tmp_path, monkeypatch, capsys):
     from tests.core.test_session import AGENT_RECORD, session_file
 
-    env, _ = setup_case(tmp_path, monkeypatch, "tag")
+    env = setup_case(tmp_path, monkeypatch, "tag")
     other = dict(AGENT_RECORD, id="2345-bcde")
     path = session_file(env.work, agent_contexts=[AGENT_RECORD, other])
     original = path.read_bytes()
@@ -412,7 +420,7 @@ def test_one_shot_keeps_workspace_prompt_and_refusal(tmp_path, monkeypatch):
     from ayder_cli.prompts import ENVIRONMENT_PROMPT, ONE_SHOT_READING_RULE
     from tests.agents.test_integration import CALL_A, WAIT_A, calls, role, tool_results
 
-    env, _ = setup_case(tmp_path, monkeypatch, "default")
+    env = setup_case(tmp_path, monkeypatch, "default")
     role(env.work / ".ayder/agents")
     outside = tmp_path / "outside.txt"
     outside.write_text("private")
@@ -436,7 +444,7 @@ def test_one_shot_keeps_workspace_prompt_and_refusal(tmp_path, monkeypatch):
 def test_bad_added_directories_refuse_resume(tmp_path, monkeypatch, capsys, bad):
     from tests.core.test_session import session_file
 
-    env, _ = setup_case(tmp_path, monkeypatch, "tag")
+    env = setup_case(tmp_path, monkeypatch, "tag")
     path = session_file(env.work, added_directories=bad)
     before = path.read_bytes()
     with patch("ayder_cli.tui.run_tui") as launch:
@@ -484,15 +492,18 @@ def test_empty_project_create_and_call(tmp_path, monkeypatch, install_global_plu
 
     install_global_plugins()
     _packaged()
-    env, frozen = setup_case(tmp_path, monkeypatch, "empty")
+    env = setup_case(tmp_path, monkeypatch, "empty")
+    made = runtimes(monkeypatch)
     env.cfg.write_text(env.cfg.read_text().replace('["core","metadata"]', '["metadata"]'))
     main = ScriptedProvider(
         [calls(("create_agent", CREATION), CALL_A)], [calls(WAIT_A)], [chunk("ack")]
     )
     child = ScriptedProvider([chunk("review complete")])
     status = turn(env, monkeypatch, main, "inspect", child=child)
-    check_pair(*frozen[0], True)
-    check_pair(main.requests[0][0]["content"], main.schemas[0], True)
+    prompt, schemas = main.requests[0][0]["content"], main.schemas[0]
+    check_pair(prompt, schemas, True)
+    [rt] = made
+    assert owner_pair(rt, rt.tool_registry, rt.tool_tags) == (prompt, schemas)
     assert not {"bash", "read_file", "skill"} & offered(main)
     assert "### Skills" not in main.requests[0][0]["content"]
     assert status == 0

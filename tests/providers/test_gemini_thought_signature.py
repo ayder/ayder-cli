@@ -26,6 +26,7 @@ from ayder_cli.core.config import Config
 from ayder_cli.core.session import load_session, save_session
 from ayder_cli.providers.base import ToolCallDef
 from ayder_cli.providers.impl.gemini import GeminiProvider
+from tests.conversations import history
 from tests.loops.test_chat_loop_guards import _loop
 from tests.providers.test_gemini_function_calls import (
     _call,
@@ -217,9 +218,9 @@ def test_signature_round_trips_through_the_loop_a_saved_session_and_the_wire(tmp
     assert base64.urlsafe_b64decode(replayed[0]["thoughtSignature"]) == SIG
 
     sid = save_session(
-        loop.messages, root=tmp_path, session_id="sig", model="gemini-3-test", provider="google"
+        loop.conversation, root=tmp_path, session_id="sig", model="gemini-3-test", provider="google"
     )
-    resumed = load_session(sid, root=tmp_path).messages
+    resumed = history(load_session(sid, root=tmp_path))
     assert types.Part.model_validate(_function_call_part(resumed)).thought_signature == SIG
 
 

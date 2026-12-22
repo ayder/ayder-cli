@@ -46,6 +46,7 @@ num_ctx = 65536
     assert cfg.logging_file_enabled is False
     assert cfg.logging_file_path == "logs/ayder.log"
     assert cfg.model == "deepseek-chat"
+    assert (cfg.max_context_tokens, cfg.max_output_tokens) == (None, None)
 
 
 def test_invalid_driver_raises_descriptive_error():
@@ -88,6 +89,7 @@ driver = "anthropic"
 api_key = "sk-ant"
 model = "claude-sonnet-4-5-20250929"
 num_ctx = 8192
+max_output_tokens = 4096
 """,
         encoding="utf-8",
     )
@@ -99,6 +101,7 @@ num_ctx = 8192
     assert cfg.driver == "anthropic"
     assert cfg.api_key == "sk-ant"
     assert cfg.model == "claude-sonnet-4-5-20250929"
+    assert (cfg.max_context_tokens, cfg.max_output_tokens) == (None, 4096)
 
 
 def test_set_config_path_redirects_load_config(tmp_path, monkeypatch):

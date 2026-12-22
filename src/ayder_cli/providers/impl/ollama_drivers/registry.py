@@ -46,6 +46,10 @@ class DriverRegistry:
                     drivers.append(attr())
         return drivers
 
+    def peek(self, model: str) -> ChatDriver | None:
+        """The driver ``model`` was resolved to, or None before that. Asks nobody."""
+        return self._cache.get(model)
+
     async def resolve(self, model: str, override: str | None = None) -> ChatDriver:
         """Resolve the best driver for a model."""
         if override and override in self._by_name:

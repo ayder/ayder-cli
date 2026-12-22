@@ -10,10 +10,13 @@ import json
 import re
 from datetime import datetime
 from pathlib import Path
-from typing import Any
+from typing import Any, Callable
 
+from ayder_cli.context.budget import Reading
+from ayder_cli.context.conversation import Snapshot
+from ayder_cli.context.facts import Limits, Usage
 from ayder_cli.core.context import PathOutsideSandboxError, ProjectContext
-from ayder_cli.core.result import ToolError, ToolSuccess
+from ayder_cli.core.result import SuppliedSummary, ToolError, ToolSuccess
 from ayder_cli.log import get_logger
 
 logger = get_logger("context")
@@ -65,8 +68,8 @@ def context(
     content: str | None = None,
     overwrite: bool = False,
     keep_last_n: int = 0,
-    context_manager: Any = None,
-    app: Any = None,
+    read_facts: Callable[[], Any] | None = None,
+    read_conversation: Callable[[], Snapshot] | None = None,
 ) -> str:
     if not action:
         return ToolError("action is required", "validation")
@@ -78,7 +81,7 @@ def context(
     try:
         return _dispatch(
             project_ctx, action, name, content, overwrite, keep_last_n,
-            context_manager, app,
+            read_facts, read_conversation,
         )
     except PathOutsideSandboxError as exc:
         # An unconfined context dir or slot (e.g. a symlink leaving the project).
@@ -94,8 +97,8 @@ def _dispatch(
     content: str | None,
     overwrite: bool,
     keep_last_n: int,
-    context_manager: Any,
-    app: Any,
+    read_facts: Callable[[], Any] | None,
+    read_conversation: Callable[[], Snapshot] | None,
 ) -> str:
     if action == "save":
         return _save(project_ctx, name, content, overwrite)
@@ -104,9 +107,9 @@ def _dispatch(
     if action == "list":
         return _list(project_ctx)
     if action == "stats":
-        return _stats(project_ctx, context_manager)
+        return _stats(project_ctx, read_facts)
     if action == "clear":
-        return _clear(project_ctx, name, content, keep_last_n, app)
+        return _clear(project_ctx, name, content, keep_last_n, read_conversation)
 
     return ToolError(f"unhandled action {action!r}", "execution")
 
@@ -237,47 +240,59 @@ def _list(project_ctx: ProjectContext) -> str:
     return ToolSuccess(json.dumps(entries, indent=2))
 
 
-def _stats(project_ctx: ProjectContext, context_manager: Any) -> str:
-    if context_manager is None:
-        return ToolError(
-            "stats requires an active context_manager (none injected)",
-            "execution",
-        )
+def _reply_figures(reply: Usage | None) -> dict[str, Any] | None:
+    """What the server counted for the last reply; null where it did not say."""
+    if reply is None:
+        return None
+    return {
+        "prompt_tokens": reply.prompt_tokens,
+        "cached_tokens": reply.cached_tokens,
+        "completion_tokens": reply.completion_tokens,
+        "reasoning_tokens": reply.reasoning_tokens,
+        "stop": reply.stop.value if reply.stop else None,
+    }
 
-    stats = context_manager.get_stats()
 
-    cache_state = "n/a"
-    cache_hit_ratio = None
-    monitor = getattr(context_manager, "_cache_monitor", None)
-    if monitor is not None:
-        last = getattr(monitor, "last_status", None)
-        if last is not None:
-            cache_state = last.state
-            cache_hit_ratio = last.hit_ratio
+def _summary_figures(usage: Usage | None) -> dict[str, Any] | None:
+    """What the last summary cost; null where no request was made for it."""
+    if usage is None:
+        return None
+    return {"prompt_tokens": usage.prompt_tokens, "cached_tokens": usage.cached_tokens}
 
+
+def _limit_figures(limits: Limits) -> dict[str, Any]:
+    return {
+        "window": limits.window,
+        "max_input": limits.max_input,
+        "max_output": limits.max_output,
+        "source": dict(limits.source),
+    }
+
+
+def _stats(project_ctx: ProjectContext, read_facts: Callable[[], Reading] | None) -> str:
+    # One reading for the whole answer.
+    now = read_facts() if read_facts is not None else Reading()
     payload = {
-        "total_tokens": stats.total_tokens,
-        "available_tokens": stats.available_tokens,
-        "utilization_percent": stats.utilization_percent,
-        "message_count": stats.message_count,
-        "compaction_count": stats.compaction_count,
-        "messages_compacted": stats.messages_compacted,
-        "cache_state": cache_state,
-        "cache_hit_ratio": cache_hit_ratio,
+        "message_count": now.messages,
         "saved_contexts_count": len(_current_slot_names(_get_context_dir(project_ctx))),
+        "last_reply": _reply_figures(now.reply),
+        "limits": _limit_figures(now.limits),
+        "reply_room": {"tokens": now.room, "source": now.room_source},
+        "compactions": now.compactions,
+        "last_summary": _summary_figures(now.summary),
     }
     return ToolSuccess(json.dumps(payload, indent=2))
 
 
 def snapshot_conversation_for_clear(
     project_ctx: ProjectContext,
-    app: Any,
+    messages: list[dict[str, Any]],
 ) -> str | None:
-    """Snapshot the current conversation to the recovery slot.
+    """Snapshot the conversation to the recovery slot.
 
-    Called by both ``do_clear`` (slash command) and ``_clear`` (tool action)
-    BEFORE wiping ``app.messages``, so the user/LLM can recover what was
-    cleared by loading slot ``latest-context-before-clear``.
+    Called before ``/clear`` and before a summary the model hands in takes the
+    place of ``messages``, so that they can be recovered by loading slot
+    ``latest-context-before-clear``.
 
     The snapshot caps total messages at the most recent
     ``_RECOVERY_MESSAGE_CAP`` and truncates any single message body over
@@ -288,9 +303,6 @@ def snapshot_conversation_for_clear(
     Returns the slot name on success, ``None`` on failure (failure is
     non-fatal — the clear path continues regardless).
     """
-    if app is None:
-        return None
-    messages = getattr(app, "messages", None)
     if not messages:
         return None
 
@@ -342,54 +354,25 @@ def _clear(
     name: str | None,
     content: str | None,
     keep_last_n: int,
-    app: Any,
+    read_conversation: Callable[[], Snapshot] | None,
 ) -> str:
     if content is None or content == "":
         return ToolError("content (summary text) is required for clear", "validation")
-    if app is None:
-        return ToolError(
-            "clear requires a running TUI session (no app handle)",
-            "execution",
-        )
-
-    registry = getattr(app, "_agent_registry", None)
-    checkpoint = None
-    if registry is not None:
-        from ayder_cli.agents.registry import RegistryLoopTimeout
-
-        try:
-            checkpoint, names = registry._on_loop(registry.compaction_check)
-        except RegistryLoopTimeout as exc:
-            return ToolError(f"Cannot compact. {exc}", "execution")
-        if names:
-            return ToolError(
-                f"Cannot compact. Busy agents: {', '.join(names)}.", "execution"
-            )
+    if read_conversation is None:
+        return ToolError("clear requires a running conversation", "execution")
 
     slot_name = name or f"auto-compact-{_iso_dashed_timestamp()}"
     save_result = _save(project_ctx, slot_name, content, overwrite=False)
     if isinstance(save_result, ToolError):
         return save_result
 
-    # Auto-snapshot the live conversation BEFORE the deferred wipe runs so
-    # the LLM can recover by loading `latest-context-before-clear` after the
-    # next iteration. Failure here is non-fatal — the clear still proceeds.
-    recovery_slot = snapshot_conversation_for_clear(project_ctx, app)
-
     kept = max(0, int(keep_last_n))
-    messages_before = len(getattr(app, "messages", []))
-    app._pending_compact = {
-        "summary_name": slot_name,
-        "dispatch_checkpoint": checkpoint,
-        "summary_content": content,
-        "keep_last_n": kept,
-    }
-
+    now = read_conversation()
     payload = {
-        "messages_before": messages_before,
+        "messages_before": len(now),
         "kept_last_n": kept,
         "saved_as": slot_name,
-        "recovery_slot": recovery_slot,
-        "status": "pending - will be applied at next chat-loop iteration",
+        "recovery_slot": RECOVERY_SLOT_NAME,
+        "status": "pending - the summary takes effect once every call of this batch has its result",
     }
-    return ToolSuccess(json.dumps(payload, indent=2))
+    return SuppliedSummary(json.dumps(payload, indent=2), content, kept)

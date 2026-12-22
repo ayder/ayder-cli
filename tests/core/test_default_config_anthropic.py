@@ -19,11 +19,8 @@ def test_first_run_anthropic_profile(tmp_path, monkeypatch):
         "driver": "anthropic",
         "api_key": "",
         "model": "claude-sonnet-5-5",
-        "num_ctx": 200000,
     }
 
 
 def test_claude_preset_matches():
-    preset = PRESETS["anthropic"]
-
-    assert (preset.model, preset.num_ctx) == ("claude-sonnet-5-5", 200000)
+    assert PRESETS["anthropic"].model == "claude-sonnet-5-5"

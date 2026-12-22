@@ -30,6 +30,7 @@ from concurrent.futures import ThreadPoolExecutor
 
 from loguru import logger
 
+from tests.conversations import history
 from tests.loops.turn_fakes import (
     PARK_TIMEOUT,
     HeldRegistry,
@@ -533,9 +534,9 @@ def test_the_text_a_refused_item_is_finished_with_is_the_refusal_the_history_hol
     """Preservation: the status is added; the text is what it was, and it is the text in history."""
     loop = _a_refused_call_whose_running_preview_raises(delta("c1", "read_file", "{}"), start_number=2)
 
-    history = [m["content"] for m in loop.messages if m["role"] == "tool"]
-    assert history == [_text_of(loop, "c1")]
-    assert history[0].startswith("Error: tool call 'read_file' has missing required arguments")
+    results = [m["content"] for m in history(loop) if m["role"] == "tool"]
+    assert results == [_text_of(loop, "c1")]
+    assert results[0].startswith("Error: tool call 'read_file' has missing required arguments")
 
 
 def test_every_refusal_stays_a_plain_tool_message_in_history(probe_tool):
@@ -559,6 +560,6 @@ def test_every_refusal_stays_a_plain_tool_message_in_history(probe_tool):
     loop = make_loop(provider, callbacks=callbacks, permissions={"r"})
     run_turn(loop)
 
-    tool_messages = [m for m in loop.messages if m["role"] == "tool"]
+    tool_messages = [m for m in history(loop) if m["role"] == "tool"]
     assert [sorted(m) for m in tool_messages] == [["content", "name", "role", "tool_call_id"]] * 4
     assert [type(m["content"]) for m in tool_messages] == [str] * 4

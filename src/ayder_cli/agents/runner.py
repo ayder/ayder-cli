@@ -8,17 +8,26 @@ from __future__ import annotations
 
 import asyncio
 import re
+from collections.abc import Awaitable
 from dataclasses import dataclass
 from datetime import datetime
-from typing import Any, Callable
+from typing import TYPE_CHECKING, Any, Callable
 
 from ayder_cli.agents.callbacks import AgentCallbacks
 from ayder_cli.agents.contexts import LiveContext
 from ayder_cli.agents.definition import AgentDefinition
-from ayder_cli.application.runtime_factory import SessionTags, create_agent_runtime
+from ayder_cli.application.runtime_factory import (
+    RuntimeComponents,
+    SessionTags,
+    create_agent_runtime,
+)
+from ayder_cli.context.compaction import Compaction
 from ayder_cli.log import get_logger
 from ayder_cli.providers import ProviderUnavailableError
-from ayder_cli.loops.chat_loop import ChatLoop, ChatLoopConfig
+from ayder_cli.loops.chat_loop import CONTEXT_OVERFLOW, ChatLoop, ChatLoopConfig
+
+if TYPE_CHECKING:
+    from ayder_cli.agents.tool import OutcomeRecorder
 
 logger = get_logger("agent")
 
@@ -148,6 +157,75 @@ class AgentRunner:
             timestamp=datetime.now().strftime("%Y%m%d-%H%M%S"), error=error,
         )
 
+    def _prepared(
+        self, callbacks: AgentCallbacks, report: OutcomeRecorder | None = None
+    ) -> tuple[RuntimeComponents, ChatLoop]:
+        """The agent as its file and its profile describe it now, on its conversation: its model,
+        prompt, tools, options and limits."""
+        rt = create_agent_runtime(
+            outcome_recorder=report,
+            context=self._context,
+            worktree=self._worktree,
+            agent_config=self._agent_config,
+            parent_config=self._parent_config,
+            project_ctx=self._project_ctx,
+            process_manager=self._process_manager,
+            permissions=self._permissions,
+            session_tags=self._session_tags,
+        )
+        loop = ChatLoop(
+            llm=rt.llm_provider,
+            registry=rt.tool_registry,
+            conversation=rt.conversation,
+            config=ChatLoopConfig(
+                model=rt.config.model,
+                provider=rt.config.provider,
+                max_context_tokens=rt.config.max_context_tokens,
+                max_output_tokens=rt.config.max_output_tokens,
+                stop_sequences=list(rt.config.stop_sequences) if rt.config.stop_sequences else [],
+                permissions=self._permissions,
+                tool_tags=rt.tool_tags,
+                agent_permissions=self._read_permissions,
+                record_denial=self._record_denial,
+                track_tool=self._track_tool,
+                max_iterations=self._agent_config.max_iterations or 0,
+                session_id=self._session_id,
+                run_id=self.run_id,
+            ),
+            callbacks=callbacks,
+        )
+        # Asked as the work starts, and after each compaction.
+        loop.context.changed = lambda: self._count(loop)
+        return rt, loop
+
+    def _count(self, loop: ChatLoop) -> None:
+        """Have the driver say how long the kept conversation is, while there is one."""
+        if self._context:
+            view = loop.conversation.snapshot.view()
+            self._context.history.count(view, loop.request_chars(view))
+
+    def compact(
+        self, stopped: Callable[[], bool], recheck: Callable[[], Awaitable[None]]
+    ) -> Awaitable[Compaction]:
+        """Fold the kept conversation as this agent's next run would find it. The conversation is
+        made ready for the agent right here; the rest is done by what this returns. ``stopped``
+        says that it is not wanted any more, and ``recheck`` comes before that after each wait. It
+        is no run: there is no task, and the conversation keeps its last author."""
+        rt, loop = self._prepared(
+            AgentCallbacks(self.agent_name, self.run_id, self._cancel_event, stopped=stopped)
+        )
+        loop.context.run_id = None  # in the log, too
+        loop.context.recheck = recheck
+
+        async def compacting() -> Compaction:
+            try:
+                async with loop.session_facts(rt.config):
+                    return await loop.compact()
+            finally:
+                self._count(loop)
+
+        return compacting()
+
     async def run(self, task: str) -> AgentRunOutcome:
         """Execute the agent task and return an AgentRunOutcome."""
         self.status = "running"
@@ -162,69 +240,35 @@ class AgentRunner:
             from ayder_cli.agents.tool import OutcomeRecorder
 
             report = OutcomeRecorder()
-            rt = create_agent_runtime(
-                outcome_recorder=report,
-                context=self._context,
-                worktree=self._worktree,
-                agent_config=self._agent_config,
-                parent_config=self._parent_config,
-                project_ctx=self._project_ctx,
-                process_manager=self._process_manager,
-                permissions=self._permissions,
-                session_tags=self._session_tags,
-            )
-
             callbacks = AgentCallbacks(
                 agent_name=self.agent_name,
                 run_id=self.run_id,
                 cancel_event=self._cancel_event,
                 on_progress=self._on_progress,
             )
-
-            messages = self._context.history.messages if self._context else []
-            system = {"role": "system", "content": rt.system_prompt}
-            if messages:
-                messages[0] = system
-            else:
-                messages.append(system)
-            turn_start = len(messages)
-            user_turn = task
+            rt, chat_loop = self._prepared(callbacks, report)
+            conversation = rt.conversation
+            turn_start = len(conversation.snapshot)
+            author = ""
             if self._context:
                 previous = self._context.history.last_agent
                 if previous and previous != self.agent_name:
-                    user_turn = (
+                    author = (
                         f"You are {self.agent_name}. The preceding assistant turns "
-                        f"were written by {previous}.\n{task}"
+                        f"were written by {previous}.\n"
                     )
-            messages.append({"role": "user", "content": user_turn})
-            if self._context:
                 self._context.history.last_agent = self.agent_name
-
-            loop_config = ChatLoopConfig(
-                model=rt.config.model,
-                provider=rt.config.provider,
-                num_ctx=rt.config.num_ctx,
-                max_output_tokens=rt.config.max_output_tokens,
-                stop_sequences=list(rt.config.stop_sequences) if rt.config.stop_sequences else [],
-                permissions=self._permissions,
-                tool_tags=rt.tool_tags,
-                agent_permissions=self._read_permissions,
-                record_denial=self._record_denial,
-                track_tool=self._track_tool,
-                max_history=rt.config.max_history_messages,
-                max_iterations=self._agent_config.max_iterations or 0,
-                session_id=self._session_id,
-                run_id=self.run_id,
+            conversation.append(
+                {"role": "user", "content": author + task},
+                request=(len(author), len(author) + len(task)),
             )
 
-            chat_loop = ChatLoop(
-                llm=rt.llm_provider,
-                registry=rt.tool_registry,
-                messages=messages,
-                config=loop_config,
-                callbacks=callbacks,
-                context_manager=rt.context_manager,
-            )
+            def answers(start: int = turn_start) -> str:
+                """The deliverable among the messages from ``start`` on."""
+                return self._final_message([m for _, m in conversation.snapshot.read(start)])
+
+            def last_answer() -> str:
+                return answers(len(conversation.snapshot) - 1)
 
             woken = False  # the turn was cancelled by cancel(), or cancel() beat the deadline
             # The turn runs in a task of its own. cancel() wakes that task, not this one, and a
@@ -232,15 +276,16 @@ class AgentRunner:
             # parent's, is then the only thing that raises its count above what it was at entry.
             awaiting = asyncio.current_task()
             cancels_at_entry = awaiting.cancelling() if awaiting is not None else 0
-            turn = asyncio.ensure_future(chat_loop.run())
-            self._turn_task = turn
             try:
-                await asyncio.wait_for(turn, timeout=self._timeout)
+                async with chat_loop.session_facts(rt.config):
+                    turn = asyncio.ensure_future(chat_loop.run())
+                    self._turn_task = turn
+                    await asyncio.wait_for(turn, timeout=self._timeout)
             except asyncio.TimeoutError:
                 if not self._cancelled:
                     self._cancel_event.set()
                     self.status = "timeout"
-                    content = self._final_message(messages[turn_start:]) or "Agent timed out before producing output."
+                    content = answers() or "Agent timed out before producing output."
                     err = (
                         f"Agent FAILED because it exceeded its {self._timeout}s timeout before "
                         f"finishing (not an error in the work, and any partial output above is "
@@ -262,6 +307,7 @@ class AgentRunner:
                 woken = True
             finally:
                 self._turn_task = None
+                self._count(chat_loop)
 
             outcome: Any = getattr(chat_loop, "outcome", None)
             turn_status = getattr(outcome, "status", None)
@@ -272,7 +318,7 @@ class AgentRunner:
                 logger.info(
                     "run cancelled: agent='{}' run_id={}", self.agent_name, self.run_id,
                 )
-                content = self._final_message(messages[turn_start:]) or "Agent cancelled before finishing."
+                content = answers() or "Agent cancelled before finishing."
                 err = "Agent cancelled by request."
                 return AgentRunOutcome(
                     "cancelled", content, err, self._persist_note(task, "cancelled", content, err)
@@ -283,9 +329,7 @@ class AgentRunner:
                 err = report.reason
                 if turn_status == "failed" and outcome.message:
                     err += "\n" + outcome.message
-                content = (
-                    "" if turn_status == "failed" else self._final_message(messages[-1:])
-                )
+                content = "" if turn_status == "failed" else last_answer()
                 return AgentRunOutcome(
                     report.status, content, err,
                     self._persist_note(task, report.status, content, err),
@@ -295,18 +339,19 @@ class AgentRunner:
             if turn_status == "failed":
                 self.status = "error"
                 err = outcome.message or ""
-                logger.error(
-                    "run failed (turn outcome): agent='{}' run_id={} error_chars={}",
-                    self.agent_name, self.run_id, len(err),
-                )
-                content = self._final_message(messages[turn_start:])
+                if outcome.stage != CONTEXT_OVERFLOW:  # the loop has logged that one
+                    logger.error(
+                        "run failed (turn outcome): agent='{}' run_id={} error_chars={}",
+                        self.agent_name, self.run_id, len(err),
+                    )
+                content = answers()
                 return AgentRunOutcome(
                     "error", content, err, self._persist_note(task, "error", content, err),
                     "provider" if outcome.stage == "llm" else "run",
                 )
 
             # A blank final must not resurrect prose from an earlier tool call.
-            content = self._final_message(messages[-1:])
+            content = last_answer()
             if self._is_vacuous(content):
                 self.status = "error"
                 err = "Agent produced no deliverable (empty or echo-only response)."

@@ -7,6 +7,8 @@ from logging_gates import BATCHES, collect, resolve  # noqa: E402
 
 from ayder_cli.loops.chat_loop import ChatLoop, ChatLoopConfig
 
+from tests.conversations import conversation
+
 pytestmark = pytest.mark.anyio
 
 
@@ -54,8 +56,8 @@ def _loop(content="Hello", *, verbose=False, history=1):
     return ChatLoop(
         llm=_Provider(content),
         registry=MagicMock(get_schemas=MagicMock(return_value=[])),
-        messages=[{"role": "system", "content": "s"}]
-                 + [{"role": "user", "content": f"m{i}"} for i in range(history)],
+        conversation=conversation([{"role": "system", "content": "s"}]
+                 + [{"role": "user", "content": f"m{i}"} for i in range(history)]),
         config=cfg,
         callbacks=_Callbacks(),
     )
@@ -99,18 +101,6 @@ async def test_no_error_records_on_the_happy_path(loguru_caplog):
     assert loguru_caplog.at_level("ERROR").messages == []
 
 
-def test_context_record_is_debug_on_the_production_path(loguru_caplog):
-    """`Context[...]` fires once per turn -> DEBUG, not INFO."""
-    from ayder_cli.core.ollama_context_manager import OllamaContextManager
-    mgr = OllamaContextManager(provisional_context_length=262144, model="m")
-    mgr.update_from_response({"prompt_tokens": 100, "completion_tokens": 5})
-    hits = [r for r in loguru_caplog.records if r["message"].startswith("Context[")]
-    assert hits, "context record never emitted"
-    assert hits[0]["level"].name == "DEBUG"
-    assert "%%" not in hits[0]["message"]
-    assert hits[0]["message"].count("%") == 1      # the utilisation sign only
-
-
 # --- AST assertion: supplements the production tests, never replaces them ---
 
 EXPECTED = {
@@ -120,8 +110,6 @@ EXPECTED = {
     "loops/chat_loop.py :: ChatLoop._execute_tool_calls :: Appending Tool Error": "trace",
     "loops/chat_loop.py :: ChatLoop.run :: LLM returned empty response": "error",
     "loops/chat_loop.py :: ChatLoop._execute_tool_calls :: Tool '{}' called with missing args": "warning",
-    "core/ollama_context_manager.py :: OllamaContextManager.update_from_response :: Context[{}]:": "debug",
-    "core/default_context_manager.py :: DefaultContextManager.__init__ :: Context budget: could not read": "warning",
 }
 
 

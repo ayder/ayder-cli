@@ -3,14 +3,41 @@ GLM Native Provider implementation using ZhipuAI SDK.
 """
 
 import asyncio
+import copy
+from functools import partial
 from typing import Any, AsyncGenerator, Dict, List, Optional
 
+from ayder_cli.context.facts import ContextOverflow
 from ayder_cli.core.config import Config
 from ayder_cli.providers.base import (
+    CHAT_COMPLETION_STOPS,
     AIProvider,
     NormalizedStreamChunk,
+    RequestFacts,
     ToolCallDef,
+    field_at,
+    length_refusals,
+    read_chat_completion,
 )
+
+_PROMPT_TOO_LONG = "1261"
+
+
+def _length_refusal(exc: Any, request_chars: int) -> Optional[ContextOverflow]:
+    """An SDK error as a refusal for length, or None when it is any other error."""
+    # An error event carries its body; an HTTP error carries the response it came in.
+    body = getattr(exc, "json_data", None)
+    if response := getattr(exc, "response", None):
+        try:
+            body = response.json()
+        except ValueError:
+            return None
+    error = field_at(body, "error") or body
+    if str(field_at(error, "code")) != _PROMPT_TOO_LONG:
+        return None
+    return ContextOverflow(
+        str(field_at(error, "message") or exc), request_chars=request_chars
+    )
 
 
 class GLMNativeProvider(AIProvider):
@@ -35,15 +62,25 @@ class GLMNativeProvider(AIProvider):
         verbose: bool = False,
     ) -> NormalizedStreamChunk:
         
-        # GLM-5/4 support OpenAI-like tools parameter
-        response = await asyncio.to_thread(
-            self.client.chat.completions.create,
-            model=model,
-            messages=messages,
-            tools=tools,
-            stream=False,
-        )
-        return self._normalize_response(response)
+        from zhipuai import ZhipuAIError
+
+        # The SDK reads its arguments in a worker thread: it gets a copy of its own.
+        messages, tools = copy.deepcopy(messages), copy.deepcopy(tools)
+        request_chars = self.request_chars(model, messages, tools, options)
+        with length_refusals(ZhipuAIError, partial(_length_refusal, request_chars=request_chars)):
+            # GLM-5/4 support OpenAI-like tools parameter
+            response = await asyncio.to_thread(
+                self.client.chat.completions.create,
+                model=model,
+                messages=messages,
+                tools=tools,
+                stream=False,
+            )
+        reply = self._normalize_response(response)
+        facts = RequestFacts(CHAT_COMPLETION_STOPS, request_chars)
+        read_chat_completion(facts, response, reply.tool_calls)
+        reply.facts = facts.usage()
+        return reply
 
     async def stream_with_tools(
         self,
@@ -54,16 +91,26 @@ class GLMNativeProvider(AIProvider):
         verbose: bool = False,
     ) -> AsyncGenerator[NormalizedStreamChunk, None]:
         
-        response_stream = await asyncio.to_thread(
-            self.client.chat.completions.create,
-            model=model,
-            messages=messages,
-            tools=tools,
-            stream=True,
-        )
+        from zhipuai import ZhipuAIError
 
-        for chunk in response_stream:
-            yield self._normalize_chunk(chunk)
+        messages, tools = copy.deepcopy(messages), copy.deepcopy(tools)
+        request_chars = self.request_chars(model, messages, tools, options)
+        facts = RequestFacts(CHAT_COMPLETION_STOPS, request_chars)
+        with length_refusals(ZhipuAIError, partial(_length_refusal, request_chars=request_chars)):
+            response_stream = await asyncio.to_thread(
+                self.client.chat.completions.create,
+                model=model,
+                messages=messages,
+                tools=tools,
+                stream=True,
+            )
+
+            for chunk in response_stream:
+                normalized = self._normalize_chunk(chunk)
+                read_chat_completion(facts, chunk, normalized.tool_calls)
+                yield normalized
+        # The usage comes after the stop, on an event without choices.
+        yield NormalizedStreamChunk(facts=facts.usage())
 
     def _normalize_response(self, response: Any) -> NormalizedStreamChunk:
         msg = response.choices[0].message

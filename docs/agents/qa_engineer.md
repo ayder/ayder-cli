@@ -2,7 +2,6 @@
 provider = "ollama_cloud"
 model = "minimax-m3:cloud"
 temperature = 0.2
-max_output_tokens = 8192
 deny_tools = ["task"]
 ---
 You are the QA Engineer — you build and run the test/QA suite.

@@ -11,45 +11,15 @@ read_file calls carrying bash and task payloads.
 """
 
 import asyncio
-from types import SimpleNamespace
-
-import pytest
 
 from ayder_cli.providers.impl.ollama import OllamaProvider
+from tests.providers.ollama_http import OllamaServer, call, event, stream
 
 
-def _tc(name, arguments):
-    return SimpleNamespace(function=SimpleNamespace(name=name, arguments=arguments))
-
-
-def _chunk(tool_calls=None, content="", done=False):
-    return SimpleNamespace(
-        message=SimpleNamespace(content=content, thinking="", tool_calls=tool_calls),
-        done=done,
-        prompt_eval_count=0, eval_count=0, prompt_eval_duration=0,
-        eval_duration=0, load_duration=0,
-    )
-
-
-class _FakeClient:
-    """Replays the shape the live probe observed: one complete call per chunk."""
-
-    def __init__(self, chunks):
-        self._chunks = chunks
-
-    async def chat(self, **kwargs):
-        chunks = self._chunks
-
-        async def gen():
-            for c in chunks:
-                yield c
-
-        return gen()
-
-
-def _provider(chunks):
+def _provider(*events):
+    """Replays the shape the live probe observed: one complete call per event."""
     provider = OllamaProvider.__new__(OllamaProvider)
-    provider._client = _FakeClient(chunks)
+    provider._client = OllamaServer(stream(*events)).client()
     return provider
 
 
@@ -62,12 +32,11 @@ async def _collect(provider):
 
 
 def test_parallel_calls_streamed_one_per_chunk_get_distinct_ids():
-    chunks = [
-        _chunk([_tc("read_file", '{"file_path": "/etc/hostname"}')]),
-        _chunk([_tc("bash", '{"command": "echo hello"}')]),
-        _chunk([_tc("task", '{"action": "create"}')], done=True),
-    ]
-    seen = asyncio.run(_collect(_provider(chunks)))
+    seen = asyncio.run(_collect(_provider(
+        event(calls=[call("read_file", {"file_path": "/etc/hostname"})]),
+        event(calls=[call("bash", {"command": "echo hello"})]),
+        event(calls=[call("task", {"action": "create"})], done=True),
+    )))
 
     assert [s[1] for s in seen] == ["read_file", "bash", "task"]
     ids = [s[0] for s in seen]
@@ -75,11 +44,10 @@ def test_parallel_calls_streamed_one_per_chunk_get_distinct_ids():
 
 
 def test_multiple_calls_inside_one_chunk_also_get_distinct_ids():
-    chunks = [
-        _chunk([_tc("read_file", "{}"), _tc("bash", "{}")]),
-        _chunk([_tc("task", "{}")], done=True),
-    ]
-    seen = asyncio.run(_collect(_provider(chunks)))
+    seen = asyncio.run(_collect(_provider(
+        event(calls=[call("read_file", {}), call("bash", {})]),
+        event(calls=[call("task", {})], done=True),
+    )))
 
     ids = [s[0] for s in seen]
     assert len(set(ids)) == 3, f"ids collided: {ids}"
@@ -87,6 +55,7 @@ def test_multiple_calls_inside_one_chunk_also_get_distinct_ids():
 
 def test_ids_are_stable_within_a_single_call():
     """A lone tool call keeps a simple id — no behaviour change for the common case."""
-    chunks = [_chunk([_tc("read_file", '{"file_path": "x"}')], done=True)]
-    seen = asyncio.run(_collect(_provider(chunks)))
+    seen = asyncio.run(_collect(_provider(
+        event(calls=[call("read_file", {"file_path": "x"})], done=True)
+    )))
     assert len(seen) == 1

@@ -2,22 +2,83 @@
 Claude Provider implementation using AsyncAnthropic.
 """
 
+import copy
 import json
+import re
+from collections.abc import Awaitable, Callable
+from contextlib import aclosing
+from functools import partial
 from typing import Any, AsyncGenerator, Dict, List, Optional
 
+from ayder_cli.context.facts import UNKNOWN_LIMITS, ContextOverflow, Limits, Stop
 from ayder_cli.core.config import Config
 from ayder_cli.log import get_logger
 from ayder_cli.providers.base import (
     AIProvider,
     NormalizedStreamChunk,
+    PreparedDriver,
+    RequestFacts,
     ToolCallDef,
+    field_at,
+    length_refusals,
+    rendered_chars,
+    reported_int,
+    served_limits,
 )
+from ayder_cli.providers.facts_session import request_limits
 
 logger = get_logger("llm")
 
+_STOPS = {
+    "end_turn": Stop.END,
+    "stop_sequence": Stop.END,
+    "tool_use": Stop.TOOL_CALLS,
+    "max_tokens": Stop.OUTPUT_CAP,
+    "model_context_window_exceeded": Stop.WINDOW,
+}
+_TOO_LONG = re.compile(r"prompt is too long(?:: (\d+) tokens > (\d+) maximum)?")
 
-class ClaudeProvider(AIProvider):
+
+def _length_refusal(exc: Any, request_chars: int) -> Optional[ContextOverflow]:
+    """An SDK error as a refusal for length, or None when it is any other error."""
+    message = field_at(exc.body, "error", "message")
+    named = _TOO_LONG.search(message) if isinstance(message, str) else None
+    # An error event in an open stream has the status of the response it came in.
+    if named is None or exc.status_code not in (400, 200):
+        return None
+    request, window = (int(figure) if figure else None for figure in named.groups())
+    return ContextOverflow(message, window=window, request=request, request_chars=request_chars)
+
+
+def _event_usage(event: Any) -> Any:
+    """The counts on a stream event: the first event has them on its message."""
+    return field_at(event, "message", "usage") or field_at(event, "usage")
+
+
+def _read_facts(facts: RequestFacts, event: Any, tool_calls: List[ToolCallDef]) -> None:
+    """Take in one stream event. Its counts are totals so far, not additions."""
+    usage = _event_usage(event)
+    cached = field_at(usage, "cache_read_input_tokens")
+    facts.add(
+        # The API counts the prompt in three parts that do not overlap.
+        prompt=(
+            field_at(usage, "input_tokens"),
+            field_at(usage, "cache_creation_input_tokens"),
+            cached,
+        ),
+        completion=(field_at(usage, "output_tokens"),),
+        reasoning=field_at(usage, "output_tokens_details", "thinking_tokens"),
+        cached=cached,
+        reason=field_at(event, "delta", "stop_reason"),
+        calls=tool_calls,
+    )
+
+
+class ClaudeProvider(PreparedDriver, AIProvider):
     """Provider for Anthropic Claude models."""
+
+    # The reply cap of the one request a copy of the driver was prepared for.
+    _reply_cap: Optional[int] = None
 
     def __init__(self, config: Config, interaction_sink=None):
         self.config = config
@@ -27,6 +88,51 @@ class ClaudeProvider(AIProvider):
         # RetryingProvider is the only retry layer (see the openai driver).
         self.client = AsyncAnthropic(api_key=config.api_key, max_retries=0)
 
+    async def limits(self, model: str) -> Limits:
+        """The figures on ``model``'s own entry. The window holds the prompt and the reply."""
+        from anthropic import AnthropicError
+
+        try:
+            entry = await self.client.models.retrieve(model)
+        except AnthropicError:
+            return UNKNOWN_LIMITS
+        return served_limits(entry, window=("max_input_tokens",), max_output=("max_tokens",))
+
+    def request_chars(
+        self,
+        model: str,
+        messages: List[Dict[str, Any]],
+        tools: Optional[List[Dict[str, Any]]] = None,
+        options: Optional[Dict[str, Any]] = None,
+    ) -> int:
+        system_prompt, anthropic_messages = self._convert_messages(messages)
+        return rendered_chars(
+            anthropic_messages, self._convert_tools(tools or []), system_prompt
+        )
+
+    async def prepare(
+        self,
+        model: str,
+        lookup: Callable[[str], Awaitable[Limits]],
+        options: Optional[Dict[str, Any]] = None,
+    ) -> "ClaudeProvider":
+        """This driver with the reply cap of one request, which the API requires: the request's
+        own, or else the model's maximum, which may still be on its way."""
+        if self._reply_cap is not None:
+            return self
+        cap = (options or {}).get("max_output_tokens")
+        if cap is None:
+            cap = (await request_limits(self, model, lookup)).max_output
+        if cap is None or cap <= 0:  # a reported 0 is a figure, but no request can use it
+            raise RuntimeError(
+                f"The server gave no usable maximum length for a reply of {model}. "
+                "Set max_output_tokens to a positive number in the [llm.<provider>] profile, "
+                "or check its API key and model."
+            )
+        ready = copy.copy(self)
+        ready._reply_cap = cap
+        return ready
+
     async def chat(
         self,
         messages: List[Dict[str, Any]],
@@ -35,50 +141,29 @@ class ClaudeProvider(AIProvider):
         options: Optional[Dict[str, Any]] = None,
         verbose: bool = False,
     ) -> NormalizedStreamChunk:
-        system_prompt, anthropic_messages = self._convert_messages(messages)
-        
-        kwargs: Dict[str, Any] = {
-            "model": model,
-            "messages": anthropic_messages,
-            "max_tokens": getattr(self.config, "max_output_tokens", 32768),
-            "stream": False,
-        }
-        if system_prompt:
-            kwargs["system"] = system_prompt
-        if tools:
-            kwargs["tools"] = self._convert_tools(tools)
-            
-        try:
-            response = await self.client.messages.create(**kwargs)
-            return self._normalize_response(response)
-        except Exception:
-            logger.exception("Claude chat failed")
-            raise
-
-    def _normalize_response(self, response: Any) -> NormalizedStreamChunk:
-        """Map Anthropic Message response to normalized format."""
-        content = ""
-        tool_calls = []
-        
-        for block in response.content:
-            if block.type == "text":
-                content += block.text
-            elif block.type == "tool_use":
-                tool_calls.append(
-                    ToolCallDef(
-                        id=block.id,
-                        name=block.name,
-                        arguments=json.dumps(block.input)
-                    )
-                )
-        
-        usage = {"total_tokens": response.usage.output_tokens + response.usage.input_tokens}
-        return NormalizedStreamChunk(
-            content=content,
-            tool_calls=tool_calls,
-            raw_chunk=response,
-            usage=usage
-        )
+        """The stream, collected: the SDK does not send a request for a whole long reply."""
+        reply = NormalizedStreamChunk()
+        calls: Dict[str, ToolCallDef] = {}
+        counted: Dict[str, int] = {}
+        stream = self.stream_with_tools(messages, model, tools, options, verbose)
+        async with aclosing(stream):
+            async for chunk in stream:
+                reply.content += chunk.content
+                for part in chunk.tool_calls:
+                    call = calls.setdefault(part.id, ToolCallDef(part.id, part.name, ""))
+                    call.arguments += part.arguments
+                # Today's total leaves the cached parts out.
+                for name in ("input_tokens", "output_tokens"):
+                    count = reported_int(field_at(_event_usage(chunk.raw_chunk), name))
+                    if count is not None:
+                        counted[name] = count
+                reply.raw_chunk = field_at(chunk.raw_chunk, "message") or reply.raw_chunk
+                reply.facts = chunk.facts or reply.facts
+        for call in calls.values():
+            call.arguments = call.arguments or "{}"  # a call without input sends no fragment
+        reply.tool_calls = list(calls.values())
+        reply.usage = {"total_tokens": sum(counted.values())} if counted else None
+        return reply
 
     async def stream_with_tools(
         self,
@@ -88,13 +173,16 @@ class ClaudeProvider(AIProvider):
         options: Optional[Dict[str, Any]] = None,
         verbose: bool = False,
     ) -> AsyncGenerator[NormalizedStreamChunk, None]:
-        
+        from anthropic import APIStatusError
+
+        # The retry wrapper has done this already, outside its slot and timer.
+        ready = await self.prepare(model, self.limits, options)
         system_prompt, anthropic_messages = self._convert_messages(messages)
         
         kwargs: Dict[str, Any] = {
             "model": model,
             "messages": anthropic_messages,
-            "max_tokens": getattr(self.config, "max_output_tokens", 32768),
+            "max_tokens": ready._reply_cap,
         }
         if system_prompt:
             kwargs["system"] = system_prompt
@@ -113,12 +201,22 @@ class ClaudeProvider(AIProvider):
         # Anthropic identifies an argument delta only by its content-block index;
         # map each tool_use block's index to its id so every delta carries it.
         block_ids: Dict[int, str] = {}
+        request_chars = rendered_chars(anthropic_messages, kwargs.get("tools"), system_prompt)
+        facts = RequestFacts(_STOPS, request_chars)
         try:
-            async with self.client.messages.stream(**kwargs) as stream:
-                async for chunk in stream:
-                    if verbose:
-                        logger.trace("Claude Chunk: type={}", chunk.type)
-                    yield self._normalize_chunk(chunk, block_ids)
+            with length_refusals(
+                APIStatusError, partial(_length_refusal, request_chars=request_chars)
+            ):
+                async with self.client.messages.stream(**kwargs) as stream:
+                    async for chunk in stream:
+                        if verbose:
+                            logger.trace("Claude Chunk: type={}", chunk.type)
+                        normalized = self._normalize_chunk(chunk, block_ids)
+                        _read_facts(facts, chunk, normalized.tool_calls)
+                        yield normalized
+            yield NormalizedStreamChunk(facts=facts.usage())
+        except ContextOverflow:
+            raise  # an expected outcome, reported once by whoever ends the turn
         except Exception:
             logger.exception("Claude streaming failed")
             raise
@@ -200,7 +298,6 @@ class ClaudeProvider(AIProvider):
                     content_blocks.append({"type": "text", "text": content})
                 for tc in tool_calls_raw:
                     args = tc["function"]["arguments"]
-                    import json
                     if isinstance(args, str):
                         try:
                             args = json.loads(args)

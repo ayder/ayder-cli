@@ -16,6 +16,7 @@ from ayder_cli.loops.chat_loop import (
     ChatLoop as TuiChatLoop,
     ChatLoopConfig as TuiLoopConfig,
 )
+from tests.conversations import conversation, history
 
 
 # ---------------------------------------------------------------------------
@@ -78,7 +79,7 @@ def _make_loop(cb=None, messages=None, permissions=None):
     registry.execute.return_value = "file content"
     cb = cb or FakeCallbacks()
     messages = messages if messages is not None else [{"role": "system", "content": "sys"}, {"role": "user", "content": "hello"}]
-    loop = TuiChatLoop(llm, registry, messages, TuiLoopConfig(permissions=permissions or {"r"}), cb)
+    loop = TuiChatLoop(llm, registry, conversation(messages), TuiLoopConfig(permissions=permissions or {"r"}), cb)
     return loop, cb, llm, registry
 
 
@@ -89,7 +90,7 @@ async def test_text_only_response():
     
     await loop.run()
     assert ("assistant_content", "Hello!") in cb.events
-    assert len(loop.messages) == 3
+    assert len(history(loop)) == 3
 
 
 @pytest.mark.anyio
@@ -109,7 +110,7 @@ async def test_tool_execution():
     loop.llm = StatefulProvider()
     await loop.run()
     assert ("tool_start", "c1", "read_file", {}) in cb.events
-    assert len(loop.messages) == 5
+    assert len(history(loop)) == 5
 
 
 

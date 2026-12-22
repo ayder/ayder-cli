@@ -14,7 +14,7 @@ from dataclasses import dataclass
 from typing import TYPE_CHECKING, Callable
 
 from ayder_cli.agents.definition import AgentDefinition
-from ayder_cli.agents.registry import _LOOP_ANSWER_MARGIN_S, RegistryLoopTimeout
+from ayder_cli.agents.registry import _LOOP_ANSWER_MARGIN_S, RegistryLoopTimeout, agent_call
 from ayder_cli.agents.worktree import BranchBinding, check_branch
 from ayder_cli.core.result import ToolError, ToolSuccess
 from ayder_cli.tools.definition import ToolDefinition, parallel_safe_when
@@ -42,6 +42,11 @@ have their own model, inherit session limits and cannot delegate.
   with any error and saved note_path. The default is wait=false. With
   wait=true, timeout_s limits the wait (default 60 seconds).
 - stop takes either run_id or name. It returns cancelled and stopping IDs.
+- compact takes name and optionally context_id. The agent's own model writes a
+  summary that takes the place of the messages in each idle kept context. The
+  reply comes when that is done, with the tokens before and after, or why a
+  context was left as it is: one that a run, destroy or compact holds, or whose
+  branch has no checkout yet. The list shows the tokens, ~ marks an estimate.
 - destroy takes name and optionally context_id. It returns dropped contexts,
   any remaining owners, discarded file counts and cleanup failures.
 """
@@ -55,12 +60,12 @@ AGENT_TOOL_DEFINITION = ToolDefinition(
         "properties": {
             "action": {
                 "type": "string",
-                "enum": ["call", "list", "status", "read_result", "stop", "destroy"],
+                "enum": ["call", "list", "status", "read_result", "stop", "compact", "destroy"],
                 "description": "Operation on the catalog, runs or kept contexts.",
             },
             "name": {
                 "type": "string",
-                "description": "[call, stop, destroy] Exact agent name from action=list.",
+                "description": "[call, stop, compact, destroy] Exact agent name from action=list.",
             },
             "task": {
                 "type": "string",
@@ -73,7 +78,7 @@ AGENT_TOOL_DEFINITION = ToolDefinition(
             },
             "context_id": {
                 "type": "string",
-                "description": "[call, destroy] ID of a preserved conversation.",
+                "description": "[call, compact, destroy] ID of a preserved conversation.",
             },
             "task_id": {
                 "type": "string",
@@ -109,7 +114,7 @@ AGENT_TOOL_DEFINITION = ToolDefinition(
     },
     permission="r",
     refuse_repaired=lambda args: str(args.get("action", "")).strip().lower()
-    in ("stop", "destroy"),
+    in ("stop", "compact", "destroy"),
     parallel_safe=parallel_safe_when("action", "list", "status", "read_result"),
     tags=("agents",),
     max_result_chars=0,
@@ -119,7 +124,9 @@ AGENT_TOOL_DEFINITION = ToolDefinition(
 
 def register_agent_tool(tools: ToolRegistry, registry: AgentRegistry) -> None:
     """Bind both agent tools to the main session."""
-    tools.register_dynamic_tool(AGENT_TOOL_DEFINITION, create_agent_handler(registry))
+    tools.register_dynamic_tool(
+        AGENT_TOOL_DEFINITION, create_agent_handler(registry), around=registry.calling
+    )
     tools.register_dynamic_tool(
         CREATE_AGENT_TOOL_DEFINITION, make_create_agent_handler(registry)
     )
@@ -225,7 +232,7 @@ def create_agent_handler(registry: AgentRegistry) -> Callable[..., str]:
 
         if act == "list":
             return json.dumps(
-                registry._on_loop(registry.list_payload), indent=2
+                registry._on_loop(registry.list_payload), indent=2, ensure_ascii=False
             )
 
         if act == "status":
@@ -301,6 +308,17 @@ def create_agent_handler(registry: AgentRegistry) -> Callable[..., str]:
             reply = registry._on_loop(lambda: registry.stop(name, run_id))
             return reply if isinstance(reply, ToolError) else json.dumps(reply)
 
+        if act == "compact":
+            if not isinstance(name, str) or not name or run_id is not None:
+                return ToolError("compact requires name and accepts no run_id", "validation")
+            asked = agent_call.get()
+            try:
+                reply = registry._on_loop(lambda: registry.compact(name, context_id, asked))
+            except RegistryLoopTimeout:
+                asked.over = True  # what is on its way to the loop, or there already, is too late
+                raise
+            return reply if isinstance(reply, ToolError) else reply()
+
         if act == "destroy":
             if not isinstance(name, str) or not name or run_id is not None:
                 return ToolError("destroy requires name and accepts no run_id", "validation")
@@ -350,7 +368,7 @@ def create_agent_handler(registry: AgentRegistry) -> Callable[..., str]:
 
         return ToolError(
             json.dumps(
-                {"error": f"Unknown action '{action}'. Valid: call, list, status, read_result, stop, destroy."}
+                {"error": f"Unknown action '{action}'. Valid: call, list, status, read_result, stop, compact, destroy."}
             ),
             "validation",
         )

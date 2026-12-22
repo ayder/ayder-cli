@@ -26,21 +26,25 @@
 # retains the automatic retry with think=false for non-thinking models.
 #
 # NOTE on tuning knobs — which actually take effect depends on the DRIVER. These
-#       agents run on the native `ollama` driver, which ignores most of them:
+#       agents run on the native `ollama` driver:
 #         • temperature       — forwarded by NO driver yet ⇒ no effect anywhere.
-#         • max_output_tokens — NOT sent on the ollama path (Ollama sizes
-#                               generation itself); honored only by the
-#                               openai-family drivers as max_tokens. Default 4096.
+#         • max_output_tokens — the longest reply, thinking included. Sent to
+#                               ollama as num_predict and to the others as their
+#                               own field. Not set: the provider's limit.
+#         • max_context_tokens — the longest context to use. Sent to ollama as
+#                               num_ctx, which loads the model with it; for every
+#                               driver, ayder summarizes the conversation before it
+#                               grows past it. Not set: the model's own context.
 #         • think             — sent on the ollama path (default true; accepts
 #                               false or "low"/"medium"/"high"); openai sends
 #                               none.
-#         • num_ctx           — on ollama it is provisional only (the real window
-#                               is auto-detected from /api/show); on the openai
-#                               path it sizes the context-manager budget.
-#                               Default 65536.
-#       The temperature and max_output_tokens values in the example roles are
-#       inactive on Ollama. The role's reasoning_effort takes
-#       precedence over the selected profile.
+#       The temperature values in the example roles are inactive. The role's
+#       reasoning_effort takes precedence over the selected profile.
+#
+# Ollama's own default context can be as small as 4096 tokens. ayder's system prompt
+# and tools can fill that alone, and then Ollama refuses the first prompt of a session
+# as too long. OLLAMA_CONTEXT_LENGTH for the server, or max_context_tokens in the
+# profile, solves that.
 # =============================================================================
 
 config_version = "2.0"
@@ -52,13 +56,10 @@ verbose = false
 prompt = "STANDARD"                 # MINIMAL | STANDARD | EXTENDED
 max_background_processes = 5        # cap on concurrent background processes (e.g. test runs)
 max_concurrent_agents = 5           # max agents running at once; extra dispatches queue (1-20)
-max_output_tokens = 8192            # main response cap
-# Max conversation messages kept per turn. 0 = unlimited (default): the context
-# manager's token budget + compaction are the bound, so the model uses its real
-# window. A small fixed cap (the old default was 30) thrashes a tiny history
-# window on a large-context model and wastes most of it. Set a finite number
-# only if you want a hard message cap regardless of window size.
-max_history_messages = 0
+# The longest reply, for profiles that set none of their own. Not set (default): no cap
+# is sent and the provider's limit applies; the anthropic driver, whose API requires one,
+# asks for the model's own maximum.
+# max_output_tokens = 8192
 # LLM calls per user message before the loop stops and asks for input. 0 = unlimited (default).
 max_iterations = 0
 # Seconds the LLM stream may stay silent (before its first chunk, or between chunks)
@@ -66,6 +67,11 @@ max_iterations = 0
 # the cap is your choice. Set it per [llm.<name>] profile; here it is a default for
 # every profile. Thinking models and cold local models can stay silent for minutes,
 # so pick a value above the longest silence you expect.
+# The same value bounds one whole lookup of the model's limits (window, longest
+# reply), however many requests it takes. When it runs out the limits stay unknown;
+# the lookup is not retried and the chat goes on. The exception is an anthropic
+# profile without max_output_tokens: it needs the longest reply from that lookup, so
+# its request is not sent. Set max_output_tokens to go on without the lookup.
 # request_timeout_seconds = 0
 agent_timeout = 1800               # seconds before a background agent is cancelled (30 min; reasoning+coding can be slow)
 # Tools the agents inherit. A coding harness needs file/shell/search (core),
@@ -124,21 +130,6 @@ retention     = "7 days"
 #   external = "ERROR"     # throttle third-party libraries
 #   ui       = "NONE"      # disable this channel entirely
 
-[context_manager]
-enabled = true
-# Destructive tool-result compression is OPT-IN and OFF by default. It summarizes
-# old tool results in place (lossy) and thrashes the KV cache, so leave it off
-# unless you specifically want it; eviction will replace it in a later release.
-enable_compression = false
-# max_context_tokens is OPTIONAL. When unset (recommended), the budget is derived
-# from the active model's num_ctx. It is read only on the openai/non-ollama path
-# (DefaultContextManager); the native Ollama path auto-detects the real window
-# from /api/show and ignores it. reserve_ratio + compaction_threshold ARE read on
-# both paths.
-# max_context_tokens = 131072
-reserve_ratio = 0.30
-compaction_threshold = 0.80
-
 [retry]
 # Transient provider errors (e.g. HTTP 503 "model busy") are retried with
 # exponential backoff + jitter. Defaults: 6 attempts; waits of about 10, 20, 30,
@@ -163,7 +154,6 @@ jitter = true
 driver = "ollama"
 base_url = "http://localhost:11434"  # route :cloud models through the LOCAL daemon (auth via ~/.ollama/id_ed25519, one-time `ollama signin`)
 model = "deepseek-v4-pro:cloud"    # main session default; per-agent `model` overrides this
-num_ctx = 131072
 reasoning_effort = "default"
 think = true                       # default; set false for known non-thinking models
 # To hit ollama.com directly instead, swap the line above for:
@@ -173,8 +163,8 @@ think = true                       # default; set false for known non-thinking m
 driver = "ollama"
 base_url = "http://localhost:11434"
 model = "qwen3.6:35b-a3b-coding-nvfp4"
-num_ctx = 32768                     # keep modest: local VRAM is the constraint
-# request_timeout_seconds = 300     # cancel and retry a stream silent for 5 min (default 0 = no timeout)
+max_context_tokens = 32768          # loads the model with this context: local VRAM is the constraint
+# request_timeout_seconds = 300     # cancel and retry a stream silent for 5 min, give up a limits lookup after 5 min (default 0 = no timeout for either)
 # skills = "none"                   # wins over [app].skills; agents on this profile inherit it
 reasoning_effort = "default"
 think = true                        # default; set false if the selected model rejects thinking
@@ -185,19 +175,17 @@ think = true                        # default; set false if the selected model r
 # driver = "ollama"
 # base_url = "https://ollama.com"
 # model = "gemma4:31b-cloud"
-# num_ctx = 131072
 
-# OpenAI-compatible driver. Unlike the `ollama` driver above, this one HONORS the
-# tuning knobs (defaults shown). Use it for api.openai.com, Azure, vLLM,
-# llama.cpp, LM Studio, or Ollama's own `/v1` endpoint. Point an agent at it with
+# OpenAI-compatible driver. Use it for api.openai.com, Azure, vLLM, llama.cpp,
+# LM Studio, or Ollama's own `/v1` endpoint. Point an agent at it with
 # `provider = "openai"`.
 # [llm.openai]
 # driver = "openai"
 # base_url = "https://api.openai.com/v1"   # OpenAI-compatible endpoint
 # api_key = "sk-..."                        # your key (or "ollama"/"none" for local servers)
 # model = "gpt-5.5"
-# num_ctx = 65536            # sizes the context-manager budget (default 65536); NOT sent to the API
-# max_output_tokens = 8192   # -> max_tokens / max_completion_tokens (default 32768); keep WELL below num_ctx
+# max_context_tokens = 65536 # your own limit, or that of a server that reports none; NOT sent to the API
+# max_output_tokens = 8192   # -> max_completion_tokens, or max_tokens (default: not sent)
 # stop_sequences = []        # -> stop (default [])
 # reasoning_effort = "medium" # choose a value supported by the selected model
 # # temperature / think are NOT applied by the openai driver.
@@ -209,4 +197,3 @@ think = true                        # default; set false if the selected model r
 # base_url = "https://evren-llmapi.ssyz.org.tr/v1"
 # api_key = ""               # your evren key
 # model = "deepseek-v4-flash"
-# num_ctx = 131072

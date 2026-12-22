@@ -1,10 +1,12 @@
-"""Regression tests for /clear and context-manager coordination."""
+"""Regression tests for /clear."""
 
 import asyncio
 import json
 from unittest.mock import MagicMock
 
+from ayder_cli.context.facts import Usage
 from ayder_cli.core.context import ProjectContext
+from tests.conversations import conversation, history
 
 
 def _run_prepare_now(app: MagicMock) -> None:
@@ -17,21 +19,24 @@ def _run_prepare_now(app: MagicMock) -> None:
     app.request_turn.side_effect = lambda prepare, **kw: asyncio.run(prepare())
 
 
-def test_do_clear_calls_context_manager_clear():
+def test_do_clear_starts_the_conversation_over():
     from ayder_cli.tui.commands import do_clear
 
     app = MagicMock()
     _run_prepare_now(app)
-    app.messages = [
+    app.conversation = conversation([
         {"role": "system", "content": "sys"},
         {"role": "user", "content": "u"},
-    ]
-    app.context_manager = MagicMock()
-    chat_view = MagicMock()
+    ])
+    app.conversation.measure(Usage(900, 1, None, None, None), 100, app.conversation.revision)
+    before = app.conversation.revision
 
-    do_clear(app, chat_view)
+    do_clear(app, MagicMock())
 
-    app.context_manager.clear.assert_called_once()
+    snapshot = app.conversation.snapshot
+    assert (snapshot.messages(), snapshot.measured) == ([{"role": "system", "content": "sys"}], None)
+    assert app.conversation.revision > before
+    app.chat_loop.facts.forget_reply.assert_called_once()
 
 
 def test_do_clear_writes_recovery_snapshot(tmp_path):
@@ -42,12 +47,11 @@ def test_do_clear_writes_recovery_snapshot(tmp_path):
     app = MagicMock()
     _run_prepare_now(app)
     app.registry.project_ctx = ProjectContext(tmp_path)
-    app.context_manager = MagicMock()
-    app.messages = [
+    app.conversation = conversation([
         {"role": "system", "content": "You are Claude"},
         {"role": "user", "content": "doing work"},
         {"role": "assistant", "content": "in progress"},
-    ]
+    ])
     chat_view = MagicMock()
 
     do_clear(app, chat_view)
@@ -65,24 +69,20 @@ def test_do_clear_writes_recovery_snapshot(tmp_path):
 
 
 def test_do_clear_continues_when_snapshot_fails(tmp_path):
-    """Snapshot failure must NOT block the clear — chat history wipe and
-    context-manager reset still happen."""
+    """Snapshot failure must NOT block the clear."""
     from ayder_cli.tui.commands import do_clear
 
     app = MagicMock()
     _run_prepare_now(app)
     app.registry.project_ctx = None  # forces snapshot to no-op
-    app.context_manager = MagicMock()
-    app.messages = [
+    app.conversation = conversation([
         {"role": "system", "content": "sys"},
         {"role": "user", "content": "u"},
-    ]
+    ])
 
     do_clear(app, MagicMock())
 
-    # Wipe and reset still happened.
-    assert app.messages == [{"role": "system", "content": "sys"}]
-    app.context_manager.clear.assert_called_once()
+    assert history(app) == [{"role": "system", "content": "sys"}]
 
 
 def test_do_clear_preserves_system_message():
@@ -91,19 +91,8 @@ def test_do_clear_preserves_system_message():
     app = MagicMock()
     _run_prepare_now(app)
     system_message = {"role": "system", "content": "sys"}
-    app.messages = [system_message, {"role": "user", "content": "u"}]
-    app.context_manager = MagicMock()
+    app.conversation = conversation([system_message, {"role": "user", "content": "u"}])
 
     do_clear(app, MagicMock())
 
-    assert app.messages == [system_message]
-
-
-def test_do_clear_handles_missing_context_manager():
-    from ayder_cli.tui.commands import do_clear
-
-    app = MagicMock(spec=["messages", "request_turn"])
-    _run_prepare_now(app)
-    app.messages = []
-
-    do_clear(app, MagicMock())
+    assert history(app) == [system_message]

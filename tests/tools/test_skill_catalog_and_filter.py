@@ -14,8 +14,9 @@ from ayder_cli.core import skills as sk
 from ayder_cli.core.config import Config
 from ayder_cli.core.context import ProjectContext
 from ayder_cli.core.result import ToolError
-from ayder_cli.core.skills import build_scope, format_catalog, resolve_enabled
+from ayder_cli.core.skills import build_scope, format_catalog, loaded_text, resolve_enabled
 from ayder_cli.tools.registry import create_default_registry
+from tests.conversations import conversation
 
 
 def _packaged(name="engineering", text="---\ndescription: Build\n---\nRules v1"):
@@ -153,7 +154,8 @@ def _switch_app(tmp_path):
     registry.skill_scope = build_scope(tmp_path, None)
     app = MagicMock()
     app.registry = registry
-    app.messages = [{"role": "system", "content": "s"}]
+    app.conversation = conversation([{"role": "system", "content": "s"}])
+    registry.skill_scope.loaded = lambda: app.conversation.snapshot.skills()
     app._agent_registry = None
     app.request_turn = lambda prepare=None, **kwargs: prepare()
     return commands, app
@@ -178,7 +180,10 @@ def test_provider_switch_applies_the_new_profiles_skills(tmp_path, monkeypatch):
     _switch(commands, app, monkeypatch, Config(profile_skills=["engineering"]))
     assert "skill" not in app.registry.excluded_tools
     assert app.registry.skill_scope.enabled == frozenset({"engineering"})
-    assert app.registry.skill_scope.messages is app.messages
+    # The new scope still reads the conversation.
+    block = str(app.registry.execute("skill", {"action": "load", "name": "engineering"}))
+    app.conversation.append({"role": "user", "content": block}, load=loaded_text(block))
+    assert [skill.name for skill in app.registry.skill_scope.active()] == ["engineering"]
     assert "### Skills\n- engineering: Build\n" in app.registry.get_system_prompts(tags=frozenset({"core"}))
 
 
@@ -215,7 +220,7 @@ def test_packaged_agentic_usage(tmp_path, monkeypatch, install_global_plugins):
     registry = rt.tool_registry
     assert USAGE in registry.execute("skill", {"action": "list"})
     loaded = registry.execute("skill", {"action": "load", "name": USAGE})
-    assert not isinstance(loaded, ToolError) and sk.is_skill_block(loaded)
+    assert not isinstance(loaded, ToolError) and loaded_text(loaded).name == USAGE
     assert synced.read_text().split("---", 2)[2].strip()
 
 
@@ -226,15 +231,14 @@ def test_usage_override_in_child(tmp_path, monkeypatch, install_global_plugins):
     _project_skill(tmp_path, "other", "Other skill")
     main = _main_runtime(tmp_path, monkeypatch)
     block = main.tool_registry.execute("skill", {"action": "load", "name": USAGE})
-    assert sk.is_skill_block(block)
+    assert loaded_text(block).name == USAGE
     agent = AgentDefinition(name="a", skills=[USAGE, "other"])
     rt = _agent_runtime(tmp_path, agent, Config())
     registry = rt.tool_registry
     assert "skill" in registry.get_registered_tools()
     assert f"- {USAGE}:" not in rt.system_prompt and "Other skill" in rt.system_prompt
-    history = [{"role": "tool", "content": str(block)}]
-    registry.skill_scope.messages = history
-    assert sk.active_skills(history)[0].name == USAGE
+    registry.skill_scope.loaded = conversation([{"role": "tool", "content": str(block)}]).snapshot.skills
+    assert [skill.name for skill in registry.skill_scope.loaded()] == [USAGE]
     listing = registry.execute("skill", {"action": "list"})
     assert USAGE not in listing and "other" in listing
     for action in ("load", "read"):

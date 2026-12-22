@@ -21,6 +21,19 @@ class ToolSuccess(str):
         return f"ToolSuccess({super().__repr__()})"
 
 
+class SuppliedSummary(ToolSuccess):
+    """The result of a call that hands in a summary of the conversation. The loop puts it in place
+    once every call of the batch has its result, without the newest ``keep`` exchanges."""
+
+    summary: str
+    keep: int
+
+    def __new__(cls, value: str, summary: str, keep: int):
+        instance = super().__new__(cls, value)
+        instance.summary, instance.keep = summary, keep
+        return instance
+
+
 class ToolError(str):
     """Error tool result with category metadata."""
 

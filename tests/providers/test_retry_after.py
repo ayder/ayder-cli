@@ -24,6 +24,8 @@ from tests.providers.llm_http_fakes import (
 )
 
 MESSAGES = [{"role": "user", "content": "hi"}]
+# Without a cap Claude's driver asks for the model's maximum first; these scripts answer chats.
+OPTIONS = {"max_output_tokens": 1024}
 # The default backoff's first delay lies in [5, 10] s (initial 10, equal jitter).
 BACKOFF = RetryConfig()
 
@@ -36,7 +38,7 @@ def _openai(monkeypatch, script: Script) -> OpenAIProvider:
 
 async def _delays(inner, sleep: RecordingSleep) -> list[float]:
     provider = RetryingProvider(inner, BACKOFF, sleep=sleep)
-    assert await drain(provider.stream_with_tools(MESSAGES, "m")) == "ok"
+    assert await drain(provider.stream_with_tools(MESSAGES, "m", options=OPTIONS)) == "ok"
     return sleep.delays
 
 

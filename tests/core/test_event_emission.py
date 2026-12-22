@@ -2,7 +2,7 @@
 
 Every test here drives a production method and then reads what landed in
 trace.jsonl. None of them calls ``emit_event`` directly: an emitter that was
-never wired into ``ChatLoop``/the context managers/``AgentRegistry`` must make
+never wired into ``ChatLoop``/``AgentRegistry`` must make
 these fail.
 """
 from __future__ import annotations
@@ -20,10 +20,10 @@ from loguru import logger
 
 from ayder_cli.agents.registry import AgentRegistry
 from ayder_cli.agents.runner import AgentRunOutcome
-from ayder_cli.core.default_context_manager import DefaultContextManager
-from ayder_cli.core.ollama_context_manager import OllamaContextManager
 from ayder_cli.logging_config import LoggingSettings, setup_logging
 from ayder_cli.loops.chat_loop import ChatLoop, ChatLoopConfig
+
+from tests.conversations import conversation
 
 # The correlation envelope every event carries (C11 + R-3). `run_id` is NOT in
 # it: parent-loop events must omit the key entirely rather than serialise None.
@@ -32,9 +32,7 @@ ENVELOPE = {"channel", "evt", "schema_version", "session_id"}
 ITERATION_FIELDS = {"n", "model", "content_len", "reasoning_len",
                     "tool_calls", "hist_tokens", "ms"}
 TOOL_CALL_FIELDS = {"name", "args_len", "ms", "ok", "err_type"}
-CONTEXT_TRIM_FIELDS = {"before", "after", "dropped", "strategy"}
 AGENT_RUN_FIELDS = {"agent", "run_id", "status", "secs"}
-STRATEGIES = {"compaction", "max_history", "token_budget", "budget_exhausted"}
 
 SESSION = "feedfacecafe"
 
@@ -63,14 +61,14 @@ class _ToolCallChunk:
 
 
 class _Callbacks:
-    """Terminates the loop after `cancel_after` is_cancelled() polls."""
+    """Cancels the turn from the start, or once the model has thought."""
 
-    def __init__(self, cancel_after=4):
-        self._n = 0
-        self._cancel_after = cancel_after
+    def __init__(self, cancelled=False, cancel_at_stop=False):
+        self._cancelled = cancelled
+        self._cancel_at_stop = cancel_at_stop
 
     def on_thinking_start(self): pass
-    def on_thinking_stop(self): pass
+    def on_thinking_stop(self): self._cancelled |= self._cancel_at_stop
     def on_assistant_content(self, text): pass
     def on_thinking_content(self, text): pass
     def on_token_usage(self, total_tokens): pass
@@ -85,8 +83,7 @@ class _Callbacks:
         return approval
 
     def is_cancelled(self):
-        self._n += 1
-        return self._n > self._cancel_after
+        return self._cancelled
 
 
 def _setup(tmp_path: Path) -> None:
@@ -137,18 +134,18 @@ def _tool_then_text_provider(tool_name, arguments='{}'):
     return _P()
 
 
-def _loop(provider, tool_name="search_codebase", fake_result="ok", cancel_after=4,
-          run_id=None):
+def _loop(provider, tool_name="search_codebase", fake_result="ok", run_id=None,
+          **cancel):
     registry = MagicMock()
     registry.get_schemas.return_value = [
         {"type": "function", "function": {"name": tool_name, "parameters": {}}}
     ]
     registry.execute.return_value = fake_result
     return ChatLoop(
-        llm=provider, registry=registry, messages=[{"role": "system", "content": "t"}],
+        llm=provider, registry=registry, conversation=conversation([{"role": "system", "content": "t"}]),
         config=ChatLoopConfig(permissions={"r", "w", "x"}, session_id=SESSION,
                               run_id=run_id),
-        callbacks=_Callbacks(cancel_after=cancel_after),
+        callbacks=_Callbacks(**cancel),
     )
 
 
@@ -189,7 +186,7 @@ async def test_parent_loop_iteration_omits_run_id_entirely(tmp_path):
 async def test_pre_request_cancellation_emits_no_iteration_event(tmp_path):
     """No request was sent, so there is no iteration to describe."""
     _setup(tmp_path)
-    await _loop(_text_only_provider(), cancel_after=0).run()
+    await _loop(_text_only_provider(), cancelled=True).run()
 
     assert _events(tmp_path, "iteration") == []
 
@@ -198,7 +195,7 @@ async def test_pre_request_cancellation_emits_no_iteration_event(tmp_path):
 async def test_mid_stream_cancellation_still_emits_an_iteration_event(tmp_path):
     """The `finally:` must cover the early returns that happen after the request."""
     _setup(tmp_path)
-    await _loop(_tool_then_text_provider("search_codebase"), cancel_after=1).run()
+    await _loop(_tool_then_text_provider("search_codebase"), cancel_at_stop=True).run()
 
     events = _events(tmp_path, "iteration")
     assert len(events) == 1, "a turn cancelled after the request is still an iteration"
@@ -292,167 +289,6 @@ async def test_agent_loop_events_carry_the_inherited_run_id(tmp_path):
     for e in tools:
         assert set(e) == ENVELOPE | TOOL_CALL_FIELDS | {"run_id"}
         assert e["run_id"] == 7
-
-
-# --- context_trim ----------------------------------------------------------
-
-
-def _msgs(n, content="hello world "):
-    return ([{"role": "system", "content": "sys"}]
-            + [{"role": "user", "content": content * 20} for _ in range(n)])
-
-
-def _default_manager(max_context_tokens=8192):
-    """Same shape tests/core/test_default_context_manager.py already uses."""
-    cfg = MagicMock()
-    cfg.model = "unknown"
-    cfg.provider = "ollama"          # keeps TokenCounter on char estimates
-    cfg.num_ctx = max_context_tokens
-    cfg.context_manager.enabled = True
-    cfg.context_manager.max_context_tokens = max_context_tokens
-    cfg.context_manager.reserve_ratio = 0.3
-    cfg.context_manager.compaction_threshold = 0.7
-    cfg.context_manager.tool_result_compress_age = 5
-    cfg.context_manager.max_tool_result_length = 2048
-    cfg.context_manager.compress_tool_results = True
-    cfg.context_manager.enable_compression = False
-    m = DefaultContextManager.from_config(cfg)
-    m.session_id = SESSION
-    return m
-
-
-def _ollama_manager(provisional_context_length=1_000_000, compaction_threshold=0.7):
-    m = OllamaContextManager(
-        provisional_context_length=provisional_context_length,
-        reserve_ratio=0.3,
-        compaction_threshold=compaction_threshold,
-    )
-    m.session_id = SESSION
-    m.freeze_system_prompt("sys", [])
-    return m
-
-
-def test_default_manager_max_history_emits_one_trim_event(tmp_path):
-    _setup(tmp_path)
-    m = _default_manager()
-    messages = _msgs(20)
-    out = m.prepare_messages(messages, max_history=4)
-
-    events = [e for e in _events(tmp_path, "context_trim")
-              if e["strategy"] == "max_history"]
-    assert len(events) == 1, "the count cap must produce exactly one event"
-    e = events[0]
-    assert set(e) == ENVELOPE | CONTEXT_TRIM_FIELDS, "no field outside the frozen set"
-    assert e["channel"] == "context"
-    assert e["session_id"] == SESSION
-    assert e["dropped"] == e["before"] - e["after"] > 0
-    assert len(out) < len(messages)
-
-
-def test_default_manager_token_budget_emits_token_budget_not_max_history(tmp_path):
-    """A budget-driven trim is NOT a max_history trim; the label must differ."""
-    _setup(tmp_path)
-    m = _default_manager(max_context_tokens=600)      # tiny budget, no count cap
-    m.prepare_messages(_msgs(40), max_history=0)
-
-    events = _events(tmp_path, "context_trim")
-    strategies = {e["strategy"] for e in events}
-    assert "token_budget" in strategies
-    assert "max_history" not in strategies
-    budget = [e for e in events if e["strategy"] == "token_budget"]
-    assert len(budget) == 1
-    assert budget[0]["dropped"] == budget[0]["before"] - budget[0]["after"] > 0
-
-
-def test_default_manager_exhausted_budget_emits_budget_exhausted(tmp_path):
-    """`available <= 0` drops all history except the newest unit (F8)."""
-    _setup(tmp_path)
-    m = _default_manager(max_context_tokens=8192)
-    m.freeze_system_prompt("x" * 200_000, [])         # overhead eats the budget
-    m.prepare_messages(_msgs(10), max_history=0)
-
-    events = [e for e in _events(tmp_path, "context_trim")
-              if e["strategy"] == "budget_exhausted"]
-    assert len(events) == 1
-    assert set(events[0]) == ENVELOPE | CONTEXT_TRIM_FIELDS
-    # The system message plus the newest unit (one user message) are sent.
-    assert events[0]["after"] == 2
-    assert events[0]["dropped"] == events[0]["before"] - events[0]["after"] > 0
-
-
-def test_default_manager_no_trim_emits_nothing(tmp_path):
-    """An operation that drops nothing must stay silent."""
-    _setup(tmp_path)
-    m = _default_manager()
-    m.prepare_messages(_msgs(3), max_history=0)
-
-    assert _events(tmp_path, "context_trim") == []
-
-
-def test_ollama_max_history_emits_a_trim_event(tmp_path):
-    _setup(tmp_path)
-    m = _ollama_manager()
-    m.prepare_messages(_msgs(20), max_history=4)
-
-    events = [e for e in _events(tmp_path, "context_trim")
-              if e["strategy"] == "max_history"]
-    assert len(events) == 1, "Ollama trimming must emit too — it is a different class"
-    assert set(events[0]) == ENVELOPE | CONTEXT_TRIM_FIELDS
-    assert events[0]["session_id"] == SESSION
-    assert events[0]["dropped"] == events[0]["before"] - events[0]["after"] > 0
-
-
-def test_ollama_compaction_emits_a_compaction_event(tmp_path):
-    """Compaction and trimming are separate operations and separate events."""
-    _setup(tmp_path)
-    m = _ollama_manager(provisional_context_length=500, compaction_threshold=0.1)
-    # should_compact() reads Ollama's REAL prompt token count, which is 0 until
-    # a response has been ingested — without this the compaction path is dead.
-    m.update_from_response({"prompt_tokens": 400})
-    m.prepare_messages(_msgs(40), max_history=0)
-
-    events = [e for e in _events(tmp_path, "context_trim")
-              if e["strategy"] == "compaction"]
-    assert len(events) == 1
-    assert set(events[0]) == ENVELOPE | CONTEXT_TRIM_FIELDS
-    assert events[0]["dropped"] == events[0]["before"] - events[0]["after"] > 0
-
-
-def test_manager_trim_carries_run_id_only_for_an_agent_loop(tmp_path):
-    """Same conditional envelope as the loop events: absent for a parent."""
-    _setup(tmp_path)
-    parent = _default_manager()
-    parent.prepare_messages(_msgs(20), max_history=4)
-    agent = _ollama_manager()
-    agent.run_id = 7
-    agent.prepare_messages(_msgs(20), max_history=4)
-
-    events = _events(tmp_path, "context_trim")
-    assert len(events) == 2
-    with_run = [e for e in events if "run_id" in e]
-    assert len(with_run) == 1
-    assert with_run[0]["run_id"] == 7
-    assert set(with_run[0]) == ENVELOPE | CONTEXT_TRIM_FIELDS | {"run_id"}
-
-
-def test_every_reachable_strategy_is_one_of_the_frozen_four(tmp_path):
-    """Drives all four labelled paths into one trace and pins the vocabulary."""
-    _setup(tmp_path)
-    _default_manager().prepare_messages(_msgs(20), max_history=4)      # max_history
-    _default_manager(max_context_tokens=600).prepare_messages(         # token_budget
-        _msgs(40), max_history=0)
-    exhausted = _default_manager()
-    exhausted.freeze_system_prompt("x" * 200_000, [])                  # budget_exhausted
-    exhausted.prepare_messages(_msgs(10), max_history=0)
-    compacting = _ollama_manager(provisional_context_length=500,
-                                 compaction_threshold=0.1)             # compaction
-    compacting.update_from_response({"prompt_tokens": 400})
-    compacting.prepare_messages(_msgs(40), max_history=0)
-
-    events = _events(tmp_path, "context_trim")
-    assert {e["strategy"] for e in events} == STRATEGIES
-    for e in events:
-        assert e["strategy"] in STRATEGIES, f"unfrozen strategy {e['strategy']!r}"
 
 
 # --- agent_run -------------------------------------------------------------

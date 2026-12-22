@@ -21,7 +21,7 @@ from curl_cffi.requests import Cookies, Session
 from curl_cffi.requests.exceptions import RequestException, Timeout
 from curl_cffi.requests.session import HttpMethod
 
-from ayder_cli.core.context_manager import DEFAULT_TOOL_RESULT_MAX_CHARS
+from ayder_cli.core.tool_results import DEFAULT_TOOL_RESULT_MAX_CHARS
 from ayder_cli.core.result import ToolError, ToolSuccess
 from ayder_cli.log import get_logger
 from ayder_cli.tools.builtins.filesystem import READ_FILE_MAX_LINE_CHARS
