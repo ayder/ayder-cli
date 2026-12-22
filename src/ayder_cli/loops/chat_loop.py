@@ -854,9 +854,11 @@ class ChatLoop:
                             with self.facts.bound():
                                 target = await target.ready()
                                 sent_chars = target.chars(llm_messages)
+                                stage = "ui"
                                 if outdated():
                                     end.decided = TurnOutcome("cancelled")
                                     return
+                                stage = "llm"
                                 async_stream = target.stream(
                                     llm_messages, verbose=self.config.verbose,
                                     out=self.context.goes_out(revision),
@@ -883,6 +885,8 @@ class ChatLoop:
                                             if thinking_open:
                                                 thinking_open = False
                                                 self.cb.on_thinking_stop()
+                                                if outdated():  # a receiver may have ended it
+                                                    break
                                             self.cb.on_assistant_content(chunk.content)
                                             content_delivered = True
 
@@ -896,6 +900,8 @@ class ChatLoop:
                                                 started = assembler.add(tc)
                                                 if started is not None:
                                                     stage = "ui"
+                                                    if outdated():
+                                                        break
                                                     self._item_started(started[0], started[1], {})
                                                     stage = "internal"
 

@@ -120,6 +120,38 @@ def test_a_late_summary_goes_nowhere(fails):
     asyncio.run(run())
 
 
+@pytest.mark.parametrize("reply", ["text", "call"])
+@pytest.mark.parametrize("how", ["cancelled", "cleared"])
+def test_a_receiver_that_ends_the_turn_gets_no_more_of_it(how, reply):
+    """Baseline regression: the reply that ends the thinking has text or a call, too. Ending the
+    turn from ``on_thinking_stop`` does not keep that from being shown."""
+    turn = Turn(LimitedProvider([chunk(reasoning="Hm."), REPLIES[reply]]))
+    turn.loop.cb.raises["on_thinking_stop"] = lambda: turn.ends(how)
+
+    run_turn(turn.loop)
+
+    shown = turn.loop.cb.of("on_thinking_stop", "on_assistant_content", "on_tool_start")
+    assert shown == [("on_thinking_stop", ())]
+    turn.check(how)
+
+
+def test_a_receiver_that_ends_the_turn_between_two_calls():
+    """Baseline regression: one chunk names two calls. The turn ends as the first is shown, and
+    the second is shown all the same. The first is still finished."""
+    both = chunk(calls=[
+        delta("c1", "read_file", '{"file_path": "a.py"}', index=0),
+        delta("c2", "read_file", '{"file_path": "STALE"}', index=1),
+    ])
+    turn = Turn(LimitedProvider([both]))
+    turn.loop.cb.raises["on_tool_start"] = lambda *call: turn.ends("cleared")
+
+    run_turn(turn.loop)
+
+    turn.check("cleared")
+    assert list(turn.loop.cb.starts_by_key()) == list(turn.loop.cb.completes_by_key())
+    assert len(turn.loop.cb.of("on_tool_start")) == 1
+
+
 class Measuring(LimitedProvider):
     """Calls ``then`` while it measures a request for the ``nth`` time."""
 
@@ -159,3 +191,18 @@ def test_a_turn_that_ends_at_the_last_measurement_sends_nothing(how):
     assert provider.calls == 0
     turn.check(how)
     assert turn.loop.conversation.snapshot.progress.requests_since_compaction == 0
+
+
+def test_a_failing_receiver_is_not_the_providers_fault():
+    """Baseline regression: ``is_cancelled`` fails when it is asked right before the request goes
+    out. The turn ends as if the provider had failed, which nobody has asked yet."""
+    undisturbed = Measuring()
+    run_turn(Turn(undisturbed).loop)
+    provider = Measuring(undisturbed.sent_after)
+    turn = Turn(provider)
+    provider.then = lambda: turn.loop.cb.raises.update(is_cancelled=RuntimeError("no such widget"))
+
+    run_turn(turn.loop)
+
+    assert (turn.loop.outcome.status, turn.loop.outcome.stage) == ("failed", "ui")
+    assert provider.calls == 0
