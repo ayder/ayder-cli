@@ -91,7 +91,8 @@ ayder-cli/
 │   │   ├── facts.py            # Usage, Limits, Stop, ContextOverflow: what a server reports
 │   │   ├── conversation.py     # Conversation: raw messages, checkpoint, what the model is sent
 │   │   ├── budget.py           # Budget: size of a request, limits, when to compact
-│   │   └── settlement.py       # Which tool results and skills fit in the context
+│   │   ├── settlement.py       # Which tool results and skills fit in the context
+│   │   └── compaction.py       # Compactor: a summary takes the place of older messages
 │   │
 │   ├── agents/                 # Multi-agent system
 │   │   ├── definition.py       # AgentDefinition (files and session agents)

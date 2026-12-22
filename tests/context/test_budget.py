@@ -9,7 +9,7 @@ import json
 
 import pytest
 
-from ayder_cli.context.facts import Limits, UNKNOWN_LIMITS
+from ayder_cli.context.facts import UNKNOWN_LIMITS, ContextOverflow, Limits
 from tests.context.kit import (
     ask, body_chars, calls, calibrate, filled, part, reply, result, system_of, usage, user,
 )
@@ -133,7 +133,7 @@ def test_server_precedence_and_unknowns():
     fresh.learn(UNKNOWN_LIMITS)  # the first request made the server load the model again
     assert seen() == (1_048_576, "model list", 700)
 
-    fresh.refused(4096)
+    fresh.refused(ContextOverflow("too long", window=4096), fresh.revision)
     fresh.learn(_reported(8192, source=LOADED))
     assert seen() == (4096, "named by the server in a refusal", 700)
     fresh.clear("system")

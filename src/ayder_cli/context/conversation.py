@@ -14,7 +14,7 @@ from enum import Enum
 from types import MappingProxyType
 from typing import Any, NamedTuple
 
-from .facts import Limits, Stop, Usage
+from .facts import ContextOverflow, Limits, Stop, Usage
 
 Message = dict[str, Any]
 Span = tuple[int, int]  # of a message's content
@@ -177,17 +177,19 @@ class Snapshot:
             texts.append(self.request_text(self.open_request))
         return self._system() + _joined(texts)
 
-    def prefix(self, *more: str) -> list[Message]:
+    def prefix(self, *more: str, request: bool = True) -> list[Message]:
         """What every request from here on carries: the system prompt, the checkpoint, the skills
-        loaded after it and the request being worked on, with ``more`` beside them. A request the
-        server has not accepted yet is not part of it, nor is a skill in the same message."""
+        loaded after it and, with ``request``, the one being worked on, with ``more`` beside
+        them. A request the server has not accepted yet is not part of it, nor is a skill in the
+        same message."""
         texts = [
             skill.text
             for skill in self.skills()
             if skill.index >= self.covered and skill.index != self.pending
         ]
-        if self.stage is Stage.ACCEPTED and self.latest is not None and self.latest >= self.covered:
-            texts.append(self.request_text(self.latest))
+        asked = self.latest if request and self.stage is Stage.ACCEPTED else None
+        if asked is not None and asked >= self.covered:
+            texts.append(self.request_text(asked))
         return self._system() + self._covering() + _joined([*texts, *more])
 
     def units(self) -> list[Unit]:
@@ -207,6 +209,15 @@ class Snapshot:
                 units.append(Unit(i, end))
             i = end
         return units
+
+    def exchange_start(self, keep: int) -> int:
+        """The index at which the newest ``keep`` exchanges after the checkpoint begin. An
+        exchange begins with a user message."""
+        units = self.units()
+        if keep <= 0:
+            return units[-1].end if units else self.covered
+        starts = [unit.start for unit in units if self._raw[unit.start]["role"] == "user"]
+        return starts[-keep] if keep <= len(starts) else self.covered
 
     def folded(self, covered: int, summary: str, usage: Usage | None = None) -> Snapshot:
         """This conversation with ``summary`` in place of the messages before ``covered``."""
@@ -325,7 +336,9 @@ class Conversation:
         self._drop_request(whole=self._now.latest not in self._now.loads)
 
     def install(self, checkpoint: Checkpoint) -> None:
-        self._set(checkpoint=checkpoint)
+        """Put the checkpoint in place. How long the replies were belongs to the time before."""
+        progress = replace(self._now.progress, largest_reply=0)
+        self._set(checkpoint=checkpoint, progress=progress)
 
     def refresh(self) -> None:
         """Drop a request the checkpoint still carries although its turn is over. Only a fold
@@ -368,10 +381,17 @@ class Conversation:
             max_input=served.max_input if limits.max_input is None else limits.max_input,
         ))
 
-    def refused(self, window: int | None) -> None:
-        """The server refused a request for its length, and may have named its window."""
-        if window is not None:
-            self._set(served=replace(self._now.served, refusal=window))
+    def refused(self, refusal: ContextOverflow, revision: int) -> bool:
+        """Take in what the server said when it refused a request for its length: its window,
+        and its count of the request where that is the prompt alone. False as for ``measure``."""
+        if revision != self._revision:
+            return False
+        if refusal.window is not None:
+            self._set(served=replace(self._now.served, refusal=refusal.window))
+        if refusal.request and refusal.request_chars and refusal.request_is_prompt_only:
+            counted = Measurement(refusal.request, refusal.request_chars, self._now.target)
+            self._set(measured=counted)
+        return True
 
     def clear(self, system: str | None = None) -> None:
         """Start anew, for the same model."""
