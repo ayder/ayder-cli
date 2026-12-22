@@ -139,11 +139,12 @@ class Requests:
         left = budget.left([*carried, asked])
         if left is None or left > 0:
             return None
+        ceiling = budget.ceiling  # a refusal's is gone once the conversation is cleared
         load = now.loads.get(now.pending)
         what = f"the prompt with the skill '{load.name}'" if load else "the prompt"
         tokens = (budget.size([*carried, asked]) or 0) - (budget.size(carried) or 0)
         return self._stop(
-            f"{what}, ~{round(tokens):,} tokens, does not fit in the {budget.ceiling:,}-token "
+            f"{what}, ~{round(tokens):,} tokens, does not fit in the {ceiling:,}-token "
             f"context beside ~{round(budget.size(carried) or 0):,} that every request carries",
             exclude=True,
         )
@@ -151,10 +152,11 @@ class Requests:
     def _make_room(self) -> None:
         """Let go of the newest skills, if a prompt would not fit otherwise and does then."""
         budget = self.compactor.budget
-        for skill in drop_unfitting(budget, self._too_late):
+        dropped, ceiling = drop_unfitting(budget, self._too_late), budget.ceiling
+        for skill in dropped:
             self.tell(
                 f"Skill '{skill.name}' is not active any more: its text does not fit in the "
-                f"{budget.ceiling:,}-token context."
+                f"{ceiling:,}-token context."
             )
 
     def _may_fold(self, refusal: ContextOverflow, window: int | None) -> bool:

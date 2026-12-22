@@ -144,6 +144,12 @@ class Snapshot:
     def __len__(self) -> int:
         return len(self._raw)
 
+    def follows(self, earlier: Snapshot) -> bool:
+        """Whether this is the conversation of ``earlier``, with or without more messages. A
+        conversation loses its messages only all at once."""
+        last = len(earlier) - 1
+        return last < 0 or (last < len(self) and self._raw[last] is earlier._raw[last])
+
     @property
     def covered(self) -> int:
         return self.checkpoint.covered if self.checkpoint else 0

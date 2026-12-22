@@ -172,7 +172,7 @@ class Compactor:
         budget, now = self.budget, self.budget.conversation.snapshot.unstaged()
         if budget.admits_prompt(now.prefix(request=False)) is not False:
             return None
-        return self._what_fills_it(now)
+        return self._what_fills_it(now, budget.ceiling)
 
     def _run(
         self, trigger: Trigger | None = None, refusal: ContextOverflow | None = None
@@ -274,6 +274,7 @@ class Compactor:
         checkpoint that leaves no room itself is not the fault of what comes after it.
         """
         budget, now = self.budget, self.budget.conversation.snapshot
+        ceiling = budget.ceiling  # a refusal's is gone once the conversation is cleared
         held, end = now.checkpoint, units[-1].end
         summary = held.summary if held else ""
         without_it = now.folded(end, summary).prefix(request=False)
@@ -283,7 +284,7 @@ class Compactor:
         ):
             sends = run.trigger in (Trigger.HARD, Trigger.ROOM)
             status = Status.FAILED if sends else Status.STOPPED
-            return self._given_up(run, self._said(cause), status)
+            return self._given_up(run, self._said(cause, ceiling), status)
         if fits:
             for unit in self._notes(now, units):
                 note = _NOTE.format(unit)
@@ -296,7 +297,7 @@ class Compactor:
         # The next request may be fine all the same, if only the room for a reply was missing.
         sends = run.trigger is Trigger.ROOM and not self.beyond(now.view())
         status = Status.FAILED if sends else Status.FULL
-        return self._given_up(run, self._what_fills_it(now), status)
+        return self._given_up(run, self._what_fills_it(now, ceiling), status)
 
     def _cut_by_cap(self, now: Snapshot, units: list[Unit], cause: Cause) -> bool:
         """Whether the summary was cut off by a limit on the reply, not by the window."""
@@ -393,7 +394,7 @@ class Compactor:
         budget.conversation.install(new.checkpoint)
         return Status.DONE, ""
 
-    def _said(self, cause: Cause) -> str:
+    def _said(self, cause: Cause, ceiling: int | None) -> str:
         """Why there is no summary, with the figures that are known."""
         budget = self.budget
         match cause:
@@ -411,14 +412,14 @@ class Compactor:
             case _:
                 return (
                     f"the summary request, {_figure(cause)} tokens, does not fit in the "
-                    f"{budget.ceiling:,}-token context"
+                    f"{ceiling:,}-token context"
                 )
 
-    def _what_fills_it(self, now: Snapshot) -> str:
+    def _what_fills_it(self, now: Snapshot, ceiling: int | None) -> str:
         """That what every request carries leaves no room, with the checkpoint named."""
         budget = self.budget
         chars = budget.render(now.prefix(request=False))
-        context = f"{budget.ceiling:,}-token context"
+        context = f"{ceiling:,}-token context"
         if now.checkpoint is None:
             return f"what every request carries, {_figure(budget.tokens(chars))} tokens, fills the {context}"
         bare = budget.render(replace(now, checkpoint=None).prefix(request=False))

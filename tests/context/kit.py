@@ -259,7 +259,9 @@ class Ends:
         return body_chars(view)
 
     def _state(self) -> Any:
-        # The limits a decision was made for are true whatever becomes of the turn.
+        # ``Budget.trigger`` notes the limits it went by, and lets the folds start again when
+        # one is higher than the last it saw. Both are true whatever becomes of the turn. The
+        # notes are left out here, and no conversation built for this learns of a higher limit.
         return replace(self.talk.now, limits_seen=(None, None)), self.watched()
 
     @property

@@ -57,21 +57,27 @@ def settle(
 
     ``cold`` gives a result as the caller cuts it without figures. An unload counts whatever
     becomes of its result; a load counts only when its text is in the conversation.
+
+    A batch that was interrupted is settled like any other. One whose conversation was cleared
+    on the way is not: what is returned then ends with the last result that was stored before.
     """
     conversation = budget.conversation
     now = conversation.snapshot
     view = [*now.prefix(), *(message for _, message in now.read(len(now) - 1))]
-    space = _space(budget, view)
+    space, ceiling = _space(budget, view), budget.ceiling
     shared = space is not None and space > 0
     settled: list[Settled] = []
     for call in batch:
         notice = None
         if shared and not _fits(budget, view, _message(call, call.content)):
-            notice = _withheld(budget, call, view)
+            notice = _withheld(budget, ceiling, call, view)
         elif call.load:
             notice = load_refusal(budget, call.load.name, _skill_text(call))
         content = notice or (call.content if shared else cold(call))
         load = None if notice else call.load
+        # What measures or cuts a result belongs to the application, which may have cleared it.
+        if not conversation.snapshot.follows(now):
+            break
         view.append(_message(call, content))
         conversation.append(view[-1], load=load, unloads=call.unloads)
         loaded = load.name if load else None
@@ -88,9 +94,10 @@ def load_refusal(budget: Budget, name: str, text: str) -> str | None:
     now = budget.conversation.snapshot
     if budget.admits_prompt(now.prefix(text)) is not False:
         return None
+    ceiling = budget.ceiling
     return (
         f"Skill '{name}' was not loaded: beside its text ({_length(budget, text)}) no prompt "
-        f"would fit in the {_left(budget, budget.left(now.prefix()))}."
+        f"would fit in the {_left(ceiling, budget.left(now.prefix()))}."
     )
 
 
@@ -137,8 +144,10 @@ def _skill_text(call: ToolResult) -> str:
     return call.content[call.load.start : call.load.end] if call.load else ""
 
 
-def _withheld(budget: Budget, call: ToolResult, view: list[Message]) -> str:
-    left = _left(budget, _space(budget, view))
+def _withheld(
+    budget: Budget, ceiling: int | None, call: ToolResult, view: list[Message]
+) -> str:
+    left = _left(ceiling, _space(budget, view))
     if call.load:
         length = _length(budget, _skill_text(call))
         return f"Skill '{call.load.name}' was not loaded: its text ({length}) does not fit in the {left}."
@@ -153,5 +162,5 @@ def _length(budget: Budget, text: str) -> str:
     return f"{len(text):,} characters, ~{round(budget.tokens(len(text)) or 0):,} tokens"
 
 
-def _left(budget: Budget, left: Fraction | None) -> str:
-    return f"{max(0, floor(left or 0)):,} of {budget.ceiling:,} tokens left in the context"
+def _left(ceiling: int | None, left: Fraction | None) -> str:
+    return f"{max(0, floor(left or 0)):,} of {ceiling:,} tokens left in the context"

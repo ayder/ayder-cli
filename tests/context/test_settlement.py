@@ -1,19 +1,22 @@
 """A batch's results share what is left of the context, in the order of the calls (step 3).
 
-Environment: local-faked. Layer: unit. Every test: new interface.
+Environment: local-faked. Layer: unit. Every test: new interface, but for
+``test_an_interrupted_batch_is_settled_all_the_same`` (preservation).
 
 Sizes are real request bodies at four characters a token, see ``kit``.
 """
 
 from __future__ import annotations
 
+import asyncio
 import json
+from typing import Any
 
 import pytest
 
-from ayder_cli.context.facts import Limits
+from ayder_cli.context.facts import ContextOverflow, Limits
 from tests.context.kit import (
-    answered, ask, body_chars, calibrate, calls, filled, part, result, system_of, usage, user,
+    Ends, Talk, answered, ask, body_chars, calibrate, calls, filled, part, result, system_of, usage, user,
 )
 
 COLD = "cut by the old rules"
@@ -252,3 +255,97 @@ def test_late_limits_drop_only_what_helps(system, dropped):
     assert [skill.name for skill in settlement.drop_unfitting(budget)] == dropped
     left = [name for name in ("old", "new", "pending") if name not in dropped]
     assert _active(conversation) == left
+
+
+# ---- the conversation changes while a batch is measured ----------------------------------------
+
+KINDS = ["both-fit", "one-withheld", "load-refused", "cold"]
+
+
+def _batch(kind: str) -> tuple[Talk, list[Any]]:
+    """Two results, the second of which ends one skill and brings another. Only a refusal has
+    named the window, so that nothing is left of it in a cleared conversation."""
+    talk = Talk(1000, counted=kind != "cold", cap=4000 if kind == "load-refused" else None)
+    talk.conversation.append(user("old"), load=part("conversation").SkillText("old", 0, 3))
+    talk.asks(100, accepted=True)
+    talk.conversation.append(calls("a", "b"))
+    talk.conversation.refused(ContextOverflow("too long", window=4096), talk.conversation.revision)
+    first, second = {"one-withheld": (16_000, 400), "load-refused": (400, 14_000)}.get(
+        kind, (400, 400)
+    )
+    return talk, [_done("a", first), _done("b", second, skill=True, unloads=("old",))]
+
+
+@pytest.mark.parametrize("kind", KINDS)
+def test_nothing_is_settled_after_any_measurement_that_clears(kind):
+    """Every one of them, in turn, is the moment ``/clear`` runs. The batch went with the rest."""
+
+    def run(nth: int) -> Ends:
+        talk, results = _batch(kind)
+        ends = Ends(talk, "cleared", nth, lambda: None)
+        _settle(talk.budget, *results)
+        return ends
+
+    count = run(0).count
+    assert count and [nth for nth in range(1, count + 1) if not run(nth).quiet] == []
+
+
+@pytest.mark.parametrize("then", ["nothing", "the same calls again"])
+@pytest.mark.parametrize(
+    ("moment", "committed"),
+    [("first measurement", []), ("measuring b", ["a"]), ("cutting b", ["a"])],
+)
+def test_a_new_conversation_gets_no_old_result(moment, committed, then):
+    """Not even when it is as long by then, and has called the same tools. The caller is told
+    which results were stored before that."""
+    talk, results = _batch("cold" if moment == "cutting b" else "both-fit")
+    conversation, new = talk.conversation, []
+    conversation.learn(_window(4096))  # known to a cleared conversation too
+
+    def clears() -> None:
+        if new:
+            return
+        conversation.clear("cleared")
+        if then != "nothing":
+            conversation.append(user("again"))
+            talk.asks(100, accepted=True)
+            conversation.append(calls("a", "b"))
+        new.append(talk.now)
+
+    def render(view: Any) -> int:
+        about_b = view[-1].get("tool_call_id") == "b"
+        if moment == "first measurement" or (moment == "measuring b" and about_b):
+            clears()
+        return body_chars(view)
+
+    def cold(done: Any) -> str:
+        if done.call_id == "b":
+            clears()
+        return COLD
+
+    talk.budget.render = render
+    settled = part("settlement").settle(talk.budget, results, cold)
+    assert new and talk.now == new[0]
+    assert [done.call_id for done in settled] == committed
+    if then == "nothing":
+        ask(conversation, "Hi")
+        recovery = part("recovery")
+        verdict = asyncio.run(recovery.Requests(talk.folding).prepare())
+        assert verdict.next is recovery.Next.SEND
+        assert talk.now.view() == [{"role": "system", "content": "cleared"}, user("Hi")]
+
+
+@pytest.mark.parametrize("how", ["cancelled", "about to be cleared"])
+@pytest.mark.parametrize("kind", KINDS)
+def test_an_interrupted_batch_is_settled_all_the_same(kind, how):
+    """Preservation: the calls are still there, and each needs its answer."""
+
+    def run(nth: int) -> tuple[int, Any]:
+        talk, results = _batch(kind)
+        ends = Ends(talk, how, nth, lambda: None)
+        settled = _settle(talk.budget, *results)
+        assert list(_answers(talk.conversation)) == ["a", "b"]
+        return ends.count, (settled, talk.now.view(), _active(talk.conversation))
+
+    count, whole = run(0)
+    assert count and all(run(nth)[1] == whole for nth in range(1, count + 1))

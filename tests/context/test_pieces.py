@@ -2,7 +2,8 @@
 
 The sizes are those of the spec's cases, in tokens at four characters each, see ``kit``.
 
-Environment: local-faked. Layer: unit. Every test: new interface.
+Environment: local-faked. Layer: unit. Every test: new interface, but for seven cases of
+``test_nothing_changes_after_any_measurement_that_ends_the_turn`` (preservation), named there.
 """
 
 from __future__ import annotations
@@ -518,7 +519,10 @@ def _supplied(summary: str) -> Any:
     ],
 )
 def test_nothing_changes_after_any_measurement_that_ends_the_turn(tokens, way, answers, how):
-    """Every one of them, in turn, is the moment the turn ends."""
+    """Every one of them, in turn, is the moment the turn ends.
+
+    Preservation: ``supplied-too-long`` in all three ways, and ``automatic`` and
+    ``longer-than-before`` when cancelled or about to be cleared. The others are regressions."""
 
     def run(nth: int) -> Ends:
         talk = Talk(1000, 4096)

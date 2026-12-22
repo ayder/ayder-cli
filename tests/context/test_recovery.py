@@ -4,9 +4,10 @@
 than its limit, in one of the ways the drivers report, and answers the rest. ``Loop`` stands for
 the chat loop: it sends when it is told to and says what became of it.
 
-Environment: local-faked. Layer: unit. Every test: new interface, but for two that keep what
+Environment: local-faked. Layer: unit. Every test: new interface, but for those that keep what
 worked before a fix beside it (preservation), and say so: a view that is still too long without
-its skill, and the ``nothing`` case of the check after a fold that failed.
+its skill, the ``nothing`` case of the check after a fold that failed, and five cases of
+``test_nothing_is_sent_after_any_measurement_that_ends_the_turn``.
 """
 
 from __future__ import annotations
@@ -692,17 +693,36 @@ def _checkpoint_without_room() -> Loop:
     return Loop(talk, Server(4096))
 
 
+def _refused_prompt_that_fits_nowhere() -> Loop:
+    """Only the refusal names the window, so that a cleared conversation knows of none."""
+    talk = Talk(1000, counted=False)
+    talk.asks(5000)
+    return Loop(talk, Server(4096))
+
+
+def _refused_checkpoint_without_room() -> Loop:
+    talk = Talk(1000, counted=False)
+    talk.says(5500)
+    talk.folds(4000)
+    talk.asks(20)
+    return Loop(talk, Server(4096))
+
+
 @pytest.mark.parametrize("how", Ends.HOW)
 @pytest.mark.parametrize(
     "build",
     [
         _skill_that_makes_way, _fold_that_fails, _estimate_of_another_model,
         _reply_that_fits_nowhere, _prompt_that_fits_nowhere, _checkpoint_without_room,
+        _refused_prompt_that_fits_nowhere, _refused_checkpoint_without_room,
     ],
 )
 def test_nothing_is_sent_after_any_measurement_that_ends_the_turn(build, how):
     """Every one of them, in turn, is the moment the turn ends: no request and no summary goes
-    out after it, no prompt is given up, no skill unloaded, and the verdict says so."""
+    out after it, no prompt is given up, no skill unloaded, and the verdict says so.
+
+    Preservation: ``_reply_that_fits_nowhere`` when cancelled, and both ``_refused`` ones when
+    cancelled or about to be cleared. The others are regressions."""
 
     def run(nth: int) -> tuple[Ends, Any]:
         loop = build()
