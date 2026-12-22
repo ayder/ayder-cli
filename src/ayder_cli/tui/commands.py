@@ -662,7 +662,7 @@ def handle_compact(app: AyderApp, args: str, chat_view: ChatView) -> None:
             registry.new_generation()
         prepared = True
 
-    app.request_turn(prepare=_prepare, run_loop=lambda: prepared)
+    app.request_turn(prepare=_prepare, run_loop=lambda: prepared, prompt=True)
 
 
 def handle_plan(app: AyderApp, args: str, chat_view: ChatView) -> None:
@@ -681,7 +681,7 @@ def handle_plan(app: AyderApp, args: str, chat_view: ChatView) -> None:
     def _prepare() -> None:
         app.messages.append({"role": "user", "content": planning_prompt})
 
-    app.request_turn(prepare=_prepare)
+    app.request_turn(prepare=_prepare, prompt=True)
 
 
 def handle_ask(app: AyderApp, args: str, chat_view: ChatView) -> None:
@@ -698,7 +698,7 @@ def handle_ask(app: AyderApp, args: str, chat_view: ChatView) -> None:
     def _prepare() -> None:
         app.messages.append({"role": "user", "content": q})
 
-    app.request_turn(prepare=_prepare, no_tools=True)
+    app.request_turn(prepare=_prepare, no_tools=True, prompt=True)
 
 
 def handle_implement(app: AyderApp, args: str, chat_view: ChatView) -> None:
@@ -734,7 +734,7 @@ def handle_implement(app: AyderApp, args: str, chat_view: ChatView) -> None:
         def _prepare() -> None:
             app.messages.append({"role": "user", "content": command})
 
-        app.request_turn(prepare=_prepare)
+        app.request_turn(prepare=_prepare, prompt=True)
         return
 
     # No arg — show interactive select screen
@@ -793,7 +793,7 @@ def handle_implement(app: AyderApp, args: str, chat_view: ChatView) -> None:
                     def _prepare(command=cmd) -> None:
                         app.messages.append({"role": "user", "content": command})
 
-                    app.request_turn(prepare=_prepare)
+                    app.request_turn(prepare=_prepare, prompt=True)
 
         app.push_screen(
             CLISelectScreen(
@@ -1081,7 +1081,9 @@ def handle_skill(app: "AyderApp", args: str, chat_view: ChatView) -> None:
             nonlocal loaded
             loaded = _load_skill_for_user(app, match, command, chat_view)
 
-        app.request_turn(prepare=_prepare, run_loop=lambda: loaded and bool(command))
+        app.request_turn(
+            prepare=_prepare, run_loop=lambda: loaded and bool(command), prompt=command
+        )
         return
 
     current = ", ".join(load.name for load in active_skills(app.messages))
@@ -1201,7 +1203,7 @@ def handle_save_context(app: AyderApp, args: str, chat_view: ChatView) -> None:
         )
         app.messages.append({"role": "user", "content": prompt})
 
-    app.request_turn(prepare=_prepare)
+    app.request_turn(prepare=_prepare, prompt=True)
 
 
 def handle_load_context(app: AyderApp, args: str, chat_view: ChatView) -> None:

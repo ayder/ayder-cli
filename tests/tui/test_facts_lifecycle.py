@@ -11,6 +11,7 @@ The real ``AyderApp`` runs over a real temporary profile. Environment: local-fak
 from __future__ import annotations
 
 import asyncio
+import json
 from contextlib import asynccontextmanager
 
 import httpx
@@ -398,26 +399,69 @@ async def _waits(app, pilot, prompt: str) -> None:
     assert app.chat_loop.facts.is_waiting(app._run_task)
 
 
+def _asked(body: dict) -> str:
+    """All that one request says in the user's name."""
+    assert {message["role"] for message in body["messages"]} == {"user"}
+    return json.dumps([message["content"] for message in body["messages"]])
+
+
 @pytest.mark.asyncio
-async def test_escape_cancels_wait_only(claude):
-    """Baseline regression: Esc does nothing, and the abandoned prompt is sent once the lookup has
-    answered. The lookup itself goes on, for the prompt queued behind."""
+@pytest.mark.parametrize("queued", [True, False], ids=["queued-before", "typed-after"])
+async def test_escape_cancels_wait_only(claude, queued):
+    """Baseline regression: the next request sends the abandoned prompt too, and the model does what
+    the user cancelled. The lookup goes on, for the next prompt, and the chat still shows both."""
     app, server, entry = claude
     async with app.run_test() as pilot:
-        await _waits(app, pilot, "first")
-        await _type(pilot, "second")
-
+        await _waits(app, pilot, "the abandoned one")
+        if queued:
+            await _type(pilot, "the next one")
         await pilot.press("escape")
-        await pilot.pause()
+        if not queued:
+            await _idle(app, pilot)
+            await _type(pilot, "the next one")
+        await _until(pilot, lambda: app._run_task and app.chat_loop.facts.is_waiting(app._run_task))
         assert server.chats == []
         entry.release.set()
-        await _until(pilot, lambda: server.chats and app._requests.empty())
+        await _until(pilot, lambda: server.chats)
         await _idle(app, pilot)
 
         assert [line for line in _system_lines(app) if "cancelled" in line] == ["Turn cancelled."]
         assert [body["max_tokens"] for body in server.chats] == [64000]
-        assert "second" in str(server.chats[0]["messages"][-1])
+        sent = _asked(server.chats[0])
+        assert ("the abandoned one" in sent, sent.count("the next one")) == (False, 1)
         assert len(server.lookups) == 1
+        chat = app.query_one("#chat-view", ChatView)
+        assert [m["content"] for m in chat.messages if m["type"] == MessageType.USER] == [
+            "the abandoned one", "the next one"]
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("command, stays, goes", [
+    ("/compact", ["an earlier request"], "I am compacting our conversation"),
+    ("/skill tidy sweep the floor", ["an earlier request", "Keep things tidy."], "sweep the floor"),
+    ("!echo done", ["an earlier request", "$ echo done"], None),
+], ids=["compact", "skill", "shell"])
+async def test_escape_takes_back_only_the_request(claude, tmp_path, command, stays, goes):
+    """Baseline regression, except the last case. The conversation that /compact was given, a skill
+    that was loaded and a shell command that has run are not what Esc cancels."""
+    skill = tmp_path / ".ayder" / "skills" / "tidy"
+    skill.mkdir(parents=True)
+    (skill / "SKILL.md").write_text("---\nname: tidy\ndescription: d\n---\nKeep things tidy.\n")
+    _, server, entry = claude
+    app = AyderApp(permissions={"r", "x"})
+    app.messages.append({"role": "user", "content": "an earlier request"})
+    async with app.run_test() as pilot:
+        await _waits(app, pilot, command)
+        await pilot.press("escape")
+        await _idle(app, pilot)
+        await _waits(app, pilot, "the next one")
+        entry.release.set()
+        await _until(pilot, lambda: server.chats)
+        await _idle(app, pilot)
+
+        sent = _asked(server.chats[0])
+        assert goes is None or goes not in sent, sent
+        assert [text for text in [*stays, "the next one"] if sent.count(text) != 1] == [], sent
 
 
 async def _open_picker(app, pilot) -> None:
