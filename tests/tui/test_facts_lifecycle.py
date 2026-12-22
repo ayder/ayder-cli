@@ -276,25 +276,88 @@ async def test_switch_queued_behind_reply(monkeypatch):
 
 
 @pytest.mark.asyncio
-async def test_stale_model_picker_cannot_switch_profile(monkeypatch):
+@pytest.mark.parametrize("switches, model", [
+    (["/provider other"], "n"), (["/provider other", "/provider local"], "m"),
+], ids=["away", "away-and-back"])
+async def test_stale_model_picker_cannot_switch_profile(monkeypatch, switches, model):
     """Baseline regression: a model picked from the old profile's list becomes the new profile's.
-    The switch was asked for first and both wait for the running turn."""
+    The switch was asked for first and both wait for the running turn. The same profile entered
+    anew counts as another."""
     held = Stall()
     models = Models(monkeypatch, local=([held, chunk("ok")],))
     async with models.mounted() as (app, pilot):
         await _type(pilot, "hi")
         await _until(pilot, held.entered.is_set)
-        await _type(pilot, "/provider other")
-        await _type(pilot, "/model")
-        await _until(pilot, lambda: isinstance(app.screen, CLISelectScreen))
-        await pilot.press("down", "enter")
+        for switch in switches:
+            await _type(pilot, switch)
+        await _pick(app, pilot, "down")
 
         held.release.set()
-        await _until(pilot, lambda: app.config.provider == "other")
         await _idle(app, pilot)
 
-        assert (app.model, app.chat_loop.config.model) == ("n", "n")
-        assert models.asked[-1] == ("other", "n")
+        profile = switches[-1].removeprefix("/provider ")
+        assert (app.config.provider, app.model, app.chat_loop.config.model) == (
+            profile, model, model)
+        assert models.asked[-1] == (profile, model)
+
+
+async def _pick(app, pilot, *keys: str) -> None:
+    """Choose from the list of models: the keys lead from the first one to the choice."""
+    await _type(pilot, "/model")
+    await _until(pilot, lambda: isinstance(app.screen, CLISelectScreen))
+    await pilot.press(*keys, "enter")
+    await _until(pilot, lambda: len(app.screen_stack) == 1)
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("first", ["typed", "picked"])
+async def test_the_last_queued_choice_wins(monkeypatch, first):
+    """Baseline regression: of two models chosen during a reply the first stays, and the second is
+    dropped without a word."""
+    held = Stall()
+    models = Models(monkeypatch, local=([held, chunk("ok")],))
+    async with models.mounted() as (app, pilot):
+        models.built[0].listing = ["m1", "m3", "m4"]
+        await _type(pilot, "hi")
+        await _until(pilot, held.entered.is_set)
+        if first == "typed":
+            await _type(pilot, "/model m3")
+        else:
+            await _pick(app, pilot, "down")
+        await _pick(app, pilot, "down", "down")
+        assert app.model == "m"
+
+        held.release.set()
+        await _idle(app, pilot)
+
+        assert (app.model, app.chat_loop.config.model) == ("m4", "m4")
+        assert [line for line in _system_lines(app) if "Switched" in line] == [
+            "Switched to model: m3", "Switched to model: m4"]
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("command, switched_to", [
+    ("/provider other", ("other", "n")), ("/model m2", ("local", "m2")),
+], ids=["provider", "model"])
+async def test_a_switch_under_an_open_picker(monkeypatch, command, switched_to):
+    """Preservation: the list on the screen belongs to what a queued switch has just left."""
+    held = Stall()
+    models = Models(monkeypatch, local=([held, chunk("ok")],))
+    async with models.mounted() as (app, pilot):
+        await _type(pilot, "hi")
+        await _until(pilot, held.entered.is_set)
+        await _type(pilot, command)
+        await _type(pilot, "/model")
+        await _until(pilot, lambda: isinstance(app.screen, CLISelectScreen))
+        held.release.set()
+        await _until(pilot, lambda: (app.config.provider, app.model) == switched_to)
+
+        await pilot.press("down", "enter")
+        await _until(pilot, lambda: len(app.screen_stack) == 1)
+        await _idle(app, pilot)
+
+        assert (app.config.provider, app.model) == switched_to
+        assert models.asked[-1] == switched_to
 
 
 @pytest.mark.asyncio

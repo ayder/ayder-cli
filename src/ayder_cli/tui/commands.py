@@ -189,7 +189,7 @@ async def _list_and_show_models(
     """Async helper to list models and show selector.
 
     Whatever arrives after a switch of the provider or model, a list, an error or a choice, belongs
-    to what the user has left, and is dropped.
+    to what the user has left, and is dropped. A choice made in time waits its turn in the queue.
     """
     epoch = _epoch(app)
     try:
@@ -204,8 +204,8 @@ async def _list_and_show_models(
         items = [(m, m) for m in sorted(models)]
 
         def on_model_selected(selected: str | None) -> None:
-            if selected:
-                _request_model(app, chat_view, selected, listed_at=epoch)
+            if selected and _epoch(app) == epoch:
+                _request_model(app, chat_view, selected, listed_by=app.llm)
 
         app.push_screen(
             CLISelectScreen(
@@ -292,13 +292,13 @@ async def _prompt_evren_terms(app: AyderApp, chat_view: ChatView) -> None:
 
 
 def _request_model(
-    app: AyderApp, chat_view: ChatView, model: str, *, listed_at: int | None = None
+    app: AyderApp, chat_view: ChatView, model: str, *, listed_by: Any = None
 ) -> None:
-    """Switch to ``model`` once no turn runs. One picked from the list of epoch ``listed_at`` is
-    dropped when another switch came first."""
+    """Switch to ``model`` once no turn runs. One picked from the list of ``listed_by`` is dropped
+    when the provider was switched first; a model asked for first only comes before it."""
 
     def _prepare() -> None:
-        if listed_at is not None and _epoch(app) != listed_at:
+        if listed_by is not None and app.llm is not listed_by:
             return
         app.model = model
         app.chat_loop.config.model = model
