@@ -95,6 +95,31 @@ def test_pending_batch_is_no_unit():
     assert [tuple(unit) for unit in conversation.snapshot.units()] == [(0, 1), (1, 4)]
 
 
+def test_a_batch_stays_whole_around_another_message():
+    """A notice came between the results. A summary up to it would leave a call unanswered."""
+    conversation = part("conversation").Conversation("system")
+    conversation.append(calls("a", "b"))
+    conversation.append(result("a", "1"))
+    conversation.append(user("[A notice]"))
+    assert conversation.snapshot.units() == []
+    conversation.append(result("b", "2"))
+    conversation.append(reply("Done."))
+    assert [tuple(unit) for unit in conversation.snapshot.units()] == [(0, 4), (4, 5)]
+
+
+def test_a_result_without_its_call_is_no_unit():
+    """A session file that was changed by hand: such a result goes with the message beside it."""
+    module = part("conversation")
+    conversation = module.Conversation("system")
+    for message in (result("lost", "0"), calls("a"), result("a", "1"), result("a", "again")):
+        conversation.append(message)
+    restored = module.Conversation.restore(json.loads(json.dumps(conversation.capture())))
+    assert [tuple(unit) for unit in restored.snapshot.units()] == [(0, 4)]
+    alone = module.Conversation("system")
+    alone.append(result("lost", "0"))
+    assert alone.snapshot.units() == []
+
+
 @pytest.mark.parametrize("resumed", [False, True], ids=["live", "resumed"])
 def test_fused_request_projections(tmp_path, resumed):
     module = part("conversation")

@@ -11,8 +11,9 @@ from __future__ import annotations
 from collections.abc import Iterable, Mapping
 from dataclasses import asdict, dataclass, field, replace
 from enum import Enum
+from fractions import Fraction
 from types import MappingProxyType
-from typing import Any, NamedTuple
+from typing import Any, NamedTuple, TypeGuard
 
 from .facts import ContextOverflow, Limits, Stop, Usage
 
@@ -106,7 +107,7 @@ class Progress:
 
     largest_reply: int = 0  # in tokens, since the last fold
     requests_since_compaction: int = 0
-    last_compacted_size: float | None = None  # in tokens, when the last fold was complete
+    last_compacted_size: Fraction | None = None  # in tokens, when the last fold was complete
     last_compacted_fixed_chars: int | None = None
     room_suppressed: bool = False  # no fold for the room of a reply
     room_suppressed_fixed_chars: int | None = None
@@ -213,21 +214,23 @@ class Snapshot:
 
     def units(self) -> list[Unit]:
         """The settled units after the checkpoint. The list ends before a batch that still waits
-        for a result."""
+        for a result. What stands between a call and its result is part of their unit, and a
+        result without a call goes with the message beside it."""
         units: list[Unit] = []
-        i = self.covered
-        while i < len(self._raw):
-            end = i + 1
-            waiting = {call["id"] for call in self._raw[i].get("tool_calls") or ()}
-            while waiting and end < len(self._raw) and self._raw[end]["role"] == "tool":
-                waiting.discard(self._raw[end]["tool_call_id"])
-                end += 1
-            if waiting and end == len(self._raw):
-                break
-            if i not in self.excluded:
-                units.append(Unit(i, end))
-            i = end
-        return units
+        start, waiting, begun = self.covered, set(), False
+        for i in range(self.covered, len(self._raw)):
+            message = self._raw[i]
+            if message["role"] == "tool":
+                waiting.discard(message.get("tool_call_id"))
+                continue
+            if begun and not waiting:
+                units.append(Unit(start, i))
+                start = i
+            begun = True
+            waiting |= {call["id"] for call in message.get("tool_calls") or ()}
+        if begun and not waiting:
+            units.append(Unit(start, len(self._raw)))
+        return [unit for unit in units if unit.start not in self.excluded]
 
     def exchange_start(self, keep: int) -> int:
         """The index at which the newest ``keep`` exchanges after the checkpoint begin. An
@@ -411,9 +414,9 @@ class Conversation:
             return False
         now = self._now
         chars = sent_chars if usage.request_chars is None else usage.request_chars
-        if usage.prompt_tokens and chars:
-            self._set(measured=Measurement(usage.prompt_tokens, chars, now.target))
-        if usage.completion_tokens and not summary:
+        if measured := _measurement(usage.prompt_tokens, chars, now.target):
+            self._set(measured=measured)
+        if _counted(usage.completion_tokens) and not summary:
             largest = max(now.progress.largest_reply, usage.completion_tokens)
             self._set(progress=replace(now.progress, largest_reply=largest))
         return True
@@ -439,11 +442,17 @@ class Conversation:
             return False
         if refusal.window is not None:
             self._set(served=replace(self._now.served, refusal=refusal.window))
-        if refusal.request and refusal.request_chars and refusal.request_is_prompt_only:
-            counted = Measurement(refusal.request, refusal.request_chars, self._now.target)
+        counted = _measurement(refusal.request, refusal.request_chars, self._now.target)
+        if counted and refusal.request_is_prompt_only:
             self._set(measured=counted)
         self._set(progress=replace(self._now.progress, hard_failed_key=None))
         return True
+
+    def invalidate(self) -> int:
+        """Everything still on its way for this conversation comes too late from now on. The
+        conversation itself stays, so that it can be saved before it is cleared."""
+        self._revision += 1
+        return self._revision
 
     def clear(self, system: str | None = None) -> None:
         """Start anew, for the same model."""
@@ -451,7 +460,7 @@ class Conversation:
         self._now = Snapshot(
             system=system, target=now.target, served=replace(now.served, refusal=None)
         )
-        self._revision += 1
+        self.invalidate()
 
     def retarget(self, target: Target) -> bool:
         """Go on with another model. False, and nothing changes, when it is the one in use.
@@ -469,14 +478,14 @@ class Conversation:
             limits_seen=(None, None),
             replaced=replaced and (replaced[0], Progress()),
         )
-        self._revision += 1
+        self.invalidate()
         return True
 
     def capture(self) -> dict[str, Any]:
         """Everything a session file has to keep, as JSON values. The system prompt is not part
         of it: a resumed session builds its own."""
         now = self._now
-        held, measured = now.checkpoint, now.measured
+        held, measured, size = now.checkpoint, now.measured, now.progress.last_compacted_size
         return {
             "messages": [message for _, message in now.read()],
             "requests": [[i, *span] for i, span in now.requests.items()],
@@ -490,7 +499,10 @@ class Conversation:
             and {**asdict(held), "summary_usage": _usage_out(held.summary_usage)},
             "target": now.target and list(now.target),
             "measurement": measured and asdict(measured),
-            "progress": asdict(now.progress),
+            "progress": {
+                **asdict(now.progress),
+                "last_compacted_size": None if size is None else [size.numerator, size.denominator],
+            },
         }
 
     @classmethod
@@ -500,6 +512,10 @@ class Conversation:
         progress = {**saved["progress"]}
         if key := progress["hard_failed_key"]:
             progress["hard_failed_key"] = (key[0], key[1])
+        size = progress["last_compacted_size"]
+        if size is not None:
+            exact = Fraction(*size) if isinstance(size, list) else Fraction(size)
+            progress["last_compacted_size"] = exact
         conversation = cls(system)
         conversation._set(
             _raw=tuple(_copy(message) for message in saved["messages"]),
@@ -514,7 +530,7 @@ class Conversation:
             checkpoint=held
             and Checkpoint(**{**held, "summary_usage": _usage_in(held["summary_usage"])}),
             measured=measured
-            and Measurement(
+            and _measurement(
                 measured["prompt_tokens"],
                 measured["request_chars"],
                 _target_in(measured["target"]),
@@ -536,6 +552,19 @@ class Conversation:
         self._set(
             **{gone: getattr(now, gone) | {now.pending}}, latest=None, stage=Stage.CLOSED
         )
+
+
+def _counted(figure: int | None) -> TypeGuard[int]:
+    """Whether a server's figure is a count: a whole number above zero."""
+    return type(figure) is int and figure > 0
+
+
+def _measurement(
+    tokens: int | None, chars: int | None, target: Target | None, *, estimated: bool = False
+) -> Measurement | None:
+    if _counted(tokens) and _counted(chars):
+        return Measurement(tokens, chars, target, estimated)
+    return None
 
 
 def _copy(value: Any) -> Any:

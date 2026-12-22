@@ -105,6 +105,16 @@ def test_server_precedence_and_unknowns():
     for nothing in (usage(0, 0, request_chars=100), usage(5, request_chars=0), usage(None, 7)):
         conversation.measure(nothing, 100, conversation.revision)
         assert line.size([]) is None
+    for prompt, chars in ((-1, 4000), (3, -2), (-3, -2), (True, 4000), (5, True)):
+        conversation.measure(usage(prompt, -7, request_chars=chars), 100, conversation.revision)
+        refusal = ContextOverflow("too long", request=prompt, request_chars=chars)
+        conversation.refused(refusal, conversation.revision)
+        assert line.size([]) is None and line.room == 7
+        saved = conversation.capture()
+        saved["measurement"] = {
+            "prompt_tokens": prompt, "request_chars": chars, "target": None, "estimated": False
+        }
+        assert part("conversation").Conversation.restore(saved).snapshot.measured is None
     conversation.learn(UNKNOWN_LIMITS)
     # A driver from before the facts omits the characters: those counted before sending stand in.
     calibrate(conversation, chars=8000, tokens=1000)

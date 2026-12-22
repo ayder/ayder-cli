@@ -129,12 +129,11 @@ class Budget:
         and ``room`` is the one it started with."""
         snapshot = self.conversation.snapshot
         progress, fixed = snapshot.progress, self.render(snapshot.fixed())
-        exact, last = self.size(snapshot.view()), progress.last_compacted_size
-        size = None if exact is None else float(exact)
+        size, last = self.size(snapshot.view()), progress.last_compacted_size
         if size is not None and last is not None and size < last:
             progress = replace(progress, room_suppressed=False, room_suppressed_fixed_chars=None)
-        if trigger and exact is not None:
-            still_over = self.over_input(exact) or _over(exact + room, self.window)
+        if trigger and size is not None:
+            still_over = self.over_input(size) or _over(size + room, self.window)
             if still_over or (trigger is Trigger.ROOM and _in_circles(progress, size, fixed)):
                 progress = _suppressed(progress, fixed)
         progress = replace(
@@ -202,12 +201,12 @@ def _suppressed(progress: Progress, fixed_chars: int) -> Progress:
     return replace(progress, room_suppressed=True, room_suppressed_fixed_chars=fixed_chars)
 
 
-def _in_circles(progress: Progress, size: float | None, fixed_chars: int) -> bool:
+def _in_circles(progress: Progress, size: Fraction, fixed_chars: int) -> bool:
     """Whether a fold for the room of a reply left as much as the one right before it."""
     last_size, last_fixed = progress.last_compacted_size, progress.last_compacted_fixed_chars
     return (
         progress.requests_since_compaction <= 1
-        and size is not None and last_size is not None and size >= last_size
+        and last_size is not None and size >= last_size
         and last_fixed is not None and fixed_chars >= last_fixed
     )
 

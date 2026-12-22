@@ -10,6 +10,7 @@ Environment: local-faked. Layer: unit. Every test: new interface.
 from __future__ import annotations
 
 import asyncio
+import json
 
 import pytest
 
@@ -216,6 +217,29 @@ def test_hard_retry_key_ignores_ratio_drift(change, window_again, forecast_again
     assert turn.request() is False
     change(turn)
     assert turn.request() is (window_again if over else forecast_again)
+
+
+def test_progress_is_compared_exactly():
+    """99,999,999 / 399,999,997 tokens after 100,000,000 / 400,000,001: less, by so little that
+    both are the same floating-point number. It is progress all the same."""
+    module, budget = part("conversation"), part("budget")
+    conversation = module.Conversation("system")
+    answered(conversation, "a reply")
+    chars = body_chars(conversation.snapshot.view())
+    conversation.measure(
+        usage(100_000_000, request_chars=400_000_001 * chars), 0, conversation.revision
+    )
+    line = budget.Budget(conversation, body_chars)
+    line.completed(None, 0)
+    line.failed(budget.Trigger.ROOM)
+    assert conversation.snapshot.progress.room_suppressed
+
+    saved = json.loads(json.dumps(conversation.capture()))
+    resumed = module.Conversation.restore(saved, "system")
+    assert resumed.snapshot.progress == conversation.snapshot.progress
+    resumed.measure(usage(99_999_999, request_chars=399_999_997 * chars), 0, resumed.revision)
+    budget.Budget(resumed, body_chars).completed(None, 0)
+    assert not resumed.snapshot.progress.room_suppressed
 
 
 def test_clear_starts_anew():

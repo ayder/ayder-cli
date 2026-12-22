@@ -201,15 +201,21 @@ def _held(conversation, summary, meanwhile):
     return asyncio.run(scenario())
 
 
-@pytest.mark.parametrize("change", ["cleared", "another model", "cancelled"])
+@pytest.mark.parametrize("change", ["cleared", "about to be cleared", "another model", "cancelled"])
 def test_late_summary_discarded(change):
     module = part("compaction")
     conversation = _working()
+    before = conversation.snapshot
 
     def meanwhile(stopped):
         if change == "cleared":
             conversation.clear("anew")
             ask(conversation, "hello")
+        elif change == "about to be cleared":
+            assert hasattr(conversation, "invalidate"), "nothing tells a late reply it is late"
+            sent = conversation.revision
+            assert conversation.invalidate() == conversation.revision > sent
+            assert conversation.snapshot == before  # a snapshot of it can still be saved
         elif change == "another model":
             conversation.retarget(("other", "m"))
         else:
