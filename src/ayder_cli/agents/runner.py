@@ -8,6 +8,7 @@ from __future__ import annotations
 
 import asyncio
 import re
+from collections.abc import Awaitable
 from dataclasses import dataclass
 from datetime import datetime
 from typing import TYPE_CHECKING, Any, Callable
@@ -197,16 +198,24 @@ class AgentRunner:
             self._context.render = loop.context.target().chars
         return rt, loop
 
-    async def compact(self, stopped: Callable[[], bool]) -> Compaction:
-        """Fold the kept conversation as this agent's next run would find it. ``stopped`` says
-        that nobody waits for it any more. It is no run: there is no task, and the conversation
-        keeps its last author."""
+    def compact(
+        self, stopped: Callable[[], bool], recheck: Callable[[], Awaitable[None]]
+    ) -> Awaitable[Compaction]:
+        """Fold the kept conversation as this agent's next run would find it. The conversation is
+        made ready for the agent right here; the rest is done by what this returns. ``stopped``
+        says that it is not wanted any more, and ``recheck`` comes before that after each wait. It
+        is no run: there is no task, and the conversation keeps its last author."""
         rt, loop = self._prepared(
             AgentCallbacks(self.agent_name, self.run_id, self._cancel_event, stopped=stopped)
         )
         loop.context.run_id = None  # in the log, too
-        async with loop.session_facts(rt.config):
-            return await loop.compact()
+        loop.context.recheck = recheck
+
+        async def compacting() -> Compaction:
+            async with loop.session_facts(rt.config):
+                return await loop.compact()
+
+        return compacting()
 
     async def run(self, task: str) -> AgentRunOutcome:
         """Execute the agent task and return an AgentRunOutcome."""

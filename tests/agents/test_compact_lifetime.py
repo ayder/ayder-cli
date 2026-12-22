@@ -10,12 +10,15 @@ Layer: unit.
 from __future__ import annotations
 
 import asyncio
+import shutil
 import threading
 from contextlib import aclosing
 
 import pytest
 
 from ayder_cli.providers import provider_orchestrator
+from ayder_cli.providers.base import PreparedDriver, rendered_chars
+from ayder_cli.providers.facts_session import request_limits
 from ayder_cli.context.facts import Limits
 from tests.agents.test_idle_compact import (
     LONG,
@@ -28,9 +31,14 @@ from tests.agents.test_idle_compact import (
     until_set,
 )
 from tests.agents.test_integration import KEPT, HoldCancellation, collect, kept_call, role
+from tests.agents.test_worktree_isolation import _init_repo, needs_git
 from tests.loops.turn_fakes import PARK_TIMEOUT, Late, LimitedProvider, Stall, chunk
 
-LARGE = Limits(1_048_576, None, None, {"window": "model list"})
+def window(tokens):
+    return Limits(tokens, None, None, {"window": "model list"})
+
+
+LARGE = window(1_048_576)
 
 
 @pytest.fixture(autouse=True)
@@ -227,3 +235,206 @@ async def test_cancel_joins_each_piece(tmp_path, monkeypatch, at, ended_by):
         await kept_call(request, "go on", name="b", key=key)
         await collect(request, 3, "an answer")
         assert local.requests[-1][1:-1] == kept.view()[1:]
+
+
+class Cancelling(Held):
+    """The turn is cancelled from inside: as the last of a summary arrives, before anyone has
+    taken it, or while the length of a note is asked for."""
+
+    at_end = at_note = None
+
+    async def stream_with_tools(self, *args, **options):
+        async with aclosing(super().stream_with_tools(*args, **options)) as reply:
+            async for piece in reply:
+                yield piece
+        if self.at_end and self.kinds[-1] == "summary":
+            asyncio.get_running_loop().call_soon(self.at_end)
+
+    def request_chars(self, model, messages, tools=None, options=None) -> int:
+        if self.at_note and "[Not summarized" in str(messages):
+            self.at_note()
+        return rendered_chars(messages, tools)
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("instead", ["summary", "note"])
+async def test_cancelled_right_before_it_is_in_place(tmp_path, monkeypatch, instead):
+    """Baseline regression (A43): the turn has been cancelled and has not run since, so it could
+    not say yet that it is over. What was about to take the place of the messages does not."""
+    local = Cancelling([chunk("an answer")], limits=LARGE)
+    _, registry, request = staffed(tmp_path, monkeypatch, local)
+    key = await kept_call(request, "x" * 20_000)
+    await collect(request, 1, "an answer")
+    if instead == "note":
+        local.named = window(local.sizes[0] - 1000)
+    before, seen = snapshot(registry, key), []
+
+    def cancel():
+        seen.append((turn.cancelling(), turn.cancel(), snapshot(registry, key).covered))
+
+    setattr(local, "at_end" if instead == "summary" else "at_note", cancel)
+    turn = asyncio.create_task(main_loop(registry, name="a").run())
+    with pytest.raises(asyncio.CancelledError):
+        await turn
+    assert seen[0] == (0, True, 0)
+    now = snapshot(registry, key)
+    assert (now.covered, now.checkpoint, now.measured) == (0, None, before.measured)
+    assert local.kinds == ["request", "summary"][: 1 + (instead == "summary")]
+    assert not registry._compacting and local.open == 0
+    local.at_end = local.at_note = None
+    assert set(await compact(registry, key=key)) == {"contexts"}
+
+
+# -- What was selected has changed ---------------------------------------------------------------
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("during", ["its lookup", "the first summary"])
+async def test_a_conversation_that_changed_meanwhile(tmp_path, monkeypatch, during):
+    """Baseline regression (A43): it is not the one any more that was there when the main model
+    asked. No summary of it is asked for, and the one before it is compacted all the same."""
+    held = Stall()
+    first_summary = [held, chunk("They read the files.")]
+    local = Held(
+        [chunk("an answer")], limits=LARGE,
+        summaries=(first_summary,) if during == "the first summary" else (),
+    )
+    _, registry, request = staffed(tmp_path, monkeypatch, local)
+    keys = []
+    for number in range(1, 2 + (during == "the first summary")):
+        keys.append(await kept_call(request, LONG))
+        await collect(request, number, "an answer")
+    if during == "its lookup":
+        local.lookup = held
+    *others, changed = keys
+    loop = main_loop(registry, name="a")
+    turn = asyncio.create_task(loop.run())
+    try:
+        await until_set(held.entered, turn)
+        registry._contexts[changed].history.conversation.invalidate()
+    finally:
+        held.release.set()
+    await turn
+    reply = told(loop)
+    assert snapshot(registry, changed).covered == 0, reply
+    assert "interrupted" in reply["failures"][changed]
+    assert list(reply["contexts"]) == others and local.kinds.count("summary") == len(others)
+
+
+@pytest.mark.asyncio
+async def test_a_late_limit_is_nobodys(tmp_path, monkeypatch):
+    """Baseline regression (A43): the main conversation was cleared while the limits were looked
+    up. The answer is not taken into the kept conversation either."""
+    held = Stall()
+    local = Held([chunk("an answer")], limits=LARGE)
+    _, registry, request = staffed(tmp_path, monkeypatch, local)
+    key = await kept_call(request, LONG)
+    await collect(request, 1, "an answer")
+    local.lookup, local.named = held, window(4096)
+    loop = main_loop(registry, name="a")
+    turn = asyncio.create_task(loop.run())
+    try:
+        await until_set(held.entered, turn)
+        before = snapshot(registry, key)
+        loop.conversation.invalidate()
+    finally:
+        held.release.set()
+    await turn
+    now = snapshot(registry, key)
+    assert (before.served.reported, now.served.reported) == (None, None)
+    assert now is before and local.kinds == ["request"]
+
+
+@pytest.mark.asyncio
+async def test_the_next_context_is_not_touched(tmp_path, monkeypatch):
+    """Baseline regression (R10, A43): the role names another model now, and the main conversation
+    was cleared while the first context was summarized. The second one keeps its model, prompt and
+    figures, and is not made ready for the other."""
+    held = Stall()
+    local = LimitedProvider([chunk("an answer")])
+    remote = LimitedProvider([chunk("unused")], summaries=([held, chunk("TOO LATE")],))
+    folder, registry, request = staffed(tmp_path, monkeypatch, local, remote)
+    first = await kept_call(request, LONG)
+    await collect(request, 1, "an answer")
+    second = await kept_call(request, LONG)
+    await collect(request, 2, "an answer")
+    role(folder, KEPT + '\nprovider="remote"')
+    before, size = snapshot(registry, second), (await sizes(request))[("a", second)]
+    loop = main_loop(registry, name="a")
+    turn = asyncio.create_task(loop.run())
+    try:
+        await until_set(held.entered, turn)
+        loop.conversation.invalidate()
+    finally:
+        held.release.set()
+    await turn
+    now = snapshot(registry, second)
+    assert (now.target, now.progress.largest_reply) == (("local", "L"), LimitedProvider.REPLY)
+    assert now is before and (await sizes(request))[("a", second)] == size
+    assert snapshot(registry, first).covered == 0 and remote.kinds == ["summary"]
+
+
+# -- The checkout is gone ------------------------------------------------------------------------
+
+
+class Preparing(PreparedDriver, Held):
+    """Needs the limits for each request, as a driver whose API wants a reply cap, and sees to it
+    itself where nobody did. ``waits`` is set when it asks for them once its lookups are open."""
+
+    def __init__(self, *args, **options) -> None:
+        super().__init__(*args, **options)
+        self.waits = asyncio.Event()
+
+    async def prepare(self, model, lookup, options=None):
+        if self.lookup:
+            self.waits.set()
+        await request_limits(self, model, lookup)
+        return self
+
+    async def stream_with_tools(self, messages, model=None, *args, **options):
+        await self.prepare(model, self.limits)
+        async with aclosing(super().stream_with_tools(messages, model, *args, **options)) as reply:
+            async for piece in reply:
+                yield piece
+
+
+@needs_git
+@pytest.mark.asyncio
+@pytest.mark.parametrize("during", ["lookup", "lookup before a note", "driver's wait", "summary"])
+async def test_a_checkout_lost_meanwhile(tmp_path, monkeypatch, during):
+    """Baseline regression (R9): the folder goes while the compaction waits, for the limits or for
+    the summary. Nothing is asked for after that and nothing put in place, and no folder is made.
+    With the folder back it can be compacted."""
+    held = Stall()
+    local = (Preparing if during == "driver's wait" else Held)(
+        [chunk("an answer")], limits=LARGE, counts_from=int(during == "driver's wait"),
+        summaries=([held, chunk("TOO LATE")],) if during == "summary" else (),
+    )
+    _, registry, request = staffed(tmp_path, monkeypatch, local)
+    _init_repo(tmp_path / "project")
+    key = await kept_call(request, "x" * 20_000, branch_name="agent/x")
+    await collect(request, 1, "an answer")
+    if during != "summary":
+        local.lookup = held
+    if during == "lookup before a note":
+        local.named = window(local.sizes[0] - 1000)
+    checkout, aside = registry._contexts[key].checkout.path, tmp_path / "aside"
+    loop = main_loop(registry, name="a")
+    turn = asyncio.create_task(loop.run())
+    try:
+        await until_set(getattr(local, "waits", held.entered), turn)
+        before = snapshot(registry, key)
+        shutil.move(checkout, aside)
+    finally:
+        held.release.set()
+    await turn
+    reply = told(loop)
+    assert snapshot(registry, key).covered == 0, reply
+    assert "missing directory" in reply["failures"][key] and "agent/x" in reply["failures"][key]
+    assert local.kinds == ["request", "summary"][: 1 + (during == "summary")]
+    assert snapshot(registry, key) is before and not registry._compacting
+
+    shutil.move(aside, checkout)
+    local.lookup = None
+    assert set(await compact(registry, key=key)) == {"contexts"}
+    await registry.clear_session()

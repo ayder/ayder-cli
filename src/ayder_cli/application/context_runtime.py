@@ -9,7 +9,7 @@ from __future__ import annotations
 
 import asyncio
 import threading
-from collections.abc import AsyncGenerator, Callable, Coroutine
+from collections.abc import AsyncGenerator, Awaitable, Callable, Coroutine
 from contextvars import Context, copy_context
 from dataclasses import dataclass, replace
 from fractions import Fraction
@@ -172,6 +172,10 @@ class Allowance:
         self.made += 1
 
 
+async def _nothing_else() -> None:
+    pass
+
+
 class ContextRuntime:
     """One conversation and the model in use. ``target`` is asked for every request and every
     length, so that a switch or another set of tools counts from then on. ``tell`` gets the lines
@@ -199,6 +203,9 @@ class ContextRuntime:
         self.changing = threading.Lock()
         # Called when a compaction, a switch, a refusal or a lookup may have changed the figures.
         self.changed: Callable[[], object] = lambda: None
+        # Awaited after each wait, before ``stopped`` is asked again: whether what the conversation
+        # needs beside its model is still there.
+        self.recheck: Callable[[], Awaitable[None]] = _nothing_else
         facts.published = lambda: self.changed()
         self.allowance = Allowance()
         self.summarizing = False  # the model is writing a summary, or was just asked for one
@@ -226,12 +233,15 @@ class ContextRuntime:
         return Budget(now, self.budget.render, caps).reading(facts.reply, facts.limits)
 
     async def known(self, counted: bool = False) -> None:
-        """Wait for a lookup on its way, then go by it. Before the first count there is no size
-        to hold against a limit, and nothing waits. ``counted``: one has just come."""
+        """Wait for a lookup on its way, then go by it, unless this is not wanted any more. Before
+        the first count there is no size to hold against a limit, and nothing waits. ``counted``:
+        one has just come."""
         counted = counted or self.conversation.snapshot.measured is not None
         while counted and self.facts.snapshot.pending:
             await self.facts.wait(self.facts.snapshot.epoch)
-        self.sync()
+        await self.recheck()
+        if not self.stopped():
+            self.sync()
 
     def wanted(self) -> Callable[[], bool]:
         """Whether a request made now still has somebody to answer, whenever that is asked: not
@@ -264,11 +274,13 @@ class ContextRuntime:
             self.summarizing = False
 
     async def _summary(self, request: list[Message]) -> Summary | None:
-        target, epoch, wanted = self.target(), self.facts.snapshot.epoch, self.wanted()
+        epoch, wanted = self.facts.snapshot.epoch, self.wanted()
         text, usage, answered = "", None, False
-        stream = target.stream(request, wanted=wanted, sent=self.allowance.charge)
         try:
             with self.facts.bound():
+                target = await self.target().ready()
+                await self.recheck()
+                stream = target.stream(request, wanted=wanted, sent=self.allowance.charge)
                 async with closing(stream):
                     async for chunk in stream:
                         text += chunk.content

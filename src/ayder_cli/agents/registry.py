@@ -168,6 +168,8 @@ class AgentCall:
     wanted: Callable[[], bool]  # whether the turn still waits for the result
     epoch: int  # of the registry
     revisions: dict[object, int]  # of the kept contexts, by identity
+    turn: asyncio.Task[Any] | None  # which waits for the result
+    cancels: int  # how often that had been cancelled by then
     over: bool = False  # it has ended, or its worker gave up on the event loop
     task: asyncio.Task[str] | None = None  # what it started
 
@@ -983,9 +985,10 @@ class AgentRegistry:
     async def calling(self, wanted: Callable[[], bool]) -> AsyncIterator[None]:
         """Around one call of the agent tool, on the event loop. A compaction it started ends
         with it, however it ends."""
+        turn = asyncio.current_task()
         call = AgentCall(wanted, self.clear_epoch, {
             live.identity: live.history.conversation.revision for live in self._contexts.values()
-        })
+        }, turn, turn.cancelling() if turn else 0)
         token = agent_call.set(call)
         try:
             yield
@@ -997,7 +1000,11 @@ class AgentRegistry:
 
     def _wanted(self, call: AgentCall) -> bool:
         """Whether what this call asked for may still be done."""
-        return not (call.over or self.draining or call.epoch != self.clear_epoch) and call.wanted()
+        # A turn that was cancelled can only say so once it runs again.
+        cancelled = call.turn is not None and call.turn.cancelling() > call.cancels
+        return not (
+            call.over or cancelled or self.draining or call.epoch != self.clear_epoch
+        ) and call.wanted()
 
     def _in_use(self, live: LiveContext) -> str | None:
         """What works on this context or is about to let go of it."""
@@ -1093,13 +1100,17 @@ class AgentRegistry:
         self, definition: AgentDefinition, live: LiveContext, call: AgentCall
     ) -> Compaction | str:
         """Compact one context as the agent's next run would find it. A string says why not."""
-        history, checkout = live.history, live.checkout
+        history, checkout, conversation = live.history, live.checkout, live.history.conversation
+        revision = call.revisions[live.identity]
+        lost: str | None = None
 
         def stopped() -> bool:
             """Asked before each request and each change: the call, and that the context, its
-            branch and its checkout are still what was taken."""
+            conversation, its branch and its checkout are still what was taken."""
             return not (
                 self._wanted(call)
+                and lost is None
+                and conversation.revision == revision
                 and self._contexts.get(history.id) is live
                 and live.identity in self._compacting
                 and live.lock.locked()
@@ -1108,21 +1119,33 @@ class AgentRegistry:
                 and self._in_use(live) is None
             )
 
+        async def recheck() -> None:
+            """Asked after each wait: the folder can go, and git let go of it, without a word to
+            the registry."""
+            nonlocal lost
+            if checkout and not stopped():
+                lost = await _off_loop(checkout.problem)
+
         async with live.lock:
-            project_ctx = self._project_ctx
-            if history.branch:
-                if checkout is None:
-                    return (
-                        f"Its branch {history.branch} has no checkout in this session. "
-                        "The next run makes one."
-                    )
-                if problem := await _off_loop(checkout.problem):
-                    return f"Its checkout cannot be used: {problem}"
-                if stopped():
-                    return "The compaction was interrupted."
-                project_ctx = self._inside(checkout)
-            runner = self._runner(definition, live, project_ctx, checkout is not None)
-            return await runner.compact(stopped)
+            if history.branch and checkout is None:
+                return (
+                    f"Its branch {history.branch} has no checkout in this session. "
+                    "The next run makes one."
+                )
+            await recheck()
+            if not stopped():
+                project_ctx = self._inside(checkout) if checkout else self._project_ctx
+                runner = self._runner(definition, live, project_ctx, checkout is not None)
+                target = conversation.snapshot.target
+                compacting = runner.compact(stopped, recheck)
+                # Only the agent's own change to another model is expected (R10).
+                revision += conversation.snapshot.target != target
+                outcome = await compacting
+                if outcome.status is not Status.INTERRUPTED:
+                    return outcome
+            if lost:
+                return f"Its checkout cannot be used: {lost}"
+            return "The compaction was interrupted."
 
     async def _drop_context(
         self, history: AgentContext, counts: dict[str, int] | None = None,
