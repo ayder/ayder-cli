@@ -325,9 +325,10 @@ def test_invalid_agent_sections(tmp_path, field, bad, version):
 
 @pytest.mark.parametrize("beyond", [None, 0, 1, 1_000_000])
 def test_a_size_below_nothing_refuses_resume(tmp_path, beyond):
-    """Baseline regression (R10): what a request has beside its messages can be less than nothing,
-    for a driver that needs fewer characters than their JSON, but not less than the messages have.
-    ``beyond`` is by how much, and None a driver that saves 20."""
+    """What a request has beside its messages can be less than nothing, for a driver that needs
+    fewer characters than their JSON, but not less than the messages have (R10). ``beyond`` is by
+    how much, and None a driver that saves 20. Baseline regression: ``[1]`` and ``[1000000]``,
+    which are refused. Preservation: ``[None]`` and ``[0]``, which load."""
     from ayder_cli.agents.contexts import LiveContext
     from ayder_cli.context.facts import Usage
     from ayder_cli.core.session import SessionError

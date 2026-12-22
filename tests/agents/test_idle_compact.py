@@ -26,6 +26,7 @@ from ayder_cli.agents.registry import AgentRegistry
 from ayder_cli.agents.tool import create_agent_handler, register_agent_tool
 from ayder_cli.core.config import load_config
 from ayder_cli.core.result import ToolError
+from ayder_cli.core.session import load_session, persist_and_announce
 from ayder_cli.providers import provider_orchestrator
 from ayder_cli.providers.base import rendered_chars
 from ayder_cli.providers.retry import RetryConfig, RetryingProvider
@@ -45,6 +46,7 @@ from tests.agents.test_integration import (
     session,
 )
 from tests.agents.test_worktree_isolation import _git, _init_repo, needs_git
+from tests.conversations import conversation
 from tests.loops.turn_fakes import (
     PARK_TIMEOUT,
     LimitedProvider,
@@ -308,16 +310,20 @@ async def test_a_driver_that_cannot_be_built(tmp_path, monkeypatch):
     assert set(await compact(registry)) == {"contexts"}
 
 
-async def one_piece_at_a_time(tmp_path, monkeypatch, *summaries):
-    """A context of two long tasks, whose server has room for a summary of one of them."""
-    local = LimitedProvider([chunk("an answer")], summaries=summaries)
-    _, registry, request = staffed(tmp_path, monkeypatch, local)
-    key = await kept_call(request, "x" * 20_000)
+async def two_long_tasks(request, local, first="x" * 20_000):
+    """A context whose server has room for a summary of one of its two tasks at a time."""
+    key = await kept_call(request, first)
     await collect(request, 1, "an answer")
     await kept_call(request, "y" * 20_000, key=key)
     await collect(request, 2, "an answer")
     local.holds = local.sizes[-1] - 1000
-    return registry, key
+    return key
+
+
+async def one_piece_at_a_time(tmp_path, monkeypatch, *summaries):
+    local = LimitedProvider([chunk("an answer")], summaries=summaries)
+    _, registry, request = staffed(tmp_path, monkeypatch, local)
+    return registry, await two_long_tasks(request, local)
 
 
 @pytest.mark.asyncio
@@ -451,6 +457,96 @@ async def test_a_failing_count_keeps_the_session(tmp_path, monkeypatch):
     await registry._runs[1].finalized.wait()
     [kept], _ = await registry.finish_session()
     assert (kept.id, kept.conversation.snapshot.messages()[1]["content"]) == (key, LONG)
+
+
+def reopened(tmp_path, contexts, agents):
+    """What the next start reads from the file that this one writes as it ends."""
+    talk = conversation([{"role": "user", "content": "hi"}, {"role": "assistant", "content": "hello"}])
+    sid = persist_and_announce(
+        talk, root=tmp_path, session_id="aaaa-bbbb", agent_contexts=contexts, session_agents=agents
+    )
+    data = load_session(sid, tmp_path)
+    assert data.conversation.snapshot.messages() == talk.snapshot.messages()
+    return data
+
+
+class Terse(Uncountable):
+    """Sends the text of the messages alone, where a tab is one character and in JSON two."""
+
+    def request_chars(self, model, messages, tools=None, options=None) -> int:
+        super().request_chars(model, messages, tools)
+        return sum(len(message["content"]) for message in messages) + rendered_chars([], tools)
+
+
+TABS = "x\t" * 50_000 + "task one"  # half as long again in JSON
+
+
+@pytest.mark.asyncio
+async def test_the_size_between_two_pieces(tmp_path, monkeypatch):
+    """Baseline regression (R10): the first piece is in place and the second on its way. What the
+    driver saved on the long text that is gone is not taken off what is left. When all is done, the
+    size is the driver's again."""
+    held = Stall()
+    local = Terse([chunk("an answer")], summaries=("THE FIRST PIECE", [held, chunk("THE SECOND")]))
+    _, registry, request = staffed(tmp_path, monkeypatch, local)
+    key = await two_long_tasks(request, local, TABS)
+    turn = asyncio.create_task(compact(registry, key=key))
+    try:
+        await until_set(held.entered, turn)
+        now, shown = snapshot(registry, key), (await sizes(request))["a", key]
+    finally:
+        held.release.set()
+    assert (now.covered, shown) == (2, f"~{round(rendered_chars(now.view()) / local.per):,}")
+    assert set(await turn) == {"contexts"}
+    size = local.request_chars("L", snapshot(registry, key).view(), local.schemas[-1])
+    assert (await sizes(request))["a", key] == f"~{round(size / local.per):,}"
+
+
+@pytest.mark.asyncio
+async def test_a_driver_that_is_gone_between_two_pieces(tmp_path, monkeypatch):
+    """Baseline regression (R10): the provider fails at the second piece, and the driver cannot
+    count any more either. The session opens again with all there was: the main conversation, the
+    context with its first piece, its sibling and the session's agent."""
+    held = Stall()
+    local = Terse(
+        [chunk("an answer")], summaries=("THE FIRST PIECE", [held, RuntimeError("quota 429")])
+    )
+    folder, registry, request = staffed(
+        tmp_path, monkeypatch, local, LimitedProvider([chunk("an answer")])
+    )
+    role(folder, KEPT + '\nprovider="remote"', name="b")
+    key = await two_long_tasks(request, local, TABS)
+    sibling = await kept_call(request, LONG, name="b")
+    await collect(request, 3, "an answer")
+    registry.catalog.create(AgentDefinition(name="c", description="Reviewer", system_prompt="ROLE_C"))
+    turn = asyncio.create_task(compact(registry, key=key))
+    try:
+        await until_set(held.entered, turn)
+        local.closed = True
+    finally:
+        held.release.set()
+    assert "first 2 of 4 messages" in (await turn)["failures"][key]
+    left, shown = snapshot(registry, key).view(), (await sizes(request))["a", key]
+
+    data = reopened(tmp_path, *await registry.finish_session())
+    covered = {one.id: one.conversation.snapshot.covered for one in data.agent_contexts}
+    assert covered == {key: 2, sibling: 0} and [one.name for one in data.session_agents] == ["c"]
+    _, request = resumed(registry, (data.agent_contexts, data.session_agents))
+    assert (await sizes(request))["a", key] == shown == f"~{round(rendered_chars(left) / local.per):,}"
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("said", [12.5, -1_000_000, "long"])
+async def test_a_count_that_is_no_length(tmp_path, monkeypatch, said):
+    """Baseline regression (R10): a plugin's driver says something else than a length. The run is
+    done all the same, and the session opens again."""
+    local = LimitedProvider([chunk("an answer")])
+    local.request_chars = lambda *args, **options: said
+    _, registry, request = staffed(tmp_path, monkeypatch, local)
+    key = await kept_call(request, LONG)
+    await collect(request, 1, "an answer")
+    data = reopened(tmp_path, *await registry.finish_session())
+    assert [(one.id, one.added_chars) for one in data.agent_contexts] == [(key, 0)]
 
 
 @needs_git

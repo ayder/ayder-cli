@@ -25,9 +25,26 @@ class AgentContext:
     scratch_dir: Path | None
     conversation: Conversation = field(default_factory=Conversation)
     last_agent: str | None = None
-    # What a request of the agent has beside the text of the messages, such as its tools: less
-    # than nothing where its driver needs fewer characters than their JSON.
-    added_chars: int = 0
+    # The view that the agent's driver counted last, and what it came to beside the JSON of the
+    # messages. See ``count``.
+    counted: tuple[list[Message], int] = field(default_factory=lambda: ([], 0))
+
+    def count(self, view: list[Message], chars: object) -> None:
+        """Take in how long the driver at work says a request with ``view`` is. The sizes shown
+        and the session file go by it later, so they need no driver. A plugin's may say anything,
+        and None where it fails: only a length counts."""
+        if type(chars) is int and chars >= 0:
+            self.counted = view, chars - rendered_chars(view)
+        else:
+            self.counted = [], 0
+
+    @property
+    def added_chars(self) -> int:
+        """What a request has beside the JSON of the messages, such as the agent's tools: less
+        than nothing where its driver needs fewer characters. It holds for the view that was
+        counted. For any other, which a compaction or a message makes, nothing is known: 0."""
+        view, added = self.counted
+        return added if view == self.conversation.snapshot.view() else 0
 
     def copy(self) -> "AgentContext":
         """What there is now, for the session file."""
@@ -41,7 +58,7 @@ class AgentContext:
             "branch": self.branch,
             **self.conversation.capture(),
             **({"last_agent": self.last_agent} if self.last_agent else {}),
-            **({"added_chars": self.added_chars} if self.added_chars else {}),
+            **({"added_chars": added} if (added := self.added_chars) else {}),
         }
 
     def restore_scratch(self, parent: Path | None) -> None:
@@ -109,21 +126,15 @@ class LiveContext:
     restored_branch: bool = False
     checkout: Checkout | None = None
 
-    def count(self, chars: int | None) -> None:
-        """Take in how long the driver at work says a request is now. The sizes shown later and
-        the session file go by it, so they need no driver. None: it could not say."""
-        plain = rendered_chars(self.history.conversation.snapshot.view())
-        self.history.added_chars = 0 if chars is None else chars - plain
-
     @property
     def tokens(self) -> str:
         """The size of the conversation for the model it was last used with, as the status bar
         shows it: ``~`` before an estimate, and a dash before the first count."""
 
-        def chars(view: list[Message]) -> int:
-            return rendered_chars(view) + self.history.added_chars
-
-        used, estimated = Budget(self.history.conversation, chars).used()
+        added = self.history.added_chars
+        used, estimated = Budget(
+            self.history.conversation, lambda view: rendered_chars(view) + added
+        ).used()
         return "—" if used is None else f"{'~' if estimated else ''}{used:,}"
 
 
@@ -214,9 +225,12 @@ def load_contexts(data: dict) -> list[AgentContext]:
         added = record.get("added_chars", 0)
         if type(added) is not int:
             raise ValueError(f"{label}.added_chars must be a whole number")
-        if rendered_chars(conversation.snapshot.view()) + added < 0:
+        view = conversation.snapshot.view()
+        if rendered_chars(view) + added < 0:
             raise ValueError(f"{label}.added_chars takes away more than the messages have")
-        contexts[key] = AgentContext(key, set(names), branch, None, conversation, last_agent, added)
+        contexts[key] = AgentContext(
+            key, set(names), branch, None, conversation, last_agent, (view, added)
+        )
     return list(contexts.values())
 
 

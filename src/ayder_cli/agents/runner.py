@@ -201,7 +201,8 @@ class AgentRunner:
     def _count(self, loop: ChatLoop) -> None:
         """Have the driver say how long the kept conversation is, while there is one."""
         if self._context:
-            self._context.count(loop.request_chars())
+            view = loop.conversation.snapshot.view()
+            self._context.history.count(view, loop.request_chars(view))
 
     def compact(
         self, stopped: Callable[[], bool], recheck: Callable[[], Awaitable[None]]
@@ -217,8 +218,11 @@ class AgentRunner:
         loop.context.recheck = recheck
 
         async def compacting() -> Compaction:
-            async with loop.session_facts(rt.config):
-                return await loop.compact()
+            try:
+                async with loop.session_facts(rt.config):
+                    return await loop.compact()
+            finally:
+                self._count(loop)
 
         return compacting()
 
