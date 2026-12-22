@@ -1588,15 +1588,24 @@ class StatusBar(Horizontal):
         self.query_one("#model-label", Label).update(self._model_text())
         self._fit()
 
-    def update_context_usage(self, used: int, total: int) -> None:
+    def update_context_usage(self, used: int, total: int, *, estimated: bool = False) -> None:
         """Update the live context-window usage: current tokens / window size.
 
-        Shows how full the MAIN LLM's context is right now (drives compaction),
-        not a cumulative session counter.
+        Shows how full the MAIN LLM's context is right now, not a cumulative session counter.
+        An ``estimated`` figure, one the server did not count, is marked with ``~``.
         """
         self.token_count = used
         pct = (used / total * 100.0) if total > 0 else 0.0
-        self._ctx_text = f" | ctx: {self._fmt_tokens(used)}/{self._fmt_tokens(total)} ({pct:.0f}%)"
+        mark = "~" if estimated else ""
+        self._show_ctx(f"{mark}{self._fmt_tokens(used)}/{self._fmt_tokens(total)} ({pct:.0f}%)")
+
+    def reset_context_usage(self) -> None:
+        """Back to the state before the first reply."""
+        self.token_count = 0
+        self._show_ctx("—")
+
+    def _show_ctx(self, text: str) -> None:
+        self._ctx_text = f" | ctx: {text}"
         self.query_one("#token-label", Label).update(self._ctx_text)
         self._fit()
 

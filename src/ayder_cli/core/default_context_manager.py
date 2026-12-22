@@ -270,6 +270,16 @@ class DefaultContextManager:
             return self._last_prompt_tokens >= ceiling * self._config.compaction_threshold
         return self.should_trigger_summarization()
 
+    @property
+    def budget_tokens(self) -> int:
+        """The whole context budget, for display; nothing is held back from it here."""
+        return self._max_context_tokens
+
+    @property
+    def estimated_prompt_tokens(self) -> int:
+        """The estimate of the messages sent last, for display."""
+        return self.get_stats().total_tokens
+
     def get_stats(self) -> "ContextStats":
         """Return current context utilization metrics (base Protocol type)."""
         # Lazy import to avoid circular dependency with context_manager.py

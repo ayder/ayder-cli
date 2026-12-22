@@ -346,6 +346,20 @@ class OllamaContextManager:
         )
 
     # ------------------------------------------------------------------
+    # For display
+    # ------------------------------------------------------------------
+
+    @property
+    def budget_tokens(self) -> int:
+        """The whole context window; the reserve is not taken off."""
+        return self._actual_context_length
+
+    @property
+    def estimated_prompt_tokens(self) -> int:
+        """The estimate of the messages sent last, whatever an earlier reply reported."""
+        return self._estimated_prompt_tokens
+
+    # ------------------------------------------------------------------
     # Protocol: get_stats
     # ------------------------------------------------------------------
 

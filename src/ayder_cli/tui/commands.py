@@ -150,6 +150,7 @@ def _apply_provider_switch(
         status_bar = app.query_one("#status-bar", StatusBar)
         status_bar.set_model(new_config.model)
         status_bar.set_effort(get_effort_label(new_config))
+        status_bar.reset_context_usage()
 
         chat_view.add_system_message(
             f"Switched to provider: {provider} (model: {new_config.model})"
@@ -294,6 +295,7 @@ def _request_model(
         app.update_system_prompt_model()
         status_bar = app.query_one("#status-bar", StatusBar)
         status_bar.set_model(model)
+        status_bar.reset_context_usage()
         chat_view.add_system_message(f"Switched to model: {model}")
 
     app.request_turn(prepare=_prepare, run_loop=False)
@@ -1144,6 +1146,7 @@ def do_clear(app: AyderApp, chat_view: ChatView) -> None:
         chat_loop = getattr(app, "chat_loop", None)
         if chat_loop is not None:
             chat_loop.facts.forget_reply()
+            app.query_one("#status-bar", StatusBar).reset_context_usage()
 
         chat_view.clear_messages()
         if recovery_slot is not None:

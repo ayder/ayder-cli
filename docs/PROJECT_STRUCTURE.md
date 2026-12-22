@@ -582,7 +582,7 @@ The TUI module provides a clean, terminal-like interface with:
 - Simple text output with prefixes
 - Minimal borders and chrome design
 - Slash command auto-completion
-- Status bar with contextual information, starting with the working directory (home shown as `~`; a long path is shortened from the left to at most a third of the bar, never below `…/<last component>`, regardless of the other items, which may overflow the bar's right edge)
+- Status bar with contextual information, starting with the working directory (home shown as `~`; a long path is shortened from the left to at most a third of the bar, never below `…/<last component>`, regardless of the other items, which may overflow the bar's right edge). `ctx:` is the last reply's prompt as the server counted it, over the running context manager's budget; `~` marks ayder's estimate where the server gave no count, and `—` stands until the first reply after a start, a resume, a switch or `/clear`
 - Keyboard-first operation, with mouse support enabled
 
 It exposes key components like AyderApp, widgets (ChatView, CLIInputBar), and screens (CLIConfirmScreen) for building the terminal interface.

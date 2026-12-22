@@ -117,26 +117,34 @@ class AppCallbacks:
         self._app.query_one("#chat-view", ChatView).add_thinking_text(text)
 
     def on_token_usage(self, total_tokens: int) -> None:
-        # Show LIVE context-window fill (current / window size), not the
-        # cumulative session counter. The context manager's stats were just
-        # refreshed via update_from_response before this callback fired.
+        # The bar shows how full the context is, not the session's total.
+        self._app.call_later(self._show_context_usage)
+
+    def _show_context_usage(self) -> None:
+        """Paint the last reply's prompt, as the server counted it, over the running manager's
+        budget; its estimate where the server gave no count.
+
+        Everything is read here, when the call is delivered: a switch, /clear or a newer reply may
+        have come since it was made.
+        """
+        bar = self._app.query_one("#status-bar", StatusBar)
+        reply = self._app.chat_loop.facts.snapshot.reply
+        if reply is None:
+            bar.reset_context_usage()
+            return
+        measured = reply.prompt_tokens
         cm = getattr(self._app, "context_manager", None)
-        if cm is None or not hasattr(cm, "get_stats"):
+        if cm is None or not hasattr(cm, "budget_tokens"):
             return
         try:
-            stats = cm.get_stats()
-            used = int(stats.total_tokens)
-            total = int(stats.total_tokens + stats.available_tokens)
+            used = int(cm.estimated_prompt_tokens) if measured is None else measured
+            total = int(cm.budget_tokens)
         except Exception:  # noqa: BLE001 - status-bar guard: context-manager stats are optional, so any failure skips the update
             logger.opt(exception=True).debug(
                 "Context stats unavailable; skipping status-bar usage update"
             )
             return
-        self._app.call_later(
-            lambda u=used, t=total: self._app.query_one(
-                "#status-bar", StatusBar
-            ).update_context_usage(u, t)
-        )
+        bar.update_context_usage(used, total, estimated=measured is None)
 
     def on_tool_start(self, call_id: str, name: str, arguments: dict) -> None:
         self._app.query_one("#chat-view", ChatView).tool_started(call_id, name, arguments)
