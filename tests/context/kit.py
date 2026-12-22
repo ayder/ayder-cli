@@ -1,15 +1,22 @@
-"""What the tests of ``ayder_cli/context/`` share: messages, and access to a module by its name.
+"""What the tests of ``ayder_cli/context/`` share: a module by its name, messages, and sizes.
 
 The commit before the one that adds a module has none to import. ``part`` states that as the
 failed assertion, so the tests of every step are collected and fail there for their reason.
+
+Sizes are those of a real request body, ``body_chars``, with its wrappers and the tools. At four
+characters a token, which ``calibrate`` measures, ``filled(…, 400)`` adds exactly 100 tokens.
 """
 
 from __future__ import annotations
 
 import importlib
 import importlib.util
+import json
 from types import ModuleType
 from typing import Any
+
+
+TOOLS = [{"type": "function", "function": {"name": "read_file", "parameters": {}}}]
 
 
 def part(name: str) -> ModuleType:
@@ -42,6 +49,35 @@ def calls(*names: str, content: str = "", prefix: str = "") -> dict[str, Any]:
 
 def result(name: str, content: str, prefix: str = "") -> dict[str, Any]:
     return {"role": "tool", "tool_call_id": prefix + name, "name": name, "content": content}
+
+
+def body_chars(view: list[dict[str, Any]]) -> int:
+    """Characters of the request body that carries ``view`` and the tools."""
+    body = {"messages": view, "tools": TOOLS}
+    return len(json.dumps(body, ensure_ascii=False, separators=(",", ":")))
+
+
+def filled(message: dict[str, Any], chars: int) -> dict[str, Any]:
+    """``message`` with its content padded until it takes ``chars`` of a request body."""
+    missing = chars - (body_chars([message, message]) - body_chars([message]))
+    assert missing >= 0, f"the message alone takes {chars - missing}"
+    return {**message, "content": message["content"] + "x" * missing}
+
+
+def system_of(chars: int) -> str:
+    """A system prompt that makes a body with nothing else ``chars`` long."""
+    return "s" * (chars - body_chars([{"role": "system", "content": ""}]))
+
+
+def usage(prompt: int | None = None, completion: int | None = None, **more: Any) -> Any:
+    from ayder_cli.context.facts import Usage
+
+    return Usage(prompt, completion, None, None, more.pop("stop", None), **more)
+
+
+def calibrate(conversation: Any, chars: int = 4000, tokens: int = 1000) -> None:
+    """The model in use counted ``tokens`` for a request of ``chars`` characters."""
+    assert conversation.measure(usage(tokens), chars, conversation.revision)
 
 
 def ask(conversation: Any, text: str) -> int:

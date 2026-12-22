@@ -14,11 +14,13 @@ from enum import Enum
 from types import MappingProxyType
 from typing import Any, NamedTuple
 
-from .facts import Stop, Usage
+from .facts import Limits, Stop, Usage
 
 Message = dict[str, Any]
 Span = tuple[int, int]  # of a message's content
 Target = tuple[str, str]  # a profile's name and its model
+
+LOADED = "loaded by the server"  # the source of a window the server loaded the model with
 
 # What the model reads in the checkpoint message.
 _SUMMARY = "[Summary of the conversation up to here]\n\n{}"
@@ -72,6 +74,34 @@ class Checkpoint:
     pinned: int | None = None  # the request it carries word for word
 
 
+@dataclass(frozen=True)
+class Measurement:
+    """The tokens the server counted for a request of so many rendered characters."""
+
+    prompt_tokens: int
+    request_chars: int
+    target: Target | None  # who counted
+    estimated: bool = False  # it is not the model in use, or not this session
+
+
+@dataclass(frozen=True)
+class Served:
+    """The limits named for the model in use, each kept apart from the others."""
+
+    refusal: int | None = None  # the window a refusal named
+    loaded: int | None = None  # the window the server loaded the model with
+    reported: int | None = None  # any other window it reports
+    reported_by: str | None = None
+    max_input: int | None = None
+
+
+@dataclass(frozen=True)
+class Progress:
+    """What the automatic folds go by. A refused turn gets back the one from before it."""
+
+    largest_reply: int = 0  # in tokens, since the last fold
+
+
 def _nothing() -> Mapping[int, Any]:
     return MappingProxyType({})
 
@@ -92,6 +122,9 @@ class Snapshot:
     deactivated: frozenset[int] = frozenset()  # loads whose text does not fit
     cancelled: frozenset[int] = frozenset()  # loads whose command the user took back
     checkpoint: Checkpoint | None = None
+    measured: Measurement | None = None
+    served: Served = Served()
+    progress: Progress = Progress()
 
     def __len__(self) -> int:
         return len(self._raw)
@@ -113,7 +146,8 @@ class Snapshot:
         """What the model is sent, up to the message before ``end``."""
         end = len(self._raw) if end is None else end
         tail = (self._shown(i) for i in range(self.covered, end) if i not in self.excluded)
-        return [*self._head(), *tail]
+        head = self._system() + _joined([self.checkpoint.text] if self.checkpoint else [])
+        return [*head, *tail]
 
     def skills(self) -> list[Skill]:
         """The active skills, in the order they were loaded."""
@@ -130,6 +164,14 @@ class Snapshot:
 
     def request_text(self, index: int) -> str:
         return self._text(index, *self.requests[index])
+
+    def fixed(self) -> list[Message]:
+        """What no fold takes out of the next request: the system prompt, the active skills and
+        the open request, each once."""
+        texts = [skill.text for skill in self.skills()]
+        if self.open_request is not None:
+            texts.append(self.request_text(self.open_request))
+        return self._system() + _joined(texts)
 
     def units(self) -> list[Unit]:
         """The settled units after the checkpoint. The list ends before a batch that still waits
@@ -165,11 +207,8 @@ class Snapshot:
             parts.append(_REQUEST.format(self.request_text(checkpoint.pinned)))
         return replace(self, checkpoint=replace(checkpoint, text="\n\n".join(parts)))
 
-    def _head(self) -> list[Message]:
-        head = [{"role": "system", "content": self.system}] if self.system else []
-        if self.checkpoint:
-            head.append({"role": "user", "content": self.checkpoint.text})
-        return head
+    def _system(self) -> list[Message]:
+        return [{"role": "system", "content": self.system}] if self.system else []
 
     def _shown(self, index: int) -> Message:
         """A message as the model sees it. Its role and its call's id stay."""
@@ -270,16 +309,67 @@ class Conversation:
         if held and held.pinned is not None and held.pinned != self._now.open_request:
             self._now = self._now._frozen(replace(held, pinned=None))
 
+    def measure(
+        self, usage: Usage, sent_chars: int, revision: int, *, summary: bool = False
+    ) -> bool:
+        """Take in what the server counted for a request that was sent at ``revision``. False,
+        and nothing kept, when the conversation was cleared or changed its model since.
+
+        ``sent_chars`` stands in where the driver does not say what it rendered. The reply to a
+        summary request says nothing about how long the model's replies are.
+        """
+        if revision != self._revision:
+            return False
+        now = self._now
+        chars = sent_chars if usage.request_chars is None else usage.request_chars
+        if usage.prompt_tokens and chars:
+            self._set(measured=Measurement(usage.prompt_tokens, chars, now.target))
+        if usage.completion_tokens and not summary:
+            largest = max(now.progress.largest_reply, usage.completion_tokens)
+            self._set(progress=replace(now.progress, largest_reply=largest))
+        return True
+
+    def learn(self, limits: Limits) -> None:
+        """Take in the newest lookup's answer. The window a model was loaded with counts only
+        while the newest answer names it; any other figure stays until the next one."""
+        served, window = self._now.served, limits.window
+        by = limits.source.get("window")
+        reported = by != LOADED and window is not None
+        self._set(served=replace(
+            served,
+            loaded=window if by == LOADED else None,
+            reported=window if reported else served.reported,
+            reported_by=by if reported else served.reported_by,
+            max_input=served.max_input if limits.max_input is None else limits.max_input,
+        ))
+
+    def refused(self, window: int | None) -> None:
+        """The server refused a request for its length, and may have named its window."""
+        if window is not None:
+            self._set(served=replace(self._now.served, refusal=window))
+
     def clear(self, system: str | None = None) -> None:
         """Start anew, for the same model."""
-        self._now = Snapshot(system=system, target=self._now.target)
+        now = self._now
+        self._now = Snapshot(
+            system=system, target=now.target, served=replace(now.served, refusal=None)
+        )
         self._revision += 1
 
     def retarget(self, target: Target) -> bool:
-        """Go on with another model. False when it is the one in use."""
+        """Go on with another model. False, and nothing changes, when it is the one in use.
+
+        What the model that is left counted stays as an estimate; the rest was about that model.
+        """
         if target == self._now.target:
             return False
-        self._set(target=target)
+        measured = self._now.measured
+        self._set(
+            target=target,
+            measured=measured and replace(measured, estimated=True),
+            served=Served(),
+            progress=Progress(),
+        )
         self._revision += 1
         return True
 
@@ -287,7 +377,7 @@ class Conversation:
         """Everything a session file has to keep, as JSON values. The system prompt is not part
         of it: a resumed session builds its own."""
         now = self._now
-        held = now.checkpoint
+        held, measured = now.checkpoint, now.measured
         return {
             "messages": [message for _, message in now.read()],
             "requests": [[i, *span] for i, span in now.requests.items()],
@@ -300,16 +390,18 @@ class Conversation:
             "checkpoint": held
             and {**asdict(held), "summary_usage": _usage_out(held.summary_usage)},
             "target": now.target and list(now.target),
+            "measurement": measured and asdict(measured),
+            "progress": asdict(now.progress),
         }
 
     @classmethod
     def restore(cls, saved: Mapping[str, Any], system: str | None = None) -> Conversation:
         """The conversation ``capture`` described. No turn of it is open."""
-        held, target = saved["checkpoint"], saved["target"]
+        held, measured = saved["checkpoint"], saved["measurement"]
         conversation = cls(system)
         conversation._set(
             _raw=tuple(_copy(message) for message in saved["messages"]),
-            target=target and (target[0], target[1]),
+            target=_target_in(saved["target"]),
             requests=MappingProxyType({i: (start, end) for i, start, end in saved["requests"]}),
             latest=saved["latest_request"],
             loads=MappingProxyType({i: SkillText(*load) for i, *load in saved["skill_loads"]}),
@@ -319,6 +411,14 @@ class Conversation:
             cancelled=frozenset(saved["cancelled_command_indices"]),
             checkpoint=held
             and Checkpoint(**{**held, "summary_usage": _usage_in(held["summary_usage"])}),
+            measured=measured
+            and Measurement(
+                measured["prompt_tokens"],
+                measured["request_chars"],
+                _target_in(measured["target"]),
+                estimated=True,
+            ),
+            progress=Progress(**saved["progress"]),
         )
         return conversation
 
@@ -346,6 +446,15 @@ def _copy(value: Any) -> Any:
     if isinstance(value, list):
         return [_copy(item) for item in value]
     return value
+
+
+def _joined(texts: list[str]) -> list[Message]:
+    """One user message that holds ``texts``, or none."""
+    return [{"role": "user", "content": "\n\n".join(texts)}] if texts else []
+
+
+def _target_in(saved: list[str] | None) -> Target | None:
+    return (saved[0], saved[1]) if saved else None
 
 
 def _usage_out(usage: Usage | None) -> dict[str, Any] | None:
