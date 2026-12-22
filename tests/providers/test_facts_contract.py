@@ -144,6 +144,19 @@ def test_optional_facts_defaults(provider):
 
 
 @pytest.mark.parametrize("wrapped", [False, True], ids=["bare", "wrapped"])
+@pytest.mark.parametrize("said", [12.5, -1, "long", True, None, 0, 7])
+def test_only_a_length_counts(said, wrapped):
+    """Baseline regression (R10): a driver's own count that is no whole number of at least 0 gives
+    way to the plain JSON count. Preservation: ``0`` and ``7``, which are lengths."""
+    driver = RegisteredProvider(None)
+    driver.request_chars = lambda *args: said
+    provider = RetryingProvider(driver, RetryConfig()) if wrapped else driver
+    plain = sum(_length(part) for part in (*HISTORY, *TOOLS))
+    counted = base.provider_request_chars(provider, "m", HISTORY, TOOLS)
+    assert (type(counted), counted) == (int, said if said in (0, 7) else plain)
+
+
+@pytest.mark.parametrize("wrapped", [False, True], ids=["bare", "wrapped"])
 def test_old_chunk_constructor_and_registered_turn(wrapped):
     """Preservation: a registered driver that fills the old five fields completes a turn, and
     its old mapping is what the loop counts."""

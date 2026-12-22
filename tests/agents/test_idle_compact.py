@@ -536,17 +536,29 @@ async def test_a_driver_that_is_gone_between_two_pieces(tmp_path, monkeypatch):
 
 
 @pytest.mark.asyncio
-@pytest.mark.parametrize("said", [12.5, -1_000_000, "long"])
+@pytest.mark.parametrize("said", [12.5, -1_000_000, "long", True, None])
 async def test_a_count_that_is_no_length(tmp_path, monkeypatch, said):
-    """Baseline regression (R10): a plugin's driver says something else than a length. The run is
-    done all the same, and the session opens again."""
+    """Baseline regression (R10): a plugin's driver says something else than a length. The next
+    run, whose size goes by what the server counted for the first, is sent and done all the same.
+    The session opens again, and the size has the agent's tools, as for a driver that says nothing."""
     local = LimitedProvider([chunk("an answer")])
     local.request_chars = lambda *args, **options: said
     _, registry, request = staffed(tmp_path, monkeypatch, local)
     key = await kept_call(request, LONG)
     await collect(request, 1, "an answer")
+    assert snapshot(registry, key).measured
+    await kept_call(request, "go on", key=key)
+    await collect(request, 2, "an answer")
+    view, tools = snapshot(registry, key).view(), local.schemas[-1]
+    assert local.kinds == ["request"] * 2 and tools
+
     data = reopened(tmp_path, *await registry.finish_session())
-    assert [(one.id, one.added_chars) for one in data.agent_contexts] == [(key, 0)]
+    [kept] = data.agent_contexts
+    assert (kept.id, kept.conversation.snapshot.view()) == (key, view)
+    assert kept.added_chars == rendered_chars([], tools)
+    _, request = resumed(registry, (data.agent_contexts, data.session_agents))
+    size = round(rendered_chars(view, tools) / local.per)
+    assert (await sizes(request))["a", key] == f"~{size:,}"
 
 
 @needs_git

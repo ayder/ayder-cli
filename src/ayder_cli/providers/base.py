@@ -361,11 +361,11 @@ def provider_request_chars(
     tools: Optional[List[Dict[str, Any]]] = None,
     options: Optional[Dict[str, Any]] = None,
 ) -> int:
-    """``provider``'s count for this request, or the plain JSON count without the method."""
+    """``provider``'s count for this request. The plain JSON count without the method, or where a
+    plugin's says something else than a length."""
     method = _own_method(provider, "request_chars")
-    if method is None:
-        return rendered_chars(messages, tools)
-    return method(model, messages, tools, options)
+    said = method(model, messages, tools, options) if method else None
+    return said if type(said) is int and said >= 0 else rendered_chars(messages, tools)
 
 
 @asynccontextmanager
