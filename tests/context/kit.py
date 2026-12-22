@@ -14,6 +14,7 @@ import importlib
 import importlib.util
 import json
 from collections.abc import Callable
+from dataclasses import replace
 from types import ModuleType
 from typing import Any
 
@@ -232,3 +233,36 @@ class Talk:
 
     def manual(self) -> Any:
         return asyncio.run(self.folding.manual())
+
+
+class Ends:
+    """The turn ends while the application measures something for the ``nth`` time: the user
+    cancels it, ``/clear`` is accepted and about to run, or it has run."""
+
+    HOW = ("cancelled", "about to be cleared", "cleared")
+
+    def __init__(self, talk: Talk, how: str, nth: int, watched: Callable[[], Any]) -> None:
+        self.talk, self.how, self.nth, self.watched = talk, how, nth, watched
+        self.count, self.over, self.then = 0, False, None
+        talk.folding.stopped = lambda: self.over and how == "cancelled"
+        talk.budget.render = self
+
+    def __call__(self, view: Any) -> int:
+        self.count += 1
+        if self.count == self.nth:
+            self.over = True
+            if self.how == "about to be cleared":
+                self.talk.conversation.invalidate()
+            elif self.how == "cleared":
+                self.talk.conversation.clear("cleared")
+            self.then = self._state()
+        return body_chars(view)
+
+    def _state(self) -> Any:
+        # The limits a decision was made for are true whatever becomes of the turn.
+        return replace(self.talk.now, limits_seen=(None, None)), self.watched()
+
+    @property
+    def quiet(self) -> bool:
+        """Whether nothing has happened since."""
+        return self.over and self._state() == self.then

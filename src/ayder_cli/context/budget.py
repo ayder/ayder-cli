@@ -115,20 +115,20 @@ class Budget:
             return None
         return Trigger.ROOM if _over(size + self.room, self.window) else None
 
-    def failed(self, trigger: Trigger, covered: int) -> None:
-        """An automatic fold did not get to its end. ``covered`` messages were behind the
-        checkpoint when it began: if there are more now it did help, and the window can start
-        another."""
+    def failed(self, trigger: Trigger, covered: int) -> Progress:
+        """What the folds go by after an automatic one that did not get to its end. ``covered``
+        messages were behind the checkpoint when it began: if there are more now it did help,
+        and the window can start another."""
         snapshot = self.conversation.snapshot
         fixed = self.render(snapshot.fixed())
         progress = _suppressed(snapshot.progress, fixed)
         if trigger is Trigger.HARD and snapshot.covered == covered:
             progress = replace(progress, hard_failed_key=(covered, fixed))
-        self.conversation.decided(progress, snapshot.limits_seen)
+        return progress
 
-    def completed(self, trigger: Trigger | None, room: int) -> None:
-        """A fold ended with everything folded. ``trigger`` is None where somebody asked for it,
-        and ``room`` is the one it started with."""
+    def completed(self, trigger: Trigger | None, room: int) -> Progress:
+        """What the folds go by after one that folded everything. ``trigger`` is None where
+        somebody asked for it, and ``room`` is the one it started with."""
         snapshot = self.conversation.snapshot
         progress, fixed = snapshot.progress, self.render(snapshot.fixed())
         size, last = self.size(snapshot.view()), progress.last_compacted_size
@@ -138,13 +138,12 @@ class Budget:
             still_over = self.over_input(size) or _over(size + room, self.window)
             if still_over or (trigger is Trigger.ROOM and _in_circles(progress, size, fixed)):
                 progress = _suppressed(progress, fixed)
-        progress = replace(
+        return replace(
             progress,
             requests_since_compaction=0,
             last_compacted_size=size,
             last_compacted_fixed_chars=fixed,
         )
-        self.conversation.decided(progress, snapshot.limits_seen)
 
     def _rearmed(self, fixed_chars: int) -> Progress:
         """What the folds go by, after whatever changed since they brought nothing."""

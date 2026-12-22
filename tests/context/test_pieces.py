@@ -14,7 +14,7 @@ from typing import Any
 import pytest
 
 from ayder_cli.context.facts import ContextOverflow, Limits, Stop
-from tests.context.kit import Talk, ask, body_chars, calls, filled, part, result, usage, user, window
+from tests.context.kit import Ends, Talk, ask, body_chars, calls, filled, part, result, usage, user, window
 
 
 def cut(stop: Stop, *, to: int | None = None, prompt: Any = True, completion: Any = None) -> Any:
@@ -466,6 +466,8 @@ def test_nothing_happens_after_a_cancel(build, way):
         pytest.param("manual", 500, "A summary is about to", id="request"),
         pytest.param("manual", 8000, "Not summarized", id="note"),
         pytest.param("automatic", 8000, "Not summarized", id="note-in-a-turn"),
+        pytest.param("supplied", 8000, "They talked." * 1334, id="supplied-too-long"),
+        pytest.param("beside", 8000, "Not summarized", id="note-too-long"),
     ],
 )
 def test_nothing_happens_after_a_cancel_while_rendering(way, tokens, sign, change):
@@ -473,6 +475,10 @@ def test_nothing_happens_after_a_cancel_while_rendering(way, tokens, sign, chang
     returns for the first request, note or summary that holds ``sign``."""
     module = part("compaction")
     talk = Talk(1000, 4096)
+    if way == "beside":  # a checkpoint that leaves no room for the longest note
+        way = "manual"
+        talk.says(3500)
+        talk.folds(3064)
     talk.says(tokens)
     before = talk.now
     stopped, texts = [], set()
@@ -490,4 +496,39 @@ def test_nothing_happens_after_a_cancel_while_rendering(way, tokens, sign, chang
     done = talk.folding.supply(sign) if way == "supplied" else getattr(talk, way)()
     assert done.status is module.Status.INTERRUPTED and talk.folding.seen == [done]
     assert talk.ends() == [] and len(texts) == 1  # no shorter note is tried either
-    assert talk.now.checkpoint is None and talk.now.progress == before.progress
+    assert talk.now.checkpoint == before.checkpoint and talk.now.progress == before.progress
+
+
+def _supplied(summary: str) -> Any:
+    def way(talk: Talk) -> Any:
+        return talk.folding.supply(summary)
+    return way
+
+
+@pytest.mark.parametrize("how", Ends.HOW)
+@pytest.mark.parametrize(
+    ("tokens", "way", "answers"),
+    [
+        pytest.param(500, _supplied("They talked."), [], id="supplied"),
+        pytest.param(8000, _supplied("They talked." * 1334), [], id="supplied-too-long"),
+        pytest.param(500, Talk.manual, [300], id="manual"),
+        pytest.param(8000, Talk.manual, [], id="note"),
+        pytest.param(3000, Talk.automatic, [300], id="automatic"),
+        pytest.param(3000, Talk.automatic, [3500], id="longer-than-before"),
+    ],
+)
+def test_nothing_changes_after_any_measurement_that_ends_the_turn(tokens, way, answers, how):
+    """Every one of them, in turn, is the moment the turn ends."""
+
+    def run(nth: int) -> Ends:
+        talk = Talk(1000, 4096)
+        talk.asks(100, accepted=True)
+        talk.says(tokens)
+        talk.asks(200)
+        talk.answers(*answers)
+        ends = Ends(talk, how, nth, lambda: list(talk.ends()))
+        way(talk)
+        return ends
+
+    count = run(0).count
+    assert count and [nth for nth in range(1, count + 1) if not run(nth).quiet] == []

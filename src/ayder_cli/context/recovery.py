@@ -39,23 +39,27 @@ class Requests:
     def __init__(self, compactor: Compactor, tell: Callable[[str], None] = lambda line: None):
         self.compactor = compactor
         self.tell = tell
+        self._revision = compactor.budget.conversation.revision  # when the request was asked for
         self._sent: list[Message] = []
         self._fold: Compaction | None = None  # the one made for the request
         self._replayed = False
 
     async def prepare(self) -> Verdict:
         """Before each request, and once the limits are known if they are being looked up."""
-        self._fold, self._replayed = None, False
+        self._fold = None
         compactor = self.compactor
+        self._revision = compactor.budget.conversation.revision
         if compactor.stopped():
             return Verdict(Next.CANCELLED)
         if warning := compactor.budget.cap_warning():
             self.tell(warning)
         if stop := self._stored_too_much() or self._asked_too_much():
             return stop
+        if self._too_late():
+            return Verdict(Next.CANCELLED)
         self._fold = fold = await compactor.automatic()
         if fold:
-            if compactor.stopped() or fold.status is Status.INTERRUPTED:
+            if fold.status is Status.INTERRUPTED:
                 return Verdict(Next.CANCELLED)
             if fold.status in (Status.STOPPED, Status.FULL):
                 return self._stop(fold.reason)
@@ -67,7 +71,7 @@ class Requests:
     async def refused(self, refusal: ContextOverflow, revision: int) -> Verdict:
         """After the server refused the request that was sent at ``revision``."""
         compactor, conversation = self.compactor, self.compactor.budget.conversation
-        window, sent = compactor.budget.window, self._sent
+        window, sent, self._revision = compactor.budget.window, self._sent, revision
         if compactor.stopped() or not conversation.refused(refusal, revision):
             return Verdict(Next.CANCELLED)
         # The prompt was not accepted, so a fold that holds it does not count.
@@ -81,11 +85,13 @@ class Requests:
         # Without a closed request or a skill that made way, it may fit as it is.
         shorter = self._shorter_than(sent)
         if not (shorter and self._fits()) and self._may_fold(refusal, window):
+            if self._too_late():
+                return Verdict(Next.CANCELLED)
             # A refusal says nothing about messages that are not the ones that were refused.
             same = conversation.snapshot.view() == sent
             fold = await compactor.recover(refusal if same else None)
             if fold:
-                if compactor.stopped() or fold.status is Status.INTERRUPTED:
+                if fold.status is Status.INTERRUPTED:
                     return Verdict(Next.CANCELLED)
                 if fold.status is Status.FULL:
                     return self._stop(fold.reason)
@@ -96,15 +102,23 @@ class Requests:
                 # After a whole fold only the server can say whether the request fits now.
                 shorter = shorter or fold.status is Status.DONE
         if shorter:
-            return self._stored_too_much() or self._send_again()
+            return self._stored_too_much() or self._send(again=True)
         return self._stop(said, exclude=True)
 
     async def compact(self) -> Compaction:
         """Fold between two turns, because somebody asked for it."""
+        self._revision = self.compactor.budget.conversation.revision
         if not self.compactor.stopped():
             self.compactor.budget.conversation.refresh()
             self._make_room()
-        return await self.compactor.manual()
+        return await self.compactor.manual(self._revision)
+
+    def _too_late(self) -> bool:
+        """Whether the turn is over: cancelled, or its conversation cleared or given another
+        model. Asked last before anything is sent or changed, since what measures a request
+        belongs to the application."""
+        conversation = self.compactor.budget.conversation
+        return self.compactor.stopped() or conversation.revision != self._revision
 
     def _stored_too_much(self) -> Verdict | None:
         """Stop where what every request carries leaves no room for a prompt. The one that was
@@ -137,7 +151,7 @@ class Requests:
     def _make_room(self) -> None:
         """Let go of the newest skills, if a prompt would not fit otherwise and does then."""
         budget = self.compactor.budget
-        for skill in drop_unfitting(budget):
+        for skill in drop_unfitting(budget, self._too_late):
             self.tell(
                 f"Skill '{skill.name}' is not active any more: its text does not fit in the "
                 f"{budget.ceiling:,}-token context."
@@ -164,19 +178,20 @@ class Requests:
         left = budget.left(budget.conversation.snapshot.view())
         return left is not None and left >= 0
 
-    def _send(self) -> Verdict:
+    def _send(self, *, again: bool = False) -> Verdict:
+        if self._too_late():
+            return Verdict(Next.CANCELLED)
+        self._replayed = again
         conversation = self.compactor.budget.conversation
         conversation.sent()
         self._sent = conversation.snapshot.view()
         return Verdict(Next.SEND)
 
-    def _send_again(self) -> Verdict:
-        self._replayed = True
-        return self._send()
-
     def _stop(self, reason: str, *, exclude: bool = False) -> Verdict:
         """The turn ends. Its prompt was not accepted, if it still waits for that, so a fold
         that holds it does not count."""
+        if self._too_late():
+            return Verdict(Next.CANCELLED)
         conversation = self.compactor.budget.conversation
         if exclude:
             conversation.exclude_request()

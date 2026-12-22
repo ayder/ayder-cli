@@ -94,10 +94,12 @@ def load_refusal(budget: Budget, name: str, text: str) -> str | None:
     )
 
 
-def drop_unfitting(budget: Budget) -> list[Skill]:
+def drop_unfitting(
+    budget: Budget, too_late: Callable[[], bool] = lambda: False
+) -> list[Skill]:
     """Deactivate the newest skills until a prompt fits again, and return them. Where a prompt
     would not fit without any of them either, all stay. A skill in the pending request is left
-    alone: what does not fit then is that request."""
+    alone: what does not fit then is that request. None goes once it is ``too_late`` for that."""
     conversation = budget.conversation
     now = conversation.snapshot.unstaged()
     if budget.admits_prompt(now.prefix()) is not False:
@@ -109,6 +111,8 @@ def drop_unfitting(budget: Budget) -> list[Skill]:
         dropped.append(skill)
         loads = [gone.index for gone in dropped]
         if budget.admits_prompt(now.without(loads).prefix()):
+            if too_late():
+                break
             conversation.deactivate(loads)
             return dropped
     return []

@@ -18,7 +18,7 @@ import pytest
 
 from ayder_cli.context.facts import ContextOverflow
 from tests.context.kit import (
-    Talk, ask, body_chars, calls, filled, part, reply, result, usage, user, window,
+    Ends, Talk, ask, body_chars, calls, filled, part, reply, result, usage, user, window,
 )
 
 
@@ -641,3 +641,98 @@ def test_nothing_is_sent_after_a_cancel(when):
 
     assert asyncio.run(late()).next is loop.next.CANCELLED
     assert talk.now.view() == before.view() and talk.budget.window == 4096
+
+
+def _skill_that_makes_way() -> Loop:
+    talk = Talk(1000, counted=False)
+    _skill_and_command(talk)
+    return Loop(talk, Server(4096))
+
+
+def _fold_that_fails() -> Loop:
+    talk = Talk(1000, 4096)
+    talk.says(1500)
+    talk.says(2000)
+    talk.asks(20)
+    loop = Loop(talk, Server(4096))
+    loop.server.summaries = [""]
+    return loop
+
+
+def _estimate_of_another_model() -> Loop:
+    talk = Talk(1000, 200_000)
+    talk.says(1500)
+    talk.says(1500)
+    _skill_and_command(talk)
+    talk.says(60)
+    talk.conversation.retarget(("p", "other"))
+    talk.asks(20)
+    return Loop(talk, Server(4096, "total"))
+
+
+def _reply_that_fits_nowhere() -> Loop:
+    talk = Talk(1000, 4096)
+    talk.says(8000)
+    talk.asks(20)
+    return Loop(talk, Server(4096))
+
+
+def _prompt_that_fits_nowhere() -> Loop:
+    talk = Talk(1000, 4096)
+    talk.asks(5000)
+    return Loop(talk, Server(4096))
+
+
+def _checkpoint_without_room() -> Loop:
+    talk = Talk(1000, 200_000)
+    talk.says(4000)
+    talk.folds(3500)
+    talk.switches(4096)
+    talk.asks(20)
+    return Loop(talk, Server(4096))
+
+
+@pytest.mark.parametrize("how", Ends.HOW)
+@pytest.mark.parametrize(
+    "build",
+    [
+        _skill_that_makes_way, _fold_that_fails, _estimate_of_another_model,
+        _reply_that_fits_nowhere, _prompt_that_fits_nowhere, _checkpoint_without_room,
+    ],
+)
+def test_nothing_is_sent_after_any_measurement_that_ends_the_turn(build, how):
+    """Every one of them, in turn, is the moment the turn ends: no request and no summary goes
+    out after it, no prompt is given up, no skill unloaded, and the verdict says so."""
+
+    def run(nth: int) -> tuple[Ends, Any]:
+        loop = build()
+        ends = Ends(
+            loop.talk, how, nth, lambda: (list(loop.server.asked), list(loop.told))
+        )
+        verdict = loop.request()
+        return ends, verdict and verdict.next
+
+    count, missed = run(0)[0].count, []
+    for nth in range(1, count + 1):
+        ends, verdict = run(nth)
+        if not ends.quiet or verdict is not part("recovery").Next.CANCELLED:
+            missed.append(nth)
+    assert count and missed == []
+
+
+@pytest.mark.parametrize("how", Ends.HOW)
+def test_compact_does_nothing_after_the_check_that_ends_it(how):
+    """``/compact`` looks for a skill that has to make way before it folds."""
+
+    def run(nth: int) -> tuple[Ends, Any]:
+        talk = Talk(1000, counted=False)
+        _skill_and_command(talk)
+        talk.conversation.close_request()
+        talk.conversation.learn(window(4096))
+        talk.conversation.measure(usage(1000), 4000, talk.conversation.revision)
+        loop = Loop(talk, Server(4096))
+        ends = Ends(talk, how, nth, lambda: (list(loop.server.asked), list(loop.told)))
+        return ends, asyncio.run(loop.requests.compact())
+
+    count = run(0)[0].count
+    assert count and [nth for nth in range(1, count + 1) if not run(nth)[0].quiet] == []

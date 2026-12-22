@@ -230,16 +230,15 @@ def test_progress_is_compared_exactly():
         usage(100_000_000, request_chars=400_000_001 * chars), 0, conversation.revision
     )
     line = budget.Budget(conversation, body_chars)
-    line.completed(None, 0)
-    line.failed(budget.Trigger.ROOM, 0)
+    conversation.decided(line.completed(None, 0), (None, None))
+    conversation.decided(line.failed(budget.Trigger.ROOM, 0), (None, None))
     assert conversation.snapshot.progress.room_suppressed
 
     saved = json.loads(json.dumps(conversation.capture()))
     resumed = module.Conversation.restore(saved, "system")
     assert resumed.snapshot.progress == conversation.snapshot.progress
     resumed.measure(usage(99_999_999, request_chars=399_999_997 * chars), 0, resumed.revision)
-    budget.Budget(resumed, body_chars).completed(None, 0)
-    assert not resumed.snapshot.progress.room_suppressed
+    assert not budget.Budget(resumed, body_chars).completed(None, 0).room_suppressed
 
 
 def test_clear_starts_anew():
