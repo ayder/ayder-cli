@@ -151,9 +151,11 @@ class Talk:
 
     def __init__(
         self, system: int, limit: int | None = None, *, cap: int | None = None,
-        counted: bool = True,
+        counted: bool = True, conversation: Any = None,
     ) -> None:
-        self.conversation = part("conversation").Conversation(system_of(4 * system), ("p", "m"))
+        self.conversation = conversation or part("conversation").Conversation(
+            system_of(4 * system), ("p", "m")
+        )
         budget = part("budget")
         self.budget = budget.Budget(self.conversation, body_chars, budget.Caps(output=cap))
         self.model = Model()

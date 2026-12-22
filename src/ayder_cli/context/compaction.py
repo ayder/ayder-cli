@@ -596,10 +596,10 @@ class Compactor:
             room = f", with {free} left for a summary"
         full, short = described
         asked = quoted = ""
-        if len(units) > 1 and units[0].start != now.open_request:
-            text = now.request_text(units[0].start)
-            asked = f"a request of the user, {self._taken(now, units[0])}, and "
-            quoted = f'the request "{text}" and ' if _is_line(text) else asked
+        if len(units) > 1 and (first := units[0].start) != now.open_request:
+            asked = quoted = f"a request of the user, {self._taken(now, units[0])}, and "
+            if isinstance(raw[first].get("content"), str) and _is_line(now.request_text(first)):
+                quoted = f'the request "{now.request_text(first)}" and '
         return [
             f"{quoted}{full}, {size}{room}",
             f"{asked}{short}, {size}{room}",

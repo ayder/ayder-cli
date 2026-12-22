@@ -770,6 +770,42 @@ def test_a_note_stands_for_messages_with_and_without_text(greeted, where, conten
     assert said in talk.now.checkpoint.text
 
 
+@pytest.mark.parametrize("content", [
+    pytest.param({}, id="without"),
+    pytest.param({"content": None}, id="none"),
+    pytest.param({"content": []}, id="no-parts"),
+    pytest.param({"content": [{"type": "text", "text": "See"}]}, id="text-part"),
+    pytest.param({"content": [{"type": "image_url", "image_url": {"url": "u"}}]}, id="image"),
+])
+@pytest.mark.parametrize("greeted", [True, False], ids=["greeted", "alone"])
+@pytest.mark.parametrize("way", ["automatic", "manual"])
+def test_a_request_that_is_no_text_is_described(way, greeted, content):
+    """Baseline regression (R13, M:206, J123): the batch that is too long has its request with it,
+    and the file holds that request without a text. The fold crashes, or the note quotes the
+    parts as Python writes them. Now it says what it is and how long."""
+    module = part("compaction")
+    talk = _greeted(held=60) if greeted else Talk(1000, 4096)
+    if not greeted:
+        talk.folds(60)
+    asked = talk.asks(100)
+    talk.conversation.accept_request()
+    talk.batch(8000)
+    talk.conversation.close_request()
+    saved = json.loads(json.dumps(talk.conversation.capture()))
+    del saved["messages"][asked]["content"]
+    saved["messages"][asked].update(content)
+    talk = Talk(1000, 4096, conversation=part("conversation").Conversation.restore(saved))
+    before = talk.now
+    talk.answers(600)
+    done = getattr(talk, way)()
+    assert done.status is module.Status["DONE" if way == "manual" else "STOPPED"]
+    assert (talk.now.covered, talk.now.read()) == (len(before), before.read())
+    text = talk.now.checkpoint.text
+    assert "ot summarized, for its length: a request of the user, " in text
+    assert " tokens, and read_file() with what came back, " in text
+    assert before.checkpoint.summary in text and ("user:\nHi\n\n" in text) == greeted
+
+
 # ---- no message is too long by itself, and the first ones are shorter than a summary ------------
 
 

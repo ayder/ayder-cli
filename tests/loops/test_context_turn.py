@@ -676,6 +676,41 @@ def test_a_file_with_messages_of_another_shape(odd, where, version):
     assert ("cannot be quoted" if where == "before" else "no note can say what they are") in said
 
 
+@pytest.mark.parametrize("content", [
+    pytest.param({}, id="without"),
+    pytest.param({"content": None}, id="none"),
+    pytest.param({"content": [{"type": "text", "text": "See"}]}, id="text-part"),
+])
+@pytest.mark.parametrize("folded", [False, True], ids=["greeted", "folded"])
+def test_a_file_with_a_request_that_is_no_text(folded, content):
+    """Baseline regression (R13, M:206, J123): the request of the batch that is too long has no
+    text in the file, behind a greeting or behind a summary of it. The turn fails as if the
+    provider had, or the note quotes the parts as Python writes them. Now the note says what it
+    is, and the conversation goes on."""
+    messages = _greeted(call_of("read_file"), result("read_file", "z" * 32_000))
+    kept = load_conversation({"messages": messages}, 1)
+    if folded:
+        kept.install(kept.snapshot.folded(2, "They said hello.").checkpoint)
+    record = json.loads(json.dumps(kept.capture()))
+    del record["messages"][2]["content"]
+    record["messages"][2].update(content)
+    provider = LimitedProvider([chunk("Fine.")], holds=4096, summaries=(ABOUT_IT,))
+    loop = ChatLoop(
+        provider, RecordingRegistry(), load_conversation(record, 2), ChatLoopConfig(),
+        RecordingCallbacks(),
+    )
+    raw = history(loop)
+    asyncio.run(_turns(loop, "Go"))
+
+    assert loop.outcome.stage == "context_overflow"
+    now = loop.conversation.snapshot
+    assert now.covered == 5 and history(loop)[: len(raw)] == raw
+    assert "ot summarized, for its length: a request of the user, " in now.checkpoint.text
+    assert ("They said hello." if folded else HELLO) in now.checkpoint.text
+    asyncio.run(_turns(loop, "And then?"))
+    assert loop.outcome == TurnOutcome("completed")
+
+
 # ---- batches that fit one by one, behind a greeting ---------------------------------------------
 
 SHORT = "The user greeted the assistant, which greeted the user back and offered its help."
