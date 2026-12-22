@@ -90,7 +90,8 @@ ayder-cli/
 │   ├── context/                # Context facts and policy (no imports from the rest of ayder)
 │   │   ├── facts.py            # Usage, Limits, Stop, ContextOverflow: what a server reports
 │   │   ├── conversation.py     # Conversation: raw messages, checkpoint, what the model is sent
-│   │   └── budget.py           # Budget: size of a request, limits, when to compact
+│   │   ├── budget.py           # Budget: size of a request, limits, when to compact
+│   │   └── settlement.py       # Which tool results and skills fit in the context
 │   │
 │   ├── agents/                 # Multi-agent system
 │   │   ├── definition.py       # AgentDefinition (files and session agents)

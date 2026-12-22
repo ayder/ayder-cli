@@ -17,6 +17,8 @@ from .conversation import LOADED, Conversation, Message
 # options in use when it is called.
 Render = Callable[[list[Message]], int]
 
+_SHORTEST_PROMPT: Message = {"role": "user", "content": "x"}
+
 
 class Trigger(Enum):
     """Why a request is over the line."""
@@ -81,6 +83,17 @@ class Budget:
 
     def size(self, view: list[Message]) -> Fraction | None:
         return self.tokens(self.render(view))
+
+    def left(self, view: list[Message]) -> Fraction | None:
+        """The tokens below the ceiling that ``view`` leaves. None where a figure is missing."""
+        size, ceiling = self.size(view), self.ceiling
+        return None if size is None or ceiling is None else ceiling - size
+
+    def admits_prompt(self, view: list[Message]) -> bool | None:
+        """Whether a request can start with ``view``: the shortest prompt after it stays below
+        the ceiling. None where a figure is missing."""
+        left = self.left([*view, _SHORTEST_PROMPT])
+        return None if left is None else left > 0
 
     def trigger(self) -> Trigger | None:
         """Why the next request calls for a fold, or None: also where a fold cannot help."""

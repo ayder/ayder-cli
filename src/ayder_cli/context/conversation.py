@@ -138,6 +138,11 @@ class Snapshot:
         """The index of the request whose turn goes on."""
         return None if self.stage is Stage.CLOSED else self.latest
 
+    @property
+    def pending(self) -> int | None:
+        """The index of the request the server has not accepted yet."""
+        return self.latest if self.stage is Stage.PENDING else None
+
     def read(self, start: int = 0) -> list[tuple[int, Message]]:
         """The raw messages from ``start`` on, each with its index."""
         return [(i, _copy(self._raw[i])) for i in range(start, len(self._raw))]
@@ -146,8 +151,7 @@ class Snapshot:
         """What the model is sent, up to the message before ``end``."""
         end = len(self._raw) if end is None else end
         tail = (self._shown(i) for i in range(self.covered, end) if i not in self.excluded)
-        head = self._system() + _joined([self.checkpoint.text] if self.checkpoint else [])
-        return [*head, *tail]
+        return [*self._system(), *self._covering(), *tail]
 
     def skills(self) -> list[Skill]:
         """The active skills, in the order they were loaded."""
@@ -173,6 +177,19 @@ class Snapshot:
             texts.append(self.request_text(self.open_request))
         return self._system() + _joined(texts)
 
+    def prefix(self, *more: str) -> list[Message]:
+        """What every request from here on carries: the system prompt, the checkpoint, the skills
+        loaded after it and the request being worked on, with ``more`` beside them. A request the
+        server has not accepted yet is not part of it, nor is a skill in the same message."""
+        texts = [
+            skill.text
+            for skill in self.skills()
+            if skill.index >= self.covered and skill.index != self.pending
+        ]
+        if self.stage is Stage.ACCEPTED and self.latest is not None and self.latest >= self.covered:
+            texts.append(self.request_text(self.latest))
+        return self._system() + self._covering() + _joined([*texts, *more])
+
     def units(self) -> list[Unit]:
         """The settled units after the checkpoint. The list ends before a batch that still waits
         for a result."""
@@ -197,6 +214,11 @@ class Snapshot:
         pinned = request if request is not None and request < covered else None
         return self._frozen(Checkpoint("", covered, summary, usage, pinned))
 
+    def without(self, loads: Iterable[int]) -> Snapshot:
+        """This conversation with the skills that these messages loaded inactive."""
+        fewer = replace(self, deactivated=self.deactivated | frozenset(loads))
+        return fewer._frozen(fewer.checkpoint) if fewer.checkpoint else fewer
+
     def _frozen(self, checkpoint: Checkpoint) -> Snapshot:
         """This conversation with ``checkpoint``, its text written anew from what it holds."""
         parts = [_SUMMARY.format(checkpoint.summary)]
@@ -209,6 +231,9 @@ class Snapshot:
 
     def _system(self) -> list[Message]:
         return [{"role": "system", "content": self.system}] if self.system else []
+
+    def _covering(self) -> list[Message]:
+        return _joined([self.checkpoint.text] if self.checkpoint else [])
 
     def _shown(self, index: int) -> Message:
         """A message as the model sees it. Its role and its call's id stay."""
@@ -276,12 +301,12 @@ class Conversation:
         at = len(self._now) if index is None else index
         if gone := tuple((at, name) for name in names):
             self._set(unloads=(*self._now.unloads, *gone))
-            self._refreeze()
+            if self._now.checkpoint:
+                self._now = self._now._frozen(self._now.checkpoint)
 
     def deactivate(self, indices: Iterable[int]) -> None:
         """Take the skills these messages loaded out of the view: their text does not fit."""
-        self._set(deactivated=self._now.deactivated | frozenset(indices))
-        self._refreeze()
+        self._now = self._now.without(indices)
 
     def accept_request(self) -> None:
         """The server answered the open turn."""
@@ -425,17 +450,13 @@ class Conversation:
     def _set(self, **changes: Any) -> None:
         self._now = replace(self._now, **changes)
 
-    def _refreeze(self) -> None:
-        if self._now.checkpoint:
-            self._now = self._now._frozen(self._now.checkpoint)
-
     def _drop_request(self, *, whole: bool) -> None:
         now = self._now
-        if now.stage is not Stage.PENDING or now.latest is None:
+        if now.pending is None:
             return
         gone = "excluded" if whole else "cancelled"
         self._set(
-            **{gone: getattr(now, gone) | {now.latest}}, latest=None, stage=Stage.CLOSED
+            **{gone: getattr(now, gone) | {now.pending}}, latest=None, stage=Stage.CLOSED
         )
 
 
