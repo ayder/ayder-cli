@@ -127,10 +127,6 @@ def test_one_shot_lookup_lifetime(tmp_path, monkeypatch, cap):
 
     async def chat(reply):
         drive.append(asyncio.current_task())
-        for _ in range(100):  # a network would let the lookup, which started first, arrive first
-            if lookups:
-                break
-            await asyncio.sleep(0)
         return reply
 
     server = ChatServer(

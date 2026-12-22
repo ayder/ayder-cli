@@ -38,6 +38,7 @@ from tests.providers.ollama_http import OllamaServer, call, event, ndjson, refus
 from tests.test_cli_exit_codes import _runtime
 
 TOO_LONG = "the prompt is longer than the context length currently available to the model"
+NUMBERED = "request (8215 tokens) exceeds the available context size (4096 tokens), try increasing it"
 TEXT = event("done", done=True, done_reason="stop")
 TOOL = event(calls=[call("read_file", {"file_path": "a.py"})], done=True, done_reason="stop")
 
@@ -66,12 +67,6 @@ class Body(httpx.AsyncByteStream):
         self._trace, self._last, self._parked = trace, last, parked
 
     async def __aiter__(self):
-        # A network would let the lookup that started first reach the server first. Where none
-        # was started, the reply goes on without it.
-        for _ in range(100):
-            if "lookup" in self._trace:
-                break
-            await asyncio.sleep(0)
         yield ndjson(event("well, "))
         if self._parked is not None:
             self._parked.set()
@@ -89,23 +84,35 @@ class LoadingServer:
     def __init__(self, monkeypatch, *script, **wrapper) -> None:
         self.trace: list[str] = []
         self.parked = asyncio.Event()  # a reply stopped after its text
-        self.first_lookup = asyncio.Event()  # the first lookup may be answered
+        self.asked = asyncio.Event()  # the first lookup has arrived
+        self.first_lookup, self.refresh = asyncio.Event(), asyncio.Event()  # may be answered
         self.first_lookup.set()
+        self.refresh.set()
+        self._run: asyncio.Task | None = None  # the task that sends the requests
         self.server = OllamaServer(*map(self._reply, script), ps=self._running).patch(monkeypatch)
         self.provider = wrap(
             make_provider("ollama", chat_protocol="ollama"), slots=OneSlot(self.trace), **wrapper
         )
 
     def _reply(self, item):
-        if isinstance(item, httpx.Response):
-            return item
-        last, parked = (TEXT, self.parked) if item == "parked" else (item, None)
-        return lambda body: httpx.Response(200, stream=Body(self.trace, last, parked))
+        async def reply(_) -> httpx.Response:
+            self._run = asyncio.current_task()
+            await self.asked.wait()  # it started first, so over a network it arrives first
+            if isinstance(item, httpx.Response):
+                return item
+            last, parked = (TEXT, self.parked) if item == "parked" else (item, None)
+            return httpx.Response(200, stream=Body(self.trace, last, parked))
+
+        return reply
 
     async def _running(self, _) -> httpx.Response:
         self.trace.append("lookup")
-        if self.trace.count("lookup") == 1:
-            await self.first_lookup.wait()
+        self.asked.set()
+        try:
+            await (self.first_lookup if self.trace.count("lookup") == 1 else self.refresh).wait()
+        except asyncio.CancelledError:
+            self.trace.append("ended late" if self._run is None or self._run.done() else "ended")
+            raise
         loaded = {"name": "m:latest", "model": "m:latest", "context_length": 4096}
         return httpx.Response(200, json={"models": [loaded] if self.server.chats else []})
 
@@ -125,6 +132,29 @@ def test_first_ollama_request_refreshes_after_release(monkeypatch, tmp_path):
     assert trace.count("lookup") == 2, trace
     after_first = trace[trace.index("closed"):]
     assert after_first[:2] == ["closed", "free"] and after_first.count("lookup") == 1
+
+
+@pytest.mark.parametrize(
+    "answer, code, ending",
+    [
+        pytest.param(TEXT, 0, ["closed", "free"], id="reply"),
+        pytest.param(refused(400, NUMBERED), 1, ["free"], id="refused-with-figures"),
+        pytest.param(refused(400, TOO_LONG), 1, ["free"], id="refused-without"),
+    ],
+)
+def test_the_only_answer_of_a_run_asks_again(monkeypatch, tmp_path, answer, code, ending):
+    """Baseline regression: a run that ends with its first answer ends the second lookup before it
+    has reached the driver. The server never answers it here: the run asks and does not wait."""
+    monkeypatch.chdir(tmp_path)
+    ollama = LoadingServer(monkeypatch, answer)
+    ollama.refresh.clear()
+    runtime = _runtime(ollama.provider)
+    runtime.config.provider, runtime.config.driver = "local", "ollama"
+
+    with patch("ayder_cli.cli_runner.create_runtime", side_effect=session_factory(runtime)):
+        assert _run_loop("hello", permissions={"r"}) == code
+
+    assert ollama.trace == ["slot", "lookup", *ending, "lookup", "ended"]
 
 
 def _assert_a_loop_has_facts():

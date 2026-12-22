@@ -591,16 +591,18 @@ async def test_report_precedes_overflow(tmp_path, monkeypatch, status):
 
 class ClaudeServer(ChatServer):
     """One role's model: its entry is served when the test says so, and a lookup that ends without
-    an answer is noted. ``chatting`` is set when the first chat request arrives."""
+    an answer is noted. ``asked`` is set when the first lookup arrives, ``chatting`` when the first
+    chat request does."""
 
     def __init__(self, maximum, *replies):
         super().__init__(httpx2, *replies, listing=self._entry)
         self._maximum = maximum
         self.trace = []
-        self.release, self.chatting = asyncio.Event(), asyncio.Event()
+        self.release, self.asked, self.chatting = asyncio.Event(), asyncio.Event(), asyncio.Event()
 
     async def _entry(self):
         self.trace.append("asked")
+        self.asked.set()
         try:
             await self.release.wait()
         except asyncio.CancelledError:
@@ -612,14 +614,6 @@ class ClaudeServer(ChatServer):
         if request.method == "POST":
             self.chatting.set()
         return super().__call__(request)
-
-    async def reached(self, *signs):
-        """Wait until the server has seen all of ``signs``, or give up after many turns of the
-        event loop: a version that never sends them must fail an assertion, not hang."""
-        for _ in range(2000):
-            if all(sign() for sign in signs):
-                return
-            await asyncio.sleep(0)
 
 
 @pytest.mark.asyncio
@@ -650,8 +644,9 @@ async def test_agent_lookups_are_isolated(tmp_path, monkeypatch):
     await dispatch(request, 1, "a")
     await dispatch(request, 2, "b")
     cold, capped = servers["open"], servers["capped"]
-    await cold.reached(lambda: cold.trace)
-    await capped.reached(lambda: capped.trace, capped.chatting.is_set)
+    await cold.asked.wait()
+    await capped.asked.wait()
+    await capped.chatting.wait()
 
     registry.cancel("b")
     assert (await result_of(request, 2))["status"] == "cancelled"

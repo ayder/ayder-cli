@@ -49,6 +49,7 @@ class FactsSession:
         self._snapshot = FactsSnapshot()
         self._running = False
         self._answered = asyncio.Event()  # of the newest lookup
+        self._entered = asyncio.Event()  # the newest lookup is with the driver, or over
         self._tasks: set[asyncio.Task[None]] = set()
         # The drivers' calls that outlive their task: cancelled, and not ended yet.
         self._left: set[asyncio.Task[Limits]] = set()
@@ -73,6 +74,12 @@ class FactsSession:
         self._use(provider, model, driver, timeout)
         self._first_request = True
         self._retire()
+
+    async def asked(self) -> None:
+        """Return once the driver has the newest lookup, however long its answer takes. A lookup
+        is a task, which a session that ends right after issuing it would cancel unstarted."""
+        while self._snapshot.pending and not self._entered.is_set():
+            await self._entered.wait()
 
     async def aclose(self) -> None:
         """End the session's lookups. Returns when the last one has ended."""
@@ -159,25 +166,28 @@ class FactsSession:
         )
         # Whoever waits on the earlier lookup looks again, even if that one never ends.
         self._answered.set()
-        self._answered = asyncio.Event()
+        self._entered.set()
+        self._answered, self._entered = asyncio.Event(), asyncio.Event()
         if self._running:
-            lookup = asyncio.create_task(
-                self._look_up(epoch, seq, self._provider, self._model, self._seconds)
-            )
+            lookup = asyncio.create_task(self._look_up(
+                epoch, seq, self._provider, self._model, self._seconds, self._entered
+            ))
             self._tasks.add(lookup)
             lookup.add_done_callback(self._tasks.discard)
 
     async def _look_up(
-        self, epoch: int, seq: int, provider: Any, model: str, seconds: float
+        self, epoch: int, seq: int, provider: Any, model: str, seconds: float,
+        entered: asyncio.Event,
     ) -> None:
         limits = UNKNOWN_LIMITS
         try:
-            limits = await limits_within(provider, model, seconds, self._left)
+            limits = await limits_within(provider, model, seconds, self._left, entered.set)
         except Exception:
             # The built-in drivers answer their client's errors with unknown limits; this is a
             # plugin's own fault, and it must not end the session.
             logger.exception("Model limits lookup failed")
         finally:
+            entered.set()  # however it ended, nobody waits for it to start
             if (epoch, seq) == (self._snapshot.epoch, self._snapshot.seq):
                 self._replace(limits=limits, pending=False)
                 self._answered.set()

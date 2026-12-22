@@ -241,15 +241,22 @@ def _keep_until_ended(lookup: asyncio.Task[Limits], left: set[asyncio.Task[Limit
 
 
 async def limits_within(
-    provider: Any, model: str, seconds: float, left: set[asyncio.Task[Limits]]
+    provider: Any, model: str, seconds: float, left: set[asyncio.Task[Limits]],
+    entered: Callable[[], None] = lambda: None,
 ) -> Limits:
     """`provider`'s limits for `model`; unknown when the whole lookup takes longer than
     `seconds`. 0 = no limit. Only this timer's expiry is unknown: a TimeoutError the
     driver raised itself is not ours to relabel.
 
     The lookup is a task of its own, so one that ignores its cancellation holds nobody
-    up: what it comes to goes nowhere, and `left` keeps it until it ends."""
-    lookup = asyncio.create_task(provider_limits(provider, model))
+    up: what it comes to goes nowhere, and `left` keeps it until it ends. That task calls
+    `entered` as it goes into the driver."""
+
+    async def ask() -> Limits:
+        entered()
+        return await provider_limits(provider, model)
+
+    lookup = asyncio.create_task(ask())
     guard = asyncio.timeout(seconds if seconds > 0 else None)
     try:
         async with guard:

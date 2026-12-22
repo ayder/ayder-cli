@@ -404,10 +404,12 @@ class ChatLoop:
 
     @contextlib.asynccontextmanager
     async def session_facts(self, active: Any) -> AsyncIterator[None]:
-        """The whole of a session that ends with the block, see ``start_facts``."""
+        """The whole of a session that ends with the block, see ``start_facts``. A block that
+        ends by itself leaves no lookup unasked; a cancelled one ends at once."""
         try:
             self.start_facts(active)
             yield
+            await self.facts.asked()
         finally:
             await self.facts.aclose()
 
