@@ -416,10 +416,10 @@ class Compactor:
         """Put ``before`` and a note about the last of ``units`` in the place of all messages up to
         there. ``before`` is the summary there is, with the messages before ``quoted`` word for
         word. FAILED, with the shortest note, where not even that leaves room for a prompt.
-        STOPPED, with everything as it is, where no note can say what was called."""
+        STOPPED, with everything as it is, where no note can say what they are."""
         note, notes = "", self._notes(now, units)
         if not notes:
-            what = f"a batch of calls, {self._taken(now, units[-1])}"
+            what = f"some messages, {self._taken(now, units[-1])}"
             reason = f"{_NOTE.format(what)}; no note can say what they are"
             return self._given_up(run, reason, Status.STOPPED)
         for unit in notes:
@@ -579,11 +579,14 @@ class Compactor:
 
     def _notes(self, now: Snapshot, units: list[Unit]) -> list[str]:
         """What can stand for the last of ``units``, and for a closed request before it, from the
-        fullest to the shortest. None of it where its calls are not what calls look like."""
+        fullest to the shortest. None of it where the calls or the content of these are not what
+        a message has."""
         budget = self.budget
         start, end = units[-1]
-        described = _described(now.read(start)[0][1], now.loads.get(start))
-        if described is None:
+        raw = dict(now.read(units[0].start))
+        described = _described(raw[start], now.loads.get(start))
+        held = [message.get("content") for i, message in raw.items() if i < end]
+        if described is None or not all(isinstance(one, str | list | None) for one in held):
             return []
         size = self._taken(now, units[-1])
         left = budget.left([*now.view(end), _INSTRUCTION])

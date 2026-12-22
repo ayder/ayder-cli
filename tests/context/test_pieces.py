@@ -711,6 +711,65 @@ def test_a_call_of_another_shape_stays(way, where, message):
     assert "~8,0" in done.reason and reason in done.reason
 
 
+def _holds(talk: Talk, where: str, **content: Any) -> None:
+    """Messages of 8,000 tokens, one of which has the ``content``: a reply, what calls two tools,
+    or the first of the two results."""
+    if where == "reply":
+        rest = [{"role": "assistant", "reasoning_content": "z" * 32_000, **content}]
+    else:
+        rest = [calls("glob", "ls"), result("glob", "a.py"), filled(result("ls", ""), 4 * 8000)]
+        changed = rest[where == "result"]
+        del changed["content"]
+        changed.update(content)
+    for message in rest:
+        talk.conversation.append(message)
+
+
+@pytest.mark.parametrize("content", [False, {}, 0], ids=["false", "empty-object", "zero"])
+@pytest.mark.parametrize("where", ["reply", "calls", "result"])
+@pytest.mark.parametrize("greeted", [True, False], ids=["greeted", "alone"])
+@pytest.mark.parametrize("way", ["automatic", "manual"])
+def test_a_note_does_not_hide_content_of_another_kind(way, greeted, where, content):
+    """Baseline regression (R13, J121): the messages that are too long hold what is no content. A
+    note takes their place and says nothing of it."""
+    module = part("compaction")
+    talk = _greeted(held=60) if greeted else Talk(1000, 4096)
+    if not greeted:
+        talk.folds(60)
+    _holds(talk, where, content=content)
+    before = talk.now
+    talk.answers(600)
+    done = getattr(talk, way)()
+    assert (done.status, done.folded) == (module.Status.STOPPED, 0)
+    assert (talk.now.checkpoint, talk.now.view()) == (before.checkpoint, before.view())
+    assert talk.now.read() == before.read()
+    assert "no note can say what they are" in done.reason
+
+
+@pytest.mark.parametrize("content", [
+    pytest.param({}, id="without"),
+    pytest.param({"content": None}, id="none"),
+    pytest.param({"content": ""}, id="no-text"),
+    pytest.param({"content": []}, id="no-parts"),
+    pytest.param({"content": [{"type": "text", "text": "See"}]}, id="text-part"),
+    pytest.param({"content": [{"type": "image_url", "image_url": {"url": "u"}}]}, id="image"),
+])
+@pytest.mark.parametrize("where", ["reply", "calls", "result"])
+@pytest.mark.parametrize("greeted", [True, False], ids=["greeted", "alone"])
+def test_a_note_stands_for_messages_with_and_without_text(greeted, where, content):
+    """Preservation (R13, M:206): what a message may hold does not keep it from making way."""
+    module = part("compaction")
+    talk = _greeted(held=60) if greeted else Talk(1000, 4096)
+    if not greeted:
+        talk.folds(60)
+    _holds(talk, where, **content)
+    talk.answers(600)
+    done = talk.manual()
+    assert (done.status, talk.now.covered) == (module.Status.DONE, len(talk.now.read()))
+    said = "a reply" if where == "reply" else "glob(), ls() with what came back"
+    assert said in talk.now.checkpoint.text
+
+
 # ---- no message is too long by itself, and the first ones are shorter than a summary ------------
 
 

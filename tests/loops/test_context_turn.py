@@ -641,12 +641,15 @@ def _call_with(**function) -> dict:
     pytest.param(_call_with(name="glob", arguments={"pattern": "*"}), id="arguments-parsed"),
     pytest.param({"role": "assistant", "content": False}, id="false"),
     pytest.param({"role": "assistant", "content": {}}, id="empty-object"),
+    pytest.param({"role": "assistant", "content": 0}, id="zero"),
+    pytest.param({**_call_with(name="glob", arguments="{}"), "content": False}, id="false-and-call"),
+    pytest.param({**_call_with(name="glob", arguments="{}"), "content": {}}, id="empty-object-and-call"),
+    pytest.param({**_call_with(name="glob", arguments="{}"), "content": 0}, id="zero-and-call"),
 ])
 def test_a_file_with_messages_of_another_shape(odd, where, version):
     """Baseline regression (R13): what a note would have to quote or describe is not what ayder
     writes. The turn fails as if the provider had, or the content is lost. Now all stays, and the
-    turn says why. A message that is too long itself is described by its role, whatever it holds:
-    that note is preservation."""
+    turn says why."""
     is_call = "tool_calls" in odd
     if where == "before":
         rest = [odd, *[result("glob", "Keep")] * is_call, call_of("read_file"), result("read_file", "z" * 32_000)]
@@ -669,10 +672,7 @@ def test_a_file_with_messages_of_another_shape(odd, where, version):
     now, said = loop.conversation.snapshot, loop.outcome.message
     assert loop.outcome.stage == "context_overflow" and "~8,0" in said
     assert provider.kinds == ["refused request", "summary"] and history(loop)[: len(raw)] == raw
-    if where == "too-long" and not is_call:
-        assert "a reply" in said and now.covered == len(before)
-        return
-    assert (now.checkpoint, now.view()) == (None, before.view())
+    assert (now.checkpoint, now.covered, now.view()) == (None, 0, before.view())
     assert ("cannot be quoted" if where == "before" else "no note can say what they are") in said
 
 
