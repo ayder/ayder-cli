@@ -99,7 +99,7 @@ def drop_unfitting(budget: Budget) -> list[Skill]:
     would not fit without any of them either, all stay. A skill in the pending request is left
     alone: what does not fit then is that request."""
     conversation = budget.conversation
-    now = conversation.snapshot
+    now = conversation.snapshot.unstaged()
     if budget.admits_prompt(now.prefix()) is not False:
         return []
     dropped: list[Skill] = []

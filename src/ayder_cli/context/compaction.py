@@ -131,8 +131,9 @@ class Compactor:
             return None
         return await self._fold(trigger)
 
-    async def recover(self, refusal: ContextOverflow) -> Compaction | None:
-        """Fold because the server refused the request, or None where a fold cannot help."""
+    async def recover(self, refusal: ContextOverflow | None) -> Compaction | None:
+        """Fold because the server refused a request, or None where a fold cannot help.
+        ``refusal`` is None where that was not the request there is now."""
         fixed = self.budget.size(self.budget.conversation.snapshot.fixed())
         if not self._units() or (fixed is not None and not self.budget.foldable(fixed)):
             return None
@@ -164,8 +165,9 @@ class Compactor:
         return (Status.FAILED, reason) if reason else (Status.DONE, "")
 
     def no_room(self) -> str | None:
-        """Why no prompt fits in any request from here on, or None when one does."""
-        budget, now = self.budget, self.budget.conversation.snapshot
+        """Why no prompt fits in any request from here on, or None when one does. A fold that
+        holds a request the server has not accepted does not count yet."""
+        budget, now = self.budget, self.budget.conversation.snapshot.unstaged()
         if budget.admits_prompt(now.prefix(request=False)) is not False:
             return None
         return self._what_fills_it(now)

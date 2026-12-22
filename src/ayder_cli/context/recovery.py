@@ -13,6 +13,7 @@ from dataclasses import dataclass
 from enum import Enum
 
 from .compaction import Compaction, Compactor, Status
+from .conversation import Message
 from .facts import ContextOverflow
 from .settlement import drop_unfitting
 
@@ -44,58 +45,77 @@ class Requests:
     async def prepare(self) -> Verdict:
         """Before each request, and once the limits are known if they are being looked up."""
         self._fold, self._replayed = None, False
-        budget = self.compactor.budget
-        if warning := budget.cap_warning():
-            self.tell(warning)
-        if stop := self._stored_or_asked_too_much():
-            return stop
-        self._fold = fold = await self.compactor.automatic()
-        if fold and fold.status is Status.INTERRUPTED:
+        compactor = self.compactor
+        if compactor.stopped():
             return Verdict(Next.CANCELLED)
-        if fold and fold.status in (Status.STOPPED, Status.FULL):
-            return self._stop(fold.reason)
+        if warning := compactor.budget.cap_warning():
+            self.tell(warning)
+        if stop := self._stored_too_much() or self._asked_too_much():
+            return stop
+        self._fold = fold = await compactor.automatic()
+        if fold:
+            if compactor.stopped() or fold.status is Status.INTERRUPTED:
+                return Verdict(Next.CANCELLED)
+            if fold.status in (Status.STOPPED, Status.FULL):
+                return self._stop(fold.reason)
+            # The system prompt or the count may have changed while the summary was written.
+            if stop := self._stored_too_much() or self._asked_too_much():
+                return stop
         return self._send()
 
     async def refused(self, refusal: ContextOverflow, revision: int) -> Verdict:
         """After the server refused the request that was sent at ``revision``."""
-        compactor, budget = self.compactor, self.compactor.budget
-        conversation = budget.conversation
-        window, sent = budget.window, budget.render(conversation.snapshot.view())
-        if not conversation.refused(refusal, revision):
+        compactor, conversation = self.compactor, self.compactor.budget.conversation
+        window, sent = compactor.budget.window, conversation.snapshot.view()
+        if compactor.stopped() or not conversation.refused(refusal, revision):
             return Verdict(Next.CANCELLED)
         # The prompt was not accepted, so a fold that holds it does not count.
         conversation.unstage()
-        if stop := self._stored_or_asked_too_much():
+        if stop := self._stored_too_much() or self._asked_too_much():
             return stop
         said = f"the server refused the request for its length ({refusal})"
-        if not self._replayed and self._may_fold(refusal, window):
-            fold = await compactor.recover(refusal)
-            if fold and fold.status is Status.INTERRUPTED:
-                return Verdict(Next.CANCELLED)
-            if fold and fold.status is Status.FULL:
-                return self._stop(fold.reason)
-            if fold and fold.status is Status.STOPPED:
-                # With a note in place of what was too long, the prompt is not to blame.
-                return self._stop(fold.reason, exclude=not self._shorter_than(sent))
-        if not self._replayed and self._shorter_than(sent):
-            self._replayed = True
-            return self._send()
+        if self._replayed:
+            return self._stop(said, exclude=True)
+        if self._shorter_than(sent):  # a skill made way
+            return self._send_again()
+        if self._may_fold(refusal, window):
+            # A refusal says nothing about messages that are not the ones that were refused.
+            same = conversation.snapshot.view() == sent
+            fold = await compactor.recover(refusal if same else None)
+            if fold:
+                if compactor.stopped() or fold.status is Status.INTERRUPTED:
+                    return Verdict(Next.CANCELLED)
+                if fold.status is Status.FULL:
+                    return self._stop(fold.reason)
+                shorter = self._shorter_than(sent)
+                if fold.status is Status.STOPPED:
+                    # With a note in place of what was too long, the prompt is not to blame.
+                    return self._stop(fold.reason, exclude=not shorter)
+                # After a whole fold only the server can say whether the request fits now.
+                if fold.status is Status.DONE or shorter:
+                    return self._stored_too_much() or self._send_again()
         return self._stop(said, exclude=True)
 
     async def compact(self) -> Compaction:
         """Fold between two turns, because somebody asked for it."""
-        self._make_room()
+        if not self.compactor.stopped():
+            self.compactor.budget.conversation.refresh()
+            self._make_room()
         return await self.compactor.manual()
 
-    def _stored_or_asked_too_much(self) -> Verdict | None:
-        """Stop where no fold can help: what every request carries leaves no room for a prompt,
-        or it leaves too little for this one, which then goes out of the view."""
+    def _stored_too_much(self) -> Verdict | None:
+        """Stop where what every request carries leaves no room for a prompt. The one that was
+        asked is not to blame, and stays."""
         self._make_room()
-        if reason := self.compactor.no_room():
-            return self._stop(reason)
+        reason = self.compactor.no_room()
+        return self._stop(reason) if reason else None
+
+    def _asked_too_much(self) -> Verdict | None:
+        """Stop where it leaves too little for this prompt, which then goes out of the view. One
+        that a fold holds already was found to fit."""
         budget = self.compactor.budget
         now = budget.conversation.snapshot
-        if now.pending is None:
+        if now.pending is None or now.pending < now.covered:
             return None
         carried = now.prefix(request=False)
         asked = now.alone(now.pending, now.pending + 1)[-1]
@@ -112,10 +132,8 @@ class Requests:
         )
 
     def _make_room(self) -> None:
-        """Let go of what no longer has to be carried, if a prompt would not fit otherwise."""
+        """Let go of the newest skills, if a prompt would not fit otherwise and does then."""
         budget = self.compactor.budget
-        if self.compactor.no_room():
-            budget.conversation.refresh()
         for skill in drop_unfitting(budget):
             self.tell(
                 f"Skill '{skill.name}' is not active any more: its text does not fit in the "
@@ -131,18 +149,26 @@ class Requests:
         news = refusal.window is None or window is None or (known is not None and known < window)
         return not self._fold.folded and news
 
-    def _shorter_than(self, chars: int) -> bool:
-        """Whether the view is shorter than ``chars`` and not known to be too long."""
-        view = self.compactor.budget.conversation.snapshot.view()
-        return self.compactor.budget.render(view) < chars and not self.compactor.beyond(view)
+    def _shorter_than(self, sent: list[Message]) -> bool:
+        """Whether the view is shorter than the one that was sent, and not known to be too
+        long."""
+        render, now = self.compactor.budget.render, self.compactor.budget.conversation.snapshot
+        return render(now.view()) < render(sent) and not self.compactor.beyond(now.view())
 
     def _send(self) -> Verdict:
         self.compactor.budget.conversation.sent()
         return Verdict(Next.SEND)
 
+    def _send_again(self) -> Verdict:
+        self._replayed = True
+        return self._send()
+
     def _stop(self, reason: str, *, exclude: bool = False) -> Verdict:
+        """The turn ends. Its prompt was not accepted, if it still waits for that, so a fold
+        that holds it does not count."""
         conversation = self.compactor.budget.conversation
         if exclude:
             conversation.exclude_request()
+        conversation.unstage()
         conversation.close_request()
         return Verdict(Next.STOP, reason)

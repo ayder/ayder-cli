@@ -15,21 +15,26 @@ from typing import Any
 import pytest
 
 from ayder_cli.context.facts import ContextOverflow
-from tests.context.kit import Talk, ask, body_chars, filled, part, reply, usage, user, window
+from tests.context.kit import (
+    Talk, ask, body_chars, calls, filled, part, reply, result, usage, user, window,
+)
 
 
 class Server:
     def __init__(self, limit: int, names: str = "prompt") -> None:
         self.limit = limit
         self.for_requests: int | None = None  # its limit for these, where that is another
+        self.says: int | None = None  # the limit it names, where that is another
         self.names = names
         self.summaries: list[str] = []  # what to answer to the first summary requests
         self.asked: list[tuple[str, int]] = []  # each request: its kind and its tokens
         self.refused = 0
+        self.dense = ""  # a text of which it counts five characters a token
 
     def takes(self, kind: str, view: list[dict[str, Any]]) -> Any:
         chars = body_chars(view)
-        tokens = -(-chars // 4)
+        dense = sum(len(self.dense) for message in view if message["content"] == self.dense)
+        tokens = -(-(chars - dense) // 4) + -(-dense // 5)
         self.asked.append((kind, tokens))
         limit = self.limit
         if kind == "request" and self.for_requests is not None:
@@ -37,6 +42,7 @@ class Server:
         if tokens <= limit:
             return usage(tokens, 10, request_chars=chars)
         self.refused += 1
+        limit = limit if self.says is None else self.says
         figures: dict[str, Any] = {"request_chars": chars}
         if self.names == "prompt":
             figures |= {"window": limit, "request": tokens}
@@ -445,3 +451,137 @@ def test_a_reset_during_the_recovery_ends_the_turn():
     talk.folding.summarize = cleared
     assert loop.request().next is loop.next.CANCELLED
     assert talk.now.view() == [{"role": "system", "content": "anew"}]
+
+
+# ---- what changed since the last look ----------------------------------------------------------
+
+
+def _skill_and_command(talk: Talk) -> list[Any]:
+    """An answered request whose batch loaded a skill of 16,000 characters and ran a command."""
+    talk.asks(100, accepted=True)
+    talk.conversation.append(calls("skill", "shell"))
+    text = "k" * 16_000
+    load = part("conversation").SkillText("tidy", 0, len(text))
+    talk.conversation.append(result("skill", text), load=load)
+    talk.conversation.append(result("shell", "two books are missing"))
+    return [message for _, message in talk.now.read(3)]
+
+
+@pytest.mark.parametrize("again", ["answered", "refused"])
+def test_a_batch_without_its_skill_is_sent_as_it_is(again):
+    """The first refusal names the window, and the skill makes way. That refusal was about the
+    batch with the skill in it. What is left fits, and the command's output is part of it."""
+    talk = Talk(1000, counted=False)
+    shell = _skill_and_command(talk)
+    loop = Loop(talk, Server(4096))
+    if again == "refused":
+        loop.server.for_requests, loop.server.says = 0, 4096
+    verdict = loop.request()
+    assert loop.server.of("summary") == [] and len(loop.told) == 1
+    sizes = loop.server.of("request")
+    assert len(sizes) == 2 and sizes[0] > 4096 > sizes[1]
+    assert talk.now.checkpoint is None and talk.now.view()[-1:] == shell
+    if again == "answered":
+        assert verdict is None
+    else:
+        assert verdict.next is loop.next.STOP and talk.now.excluded == frozenset()
+
+
+def test_a_view_still_too_long_without_its_skill():
+    """What is left is folded in pieces, and nothing of it is given up."""
+    talk = Talk(1000, counted=False)
+    talk.says(1500)
+    talk.says(1500)
+    _skill_and_command(talk)
+    loop = Loop(talk, Server(4096))
+    assert loop.request() is None
+    assert len(loop.told) == 1 and loop.server.refused == 1
+    assert loop.ends == [1, len(talk.now)] and len(loop.server.of("request")) == 2
+    assert "Not summarized" not in str(talk.now.view())
+
+
+def test_a_prompt_the_figures_misjudge_is_sent():
+    """The prompt's text is lighter than the rest. After the fold the figures still say it is
+    too long, by a hundred tokens; the server is the one to ask."""
+    talk = Talk(1000, counted=False)
+    talk.says(2500)
+    prompt = filled(user(""), 4 * 2900)["content"]
+    index = ask(talk.conversation, prompt)
+    loop = Loop(talk, Server(4096))
+    loop.server.dense = prompt
+    loop.server.summaries = ["s" * 1100]
+    assert loop.request() is None
+    assert [kind for kind, _ in loop.server.asked] == ["request", "summary", "request"]
+    assert talk.budget.size(talk.now.view()) > 0 and loop.ends == [1]
+    assert talk.now.excluded == frozenset() and talk.now.read(index)[0][1] == user(prompt)
+
+
+@pytest.mark.parametrize("change", ["system", "ratio", "nothing"])
+def test_the_prefix_is_checked_again_after_a_fold_that_failed(change):
+    """While the summary was out, ``/addir`` made the system prompt longer, or the server's count
+    showed that everything is. The summary so far leaves no room any more."""
+    talk = Talk(1000, 4096, cap=500)
+    talk.says(3000)
+    talk.folds(2400)
+    talk.says(300)
+    prompt = talk.asks(50)
+    held = talk.now.checkpoint
+    loop = Loop(talk, Server(100_000))
+
+    async def fails(view: Any) -> Any:
+        chars = body_chars(view)
+        if change == "system":
+            talk.conversation.set_system(talk.now.system + "d" * 2800)
+        tokens = chars // 3 if change == "ratio" else chars // 4
+        return part("compaction").Summary("", usage(tokens, 5, request_chars=chars))
+
+    talk.folding.summarize = fails
+    verdict = loop.request()
+    assert len(talk.folding.seen) == 1
+    if change == "nothing":
+        assert verdict is None and len(loop.server.of("request")) == 1
+        return
+    assert verdict and verdict.next is loop.next.STOP and "summary so far" in verdict.reason
+    assert loop.server.asked == [] and talk.now.checkpoint == held
+    assert talk.now.excluded == frozenset() and talk.now.view()[-1] == talk.now.read(prompt)[0][1]
+
+
+def test_a_closed_request_stays_in_the_checkpoint_until_a_fold():
+    """It is part of what the server has cached. Only a compaction rewrites that."""
+    talk = Talk(1000, 200_000)
+    talk.asks(2000, accepted=True)
+    talk.folds(3500)
+    talk.says(60)
+    talk.switches(4096)
+    held = talk.now.checkpoint
+    loop = Loop(talk, Server(4096))
+    verdict = loop.turn("Go.")
+    assert verdict and verdict.next is loop.next.STOP and "3,500" in verdict.reason
+    assert talk.now.checkpoint == held and loop.server.asked == []
+
+    done = asyncio.run(loop.requests.compact())
+    assert done.status is part("compaction").Status.DONE
+    assert loop.turn("Go.") is None
+
+
+@pytest.mark.parametrize("when", ["before-the-request", "after-the-refusal"])
+def test_nothing_is_sent_after_a_cancel(when):
+    talk = Talk(1000, 4096)
+    talk.asks(50)
+    before = talk.now
+    loop = Loop(talk, Server(4096))
+    if when == "before-the-request":
+        talk.folding.stopped = lambda: True
+        verdict = loop.request()
+        assert verdict and verdict.next is loop.next.CANCELLED
+        assert loop.server.asked == [] and talk.folding.seen == [] and talk.now == before
+        return
+
+    async def late() -> Any:
+        assert (await loop.requests.prepare()).next is loop.next.SEND
+        talk.folding.stopped = lambda: True
+        refusal = ContextOverflow("too long", window=10)
+        return await loop.requests.refused(refusal, talk.conversation.revision)
+
+    assert asyncio.run(late()).next is loop.next.CANCELLED
+    assert talk.now.view() == before.view() and talk.budget.window == 4096
