@@ -93,6 +93,7 @@ class Session:
             lambda config: {**self.servers, "helper": helper}[config.provider],
         )
         self.app = agent_app(local, permissions={"r", "x"})
+        self.holds: list[asyncio.Event] = []  # what the app cannot close without
 
     def talked(self, exchanges: int, characters: int) -> None:
         """So many answered questions, in a conversation that nobody has counted yet."""
@@ -107,6 +108,8 @@ class Session:
             try:
                 yield self.app
             finally:
+                for event in self.holds:
+                    event.set()
                 await self.answer_all()  # the app closes once they are over
 
     async def answer_all(self, window: int = LARGE) -> None:
@@ -409,6 +412,7 @@ async def test_clear_intent_beats_reply(tmp_path, monkeypatch, running):
     session = Session(
         tmp_path, monkeypatch, Server(*script, summaries=(late,)), ScriptedProvider([working])
     )
+    session.holds.append(hold.finish)
     env, local, small = session.env, session.local, session.small
     memo = {"action": "save", "name": "memo", "content": "THE SAVED CONTEXT"}
     pipe = env.work / "pipe"
