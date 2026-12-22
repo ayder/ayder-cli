@@ -2,8 +2,8 @@
 final done chunk even when content is empty.
 
 Opus47 finding #5: usage was gated behind `if content_text or thinking_text`
-so done=True chunks with no text dropped usage on the floor. This corrupted
-OllamaContextManager state (stale _real_prompt_tokens → wrong compaction).
+so done=True chunks with no text dropped usage on the floor, and the size of
+the conversation was not known.
 """
 import asyncio
 from unittest.mock import MagicMock

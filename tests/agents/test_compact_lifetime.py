@@ -11,6 +11,7 @@ from __future__ import annotations
 
 import asyncio
 import threading
+from contextlib import aclosing
 
 import pytest
 
@@ -137,15 +138,30 @@ async def test_cancel_before_registration_on_a_stalled_loop(tmp_path, monkeypatc
 
 
 class Held(LimitedProvider):
-    """Its lookups are open once ``lookup`` is set to a ``Stall``."""
+    """Its lookups are open once ``lookup`` is set to a ``Stall``. ``open`` counts the lookups and
+    replies that have not ended."""
 
     lookup: Stall | None = None
+    open = 0
 
     async def limits(self, model: str) -> Limits:
-        if self.lookup:
-            self.lookup.entered.set()
-            await self.lookup.release.wait()
-        return await super().limits(model)
+        self.open += 1
+        try:
+            if self.lookup:
+                self.lookup.entered.set()
+                await self.lookup.release.wait()
+            return await super().limits(model)
+        finally:
+            self.open -= 1
+
+    async def stream_with_tools(self, *args, **options):
+        self.open += 1
+        try:
+            async with aclosing(super().stream_with_tools(*args, **options)) as reply:
+                async for piece in reply:
+                    yield piece
+        finally:
+            self.open -= 1
 
 
 @pytest.mark.asyncio
@@ -171,7 +187,6 @@ async def test_cancel_joins_each_piece(tmp_path, monkeypatch, at, ended_by):
     elif at == "second-piece":
         local.holds = local.sizes[-1] - 1000
 
-    tasks = asyncio.all_tasks()
     loop = main_loop(registry, name="a", context_id=key)
     turn = asyncio.create_task(loop.run())
     try:
@@ -189,13 +204,13 @@ async def test_cancel_joins_each_piece(tmp_path, monkeypatch, at, ended_by):
         # Whatever is asked for now goes through the registry's loop and back.
         reply = await request("call", name="b", task="again", context_id=key)
         assert "compact in progress" in reply
-        assert not ending.done() and key in registry._contexts
+        assert not ending.done() and key in registry._contexts and local.open == 1
     finally:
         held.release.set()
         if at == "clean-up":
             hold.finish.set()
     done, = await asyncio.gather(ending, return_exceptions=True)
-    assert asyncio.all_tasks() - tasks <= {turn}
+    assert local.open == 0
     await asyncio.gather(turn, return_exceptions=True)
 
     assert len(local.kinds) == asked

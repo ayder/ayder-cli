@@ -16,7 +16,7 @@ import pytest
 
 from ayder_cli.agents.tool import AGENT_TOOL_DEFINITION
 from ayder_cli.core.context import ProjectContext
-from ayder_cli.core.context_manager import DEFAULT_TOOL_RESULT_MAX_CHARS, truncate_tool_result
+from ayder_cli.core.tool_results import DEFAULT_TOOL_RESULT_MAX_CHARS, truncate_tool_result
 from ayder_cli.core.skills import SkillScope
 from ayder_cli.tools.definition import ToolDefinition
 from ayder_cli.tools.registry import create_default_registry

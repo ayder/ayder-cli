@@ -154,8 +154,7 @@ def test_agent_runner_passes_max_iterations(configured, expected):
     from ayder_cli.agents.runner import AgentRunner
 
     parent = MagicMock(model="m", max_context_tokens=4096, max_output_tokens=2048, stop_sequences=[],
-                       tool_tags=["core"], provider="openai", max_history_messages=0,
-                       max_iterations=50)
+                       tool_tags=["core"], provider="openai", max_iterations=50)
     runner = AgentRunner(
         agent_config=AgentDefinition(name="a", max_iterations=configured),
         parent_config=parent, project_ctx=MagicMock(), process_manager=MagicMock(),

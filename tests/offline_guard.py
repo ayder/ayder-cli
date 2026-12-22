@@ -5,8 +5,7 @@ makes provider requests. The guard stands where the SDKs' default clients would 
 the transports of ``httpx`` (ollama, zhipuai) and ``httpx2`` (openai, anthropic), ``aiohttp``'s
 session (google-genai) and the adapter of ``requests`` (dashscope, which asks for no metadata). It
 answers metadata from memory and refuses everything else. A test that injects its own
-``MockTransport`` or client never comes here. One request is passed on: ``tiktoken`` fetches its
-public vocabulary where no copy is cached.
+``MockTransport`` or client never comes here.
 
 ``pytest.fail`` raises a ``BaseException``, which no SDK's ``except Exception`` swallows. A task that
 nobody awaits still can, so each refusal is also recorded, and the fixture fails the test at its end
@@ -40,9 +39,6 @@ _CHATS = (
     "/api/chat", "/chat/completions", "/messages", ":generateContent", ":streamGenerateContent",
     "/aigc/text-generation/generation", "/aigc/multimodal-generation/generation",
 )
-# The one ayder counts tokens with, and all that a plain ``requests.get`` sends along.
-_VOCABULARY = "https://openaipublic.blob.core.windows.net/encodings/cl100k_base.tiktoken"
-_PLAIN_HEADERS = {"user-agent", "accept", "accept-encoding", "connection"}
 
 
 @dataclass(frozen=True)
@@ -155,17 +151,6 @@ def _model_list(headers: set[str]) -> dict:
     ]}
 
 
-def _fetches_vocabulary(request: requests.PreparedRequest) -> bool:
-    """Whether this is the tokenizer's download and carries nothing: no query, body, cookie or
-    key, under whatever name."""
-    return (
-        request.method == "GET"
-        and request.url == _VOCABULARY
-        and request.body is None
-        and {name.lower() for name in request.headers} <= _PLAIN_HEADERS
-    )
-
-
 def install(monkeypatch: pytest.MonkeyPatch) -> OfflineGuard:
     """Put a new guard in front of all four stacks."""
     guard = OfflineGuard()
@@ -202,11 +187,7 @@ def install(monkeypatch: pytest.MonkeyPatch) -> OfflineGuard:
 
     monkeypatch.setattr(aiohttp.ClientSession, "_request", _request)
 
-    connect = requests.adapters.HTTPAdapter.send
-
     def send(self: Any, request: Any, **kwargs: Any) -> requests.Response:
-        if _fetches_vocabulary(request):
-            return connect(self, request, **kwargs)
         guard.refuse("requests", request.method, request.url)
 
     monkeypatch.setattr(requests.adapters.HTTPAdapter, "send", send)

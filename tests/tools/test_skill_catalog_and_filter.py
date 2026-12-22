@@ -220,7 +220,7 @@ def test_packaged_agentic_usage(tmp_path, monkeypatch, install_global_plugins):
     registry = rt.tool_registry
     assert USAGE in registry.execute("skill", {"action": "list"})
     loaded = registry.execute("skill", {"action": "load", "name": USAGE})
-    assert not isinstance(loaded, ToolError) and sk.is_skill_block(loaded)
+    assert not isinstance(loaded, ToolError) and loaded_text(loaded).name == USAGE
     assert synced.read_text().split("---", 2)[2].strip()
 
 
@@ -231,7 +231,7 @@ def test_usage_override_in_child(tmp_path, monkeypatch, install_global_plugins):
     _project_skill(tmp_path, "other", "Other skill")
     main = _main_runtime(tmp_path, monkeypatch)
     block = main.tool_registry.execute("skill", {"action": "load", "name": USAGE})
-    assert sk.is_skill_block(block)
+    assert loaded_text(block).name == USAGE
     agent = AgentDefinition(name="a", skills=[USAGE, "other"])
     rt = _agent_runtime(tmp_path, agent, Config())
     registry = rt.tool_registry

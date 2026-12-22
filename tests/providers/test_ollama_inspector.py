@@ -1,7 +1,6 @@
 """Tests for OllamaInspector — model introspection via native ollama SDK."""
 import pytest
 from unittest.mock import AsyncMock, MagicMock, patch
-from datetime import datetime
 
 from ollama import ResponseError
 
@@ -80,39 +79,6 @@ async def test_get_model_info_no_context_length_key(inspector, mock_client):
 
     assert info.max_context_length == 0
     assert info.capabilities == []
-
-
-@pytest.mark.asyncio
-async def test_get_runtime_state(inspector, mock_client):
-    """Should extract context_length, expires_at, and vram from ps response."""
-    mock_model = MagicMock()
-    mock_model.context_length = 65536
-    mock_model.expires_at = datetime(2026, 3, 23, 12, 0, 0)
-    mock_model.size_vram = 22_000_000_000
-
-    mock_ps = MagicMock()
-    mock_ps.models = [mock_model]
-    mock_client.ps.return_value = mock_ps
-
-    state = await inspector.get_runtime_state()
-
-    assert state.active_context_length == 65536
-    assert state.expires_at == datetime(2026, 3, 23, 12, 0, 0)
-    assert state.vram_used == 22_000_000_000
-
-
-@pytest.mark.asyncio
-async def test_get_runtime_state_no_models(inspector, mock_client):
-    """Should return defaults when no models are running."""
-    mock_ps = MagicMock()
-    mock_ps.models = []
-    mock_client.ps.return_value = mock_ps
-
-    state = await inspector.get_runtime_state()
-
-    assert state.active_context_length == 0
-    assert state.expires_at is None
-    assert state.vram_used == 0
 
 
 @pytest.mark.asyncio

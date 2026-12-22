@@ -10,7 +10,7 @@ is preserved here for non-exempt tools.
 import pytest
 from unittest.mock import MagicMock
 
-from ayder_cli.core.context_manager import truncate_tool_result
+from ayder_cli.core.tool_results import truncate_tool_result
 from ayder_cli.loops.chat_loop import ChatLoop, ChatLoopConfig
 
 from tests.conversations import conversation, history

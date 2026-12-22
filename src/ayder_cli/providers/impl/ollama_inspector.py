@@ -1,7 +1,6 @@
 """Ollama model introspection via native SDK.
 
-Wraps ollama.AsyncClient for /api/show and /api/ps calls.
-Used by OllamaContextManager to auto-detect context length and cache TTL.
+Wraps ollama.AsyncClient for /api/show calls, from which the driver of a model is chosen.
 Also exposes a probe_native_tool_calling() helper that empirically tests
 whether a given model returns clean msg.tool_calls (native works) or leaks
 XML/DSML markup into msg.content (needs IN_CONTENT driver).
@@ -9,7 +8,6 @@ XML/DSML markup into msg.content (needs IN_CONTENT driver).
 
 import re
 from dataclasses import dataclass, field
-from datetime import datetime
 from typing import Optional
 
 from ollama import AsyncClient, ResponseError
@@ -26,14 +24,6 @@ class ModelInfo:
     capabilities: list[str] = field(default_factory=list)
     quantization: str = ""
     family: str = ""
-
-
-@dataclass
-class RuntimeState:
-    """Running model state from /api/ps."""
-    active_context_length: int = 0
-    expires_at: Optional[datetime] = None
-    vram_used: int = 0
 
 
 @dataclass
@@ -57,7 +47,7 @@ class NativeToolProbe:
 
 
 class OllamaInspector:
-    """Queries Ollama for model metadata and runtime state."""
+    """Queries Ollama for model metadata."""
 
     def __init__(self, host: Optional[str] = "http://localhost:11434"):
         # None leaves the host to the SDK: OLLAMA_HOST, then its own default.
@@ -192,18 +182,4 @@ class OllamaInspector:
                 "verdict is inconclusive."
             ),
             content_preview=content[:200],
-        )
-
-    async def get_runtime_state(self) -> RuntimeState:
-        """Call /api/ps to get running model state."""
-        response = await self._client.ps()
-
-        if not response.models:
-            return RuntimeState()
-
-        model = response.models[0]
-        return RuntimeState(
-            active_context_length=model.context_length or 0,
-            expires_at=model.expires_at,
-            vram_used=int(model.size_vram) if model.size_vram else 0,
         )

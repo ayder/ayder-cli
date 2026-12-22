@@ -9,7 +9,7 @@ from __future__ import annotations
 from pathlib import Path
 
 from ayder_cli.core.context import PathOutsideSandboxError, ProjectContext
-from ayder_cli.core.context_manager import truncate_tool_result
+from ayder_cli.core.tool_results import truncate_tool_result
 from ayder_cli.core.result import ToolError, ToolSuccess
 from ayder_cli.core.skills import (
     SkillInfo,

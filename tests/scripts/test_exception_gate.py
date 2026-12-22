@@ -391,9 +391,12 @@ def test_full_tree_census_is_frozen():
     # itself, which was guarded: one handler fewer.
     # agents/registry.py (Context 2) compacts kept contexts one after the other, and what one
     # context's driver raises is that context's answer: one handler more.
+    # The old context managers, their factory and the cache monitor are gone (Context 2):
+    # four modules and two handlers fewer. So are the helpers of ui.py that nothing
+    # called, with three.
     code, out = _run()
-    assert "broad=124" in out, out
-    assert "files=135/135" in out, out
+    assert "broad=119" in out, out
+    assert "files=131/131" in out, out
     code, out = _run("--expect-broad", "137")
     assert code == 1
-    assert "census: found 124" in out
+    assert "census: found 119" in out

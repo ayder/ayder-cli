@@ -205,13 +205,13 @@ FROZEN_CHAIN_SITES: dict[tuple[str, str, str, str], tuple[str, int]] = {
     ("log.py", "emit_event", "bind", "**"): ("Name(id='fields', ctx=Load())", 1),
 }
 
-# The 94 `exception=True` inputs are homogeneous, so they are governed as one
-# package-wide shape/count rule rather than 94 site identities - their per-site
+# The 88 `exception=True` inputs are homogeneous, so they are governed as one
+# package-wide shape/count rule rather than 88 site identities - their per-site
 # discipline is C10's.
-FROZEN_EXCEPTION_TRUE = 93
+FROZEN_EXCEPTION_TRUE = 88
 
 # Live chain inputs, counted per method. Printed on every run.
-CHAIN_TALLY: dict[str, int] = {"bind": 6, "opt": 98, "patch": 0}
+CHAIN_TALLY: dict[str, int] = {"bind": 6, "opt": 93, "patch": 0}
 
 # The reviewed composition of THE COMMITTED baseline, frozen by the Phase 5
 # census: 252 retained non-path + 22 paths + 2 deferred interpolated rows, plus
@@ -220,12 +220,12 @@ CHAIN_TALLY: dict[str, int] = {"bind": 6, "opt": 98, "patch": 0}
 # unchanged - so the composition is gated too. Caller-supplied baselines (the
 # gate's own synthetic fixtures) are exempt: this is a fact about one file.
 FROZEN_TALLY: dict[str, int] = {
-    "R-name": 101,
-    "R-id": 43,
-    "R-count": 96,
-    "R-status": 33,
+    "R-name": 97,
+    "R-id": 39,
+    "R-count": 61,
+    "R-status": 29,
     "R-class": 12,
-    "R-path": 25,
+    "R-path": 22,
     # Both 5-04 deferrals are closed: the two asyncio rows now interpolate the
     # B2-prime normalized value, and the bridge's dynamic message is masked by
     # the prose sinks it reaches.

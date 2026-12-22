@@ -1,46 +1,13 @@
 """Additional tests for config.py to reach 100% coverage.
 
-This module tests the remaining uncovered lines in config.py:
-- Line 49: validate_num_ctx raises ValueError for non-positive values
-- Line 57: validate_base_url raises ValueError for invalid URL scheme
+This module tests validate_base_url and validate_logging_level, and that errors are reported
+together. The caps have their tests in test_context_caps.py.
 """
 
 import pytest
 from pydantic import ValidationError
 
 from ayder_cli.core.config import Config
-
-
-class TestConfigValidationNumCtx:
-    """Tests for num_ctx validation - Line 49."""
-
-    def test_num_ctx_zero_raises_error(self):
-        """Test that num_ctx=0 raises validation error."""
-        with pytest.raises(ValidationError) as exc_info:
-            Config(num_ctx=0)
-        assert "num_ctx must be positive" in str(exc_info.value)
-
-    def test_num_ctx_negative_raises_error(self):
-        """Test that negative num_ctx raises validation error."""
-        with pytest.raises(ValidationError) as exc_info:
-            Config(num_ctx=-1)
-        assert "num_ctx must be positive" in str(exc_info.value)
-
-    def test_num_ctx_negative_large_raises_error(self):
-        """Test that large negative num_ctx raises validation error."""
-        with pytest.raises(ValidationError) as exc_info:
-            Config(num_ctx=-65536)
-        assert "num_ctx must be positive" in str(exc_info.value)
-
-    def test_num_ctx_positive_passes(self):
-        """Test that positive num_ctx is accepted."""
-        config = Config(num_ctx=1)
-        assert config.num_ctx == 1
-
-    def test_num_ctx_one_passes(self):
-        """Test that num_ctx=1 is accepted."""
-        config = Config(num_ctx=1)
-        assert config.num_ctx == 1
 
 
 class TestConfigValidationBaseUrl:
@@ -92,10 +59,10 @@ class TestConfigCombinedValidation:
     def test_multiple_validation_errors(self):
         """Test that multiple validation errors are reported."""
         with pytest.raises(ValidationError) as exc_info:
-            Config(num_ctx=-100, base_url="invalid-url")
+            Config(max_context_tokens=-100, base_url="invalid-url")
         error_msg = str(exc_info.value)
         # Should have both validation errors
-        assert "num_ctx must be positive" in error_msg
+        assert "max_context_tokens must be positive" in error_msg
         assert "base_url must start with http:// or https://" in error_msg
 
     def test_valid_config_with_all_custom_values(self):
@@ -104,14 +71,14 @@ class TestConfigCombinedValidation:
             base_url="https://api.openai.com/v1",
             api_key="sk-test-key",
             model="gpt-4",
-            num_ctx=8192,
+            max_context_tokens=8192,
             editor="code",
             verbose=True
         )
         assert config.base_url == "https://api.openai.com/v1"
         assert config.api_key == "sk-test-key"
         assert config.model == "gpt-4"
-        assert config.num_ctx == 8192
+        assert config.max_context_tokens == 8192
         assert config.editor == "code"
         assert config.verbose is True
 
@@ -137,25 +104,3 @@ class TestConfigValidationLoggingLevel:
         message = str(exc_info.value)
         assert "logging_level must be one of" in message
         assert "TRACE" in message, "the message must list the full current level set"
-
-
-class TestConfigMaxHistoryDefault:
-    """max_history_messages defaults to 0 (unlimited) directly, no sentinel magic.
-
-    The old fixed 30-message cap predates large-context models and thrashes a
-    small history window on a big context; 0 lets the token budget + compaction
-    be the bound.
-    """
-
-    def test_default_is_zero_not_sentinel(self):
-        """The field default itself is 0 (unlimited), not a sentinel converted later."""
-        from ayder_cli.core.config import Config as C
-        default_val = C.model_fields["max_history_messages"].default
-        assert default_val == 0, (
-            f"max_history_messages default is {default_val!r}, expected 0 (unlimited)"
-        )
-
-    def test_config_default_resolves_to_zero(self):
-        """Config() without specifying max_history_messages gives 0 (unlimited)."""
-        config = Config()
-        assert config.max_history_messages == 0

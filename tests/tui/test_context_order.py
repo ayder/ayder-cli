@@ -469,6 +469,9 @@ async def test_clear_intent_beats_reply(tmp_path, monkeypatch, running):
         assert (_switches(app), (env.work / "ran").exists()) == (["small"], False)
 
 
+CLEAR_FAILED = "Could not clear all agent contexts"
+
+
 @contextmanager
 def _locked_checkout(app, repo):
     """The checkout of the app's first agent cannot be removed, so /clear fails."""
@@ -512,8 +515,7 @@ async def test_a_failed_clear_replays_nothing(tmp_path, monkeypatch):
             await _type_ahead(app, session.pilot, "The old question?")
             app._handle_command("/clear")
             held.release.set()
-            await _settle(app, session.pilot)
-            assert "Could not clear all agent contexts" in _lines(app)
+            await until(session.pilot, lambda: CLEAR_FAILED in _lines(app))
             assert "TOO LATE" not in _lines(app)
             await _submit(app, session.pilot, "The new question?")
 
@@ -544,10 +546,10 @@ async def test_a_shell_question_answered_after_clear(tmp_path, monkeypatch, fail
             before = history(app)
             app._handle_command("/clear")
             await session.pilot.press("enter")
-            await _settle(app, session.pilot)
+            told = CLEAR_FAILED if fails else "Conversation history cleared"
+            await until(session.pilot, lambda: told in _lines(app))
 
         assert not (session.env.work / "ran").exists()
-        assert ("Could not clear all agent contexts" in _lines(app)) == fails
         assert history(app) == (before if fails else before[:1]) and session.local.calls == 1
 
 

@@ -36,7 +36,7 @@ from ayder_cli.context.conversation import Conversation
 from ayder_cli.context.facts import ContextOverflow, Usage
 from ayder_cli.context.recovery import Next, Verdict
 from ayder_cli.context.settlement import Outcome, ToolResult, settle
-from ayder_cli.core.context_manager import truncate_tool_result
+from ayder_cli.core.tool_results import truncate_tool_result
 from ayder_cli.core.result import SuppliedSummary, ToolResultText, ToolSuccess
 from ayder_cli.core.skills import loaded_text, unloaded_names
 from ayder_cli.log import emit_event, get_logger

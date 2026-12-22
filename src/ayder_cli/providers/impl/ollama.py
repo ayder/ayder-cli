@@ -311,7 +311,7 @@ class OllamaProvider(AIProvider):
 
     @staticmethod
     def _usage_mapping(chunk: ChatResponse) -> dict[str, int] | None:
-        """The mapping the loop and the context managers read; only the last event has one."""
+        """The mapping the loop reads; only the last event has one."""
         if not chunk.done:
             return None
         prompt, completion = chunk.prompt_eval_count or 0, chunk.eval_count or 0

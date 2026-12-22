@@ -125,27 +125,6 @@ class TestServiceBoundary:
         )
 
 
-class TestImportGuard:
-    """Test that importing UI from services raises appropriate errors."""
-
-    def test_services_import_ui_blocked(self):
-        """Verify that service modules cannot import UI (runtime check).
-        
-        This test simulates what would happen if someone tries to
-        import ayder_cli.ui from within a service module.
-        """
-        # For now, we just verify the import is possible (before enforcement)
-        # After implementation, this should be blocked
-        try:
-            from ayder_cli.ui import confirm_tool_call
-            # If import succeeds, that's the current state
-            # The test documents the expected behavior change
-            assert callable(confirm_tool_call), "UI function should be callable"
-        except ImportError:
-            # This is the desired end state after decoupling
-            pass
-
-
 class TestTUIAdapterBoundary:
     """Architectural guards for TUI adapter boundaries."""
 

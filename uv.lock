@@ -315,7 +315,6 @@ dependencies = [
     { name = "regex" },
     { name = "rich" },
     { name = "textual" },
-    { name = "tiktoken" },
     { name = "tomlkit" },
 ]
 
@@ -381,7 +380,6 @@ requires-dist = [
     { name = "regex", specifier = ">=2024.11.6" },
     { name = "rich", specifier = ">=13.0.0" },
     { name = "textual", specifier = "==8.2.8" },
-    { name = "tiktoken", specifier = ">=0.7.0" },
     { name = "tomlkit", specifier = ">=0.13" },
     { name = "zhipuai", marker = "extra == 'glm'", specifier = ">=2" },
 ]

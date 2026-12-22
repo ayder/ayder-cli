@@ -135,40 +135,6 @@ model = "{gemini_model}"
 """
 
 
-class ContextManagerConfigSection(BaseModel):
-    """Context manager configuration section."""
-    model_config = ConfigDict(frozen=True)
-
-    enabled: bool = Field(default=True)
-    # Optional: when unset, the context manager derives the budget from the
-    # model's num_ctx. The old fixed 8192 default predates large-context models.
-    max_context_tokens: int | None = Field(default=None)
-    reserve_ratio: float = Field(default=0.30)
-    compaction_threshold: float = Field(default=0.70)
-    tool_result_compress_age: int = Field(default=5)
-    max_tool_result_length: int = Field(default=2048)
-    compress_tool_results: bool = Field(default=True)
-    # Master switch for destructive tool-result compression. Compression is
-    # known to be too aggressive (it summarizes old tool results in place and
-    # thrashes the KV cache), so it is OPT-IN: disabled unless explicitly set.
-    # Eviction will replace it in a later phase.
-    enable_compression: bool = Field(default=False)
-
-    @field_validator("reserve_ratio", "compaction_threshold")
-    @classmethod
-    def validate_ratio(cls, v: float) -> float:
-        if not 0.0 < v < 1.0:
-            raise ValueError("ratio must be between 0 and 1")
-        return v
-
-    @field_validator("max_context_tokens")
-    @classmethod
-    def validate_positive(cls, v: int | None) -> int | None:
-        if v is not None and v <= 0:
-            raise ValueError("max_context_tokens must be positive")
-        return v
-
-
 class RetryConfigSection(BaseModel):
     """Provider retry / backoff configuration."""
     model_config = ConfigDict(frozen=True)
@@ -261,8 +227,6 @@ class Config(BaseModel):
     base_url: str | None = Field(default="http://localhost:11434/v1")
     api_key: str = Field(default="ollama")
     model: str = Field(default="qwen3-coder:latest")
-    # For the old context managers only, until they are gone. No file sets it.
-    num_ctx: int = Field(default=65536)
     editor: str = Field(default="vim")
     # Default to the terminal-respecting ayder layout (ANSI passthrough) so a
     # fresh install honours the user's own terminal background/palette out of the
@@ -292,10 +256,6 @@ class Config(BaseModel):
     # own. A profile or an agent sets either; [app] may hold a default for the reply's.
     max_context_tokens: int | None = Field(default=None)
     max_output_tokens: int | None = Field(default=None)
-    # 0 = unlimited: let the context manager's token budget + compaction be the
-    # bound. The old fixed 30 predates large-context models and thrashes a tiny
-    # history window on a big context.
-    max_history_messages: int = Field(default=0)
     # LLM calls per user turn before the loop stops; 0 = unlimited (default).
     max_iterations: int = Field(default=0)
     # Seconds the LLM stream may stay silent (before its first chunk or between
@@ -324,7 +284,6 @@ class Config(BaseModel):
     # it. Agents read their file's skills, then their own profile_skills.
     skills: list[str] | Literal["none"] | None = Field(default=None)
     profile_skills: list[str] | Literal["none"] | None = Field(default=None)
-    context_manager: ContextManagerConfigSection = Field(default_factory=ContextManagerConfigSection)
     retry: RetryConfigSection = Field(default_factory=RetryConfigSection)
     agent_timeout: int = Field(default=600)
     max_concurrent_agents: int = Field(default=5)
@@ -341,10 +300,9 @@ class Config(BaseModel):
         app_section = data.get("app")
         if isinstance(app_section, dict):
             new_data.pop("app", None)
-            # num_ctx is no longer read, and a context cap belongs to one profile.
+            # A context cap belongs to one profile.
             new_data.update({
-                key: value for key, value in app_section.items()
-                if key not in ("num_ctx", "max_context_tokens")
+                key: value for key, value in app_section.items() if key != "max_context_tokens"
             })
 
         # [ui] section: 'theme' (layout) and 'palette' (App.theme) map to fields.
@@ -383,7 +341,6 @@ class Config(BaseModel):
                     )
             if isinstance(profile, dict):
                 profile = dict(profile)
-                profile.pop("num_ctx", None)
                 if "skills" in profile:
                     # Kept apart from [app]'s value so agents can tell a
                     # provider's setting from the session's (spec 4.10).
@@ -443,13 +400,6 @@ class Config(BaseModel):
             raise ValueError(f"driver must be one of: {', '.join(valid)}")
         return v
 
-    @field_validator("num_ctx")
-    @classmethod
-    def validate_num_ctx(cls, v: int) -> int:
-        if v <= 0:
-            raise ValueError("num_ctx must be positive")
-        return v
-
     @field_validator("max_background_processes")
     @classmethod
     def validate_max_background_processes(cls, v: int) -> int:
@@ -462,13 +412,6 @@ class Config(BaseModel):
     def validate_cap(cls, v: int | None, info: ValidationInfo) -> int | None:
         if v is not None and v <= 0:
             raise ValueError(f"{info.field_name} must be positive")
-        return v
-
-    @field_validator("max_history_messages")
-    @classmethod
-    def validate_max_history_messages(cls, v: int) -> int:
-        if v < 0:
-            raise ValueError("max_history_messages must be non-negative (0 = unlimited)")
         return v
 
     @field_validator("max_iterations")
@@ -551,15 +494,6 @@ class Config(BaseModel):
         return {k: str(val).strip().upper() for k, val in v.items()}
 
 
-def config_from(data: dict[str, Any]) -> Config:
-    """The config that a file's tables make. What a file still says about the old context
-    managers is read by nobody, so it cannot be wrong either."""
-    app = data.get("app")
-    if isinstance(app, dict):
-        data = {**data, "app": {k: v for k, v in app.items() if k != "max_history_messages"}}
-    return Config(**{key: value for key, value in data.items() if key != "context_manager"})
-
-
 def load_config_for_provider(provider: str) -> Config:
     """Load config from ~/.ayder/config.toml with a specific provider active.
 
@@ -589,7 +523,7 @@ def load_config_for_provider(provider: str) -> Config:
         app["provider"] = provider
     else:
         data["app"] = {"provider": provider}
-    return config_from(data)
+    return Config(**data)
 
 
 def list_provider_profiles() -> list[str]:
@@ -641,7 +575,7 @@ def load_config(
     with open(CONFIG_PATH, "rb") as f:
         try:
             data = tomllib.load(f)
-            return config_from(data)
+            return Config(**data)
         except Exception:  # noqa: BLE001 - config-read boundary: parse plus validation over arbitrary user keys
             logger.opt(exception=True).warning(
                 "Failed to load config at {}; using defaults",

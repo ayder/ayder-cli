@@ -25,7 +25,7 @@ async def test_driver_selection_is_info_on_the_production_path(loguru_caplog):
     from ayder_cli.providers.impl.ollama import OllamaProvider
 
     cfg = SimpleNamespace(base_url="http://localhost:11434", chat_protocol="ollama",
-                          model="test-model", num_ctx=4096)
+                          model="test-model")
     provider = OllamaProvider(cfg)
     provider._registry = SimpleNamespace(resolve=AsyncMock(return_value=_FakeDriver()))
 
@@ -54,7 +54,7 @@ async def test_stream_kwargs_is_trace_on_the_production_path(loguru_caplog):
     from ayder_cli.providers.impl.openai import OpenAIProvider
 
     cfg = SimpleNamespace(base_url=None, api_key="k", model="gpt-x",
-                          provider="openai", num_ctx=None)
+                          provider="openai")
     provider = OpenAIProvider(cfg)
 
     provider.client = SimpleNamespace(

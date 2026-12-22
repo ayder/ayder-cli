@@ -1,8 +1,8 @@
 """Correlation-id threading: `session_id` (C11b) and `run_id` (R-3).
 
 No event is emitted in this step. These tests prove only that the two
-correlation ids actually reach every consumer — the loop config, both context
-managers, and the registry -> runner -> loop-config chain — and that the *live*
+correlation ids actually reach every consumer — the loop config
+and the registry -> runner -> loop-config chain — and that the *live*
 construction sites pass them. Signature-only checks would pass while a caller
 silently omitted the keyword, so the construction sites are asserted against
 the parsed source.
@@ -11,47 +11,10 @@ the parsed source.
 import ast
 import inspect
 from pathlib import Path
-from unittest.mock import MagicMock
 
 from ayder_cli.loops.chat_loop import ChatLoopConfig
 
 SRC = Path(__file__).resolve().parents[2] / "src" / "ayder_cli"
-
-
-# -- construction harnesses (R-12: reuse the existing test shapes) ------------
-
-
-def _make_cm_config(max_context_tokens: int = 8192):
-    """The config shape `tests/core/test_default_context_manager.py` uses."""
-    cfg = MagicMock()
-    cfg.context_manager.max_context_tokens = max_context_tokens
-    cfg.context_manager.reserve_ratio = 0.3
-    cfg.context_manager.compaction_threshold = 0.7
-    cfg.context_manager.tool_result_compress_age = 5
-    cfg.context_manager.max_tool_result_length = 2048
-    cfg.context_manager.compress_tool_results = True
-    cfg.context_manager.enabled = True
-    cfg.provider = "openai"
-    cfg.model = "gpt-4o"
-    return cfg
-
-
-def _default_manager():
-    from ayder_cli.core.default_context_manager import DefaultContextManager
-
-    return DefaultContextManager.from_config(_make_cm_config())
-
-
-def _ollama_manager():
-    """The construction `tests/core/test_ollama_context_manager.py` uses."""
-    from ayder_cli.core.ollama_context_manager import OllamaContextManager
-
-    return OllamaContextManager(
-        provisional_context_length=65536,
-        reserve_ratio=0.3,
-        compaction_threshold=0.7,
-    )
-
 
 # -- AST helpers (precedent: tests/core/test_exception_hooks.py::_ast_of) -----
 
@@ -154,22 +117,6 @@ def test_event_generator_is_not_the_persisted_session_generator():
     from ayder_cli.loops.chat_loop import new_session_id
 
     assert session_mod.new_session_id is not new_session_id
-
-
-# -- the context managers declare the ids ------------------------------------
-
-
-def test_default_context_manager_declares_both_ids():
-    mgr = _default_manager()
-    assert mgr.session_id is None
-    assert mgr.run_id is None
-
-
-def test_ollama_context_manager_also_declares_session_id():
-    """Ollama sessions must emit context_trim too."""
-    mgr = _ollama_manager()
-    assert mgr.session_id is None
-    assert mgr.run_id is None
 
 
 # -- live construction sites (R-9) -------------------------------------------

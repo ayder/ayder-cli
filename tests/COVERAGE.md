@@ -74,7 +74,7 @@ Overall Coverage: 84% ███████████████████�
 | `tui_helpers.py` | 7 | 0 | **100%** | 🟢 |
 | `services/tools/executor.py` | 74 | 1 | **99%** | 🟢 |
 | `tools/impl.py` | 243 | 6 | **98%** | 🟢 |
-| `ui.py` | 180 | 3 | **98%** | 🟢 |
+| `ui.py` | 33 | 4 | **88%** | 🟢 |
 | `core/config.py` | 52 | 3 | **94%** | 🟢 |
 | `console.py` | 11 | 1 | **91%** | 🟢 |
 | `commands/system.py` | 154 | 25 | **84%** | 🟢 |
@@ -152,10 +152,9 @@ tests/
 │   ├── test_search_python.py       # search_codebase in-process engine
 │   └── test_tasks.py               # Task tool tests (43)
 └── ui/
-    ├── test_diff_preview.py        # Diff preview tests (18)
     ├── test_tui_helpers.py         # TUI helpers tests (8) - NEW
-    ├── test_ui.py                  # UI tests (44)
-    └── test_ui_coverage.py         # UI coverage tests (37)
+    ├── test_ui.py                  # UI tests (10)
+    └── test_ui_coverage.py         # UI coverage tests (4)
 ```
 
 ### Test Categories
@@ -212,23 +211,9 @@ tests/
 </details>
 
 <details>
-<summary><b>ui.py — 98% (177/180)</b></summary>
+<summary><b>ui.py — 88% (29/33)</b></summary>
 
-- ✅ `draw_box()` with various inputs and color codes
-- ✅ `print_user_message()` with Rich Panel
-- ✅ `print_assistant_message()` with Rich Panel
-- ✅ `print_tool_call()` with Rich Panel
-- ✅ `print_file_content_rich()` with content param and file read
-- ✅ `print_markdown()` with and without title
-- ✅ `print_code_block()` with syntax highlighting
-- ✅ Context managers: `agent_working_status()`, `tool_execution_status()`, `file_operation_status()`, `search_status()`
 - ✅ `describe_tool_action()` for all tools including `search_codebase`
-- ✅ `confirm_tool_call()` with different responses
-- ✅ `print_tool_skipped()` indicator
-- ✅ `generate_diff_preview()` with exception handling
-- ✅ `colorize_diff()` and `truncate_diff()` utilities
-
-*Missing: Lines 79, 292-293 (file read error edge cases)*
 
 </details>
 

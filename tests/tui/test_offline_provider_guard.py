@@ -10,7 +10,6 @@ Layer: tui.
 from __future__ import annotations
 
 import asyncio
-import contextlib
 from contextlib import asynccontextmanager
 
 import aiohttp
@@ -21,7 +20,6 @@ import requests
 
 from ayder_cli.context.facts import Limits
 from ayder_cli.core import config as config_module
-from ayder_cli.core.default_context_manager import TokenCounter
 from ayder_cli.tui.app import AyderApp
 from ayder_cli.tui.widgets import _SubmitTextArea
 from tests.tui.pilot_wait import until
@@ -171,10 +169,6 @@ async def test_an_unfamiliar_model_has_no_figures(provider_guard):
     assert reply.json() == {"model_info": {}, "details": {}}
 
 
-ENCODINGS = "https://openaipublic.blob.core.windows.net/encodings/"
-VOCABULARY = ENCODINGS + "cl100k_base.tiktoken"
-
-
 @pytest.fixture
 def network(monkeypatch):
     """What passes a guard over ``requests``: an adapter underneath that records and sends none."""
@@ -190,62 +184,32 @@ def network(monkeypatch):
     return sent, install(monkeypatch)
 
 
-@pytest.mark.parametrize("model", ["gpt-4o", "gpt-4", "claude", "any"])
-def test_the_tokenizer_may_fetch_its_vocabulary(network, monkeypatch, tmp_path, model):
-    """A machine without tiktoken's cached file, such as a new CI runner, gets it from the network.
-    The real tokenizer asks here, and stops at the empty answer."""
-    from tiktoken import registry
-
-    monkeypatch.setenv("TIKTOKEN_CACHE_DIR", str(tmp_path))
-    monkeypatch.setattr(registry, "ENCODINGS", {})
-    sent, guard = network
-    with pytest.raises(ValueError, match="Hash mismatch"):
-        TokenCounter(model)
-    assert (sent, guard.take_refusals()) == ([VOCABULARY], [])
-
-
-@pytest.mark.parametrize("url, extra", [
-    (ENCODINGS + "v1/models", {}),
-    (ENCODINGS + "o200k_base.tiktoken", {}),
-    (VOCABULARY.replace("openaipublic", "elsewhere"), {}),
-    (VOCABULARY, {"params": {"key": "k"}}),
-    (VOCABULARY, {"data": b"hi"}),
-    (VOCABULARY, {"headers": {"Authorization": "Bearer k"}}),
-    (VOCABULARY, {"headers": {"X-Api-Key": "k"}}),
-    (VOCABULARY, {"auth": ("user", "k")}),
-    (VOCABULARY, {"cookies": {"session": "k"}}),
-], ids=["path", "unused", "host", "query", "body", "authorization", "key", "auth", "cookie"])
-def test_nothing_else_passes_as_a_vocabulary(network, url, extra):
-    """Only the bare download is no provider's request."""
-    sent, guard = network
-    with contextlib.suppress(pytest.fail.Exception):
-        requests.get(url, **extra)
-    assert (sent, guard.take_refusals()) == ([], [Seen("requests", "GET", "other")])
-
-
-def test_a_vocabulary_is_only_fetched(network):
-    sent, guard = network
-    with contextlib.suppress(pytest.fail.Exception):
-        requests.post(VOCABULARY)
-    assert (sent, guard.take_refusals()) == ([], [Seen("requests", "POST", "other")])
+USAGE = "https://elsewhere.test/v1/usage?key=k"
+VOCABULARY = "https://openaipublic.blob.core.windows.net/encodings/cl100k_base.tiktoken"
 
 
 @pytest.mark.asyncio
-@pytest.mark.parametrize("stack", ["httpx", "httpx2", "aiohttp", "requests"])
-async def test_any_other_request_is_refused(provider_guard, stack):
+@pytest.mark.parametrize("stack, url", [
+    ("httpx", USAGE), ("httpx2", USAGE), ("aiohttp", USAGE), ("requests", USAGE),
+    pytest.param("requests", VOCABULARY, id="requests-tokenizer"),
+])
+async def test_any_other_request_is_refused(network, stack, url):
+    """Baseline regression for the vocabulary of the tokenizer that ayder used to count with: the
+    guard let its download pass. Preservation for the others."""
     async def ask():
         if stack == "aiohttp":
             async with aiohttp.ClientSession() as session:
-                await session.get("https://elsewhere.test/v1/usage?key=k")
+                await session.get(url)
         elif stack == "requests":
-            await asyncio.to_thread(requests.get, "https://elsewhere.test/v1/usage?key=k")
+            await asyncio.to_thread(requests.get, url)
         else:
             async with {"httpx": httpx, "httpx2": httpx2}[stack].AsyncClient() as client:
-                await client.get("https://elsewhere.test/v1/usage?key=k")
+                await client.get(url)
 
-    with pytest.raises(pytest.fail.Exception, match="^unexpected network request$"):
-        await ask()
-    assert provider_guard.take_refusals() == [Seen(stack, "GET", "other")]
+    sent, guard = network
+    [failure] = await asyncio.gather(ask(), return_exceptions=True)
+    assert (sent, guard.take_refusals()) == ([], [Seen(stack, "GET", "other")])
+    assert str(failure) == "unexpected network request"
 
 
 @pytest.mark.asyncio

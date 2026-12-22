@@ -25,7 +25,6 @@ This document provides coding standards, tool configurations, and workflows for 
 | **rich** | Rich text and beautiful formatting | >=13.0.0 |
 | **textual** | Terminal User Interface (TUI) framework | ==8.2.8 |
 | **python-dotenv** | Environment variable management | >=1.0.0 |
-| **tiktoken** | Token counting for context management | >=0.7.0 |
 | **tomlkit** | Comment-preserving `config.toml` edits (config wizard) | >=0.13 |
 
 Optional extras: `anthropic`, `google` (google-genai), `qwen` (dashscope), `glm` (zhipuai>=2, with pydantic<2.14 because zhipuai holds mcp at 1.19.0), `all` (the four provider extras), `libcst` (for plugins that do CST code transforms); `mcp` is an empty compatibility extra.
@@ -70,7 +69,7 @@ ayder-cli/
 │   ├── parser.py               # Unified LLM output parser (ContentProcessor)
 │   ├── process_manager.py      # Background processes (own process group, group kill)
 │   ├── prompts.py              # System prompt templates + environment section
-│   ├── ui.py                   # Rich terminal UI helpers
+│   ├── ui.py                   # The line that says what a tool call will do (confirm dialog)
 │   │
 │   ├── core/                   # Core infrastructure
 │   │   ├── config.py           # Pydantic config with validation
@@ -81,11 +80,7 @@ ayder-cli/
 │   │   ├── session.py          # TUI history, grants, added directories, roles and contexts
 │   │   ├── skills.py           # Skill discovery, scope, load blocks, active set
 │   │   ├── reasoning.py        # Reasoning settings (think / reasoning_effort)
-│   │   ├── context_manager.py  # ContextManager protocol + shared helpers
-│   │   ├── context_manager_factory.py  # Picks the context manager per provider
-│   │   ├── default_context_manager.py  # Token-budget trimming (non-Ollama)
-│   │   ├── ollama_context_manager.py   # Cache-aware stable-prefix manager (Ollama)
-│   │   └── cache_monitor.py    # KV-cache hit detection
+│   │   └── tool_results.py     # Default cut of a tool result while the window is not known
 │   │
 │   ├── context/                # Context facts and policy (no imports from the rest of ayder)
 │   │   ├── facts.py            # Usage, Limits, Stop, ContextOverflow: what a server reports
@@ -443,7 +438,7 @@ Plans and reviews use these values.
   - `unit` — a function or class, without a Textual app.
   - `tui` — a Textual app driven under `App.run_test()`.
 - **Environment**
-  - `local-faked` — the only one. No network: HTTP is faked with `httpx.MockTransport` passed to the SDK client; other I/O uses `unittest.mock`. No test reaches a real provider: the autouse fixture `provider_guard` (`tests/offline_guard.py`) answers metadata requests of the SDKs' default clients (`httpx`, `httpx2`, `aiohttp`, `requests`) and fails the test on any other request, except the download of `tiktoken`'s vocabulary where it is not cached.
+  - `local-faked` — the only one. No network: HTTP is faked with `httpx.MockTransport` passed to the SDK client; other I/O uses `unittest.mock`. No test reaches a real provider: the autouse fixture `provider_guard` (`tests/offline_guard.py`) answers metadata requests of the SDKs' default clients (`httpx`, `httpx2`, `aiohttp`, `requests`) and fails the test on any other request.
 
 The gate procedure lives in [docs/GATE.md](docs/GATE.md).
 

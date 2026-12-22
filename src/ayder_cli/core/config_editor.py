@@ -29,7 +29,7 @@ from tomlkit.toml_document import TOMLDocument
 from ayder_cli.agents.catalog import AgentCatalog
 from ayder_cli.agents.definition import split_header
 from ayder_cli.core import config as config_module
-from ayder_cli.core.config import DEFAULTS, Config, config_from
+from ayder_cli.core.config import DEFAULTS, Config
 from ayder_cli.core.context import ProjectContext
 
 # Profile names are written as bare TOML keys: [llm.<name>].
@@ -219,7 +219,7 @@ def validate(doc: TOMLDocument, *, active: str) -> Config:
     app = data.get("app")
     data["app"] = {**(app if isinstance(app, dict) else {}), "provider": active}
     try:
-        return config_from(data)
+        return Config(**data)
     except ValidationError as e:
         raise ProfileEditError(
             "; ".join(_error_text(err) for err in e.errors(include_input=False))

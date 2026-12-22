@@ -50,7 +50,6 @@ _UNREAD_PROBLEMS = (LINK_PROBLEM, RESERVED_PROBLEM)
 LOADED_MARKER = "### SKILL LOADED: "
 END_MARKER = "### END SKILL: "
 UNLOADED_MARKER = "### SKILL UNLOADED: "
-RESUPPLY_HEADER = "### SKILLS LOADED EARLIER (context only; do not load again)"
 
 _UNLOADED_RE = re.compile(r"^### SKILL UNLOADED: (\S+)\s*$", re.MULTILINE)
 
@@ -64,15 +63,6 @@ class SkillInfo:
     description: str = ""
     layer: str = "project"
     problem: str = ""  # why it cannot load ("empty", ...); "" when loadable
-
-
-@dataclass(frozen=True)
-class SkillLoad:
-    """An active skill: its name, the history index of its block, the block."""
-
-    name: str
-    index: int
-    block: str
 
 
 # -- Frontmatter ---------------------------------------------------------------
@@ -518,15 +508,11 @@ def resolve_resource(info: SkillInfo, rel_path: str) -> Path:
 # -- Active set ------------------------------------------------------------------
 
 
-def _block_name(content: str, marker: str) -> str:
-    return content[len(marker) :].split("\n", 1)[0].strip()
-
-
 def loaded_text(content: str) -> SkillText | None:
     """The skill that a message with this content loads, and where its text ends."""
     if not content.startswith(LOADED_MARKER):
         return None
-    name = _block_name(content, LOADED_MARKER)
+    name = content[len(LOADED_MARKER) :].split("\n", 1)[0].strip()
     end = content.find(f"{END_MARKER}{name}")
     return SkillText(name, 0, len(content) if end < 0 else end + len(END_MARKER) + len(name))
 
@@ -553,55 +539,6 @@ def conversation_of(messages: list[dict[str, Any]]) -> Conversation:
         conversation.append(message, request=asked, load=load, unloads=unloaded_names(text))
     conversation.close_request()
     return conversation
-
-
-def active_skills(messages: list[dict[str, Any]]) -> list[SkillLoad]:
-    """Skills loaded and not unloaded, in load order.
-
-    A load is a tool or user message whose content starts with
-    LOADED_MARKER; an unload is one that starts with UNLOADED_MARKER (it may
-    name several skills, one marker line each). A later load of the same
-    name, after an unload, counts from its own index.
-    """
-    active: dict[str, SkillLoad] = {}
-    for index, message in enumerate(messages):
-        if message.get("role") not in ("tool", "user"):
-            continue
-        content = message.get("content")
-        if not isinstance(content, str):
-            continue
-        if content.startswith(LOADED_MARKER):
-            name = _block_name(content, LOADED_MARKER)
-            end_marker = f"{END_MARKER}{name}"
-            end = content.find(end_marker)
-            block = content if end < 0 else content[: end + len(end_marker)]
-            active.pop(name, None)
-            active[name] = SkillLoad(name=name, index=index, block=block)
-        elif content.startswith(UNLOADED_MARKER):
-            for name in _UNLOADED_RE.findall(content):
-                active.pop(name, None)
-    return sorted(active.values(), key=lambda load: load.index)
-
-
-def resupply_message(loads: list[SkillLoad], *, names_only: bool = False) -> str:
-    """Text that re-supplies active skills a trim or compaction removed.
-
-    ``names_only`` is the fallback when the bodies alone do not fit: the model
-    learns which skills are still active and how to see one again.
-    """
-    if names_only:
-        names = ", ".join(load.name for load in loads)
-        return (
-            f"### SKILLS ACTIVE BUT TRIMMED: {names}\n"
-            "Their instructions no longer fit in this context. To see one again, "
-            'call skill(action="unload", name=...) and then skill(action="load", name=...).'
-        )
-    return "\n\n".join([RESUPPLY_HEADER] + [load.block for load in loads])
-
-
-def is_skill_block(content: object) -> bool:
-    """True for a load block (content that starts with LOADED_MARKER)."""
-    return isinstance(content, str) and content.startswith(LOADED_MARKER)
 
 
 # -- Session filter and catalog -----------------------------------------------
