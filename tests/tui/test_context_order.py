@@ -12,14 +12,14 @@ from __future__ import annotations
 
 import asyncio
 import os
-from contextlib import asynccontextmanager
+from contextlib import asynccontextmanager, contextmanager, nullcontext
 
 import pytest
 from textual._compositor import LayoutUpdate
 
 from ayder_cli.context.facts import Limits
 from ayder_cli.providers import provider_orchestrator
-from ayder_cli.tui.screens import CLISelectScreen
+from ayder_cli.tui.screens import CLIConfirmScreen, CLISelectScreen
 from tests.agents.test_integration import KEPT, READ, HoldCancellation, calls, role
 from tests.agents.test_worktree_isolation import _git, _init_repo
 from tests.conversations import history
@@ -461,6 +461,25 @@ async def test_clear_intent_beats_reply(tmp_path, monkeypatch, running):
         assert (_switches(app), (env.work / "ran").exists()) == (["small"], False)
 
 
+@contextmanager
+def _locked_checkout(app, repo):
+    """The checkout of the app's first agent cannot be removed, so /clear fails."""
+    checkout = str(repo / app._agent_registry.read_result(1)["worktree_path"])
+    _git(repo, "worktree", "lock", checkout)
+    try:
+        yield
+    finally:
+        _git(repo, "worktree", "unlock", checkout)
+
+
+async def _agent_with_a_checkout(session) -> None:
+    app = session.app
+    await dispatch(app, branch_name="agent/kept")
+    await wait_for_child(app, session.pilot, 1)
+    await until(session.pilot, lambda: session.local.calls == 1)  # told of the result
+    await _settle(app, session.pilot)
+
+
 @needs_git
 @pytest.mark.asyncio
 async def test_a_failed_clear_replays_nothing(tmp_path, monkeypatch):
@@ -472,17 +491,11 @@ async def test_a_failed_clear_replays_nothing(tmp_path, monkeypatch):
         Server([chunk("Noted.")], [chunk("Hello.")], [held, chunk("TOO LATE")], [chunk("Fine.")]),
         ScriptedProvider([chunk("done")]),
     )
-    repo = session.env.work
-    _init_repo(repo)
+    _init_repo(session.env.work)
     async with session.mounted() as app:
         await session.answer_all()
-        await dispatch(app, branch_name="agent/kept")
-        await wait_for_child(app, session.pilot, 1)
-        await until(session.pilot, lambda: session.local.calls == 1)  # told of the result
-        await _settle(app, session.pilot)
-        checkout = str(repo / app._agent_registry.read_result(1)["worktree_path"])
-        _git(repo, "worktree", "lock", checkout)
-        try:
+        await _agent_with_a_checkout(session)
+        with _locked_checkout(app, session.env.work):
             await _submit(app, session.pilot, "Hi")
             await _type(app, session.pilot, "The running question?")
             await entered(held)
@@ -492,13 +505,38 @@ async def test_a_failed_clear_replays_nothing(tmp_path, monkeypatch):
             await _settle(app, session.pilot)
             assert "Could not clear all agent contexts" in _lines(app)
             await _submit(app, session.pilot, "The new question?")
-        finally:
-            _git(repo, "worktree", "unlock", checkout)
 
         asked = ("Hi", "The running question?", "The old question?", "The new question?")
         said = [m["content"] for m in session.local.requests[-1] if m["content"] in asked]
         assert said == ["Hi", "The running question?", "The new question?"]
         assert "The old question?" not in str(session.local.requests)
+
+
+@needs_git
+@pytest.mark.asyncio
+@pytest.mark.parametrize("fails", [False, True], ids=["cleared", "clear-fails"])
+async def test_a_shell_question_answered_after_clear(tmp_path, monkeypatch, fails):
+    """Baseline regression (R11): the command runs, although /clear came while its question was
+    open. Its result alone was dropped."""
+    session = Session(
+        tmp_path, monkeypatch, Server([chunk("Noted.")]), ScriptedProvider([chunk("done")])
+    )
+    _init_repo(session.env.work)
+    async with session.mounted() as app:
+        await session.answer_all()
+        await _agent_with_a_checkout(session)
+        app.chat_loop.config.permissions.discard("x")
+        with _locked_checkout(app, session.env.work) if fails else nullcontext():
+            await _type(app, session.pilot, "!touch ran")
+            await until(session.pilot, lambda: isinstance(app.screen, CLIConfirmScreen))
+            before = history(app)
+            app._handle_command("/clear")
+            await session.pilot.press("enter")
+            await _settle(app, session.pilot)
+
+        assert not (session.env.work / "ran").exists()
+        assert ("Could not clear all agent contexts" in _lines(app)) == fails
+        assert history(app) == (before if fails else before[:1]) and session.local.calls == 1
 
 
 @pytest.mark.asyncio

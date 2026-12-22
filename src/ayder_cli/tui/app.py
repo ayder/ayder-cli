@@ -1044,6 +1044,8 @@ class AyderApp(App):
             pre_approved = True
         else:
             pre_approved = False
+        if self.conversation.revision != revision:
+            return False  # a /clear while the question was open: the command belongs to nothing
 
         self._callbacks.on_tool_start(call_id, "bash", arguments)
         try:
