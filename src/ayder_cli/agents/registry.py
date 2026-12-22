@@ -1076,21 +1076,26 @@ class AgentRegistry:
         failures: dict[str, str], call: AgentCall,
     ) -> str:
         """Compact them one after the other: a local server has room for one conversation."""
-        done = {}
+        done: dict[str, str] = {}
         for live in contexts:
-            key = live.history.id
+            key, conversation = live.history.id, live.history.conversation
+            covered = conversation.snapshot.covered
             try:
                 outcome = await self._fold(definition, live, call)
             except Exception as exc:  # noqa: BLE001 - provider boundary of one context: whatever a driver, perhaps a plugin's, raises is that context's answer, and the next one goes on
                 logger.opt(exception=True).warning("Agent context compaction failed")
-                failures[key] = f"The context was not compacted. {exc}"
+                outcome = str(exc)
+            if isinstance(outcome, Compaction):
+                ended = done if outcome.status in (Status.DONE, Status.NOTHING) else failures
+                ended[key] = outcome.line
                 continue
-            if isinstance(outcome, str):
-                failures[key] = outcome
-            elif outcome.status in (Status.DONE, Status.NOTHING):
-                done[key] = outcome.line
-            else:
-                failures[key] = outcome.line
+            now, said = conversation.snapshot, "The context was not compacted."
+            if now.covered > covered:  # a piece that was in place by then stays
+                said = (
+                    f"The compaction stopped part way, with the first {now.covered} of {len(now)} "
+                    "messages compacted."
+                )
+            failures[key] = f"{said} {outcome}"
         text = json.dumps(
             {"contexts": done, **({"failures": failures} if failures else {})}, ensure_ascii=False
         )

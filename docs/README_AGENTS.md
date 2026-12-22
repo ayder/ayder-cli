@@ -164,9 +164,12 @@ agent(action="compact", name="reviewer")
 
 The first form names one conversation, the second takes every one the agent has a
 share in. The agent's own model writes the summary, as it would in its next run.
-The reply names the size before and after for each. One that is in use, or that
-cannot be summarized now, is left as it is and listed under `failures` with the
-reason. The summary is made while the call waits: cancelling the turn cancels it.
+The reply names the size before and after for each. One that is in use is left as
+it is and listed under `failures` with the reason, and so is one whose first
+summary fails or whose checkout is gone. A long conversation is summarized in
+pieces. When a later one fails, those before it stay, and `failures` says how far
+it came and why it stopped. The next `compact` goes on from there. The summary is
+made while the call waits: cancelling the turn cancels it.
 
 ### Reading an outcome
 

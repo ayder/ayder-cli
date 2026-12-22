@@ -303,6 +303,29 @@ async def test_a_driver_that_cannot_be_built(tmp_path, monkeypatch):
     assert set(await compact(registry)) == {"contexts"}
 
 
+@pytest.mark.asyncio
+async def test_a_failure_after_the_first_piece(tmp_path, monkeypatch):
+    """Baseline regression (R5): the server has room for one piece at a time, and its provider
+    fails at the second. The first stays, the answer says so, and the next compaction goes on."""
+    local = LimitedProvider(
+        [chunk("an answer")], summaries=("THE FIRST PIECE", [RuntimeError("quota 429")])
+    )
+    _, registry, request = staffed(tmp_path, monkeypatch, local)
+    key = await kept_call(request, "x" * 20_000)
+    await collect(request, 1, "an answer")
+    await kept_call(request, "y" * 20_000, key=key)
+    await collect(request, 2, "an answer")
+    local.holds = local.sizes[-1] - 1000
+
+    reply = await compact(registry, key=key)
+    now, why = snapshot(registry, key), reply["failures"][key]
+    assert now.covered == 2 and "THE FIRST PIECE" in now.view()[1]["content"]
+    assert "not compacted" not in why, why
+    assert "stopped" in why and "first 2 of 4 messages" in why and "quota 429" in why
+    assert set(await compact(registry, key=key)) == {"contexts"}
+    assert snapshot(registry, key).covered == 4
+
+
 def resumed(registry, kept):
     """The next session of the project, started like the last one, with what that one kept."""
     again = AgentRegistry(

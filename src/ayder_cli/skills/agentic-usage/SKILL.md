@@ -65,8 +65,9 @@ agent(action="compact", name="reader", context_id="a1b2-c3d4")
 
 A context that a run, `destroy` or another `compact` holds is left as it is,
 and so is one whose branch has no checkout since a resume: the next run on it
-makes one. The reason is in `failures`, by context ID, and the other contexts
-are compacted all the same.
+makes one. When a later piece of a long one fails, the earlier ones stay
+compacted. The reason is in `failures`, by context ID, with how far it came, and
+the other contexts are compacted all the same.
 
 `stop` interrupts one run or all runs for a name without releasing a kept
 conversation. `destroy` releases that name's share of one context or, without
