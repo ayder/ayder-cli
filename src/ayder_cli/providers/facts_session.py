@@ -110,9 +110,10 @@ class FactsSession:
         """Whether ``task`` is held up by a lookup right now."""
         return task in self._waiting
 
-    def record_reply(self, epoch: int, facts: Usage | None) -> None:
-        """Keep a complete reply's facts; a driver that reports none still replied."""
-        if epoch == self._snapshot.epoch:
+    def record_reply(self, epoch: int, facts: Usage | None, revision: int | None = None) -> None:
+        """Keep a complete reply's facts; a driver that reports none still replied. ``revision``
+        is the reply's at the request's start: the reply is dropped if another change came first."""
+        if epoch == self._snapshot.epoch and revision in (None, self._snapshot.reply_revision):
             self._replace(
                 reply=facts or _NOTHING_REPORTED,
                 reply_revision=self._snapshot.reply_revision + 1,

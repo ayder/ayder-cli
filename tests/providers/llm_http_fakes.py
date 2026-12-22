@@ -61,6 +61,22 @@ def stream_ok(driver: str) -> httpx.Response:
     return httpx.Response(200, text=body, headers={"content-type": "text/event-stream"})
 
 
+def anthropic_call(name: str, arguments: dict) -> httpx.Response:
+    """A complete streamed reply that makes one tool call."""
+    start, *_, end = _ANTHROPIC_EVENTS
+    return httpx.Response(200, headers={"content-type": "text/event-stream"}, text=anthropic_sse(
+        start,
+        {"type": "content_block_start", "index": 0, "content_block": {
+            "type": "tool_use", "id": "toolu_1", "name": name, "input": {}}},
+        {"type": "content_block_delta", "index": 0, "delta": {
+            "type": "input_json_delta", "partial_json": json.dumps(arguments)}},
+        {"type": "content_block_stop", "index": 0},
+        {"type": "message_delta", "delta": {"stop_reason": "tool_use", "stop_sequence": None},
+         "usage": {"output_tokens": 1}},
+        end,
+    ))
+
+
 def status(code: int, body: dict | None = None, headers: dict | None = None) -> httpx.Response:
     """An error response with a JSON body."""
     payload = body if body is not None else {"error": {"message": f"status {code}", "code": None}}

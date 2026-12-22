@@ -126,7 +126,8 @@ def _run_loop(
         # via run_coroutine_threadsafe. Wire it before entering the chat loop
         # so agent(action="call") works in single-shot CLI mode too.
         agent_registry.set_loop(asyncio.get_running_loop())
-        await loop.run()
+        async with loop.session_facts(rt.config):
+            await loop.run()
 
     try:
         asyncio.run(_drive())

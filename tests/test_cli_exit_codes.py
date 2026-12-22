@@ -17,15 +17,24 @@ import sys
 import threading
 from unittest.mock import MagicMock, patch
 
+import httpx2
 import pytest
 
 from tests.cli_harness import session_factory
 from ayder_cli.cli_runner import _run_loop, run_command
 from ayder_cli.context.facts import ContextOverflow
+from ayder_cli.core import config as config_module
 from ayder_cli.providers.base import NormalizedStreamChunk
 from tests.loops.test_chat_loop_errors import _Raising
 from tests.loops.test_chat_loop_guards import _Context, _Provider, _Registry
 from tests.loops.turn_fakes import ScriptedProvider, chunk
+from tests.providers.facts_suite import ChatServer
+from tests.providers.llm_http_fakes import (
+    anthropic_call,
+    anthropic_model,
+    patch_anthropic,
+    stream_ok,
+)
 
 
 @pytest.fixture(autouse=True)
@@ -81,6 +90,61 @@ def test_overflow_exit_and_single_line(capsys):
         "The partial reply above was not saved."
     ]
     assert printed.out == "half\n"
+
+
+_CLAUDE = """config_version = "2.0"
+[app]
+provider = "claude"
+[llm.claude]
+driver = "anthropic"
+model = "m"
+api_key = "k"
+"""
+
+
+@pytest.mark.parametrize("cap", [None, 2048])
+def test_one_shot_lookup_lifetime(tmp_path, monkeypatch, cap):
+    """Baseline regression, a real profile and runtime. Without a cap, each request looks one up of
+    its own. With one no request needs a lookup, and none is made.
+
+    Now the session makes one, for all its requests, and a lookup that nobody waited for ends with
+    the run, before its event loop does."""
+    monkeypatch.setattr(config_module, "CONFIG_PATH", tmp_path / "config.toml")
+    monkeypatch.setattr(config_module, "CONFIG_DIR", tmp_path)
+    (tmp_path / "config.toml").write_text(_CLAUDE + (f"max_output_tokens = {cap}\n" if cap else ""))
+    (tmp_path / "a.py").write_text("x = 1\n")
+    lookups, drive = [], []
+
+    async def models():
+        lookups.append("asked")
+        if cap is None:
+            return anthropic_model(max_tokens=64000)
+        try:
+            await asyncio.Event().wait()
+        except asyncio.CancelledError:
+            lookups.append("ended after the run" if drive[0].done() else "ended with the run")
+            raise
+
+    async def chat(reply):
+        drive.append(asyncio.current_task())
+        for _ in range(100):  # a network would let the lookup, which started first, arrive first
+            if lookups:
+                break
+            await asyncio.sleep(0)
+        return reply
+
+    server = ChatServer(
+        httpx2,
+        lambda body: chat(anthropic_call("read_file", {"file_path": "a.py"})),
+        lambda body: chat(stream_ok("anthropic")),
+        listing=models,
+    )
+    patch_anthropic(monkeypatch, server)
+
+    assert _run_loop("hello", permissions={"r"}) == 0
+
+    assert [body["max_tokens"] for body in server.chats] == [cap or 64000] * 2
+    assert lookups == (["asked"] if cap is None else ["asked", "ended with the run"])
 
 
 def test_the_max_iterations_stop_exits_1():

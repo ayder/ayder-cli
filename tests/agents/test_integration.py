@@ -6,6 +6,7 @@ import re
 import sys
 from unittest.mock import MagicMock
 
+import httpx2
 import pytest
 
 from ayder_cli.agents.catalog import AgentCatalog
@@ -16,8 +17,16 @@ from ayder_cli.core import config
 from ayder_cli.core.config import load_config, load_config_for_provider
 from ayder_cli.core.result import ToolError
 from ayder_cli.providers import provider_orchestrator
+from ayder_cli.providers.orchestrator import ProviderOrchestrator
 from tests.agents.test_catalog import matrix, setup_project
 from tests.loops.turn_fakes import ScriptedProvider, Stall, chunk, delta
+from tests.providers.facts_suite import ChatServer
+from tests.providers.llm_http_fakes import (
+    anthropic_call,
+    anthropic_model,
+    patch_anthropic,
+    stream_ok,
+)
 
 
 @pytest.fixture(autouse=True)
@@ -578,6 +587,82 @@ async def test_report_precedes_overflow(tmp_path, monkeypatch, status):
     assert TOO_LONG in payload["error"]
     await dispatch(request, 2)
     await collect(request, 2, "fixed")
+
+
+class ClaudeServer(ChatServer):
+    """One role's model: its entry is served when the test says so, and a lookup that ends without
+    an answer is noted. ``chatting`` is set when the first chat request arrives."""
+
+    def __init__(self, maximum, *replies):
+        super().__init__(httpx2, *replies, listing=self._entry)
+        self._maximum = maximum
+        self.trace = []
+        self.release, self.chatting = asyncio.Event(), asyncio.Event()
+
+    async def _entry(self):
+        self.trace.append("asked")
+        try:
+            await self.release.wait()
+        except asyncio.CancelledError:
+            self.trace.append("ended")
+            raise
+        return anthropic_model(max_tokens=self._maximum)
+
+    def __call__(self, request):
+        if request.method == "POST":
+            self.chatting.set()
+        return super().__call__(request)
+
+    async def reached(self, *signs):
+        """Wait until the server has seen all of ``signs``, or give up after many turns of the
+        event loop: a version that never sends them must fail an assertion, not hang."""
+        for _ in range(2000):
+            if all(sign() for sign in signs):
+                return
+            await asyncio.sleep(0)
+
+
+@pytest.mark.asyncio
+async def test_agent_lookups_are_isolated(tmp_path, monkeypatch):
+    """Baseline regression: a role without a cap looks one up for each request, and a role that
+    sets its own never does. Now each run has one lookup of its own, which ends with that run."""
+    folder, registry, _, request = session(tmp_path, monkeypatch, [chunk("unused")], slots=2)
+    with config.CONFIG_PATH.open("a") as file:
+        file.write('[llm.claude]\ndriver="anthropic"\nmodel="base"\napi_key="k"\n')
+
+    async def never(body):
+        await asyncio.Event().wait()
+
+    servers = {
+        "open": ClaudeServer(64000, lambda body: anthropic_call(*READ), lambda body: stream_ok("anthropic")),
+        "capped": ClaudeServer(8000, never),
+    }
+    build = ProviderOrchestrator().create
+
+    def connected(cfg):
+        with pytest.MonkeyPatch.context() as patched:
+            patch_anthropic(patched, servers[cfg.model])
+            return build(cfg)
+
+    monkeypatch.setattr(provider_orchestrator, "create", connected)
+    role(folder, 'provider="claude"\nmodel="open"', "a")
+    role(folder, 'provider="claude"\nmodel="capped"\nmax_output_tokens=2048', "b")
+    await dispatch(request, 1, "a")
+    await dispatch(request, 2, "b")
+    cold, capped = servers["open"], servers["capped"]
+    await cold.reached(lambda: cold.trace)
+    await capped.reached(lambda: capped.trace, capped.chatting.is_set)
+
+    registry.cancel("b")
+    assert (await result_of(request, 2))["status"] == "cancelled"
+    waited = list(cold.chats)
+    cold.release.set()
+    await collect(request, 1, "ok")
+
+    assert {"waited": waited, "cold": ([body["max_tokens"] for body in cold.chats], cold.trace),
+            "capped": ([body["max_tokens"] for body in capped.chats], capped.trace)} == {
+        "waited": [], "cold": ([64000, 64000], ["asked"]), "capped": ([2048], ["asked", "ended"]),
+    }
 
 
 @pytest.mark.asyncio

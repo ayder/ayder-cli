@@ -767,6 +767,9 @@ class AyderApp(App):
         self.title = f"ayder - {self.model}"
         self._show_session_name()
 
+        # Before the consumer takes work: a turn's request may wait for this lookup.
+        self.chat_loop.start_facts(self.config)
+
         # Start the single serial turn consumer (owns the turn lifecycle)
         self._engine_task = asyncio.create_task(self._turn_consumer())
 
@@ -1145,13 +1148,16 @@ class AyderApp(App):
         return self._agent_registry.cleanup_after_loop()
 
     async def on_unmount(self) -> None:
-        """Snapshot settled agents before the loop closes and remove the inbox."""
+        """Snapshot settled agents before the loop closes, remove the inbox, end the lookups."""
         try:
             self.settled_contexts, self.settled_agents = await self._agent_registry.finish_session()
         finally:
-            if self._inbox is not None:
-                await self._inbox.stop()
-                self._inbox = None
+            try:
+                if self._inbox is not None:
+                    await self._inbox.stop()
+                    self._inbox = None
+            finally:
+                await self.chat_loop.facts.aclose()
 
     def _on_peer_message(self, text: str) -> None:
         """Run a prompt received from a peer as an ordinary user turn.

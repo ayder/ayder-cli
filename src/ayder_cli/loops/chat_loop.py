@@ -18,7 +18,7 @@ import json
 import sys
 import threading
 import time
-from collections.abc import Mapping
+from collections.abc import AsyncIterator, Mapping
 from dataclasses import dataclass, field
 from typing import TYPE_CHECKING, Any, Callable, List, Protocol, runtime_checkable
 
@@ -33,6 +33,7 @@ from ayder_cli.core.context_manager import ContextManager, truncate_tool_result
 from ayder_cli.core.result import ToolResultText, ToolSuccess
 from ayder_cli.log import emit_event, get_logger
 from ayder_cli.providers.base import _FunctionCall, _ToolCall
+from ayder_cli.providers.facts_session import FactsSession
 from ayder_cli.providers.retry import retry_notice
 from ayder_cli.tools.definition import is_parallel_safe
 from ayder_cli.tools.normalization import canonicalize_arguments
@@ -365,6 +366,9 @@ class ChatLoop:
         self.context_manager.session_id = self.config.session_id
         self.context_manager.run_id = self.config.run_id
 
+        # The model's limits and the last reply. It looks nothing up until its owner starts it.
+        self.facts = FactsSession(llm, config.model)
+
         # Parallel worker tasks of every batch, held until they finish. A
         # cancelled batch does not await them (no shield), so Ctrl+C never
         # waits for a long command; _reap_task drops them when they end.
@@ -379,6 +383,27 @@ class ChatLoop:
         self._ui_keys = _UiKeys()
         # The tool items of the current turn; run() starts it afresh.
         self._items = _ToolItems()
+
+    def start_facts(self, active: Any) -> None:
+        """Look up the limits of the model this loop talks to, on the running event loop.
+
+        ``active`` is the config of the profile in use. Whoever starts the lookups ends them with
+        ``await loop.facts.aclose()``; ``session_facts`` does both.
+        """
+        self.facts.switch(
+            self.llm, self.config.model,
+            driver=active.driver, timeout=active.request_timeout_seconds,
+        )
+        self.facts.start()
+
+    @contextlib.asynccontextmanager
+    async def session_facts(self, active: Any) -> AsyncIterator[None]:
+        """The whole of a session that ends with the block, see ``start_facts``."""
+        try:
+            self.start_facts(active)
+            yield
+        finally:
+            await self.facts.aclose()
 
     def _enabled_tags(self) -> frozenset | None:
         """The tool tags this loop enables now (read by the skill scope)."""
@@ -772,6 +797,7 @@ class ChatLoop:
                             options["stop_sequences"] = self.config.stop_sequences
 
                         stage = "llm"
+                        admitted, reply_facts = self.facts.snapshot, None
                         async_stream = self.llm.stream_with_tools(
                             llm_messages,
                             self.config.model,
@@ -780,39 +806,48 @@ class ChatLoop:
                             verbose=self.config.verbose,
                         )
 
-                        async for chunk in async_stream:
-                            if chunk.usage is not None:
-                                usage_obj = chunk.usage
+                        try:
+                            # Bound in this coroutine: the driver may wait for the session's lookup.
+                            with self.facts.bound():
+                                async with _closing(async_stream):
+                                    async for chunk in async_stream:
+                                        if chunk.usage is not None:
+                                            usage_obj = chunk.usage
+                                        # A plugin's own chunk type may be older than the facts.
+                                        reply_facts = getattr(chunk, "facts", None) or reply_facts
 
-                            if chunk.reasoning:
-                                final_reasoning += chunk.reasoning
-                                thinking_open = True  # opens a phase after a stop
-                                stage = "ui"
-                                self.cb.on_thinking_content(chunk.reasoning)
+                                        if chunk.reasoning:
+                                            final_reasoning += chunk.reasoning
+                                            thinking_open = True  # opens a phase after a stop
+                                            stage = "ui"
+                                            self.cb.on_thinking_content(chunk.reasoning)
 
-                            if chunk.content:
-                                final_content += chunk.content
-                                stage = "ui"
-                                if thinking_open:
-                                    thinking_open = False
-                                    self.cb.on_thinking_stop()
-                                self.cb.on_assistant_content(chunk.content)
-                                content_delivered = True
+                                        if chunk.content:
+                                            final_content += chunk.content
+                                            stage = "ui"
+                                            if thinking_open:
+                                                thinking_open = False
+                                                self.cb.on_thinking_stop()
+                                            self.cb.on_assistant_content(chunk.content)
+                                            content_delivered = True
 
-                            if chunk.tool_calls:
-                                if thinking_open:
-                                    thinking_open = False
-                                    stage = "ui"
-                                    self.cb.on_thinking_stop()
-                                stage = "internal"
-                                for tc in chunk.tool_calls:
-                                    started = assembler.add(tc)
-                                    if started is not None:
-                                        stage = "ui"
-                                        self._item_started(started[0], started[1], {})
-                                        stage = "internal"
+                                        if chunk.tool_calls:
+                                            if thinking_open:
+                                                thinking_open = False
+                                                stage = "ui"
+                                                self.cb.on_thinking_stop()
+                                            stage = "internal"
+                                            for tc in chunk.tool_calls:
+                                                started = assembler.add(tc)
+                                                if started is not None:
+                                                    stage = "ui"
+                                                    self._item_started(started[0], started[1], {})
+                                                    stage = "internal"
 
-                            stage = "llm"  # the next chunk comes from the provider
+                                        stage = "llm"  # the next chunk comes from the provider
+                        except ContextOverflow:
+                            self.facts.request_ended(admitted.epoch)
+                            raise
 
                         stage = "internal"
 
@@ -822,6 +857,9 @@ class ChatLoop:
                         raw_tool_calls_for_history = _expand_concatenated_tool_calls(
                             assembler.calls()
                         )
+                        if final_content or final_reasoning or raw_tool_calls_for_history:
+                            # The stream is closed and its request slot free.
+                            self.facts.request_ended(admitted.epoch)
                         # Identity is settled after the split and before anything is
                         # recorded or run (R9a).
                         assembler.settle_ids(raw_tool_calls_for_history)
@@ -923,6 +961,12 @@ class ChatLoop:
                                 "llm",
                             )
                             return
+
+                        # Published before the callbacks and the tools, which may read it. The
+                        # record is replaced whole: nothing of an earlier reply stays in it.
+                        self.facts.record_reply(
+                            admitted.epoch, reply_facts, admitted.reply_revision
+                        )
 
                         # 3. Process final response metadata and token counting (D4)
                         if usage_obj is None:
@@ -1681,6 +1725,16 @@ def _usage_is_usable(usage: object) -> bool:
         return False
     total = usage.get("total_tokens", 0)
     return isinstance(total, int) and not isinstance(total, bool) and total >= 0
+
+
+@contextlib.asynccontextmanager
+async def _closing(stream: Any) -> AsyncIterator[None]:
+    """Close a provider's stream on every exit; a plugin's iterator may have nothing to close."""
+    try:
+        yield
+    finally:
+        if (aclose := getattr(stream, "aclose", None)) is not None:
+            await aclose()
 
 
 def _cancel_count() -> int:

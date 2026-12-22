@@ -232,10 +232,11 @@ class AgentRunner:
             # parent's, is then the only thing that raises its count above what it was at entry.
             awaiting = asyncio.current_task()
             cancels_at_entry = awaiting.cancelling() if awaiting is not None else 0
-            turn = asyncio.ensure_future(chat_loop.run())
-            self._turn_task = turn
             try:
-                await asyncio.wait_for(turn, timeout=self._timeout)
+                async with chat_loop.session_facts(rt.config):
+                    turn = asyncio.ensure_future(chat_loop.run())
+                    self._turn_task = turn
+                    await asyncio.wait_for(turn, timeout=self._timeout)
             except asyncio.TimeoutError:
                 if not self._cancelled:
                     self._cancel_event.set()
