@@ -6,12 +6,14 @@ import copy
 import enum
 import math
 import random
-from contextlib import AbstractAsyncContextManager, aclosing, nullcontext
+from contextlib import AbstractAsyncContextManager, aclosing, asynccontextmanager, nullcontext
 from contextvars import ContextVar
 from dataclasses import dataclass, field
 from datetime import datetime, timezone
 from email.utils import parsedate_to_datetime
-from typing import Any, AsyncGenerator, Awaitable, Callable, Dict, Iterable, List, Optional
+from typing import (
+    Any, AsyncGenerator, AsyncIterator, Awaitable, Callable, Dict, Iterable, List, Optional,
+)
 
 from ayder_cli.context.facts import UNKNOWN_LIMITS, ContextOverflow, Limits
 from ayder_cli.log import get_logger
@@ -35,29 +37,48 @@ retry_notice: ContextVar[Optional[Callable[[str], None]]] = ContextVar(
 )
 
 
+async def nothing_to_recheck() -> None:
+    pass
+
+
 class RequestCheck:
     """Asked wherever a request may have lost whoever waits for it: before and after a retry is
-    told and waited for, and with True right before a driver gets the request, once there is a
-    slot for it. What ``ask`` raises ends the request here. ``ended`` tells it from an error of
-    the provider, which another attempt might not have."""
+    told and waited for, and with ``attempt`` right before a driver gets the request, once there
+    is a slot for it. What ``ask`` raises ends the request here. ``ended`` tells it from an error
+    of the provider, which another attempt might not have.
 
-    def __init__(self, ask: Callable[[bool], None]) -> None:
+    ``recheck`` is awaited before each attempt, for what takes time to find out. ``ask`` comes
+    after it, with True, and nothing comes between that and the driver.
+    """
+
+    def __init__(
+        self,
+        ask: Callable[[bool], None],
+        recheck: Callable[[], Awaitable[None]] = nothing_to_recheck,
+    ) -> None:
         self._ask = ask
+        self._recheck = recheck
         self.ended = False
 
-    def __call__(self, going: bool) -> None:
+    def __call__(self) -> None:
         self.ended = True
-        self._ask(going)
+        self._ask(False)
+        self.ended = False
+
+    async def attempt(self) -> None:
+        self.ended = True
+        await self._recheck()
+        self._ask(True)
         self.ended = False
 
 
 request_check: ContextVar[Optional[RequestCheck]] = ContextVar("ayder_request_check", default=None)
 
 
-def _check(going: bool = False) -> None:
+def _check() -> None:
     check = request_check.get()
     if check is not None:
-        check(going)
+        check()
 
 
 class RetryVerdict(enum.Enum):
@@ -429,7 +450,8 @@ class RetryingProvider(PreparedDriver, AIProvider):
         guard: the driver may have to wait for the model's limits."""
         return await prepared_provider(self._inner, model, self.limits, options)
 
-    def _attempt(
+    @asynccontextmanager
+    async def _attempt(
         self,
         driver: Any,
         messages: List[Dict[str, Any]],
@@ -437,18 +459,21 @@ class RetryingProvider(PreparedDriver, AIProvider):
         tools: Optional[List[Dict[str, Any]]],
         options: Optional[Dict[str, Any]],
         verbose: bool,
-    ) -> AbstractAsyncContextManager[AsyncGenerator[NormalizedStreamChunk, None]]:
+    ) -> AsyncIterator[AsyncGenerator[NormalizedStreamChunk, None]]:
         """One request's guarded stream. Leaving the block closes it at once, the driver's
         own stream included, so a slot held around the block is free only after that."""
-        _check(going=not isinstance(driver, RetryingProvider))  # that one says so itself
-        return aclosing(
-            _stall_guarded(
-                driver.stream_with_tools(
-                    messages, model, tools=tools, options=options, verbose=verbose
-                ),
-                self._request_timeout,
-            )
+        if isinstance(driver, RetryingProvider):  # that one asks before each attempt of its own
+            _check()
+        elif check := request_check.get():
+            await check.attempt()
+        stream = _stall_guarded(
+            driver.stream_with_tools(
+                messages, model, tools=tools, options=options, verbose=verbose
+            ),
+            self._request_timeout,
         )
+        async with aclosing(stream):
+            yield stream
 
     async def chat(self, *args, **kwargs) -> NormalizedStreamChunk:
         # As the interface has them: messages, model, tools, options.

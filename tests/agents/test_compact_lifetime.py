@@ -12,13 +12,14 @@ from __future__ import annotations
 import asyncio
 import shutil
 import threading
-from contextlib import aclosing
+from contextlib import AsyncExitStack, aclosing
 
 import pytest
 
 from ayder_cli.providers import provider_orchestrator
 from ayder_cli.providers.base import PreparedDriver, rendered_chars
 from ayder_cli.providers.facts_session import request_limits
+from ayder_cli.providers.retry import RetryConfig, RetryingProvider
 from ayder_cli.context.facts import Limits
 from tests.agents.test_idle_compact import (
     LONG,
@@ -32,7 +33,8 @@ from tests.agents.test_idle_compact import (
 )
 from tests.agents.test_integration import KEPT, HoldCancellation, collect, kept_call, role
 from tests.agents.test_worktree_isolation import _init_repo, needs_git
-from tests.loops.turn_fakes import PARK_TIMEOUT, Late, LimitedProvider, Stall, chunk
+from tests.loops.turn_fakes import PARK_TIMEOUT, Late, LimitedProvider, Pool, Stall, chunk
+
 
 def window(tokens):
     return Limits(tokens, None, None, {"window": "model list"})
@@ -437,4 +439,51 @@ async def test_a_checkout_lost_meanwhile(tmp_path, monkeypatch, during):
     shutil.move(aside, checkout)
     local.lookup = None
     assert set(await compact(registry, key=key)) == {"contexts"}
+    await registry.clear_session()
+
+
+@needs_git
+@pytest.mark.asyncio
+@pytest.mark.parametrize("parked", ["slot", "backoff"])
+async def test_a_checkout_lost_before_an_attempt(tmp_path, monkeypatch, parked):
+    """Baseline regression (R9): the folder goes while the summary request waits for the profile's
+    only slot, or for its second attempt after the connection was lost. The provider gets no
+    request after that, and the slot is free again."""
+    slots, pause = Pool(), Stall()
+
+    async def back_off(_seconds):
+        pause.entered.set()
+        await pause.release.wait()
+
+    server = LimitedProvider(
+        [chunk("an answer")], limits=LARGE,
+        summaries=([ConnectionError("connection lost")],) if parked == "backoff" else (),
+    )
+    local = RetryingProvider(
+        server, RetryConfig(retry_on_names=("ConnectionError",)), sleep=back_off, slots=slots
+    )
+    _, registry, request = staffed(tmp_path, monkeypatch, local)
+    _init_repo(tmp_path / "project")
+    key = await kept_call(request, "x" * 20_000, branch_name="agent/x")
+    await collect(request, 1, "an answer")
+    checkout, aside = registry._contexts[key].checkout.path, tmp_path / "aside"
+    loop = main_loop(registry, name="a")
+    async with AsyncExitStack() as others:
+        if parked == "slot":
+            await others.enter_async_context(slots.hold())
+        turn = asyncio.create_task(loop.run())
+        try:
+            await until_set(slots.parked if parked == "slot" else pause.entered, turn)
+            shutil.move(checkout, aside)
+        finally:
+            pause.release.set()
+    await turn
+    reply, attempts = told(loop), server.kinds.count("summary")
+    assert attempts == (parked == "backoff"), reply
+    assert snapshot(registry, key).covered == 0 and slots.in_use == 0
+    assert "missing directory" in reply["failures"][key] and "agent/x" in reply["failures"][key]
+
+    shutil.move(aside, checkout)
+    assert set(await compact(registry, key=key)) == {"contexts"}
+    assert server.kinds.count("summary") == attempts + 1
     await registry.clear_session()

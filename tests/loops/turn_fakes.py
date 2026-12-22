@@ -22,6 +22,7 @@ from typing import Any, Awaitable, Callable
 
 from ayder_cli.context.facts import UNKNOWN_LIMITS, ContextOverflow, Limits, Usage
 from ayder_cli.loops.chat_loop import ChatLoop, ChatLoopConfig
+from ayder_cli.providers.request_slots import RequestSlots
 from ayder_cli.providers.base import (
     NormalizedStreamChunk,
     ToolCallDef,
@@ -89,6 +90,19 @@ class Late(asyncio.Event):
             return await super().wait()
         except asyncio.CancelledError:
             return await super().wait()
+
+
+class Pool(RequestSlots):
+    """A pool of one slot. ``parked`` is set when a request finds it taken and waits."""
+
+    def __init__(self) -> None:
+        super().__init__(1)
+        self.parked = asyncio.Event()
+
+    def hold(self, limit_from=None):
+        if self.in_use:
+            self.parked.set()
+        return super().hold(limit_from)
 
 
 class ScriptedProvider:

@@ -30,7 +30,12 @@ from ayder_cli.providers.base import (
     provider_request_chars,
 )
 from ayder_cli.providers.facts_session import FactsSession
-from ayder_cli.providers.retry import RequestCheck, RetryingProvider, request_check
+from ayder_cli.providers.retry import (
+    RequestCheck,
+    RetryingProvider,
+    nothing_to_recheck,
+    request_check,
+)
 
 
 def _started[T](work: Coroutine[Any, Any, T], context: Context | None = None) -> asyncio.Task[T]:
@@ -92,12 +97,13 @@ class Target:
         *,
         wanted: Callable[[], bool] = lambda: True,
         sent: Callable[[], None] = lambda: None,
+        recheck: Callable[[], Awaitable[None]] = nothing_to_recheck,
         verbose: bool = False,
     ) -> AsyncGenerator[NormalizedStreamChunk, None]:
         """The reply to ``view``. ``wanted`` is asked before each attempt, and again right before
         the driver gets the request: if it says no, nothing goes out and the stream is empty.
-        ``sent`` is called once, as the driver first gets it. A plugin's own wrapper counts as
-        the driver."""
+        ``recheck`` is awaited before that last one. ``sent`` is called once, as the driver first
+        gets the request. A plugin's own wrapper counts as the driver."""
         caller = asyncio.current_task()
         if caller and caller.cancelling():
             await asyncio.sleep(0)  # one that came while the request was made arrives here
@@ -115,10 +121,12 @@ class Target:
                 out = True
                 sent()
 
+        checking = RequestCheck(check, recheck)
+
         async def read() -> None:
             try:
-                if not isinstance(self.provider, RetryingProvider):  # that one says so itself
-                    check(True)
+                if not isinstance(self.provider, RetryingProvider):  # that one asks itself
+                    await checking.attempt()
                 stream = self.provider.stream_with_tools(
                     view, self.model, tools=self.tools, options=self.options, verbose=verbose
                 )
@@ -132,7 +140,7 @@ class Target:
                 given.put_nowait(None)
 
         context = copy_context()
-        context.run(request_check.set, RequestCheck(check))
+        context.run(request_check.set, checking)
         reading = _started(read(), context)
         cancelled = False
         try:
@@ -172,10 +180,6 @@ class Allowance:
         self.made += 1
 
 
-async def _nothing_else() -> None:
-    pass
-
-
 class ContextRuntime:
     """One conversation and the model in use. ``target`` is asked for every request and every
     length, so that a switch or another set of tools counts from then on. ``tell`` gets the lines
@@ -203,9 +207,9 @@ class ContextRuntime:
         self.changing = threading.Lock()
         # Called when a compaction, a switch, a refusal or a lookup may have changed the figures.
         self.changed: Callable[[], object] = lambda: None
-        # Awaited after each wait, before ``stopped`` is asked again: whether what the conversation
-        # needs beside its model is still there.
-        self.recheck: Callable[[], Awaitable[None]] = _nothing_else
+        # Awaited after each wait and before each attempt at a summary, and ``stopped`` is asked
+        # after it: whether what the conversation needs beside its model is still there.
+        self.recheck: Callable[[], Awaitable[None]] = nothing_to_recheck
         facts.published = lambda: self.changed()
         self.allowance = Allowance()
         self.summarizing = False  # the model is writing a summary, or was just asked for one
@@ -279,8 +283,9 @@ class ContextRuntime:
         try:
             with self.facts.bound():
                 target = await self.target().ready()
-                await self.recheck()
-                stream = target.stream(request, wanted=wanted, sent=self.allowance.charge)
+                stream = target.stream(
+                    request, wanted=wanted, sent=self.allowance.charge, recheck=self.recheck
+                )
                 async with closing(stream):
                     async for chunk in stream:
                         text += chunk.content

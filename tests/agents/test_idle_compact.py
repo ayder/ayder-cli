@@ -13,6 +13,7 @@ import json
 import os
 import re
 import shutil
+from contextlib import AsyncExitStack, contextmanager
 from pathlib import Path
 from unittest.mock import MagicMock
 
@@ -27,6 +28,7 @@ from ayder_cli.core.config import load_config
 from ayder_cli.core.result import ToolError
 from ayder_cli.providers import provider_orchestrator
 from ayder_cli.providers.base import rendered_chars
+from ayder_cli.providers.retry import RetryConfig, RetryingProvider
 from ayder_cli.tools.registry import create_default_registry
 from tests.agents.test_integration import (
     KEPT,
@@ -46,6 +48,7 @@ from tests.agents.test_worktree_isolation import _git, _init_repo, needs_git
 from tests.loops.turn_fakes import (
     PARK_TIMEOUT,
     LimitedProvider,
+    Pool,
     ScriptedProvider,
     Stall,
     chunk,
@@ -488,19 +491,10 @@ async def test_agent_checkout_required(tmp_path, monkeypatch, lost):
         assert not Path(path).exists()
 
 
-@needs_git
-@pytest.mark.asyncio
-async def test_cleared_while_git_checks_the_checkout(tmp_path, monkeypatch):
-    """Baseline regression (R9): the session lets go of the branch while git still looks at it.
-    Nothing is built or sent then, and the checkout goes only after git is done with it."""
-    local = LimitedProvider([chunk("an answer")])
-    _, registry, request = staffed(tmp_path, monkeypatch, local)
-    repo = tmp_path / "project"
-    _init_repo(repo)
-    key = await kept_call(request, LONG, branch_name="agent/x")
-    await collect(request, 1, "an answer")
-    checkout = Path(registry._contexts[key].checkout.path)
-
+@pytest.fixture
+def held_git(tmp_path, monkeypatch):
+    """Git whose look at the checkouts waits inside the block, until the block is over. The block
+    gets the event that says that one waits."""
     asked, answer = tmp_path / "asked", tmp_path / "answer"
     for pipe in (asked, answer):
         os.mkfifo(pipe)
@@ -511,25 +505,74 @@ async def test_cleared_while_git_checks_the_checkout(tmp_path, monkeypatch):
         f'exec "{shutil.which("git")}" "$@"\n'
     )
     wrapper.chmod(0o755)
-    loop, checking = asyncio.get_running_loop(), asyncio.Event()
-    with asked.open("r+b", buffering=0) as reader, answer.open("r+b", buffering=0) as writer:
+
+    @contextmanager
+    def held():
+        loop, checking = asyncio.get_running_loop(), asyncio.Event()
         loop.add_reader(reader, checking.set)
-        monkeypatch.setenv("PATH", f"{wrapper.parent}{os.pathsep}{os.environ['PATH']}")
-        turn = asyncio.create_task(compact(registry))
-        clearing = None
         try:
-            await until_set(checking, turn)
-            clearing = asyncio.create_task(registry.clear_session())
-            await asyncio.sleep(0)
-            assert not clearing.done() and checkout.is_dir()
+            with monkeypatch.context() as patched:
+                patched.setenv("PATH", f"{wrapper.parent}{os.pathsep}{os.environ['PATH']}")
+                yield checking
         finally:
             loop.remove_reader(reader)
-            monkeypatch.undo()
             writer.write(b"go on\n")
-            if clearing:
-                assert await clearing is None
+
+    with asked.open("r+b", buffering=0) as reader, answer.open("r+b", buffering=0) as writer:
+        yield held
+
+
+@needs_git
+@pytest.mark.asyncio
+async def test_cleared_while_git_checks_the_checkout(tmp_path, monkeypatch, held_git):
+    """Baseline regression (R9): the session lets go of the branch while git still looks at it.
+    Nothing is built or sent then, and the checkout goes only after git is done with it."""
+    local = LimitedProvider([chunk("an answer")])
+    _, registry, request = staffed(tmp_path, monkeypatch, local)
+    repo = tmp_path / "project"
+    _init_repo(repo)
+    key = await kept_call(request, LONG, branch_name="agent/x")
+    await collect(request, 1, "an answer")
+    checkout = Path(registry._contexts[key].checkout.path)
+
+    with held_git() as checking:
+        turn = asyncio.create_task(compact(registry))
+        await until_set(checking, turn)
+        clearing = asyncio.create_task(registry.clear_session())
+        await asyncio.sleep(0)
+        assert not clearing.done() and checkout.is_dir()
+    assert await clearing is None
     assert "interrupted" in (await turn)["refused"]
     assert local.kinds == ["request"] and not checkout.exists() and not registry._contexts
+
+
+@needs_git
+@pytest.mark.asyncio
+async def test_cancelled_while_git_checks_before_an_attempt(tmp_path, monkeypatch, held_git):
+    """Baseline regression (R9, A43): the summary request has its slot, and git looks at the
+    checkout once more. The turn ends when git is done with it, the slot is free then, and the
+    provider got nothing."""
+    slots = Pool()
+    server = LimitedProvider([chunk("an answer")])
+    local = RetryingProvider(server, RetryConfig(), slots=slots)
+    _, registry, request = staffed(tmp_path, monkeypatch, local)
+    _init_repo(tmp_path / "project")
+    key = await kept_call(request, LONG, branch_name="agent/x")
+    await collect(request, 1, "an answer")
+    async with AsyncExitStack() as others:
+        await others.enter_async_context(slots.hold())
+        turn = asyncio.create_task(compact(registry))
+        await until_set(slots.parked, turn)
+        with held_git() as checking:
+            await others.aclose()
+            await until_set(checking, turn)
+            assert (server.kinds, slots.in_use) == (["request"], 1)
+            turn.cancel()
+    with pytest.raises(asyncio.CancelledError):
+        await turn
+    assert (server.kinds, slots.in_use, snapshot(registry, key).covered) == (["request"], 0, 0)
+    assert set(await compact(registry)) == {"contexts"}
+    await registry.clear_session()
 
 
 # -- One at a time -------------------------------------------------------------------------------
