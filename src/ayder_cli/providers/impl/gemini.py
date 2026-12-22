@@ -116,6 +116,24 @@ class GeminiProvider(AIProvider):
         system_prompt, contents = self._convert_messages(messages)
         return rendered_chars(contents, self._convert_tools(tools or []), system_prompt)
 
+    def _request_config(
+        self,
+        system_prompt: str,
+        tools: Optional[List[Dict[str, Any]]],
+        options: Optional[Dict[str, Any]],
+    ) -> Any:
+        """Everything a request holds beside its messages."""
+        from google.genai.types import GenerateContentConfig
+
+        gen_config = GenerateContentConfig()
+        if system_prompt:
+            gen_config.system_instruction = system_prompt
+        if tools:
+            gen_config.tools = self._convert_tools(tools)  # type: ignore[assignment]
+        if cap := (options or {}).get("max_output_tokens"):
+            gen_config.max_output_tokens = cap
+        return gen_config
+
     async def chat(
         self,
         messages: List[Dict[str, Any]],
@@ -125,13 +143,7 @@ class GeminiProvider(AIProvider):
         verbose: bool = False,
     ) -> NormalizedStreamChunk:
         system_prompt, gemini_messages = self._convert_messages(messages)
-        
-        from google.genai.types import GenerateContentConfig
-        gen_config = GenerateContentConfig()
-        if system_prompt:
-            gen_config.system_instruction = system_prompt
-        if tools:
-            gen_config.tools = self._convert_tools(tools)  # type: ignore[assignment]
+        gen_config = self._request_config(system_prompt, tools, options)
 
         from google.genai.errors import ClientError
 
@@ -191,19 +203,7 @@ class GeminiProvider(AIProvider):
     ) -> AsyncGenerator[NormalizedStreamChunk, None]:
         
         system_prompt, gemini_messages = self._convert_messages(messages)
-        
-        # Build configuration object
-        from google.genai.types import GenerateContentConfig
-        
-        gen_config = GenerateContentConfig()
-        if system_prompt:
-            gen_config.system_instruction = system_prompt
-            
-        if tools:
-            gen_config.tools = self._convert_tools(tools)  # type: ignore[assignment]
-
-        if options and getattr(self.config, "max_output_tokens", None):
-            gen_config.max_output_tokens = self.config.max_output_tokens
+        gen_config = self._request_config(system_prompt, tools, options)
 
         if verbose:
             logger.debug("Gemini Stream Request: model={}, tools={}", model, len(tools) if tools else 0)

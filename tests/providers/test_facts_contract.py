@@ -133,7 +133,7 @@ def test_optional_facts_defaults(provider):
 
     messages, tools = copy.deepcopy(HISTORY), copy.deepcopy(TOOLS)
 
-    with_tools = provider_request_chars(provider, "m", messages, tools, {"num_ctx": 4096})
+    with_tools = provider_request_chars(provider, "m", messages, tools, {"max_context_tokens": 4096})
     without = provider_request_chars(provider, "m", messages)
 
     assert without == sum(_length(m) for m in HISTORY)

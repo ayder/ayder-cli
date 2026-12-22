@@ -381,21 +381,24 @@ class RetryingProvider(PreparedDriver, AIProvider):
         return provider_request_chars(self._inner, model, messages, tools, options)
 
     async def prepare(
-        self, model: str, lookup: Callable[[str], Awaitable[Limits]]
+        self,
+        model: str,
+        lookup: Callable[[str], Awaitable[Limits]],
+        options: Optional[Dict[str, Any]] = None,
     ) -> RetryingProvider:
         """This wrapper with its driver prepared, for a wrapper around it that is about to
         take a slot and start a timer of its own."""
-        driver = await prepared_provider(self._inner, model, lookup)
+        driver = await prepared_provider(self._inner, model, lookup, options)
         if driver is self._inner:
             return self
         ready = copy.copy(self)
         ready._inner = driver
         return ready
 
-    async def _prepared(self, model: str) -> Any:
+    async def _prepared(self, model: str, options: Optional[Dict[str, Any]]) -> Any:
         """The driver for one request and all its attempts. Outside the slot and the stall
         guard: the driver may have to wait for the model's limits."""
-        return await prepared_provider(self._inner, model, self.limits)
+        return await prepared_provider(self._inner, model, self.limits, options)
 
     def _attempt(
         self,
@@ -418,7 +421,11 @@ class RetryingProvider(PreparedDriver, AIProvider):
         )
 
     async def chat(self, *args, **kwargs) -> NormalizedStreamChunk:
-        driver = await self._prepared(args[1] if len(args) > 1 else kwargs["model"])
+        # As the interface has them: messages, model, tools, options.
+        driver = await self._prepared(
+            args[1] if len(args) > 1 else kwargs["model"],
+            args[3] if len(args) > 3 else kwargs.get("options"),
+        )
         async with self._hold():
             return await driver.chat(*args, **kwargs)
 
@@ -430,7 +437,7 @@ class RetryingProvider(PreparedDriver, AIProvider):
         options: Optional[Dict[str, Any]] = None,
         verbose: bool = False,
     ) -> AsyncGenerator[NormalizedStreamChunk, None]:
-        driver = await self._prepared(model)
+        driver = await self._prepared(model, options)
         if not self._retry.enabled:
             async with (
                 self._hold(),

@@ -1,6 +1,13 @@
 import tomllib
 from pathlib import Path
-from pydantic import BaseModel, ConfigDict, Field, field_validator, model_validator
+from pydantic import (
+    BaseModel,
+    ConfigDict,
+    Field,
+    ValidationInfo,
+    field_validator,
+    model_validator,
+)
 from typing import Any, Callable, Dict, Literal
 
 from ayder_cli.core.reasoning import ReasoningEffort, ThinkOption, validate_effort
@@ -110,7 +117,6 @@ driver = "openai"
 base_url = "{openai_base_url}"
 api_key = "{openai_api_key}"
 model = "{openai_model}"
-num_ctx = {openai_num_ctx}
 # Use the model default unless an explicit effort is selected.
 reasoning_effort = "default"
 
@@ -118,13 +124,11 @@ reasoning_effort = "default"
 driver = "anthropic"
 api_key = "{anthropic_api_key}"
 model = "{anthropic_model}"
-num_ctx = {anthropic_num_ctx}
 
 [llm.gemini]
 driver = "google"
 api_key = "{gemini_api_key}"
 model = "{gemini_model}"
-num_ctx = {gemini_num_ctx}
 
 # Ollama profile example:
 # [llm.ollama]
@@ -261,6 +265,7 @@ class Config(BaseModel):
     base_url: str | None = Field(default="http://localhost:11434/v1")
     api_key: str = Field(default="ollama")
     model: str = Field(default="qwen3-coder:latest")
+    # For the old context managers only, until they are gone. No file sets it.
     num_ctx: int = Field(default=65536)
     editor: str = Field(default="vim")
     # Default to the terminal-respecting ayder layout (ANSI passthrough) so a
@@ -287,9 +292,10 @@ class Config(BaseModel):
     max_background_processes: int = Field(default=5)
     # Local Unix-socket inbox that accepts prompts from peer processes.
     messaging_enabled: bool = Field(default=True)
-    # The anthropic driver ignores this default: without an explicit value it uses
-    # the model's own maximum.
-    max_output_tokens: int = Field(default=32768)
+    # The user's caps on the model's context and on one reply. Unset: the provider's
+    # own. A profile or an agent sets either; [app] may hold a default for the reply's.
+    max_context_tokens: int | None = Field(default=None)
+    max_output_tokens: int | None = Field(default=None)
     # 0 = unlimited: let the context manager's token budget + compaction be the
     # bound. The old fixed 30 predates large-context models and thrashes a tiny
     # history window on a big context.
@@ -339,7 +345,11 @@ class Config(BaseModel):
         app_section = data.get("app")
         if isinstance(app_section, dict):
             new_data.pop("app", None)
-            new_data.update(app_section)
+            # num_ctx is no longer read, and a context cap belongs to one profile.
+            new_data.update({
+                key: value for key, value in app_section.items()
+                if key not in ("num_ctx", "max_context_tokens")
+            })
 
         # [ui] section: 'theme' (layout) and 'palette' (App.theme) map to fields.
         ui_section = data.get("ui")
@@ -377,6 +387,7 @@ class Config(BaseModel):
                     )
             if isinstance(profile, dict):
                 profile = dict(profile)
+                profile.pop("num_ctx", None)
                 if "skills" in profile:
                     # Kept apart from [app]'s value so agents can tell a
                     # provider's setting from the session's (spec 4.10).
@@ -450,11 +461,11 @@ class Config(BaseModel):
             raise ValueError("max_background_processes must be between 1 and 20")
         return v
 
-    @field_validator("max_output_tokens")
+    @field_validator("max_context_tokens", "max_output_tokens")
     @classmethod
-    def validate_max_output_tokens(cls, v: int) -> int:
-        if v <= 0:
-            raise ValueError("max_output_tokens must be positive")
+    def validate_cap(cls, v: int | None, info: ValidationInfo) -> int | None:
+        if v is not None and v <= 0:
+            raise ValueError(f"{info.field_name} must be positive")
         return v
 
     @field_validator("max_history_messages")

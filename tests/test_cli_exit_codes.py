@@ -51,7 +51,7 @@ def _runtime(provider) -> MagicMock:
     rt.config.max_concurrent_agents = 5
     rt.config.model = "m"
     rt.config.provider = "ollama"
-    rt.config.num_ctx = 4096
+    rt.config.max_context_tokens = None
     rt.config.max_output_tokens = 2048
     rt.config.stop_sequences = []
     rt.config.verbose = False

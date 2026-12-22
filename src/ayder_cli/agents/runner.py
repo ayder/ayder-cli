@@ -203,7 +203,7 @@ class AgentRunner:
             loop_config = ChatLoopConfig(
                 model=rt.config.model,
                 provider=rt.config.provider,
-                num_ctx=rt.config.num_ctx,
+                max_context_tokens=rt.config.max_context_tokens,
                 max_output_tokens=rt.config.max_output_tokens,
                 stop_sequences=list(rt.config.stop_sequences) if rt.config.stop_sequences else [],
                 permissions=self._permissions,

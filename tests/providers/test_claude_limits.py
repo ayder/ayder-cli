@@ -1,7 +1,7 @@
 """Claude's reply cap: the one the user set, or else the model's maximum (Context 1, step 9, R1–R2).
 
-The API requires a cap in every request. Without one in the settings the driver waits for the
-limits lookup, before the request takes a slot or starts a timer, and never makes a figure up.
+The API requires a cap in every request. Without one in the request's options the driver waits for
+the limits lookup, before the request takes a slot or starts a timer, and never makes a figure up.
 
 Environment: local-faked. Layer: unit.
 """
@@ -39,8 +39,8 @@ from tests.providers.llm_http_fakes import (
 )
 
 both_modes = pytest.mark.parametrize("mode", MODES)
-# A cap that another profile left on the request's options.
-STALE = {"max_output_tokens": 1234, "num_ctx": 4096}
+# A profile's options without a reply cap.
+UNCAPPED = {"max_context_tokens": 4096, "stop_sequences": ["END"]}
 
 
 class HeldModels:
@@ -114,7 +114,7 @@ async def test_omitted_cap_waits_outside_slot(monkeypatch, mode, wiring):
     async def look():
         return list(trace), slots.in_use
 
-    out, while_held = await run_between(collect(provider, mode, options=STALE), models, look())
+    out, while_held = await run_between(collect(provider, mode, options=UNCAPPED), models, look())
 
     # The wrapped lookup has the one timer that bounds it; the request has none yet.
     lookup = ["lookup"] if wiring == "direct" else ["timer", "lookup"]
@@ -158,7 +158,7 @@ async def test_unknown_cap_prevents_send(loguru_caplog, mode, answer, wrapped):
     if wrapped:
         provider = wrap(provider, request_timeout_seconds=0.01)
 
-    out = await collect(provider, mode, options=STALE)
+    out = await collect(provider, mode, options=UNCAPPED)
 
     assert "Set max_output_tokens" in str(out.error)
     assert (len(server.lookups), server.chats) == (1, [])
@@ -240,8 +240,14 @@ async def test_real_cap_sources(tmp_path, monkeypatch):
                     parent_config=config, project_ctx=ProjectContext(tmp_path),
                     process_manager=MagicMock(), permissions={"r"},
                 )
+        # The loop leaves an unset cap out of the request's options.
+        cap = runtime.config.max_output_tokens
         out, _ = await run_between(
-            collect(runtime.llm_provider, "stream"), models, asyncio.sleep(0)
+            collect(
+                runtime.llm_provider, "stream",
+                options={} if cap is None else {"max_output_tokens": cap},
+            ),
+            models, asyncio.sleep(0),
         )
         assert out.error is None
         return _caps(server), len(server.lookups)

@@ -39,7 +39,7 @@ def _text(text: str) -> types.Part:
 
 def _provider(*stream_responses: types.GenerateContentResponse) -> GeminiProvider:
     provider = GeminiProvider.__new__(GeminiProvider)
-    provider.config = SimpleNamespace(max_output_tokens=1024)
+    provider.config = SimpleNamespace()
     provider.interaction_sink = None
 
     async def generate_content_stream(**kwargs):

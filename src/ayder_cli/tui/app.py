@@ -517,10 +517,7 @@ class AyderApp(App):
         self._activity_timer: Timer | None = None
 
         # Create chat loop
-        num_ctx = self.config.num_ctx
         self._callbacks = AppCallbacks(self)
-        max_output_tokens = self.config.max_output_tokens
-        stop_sequences = list(self.config.stop_sequences)
         self.chat_loop = ChatLoop(
             llm=self.llm,
             registry=self.registry,
@@ -528,9 +525,9 @@ class AyderApp(App):
             config=ChatLoopConfig(
                 model=self.model,
                 provider=self.config.provider,
-                num_ctx=num_ctx,
-                max_output_tokens=max_output_tokens,
-                stop_sequences=stop_sequences,
+                max_context_tokens=self.config.max_context_tokens,
+                max_output_tokens=self.config.max_output_tokens,
+                stop_sequences=list(self.config.stop_sequences),
                 permissions=self.permissions,
                 tool_tags=rt.tool_tags,
                 max_history=self.config.max_history_messages,

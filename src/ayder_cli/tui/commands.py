@@ -139,8 +139,11 @@ def _apply_provider_switch(
 
         # Update model and UI
         app.model = new_config.model
-        app.chat_loop.config.model = new_config.model
-        app.chat_loop.config.num_ctx = new_config.num_ctx
+        loop_config = app.chat_loop.config
+        loop_config.model = new_config.model
+        loop_config.max_context_tokens = new_config.max_context_tokens
+        loop_config.max_output_tokens = new_config.max_output_tokens
+        loop_config.stop_sequences = list(new_config.stop_sequences)
         app.chat_loop.switch_facts(new_config)
         app.update_system_prompt_model()
         app.refresh_commands()  # /quota is offered on evren only

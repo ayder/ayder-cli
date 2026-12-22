@@ -37,6 +37,12 @@ logger = get_logger("llm")
 ThinkOption = bool | Literal["low", "medium", "high"] | None
 
 _STOPS: Mapping[str, Stop] = {"stop": Stop.END, "length": Stop.LENGTH}
+# ayder's name of a request option, and the server's.
+_OPTIONS = {
+    "max_context_tokens": "num_ctx",
+    "max_output_tokens": "num_predict",
+    "stop_sequences": "stop",
+}
 
 # What the server says with ``shift`` off when the prompt leaves no room for a reply
 # (Ollama v0.40.25, llm/llama_server.go:2805). It names no figures.
@@ -142,7 +148,9 @@ class OllamaProvider(AIProvider):
         if driver is not None and driver.mode is not DriverMode.NATIVE:
             messages, tools = driver.predict_messages(messages, tools or []), None
         return self._body_chars(
-            self._chat_body(model, self._convert_messages(messages, warn=False), tools, None)
+            self._chat_body(
+                model, self._convert_messages(messages, warn=False), tools, None, options
+            )
         )
 
     async def chat(
@@ -322,11 +330,16 @@ class OllamaProvider(AIProvider):
         messages: list[dict[str, Any]],
         tools: list[dict[str, Any]] | None,
         think: ThinkOption,
+        options: dict[str, Any] | None,
     ) -> dict[str, Any]:
         """One attempt's request body, built by the SDK's request type.
 
-        The SDK's own chat() can send neither ``truncate`` nor ``shift``.
+        The SDK's own chat() can send neither ``truncate`` nor ``shift``. Without a cap the
+        server chooses the context itself.
         """
+        named = {
+            theirs: value for ours, theirs in _OPTIONS.items() if (value := (options or {}).get(ours))
+        }
         body = ChatRequest(
             model=model,
             messages=list(_copy_messages(messages)),
@@ -334,6 +347,7 @@ class OllamaProvider(AIProvider):
             stream=True,
             keep_alive=-1,
             think=think,
+            options=named or None,
         ).model_dump(exclude_none=True)
         # Neither drop the oldest messages of a prompt that is too long nor shift them out
         # while the reply is written: the server refuses, or stops the reply, instead.
@@ -413,13 +427,12 @@ class OllamaProvider(AIProvider):
         options: dict[str, Any] | None,
         think: ThinkOption,
     ) -> AsyncGenerator[NormalizedStreamChunk, None]:
-        # Let Ollama size the context window from the model itself (recent
-        # versions do this automatically); do not force num_ctx.
         body = self._chat_body(
             model,
             self._convert_messages(messages),
             self._convert_tools(tools) if tools else None,
             think,
+            options,
         )
         facts = RequestFacts(_STOPS, self._body_chars(body))
         reported = False
@@ -511,10 +524,10 @@ class OllamaProvider(AIProvider):
         options: dict[str, Any] | None,
         think: ThinkOption,
     ) -> AsyncGenerator[NormalizedStreamChunk, None]:
-        # Let Ollama size the context window from the model itself; do not
-        # force num_ctx.
         formatted_messages = driver.render_tools_into_messages(messages, tools or [])
-        body = self._chat_body(model, self._convert_messages(formatted_messages), None, think)
+        body = self._chat_body(
+            model, self._convert_messages(formatted_messages), None, think, options
+        )
         facts = RequestFacts(_STOPS, self._body_chars(body))
 
         raw_content = ""

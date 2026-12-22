@@ -287,7 +287,8 @@ class AIProvider(ABC):
             messages: The standard OpenAI-like conversation history.
             model: The target model name.
             tools: Optional internal tool schemas. The provider translates these if necessary.
-            options: Execution options (num_ctx, max_output_tokens, etc).
+            options: This request's caps and stop sequences: ``max_context_tokens``,
+                ``max_output_tokens``, ``stop_sequences``. One that is not set is not there.
             verbose: Whether to log low-level debugging info.
 
         Yields:
@@ -316,17 +317,26 @@ class PreparedDriver(ABC):
     """
 
     @abstractmethod
-    async def prepare(self, model: str, lookup: Callable[[str], Awaitable[Limits]]) -> AIProvider:
-        """The driver to send one request for ``model`` through. ``lookup`` asks for its limits."""
+    async def prepare(
+        self,
+        model: str,
+        lookup: Callable[[str], Awaitable[Limits]],
+        options: Optional[Dict[str, Any]] = None,
+    ) -> AIProvider:
+        """The driver to send one request for ``model`` through, with these ``options``.
+        ``lookup`` asks for the model's limits."""
 
 
 async def prepared_provider(
-    provider: Any, model: str, lookup: Callable[[str], Awaitable[Limits]]
+    provider: Any,
+    model: str,
+    lookup: Callable[[str], Awaitable[Limits]],
+    options: Optional[Dict[str, Any]] = None,
 ) -> Any:
     """``provider``, ready for one request for ``model``. This may wait, so a caller does it
     before the request takes a slot or starts a timer."""
     if isinstance(provider, PreparedDriver):
-        return await provider.prepare(model, lookup)
+        return await provider.prepare(model, lookup, options)
     return provider
 
 

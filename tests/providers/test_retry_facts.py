@@ -111,7 +111,7 @@ async def test_wrapper_forwards_driver_facts():
     inner = Reporting()
     slots = RequestSlots(1)
     wrapped = _wrap(inner, slots=slots)
-    request = ("served", [{"role": "user"}] * 3, [{"type": "function"}], {"num_ctx": 1})
+    request = ("served", [{"role": "user"}] * 3, [{"type": "function"}], {"max_output_tokens": 1})
 
     async with slots.hold():  # the only slot is taken: a lookup needs none
         limits = await provider_limits(wrapped, "served")

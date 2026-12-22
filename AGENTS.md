@@ -477,6 +477,15 @@ class TestFeature:
 
 `application/runtime_factory.py` provides `create_runtime()` — the single composition root used by both CLI and TUI. It assembles a `RuntimeComponents` dataclass containing: `config`, `llm_provider`, `process_manager`, `project_ctx`, `tool_registry`, `system_prompt`, `context_manager`, `environment_prompt`.
 
+### Context and Reply Caps
+
+Two optional settings of an `[llm.<name>]` profile, which an agent file's header can override:
+
+- `max_context_tokens`: the user's cap on the model's context. Ollama receives it as `num_ctx`.
+- `max_output_tokens`: the cap on one reply. `[app]` may hold a default for all profiles.
+
+Neither has a built-in value: an unset cap is left out of the request, and the provider's own limit applies. Claude's API requires a reply cap, so its driver then sends the model's reported maximum. A `num_ctx` in an old config or agent file is ignored.
+
 ### Pluggable Tool System
 
 ayder-cli features a **pluggable tool architecture** with dynamic auto-discovery:

@@ -62,7 +62,7 @@ class _FakeMessages:
 
 def _provider(*scripts) -> ClaudeProvider:
     provider = ClaudeProvider.__new__(ClaudeProvider)
-    provider.config = SimpleNamespace(max_output_tokens=1024)
+    provider.config = SimpleNamespace()
     provider.interaction_sink = None
     provider.client = SimpleNamespace(messages=_FakeMessages(scripts))
     return provider
@@ -103,7 +103,8 @@ def _json_delta(index: int, partial: str):
 async def _collect(provider):
     chunks = []
     async for chunk in provider.stream_with_tools(
-        [{"role": "user", "content": "hi"}], "claude-test", tools=[]
+        [{"role": "user", "content": "hi"}], "claude-test", tools=[],
+        options={"max_output_tokens": 1024},
     ):
         chunks.append(chunk)
     return chunks
@@ -183,7 +184,7 @@ def _run_loop(provider):
         llm=provider,
         registry=registry,
         messages=messages,
-        config=ChatLoopConfig(model="claude-test", provider="anthropic"),
+        config=ChatLoopConfig(model="claude-test", provider="anthropic", max_output_tokens=1024),
         callbacks=_Callbacks(),
         context_manager=_PassThroughContext(),
     )

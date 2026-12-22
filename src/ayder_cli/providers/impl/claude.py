@@ -23,7 +23,6 @@ from ayder_cli.providers.base import (
     length_refusals,
     rendered_chars,
     reported_int,
-    reported_limit,
     served_limits,
 )
 from ayder_cli.providers.facts_session import request_limits
@@ -111,21 +110,17 @@ class ClaudeProvider(PreparedDriver, AIProvider):
             anthropic_messages, self._convert_tools(tools or []), system_prompt
         )
 
-    def _configured_cap(self) -> Optional[int]:
-        """The reply cap the user set. The default that Config fills in is not one."""
-        name = "max_output_tokens"
-        if isinstance(self.config, Config) and name not in self.config.model_fields_set:
-            return None
-        return reported_limit(getattr(self.config, name, None)) or None
-
     async def prepare(
-        self, model: str, lookup: Callable[[str], Awaitable[Limits]]
+        self,
+        model: str,
+        lookup: Callable[[str], Awaitable[Limits]],
+        options: Optional[Dict[str, Any]] = None,
     ) -> "ClaudeProvider":
-        """This driver with the reply cap of one request, which the API requires: the configured
-        one, or else the model's maximum, which may still be on its way."""
+        """This driver with the reply cap of one request, which the API requires: the request's
+        own, or else the model's maximum, which may still be on its way."""
         if self._reply_cap is not None:
             return self
-        cap = self._configured_cap()
+        cap = (options or {}).get("max_output_tokens")
         if cap is None:
             cap = (await request_limits(self, model, lookup)).max_output
         if cap is None or cap <= 0:  # a reported 0 is a figure, but no request can use it
@@ -181,7 +176,7 @@ class ClaudeProvider(PreparedDriver, AIProvider):
         from anthropic import APIStatusError
 
         # The retry wrapper has done this already, outside its slot and timer.
-        ready = await self.prepare(model, self.limits)
+        ready = await self.prepare(model, self.limits, options)
         system_prompt, anthropic_messages = self._convert_messages(messages)
         
         kwargs: Dict[str, Any] = {

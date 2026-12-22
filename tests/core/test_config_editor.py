@@ -273,9 +273,7 @@ def test_upsert_rejects_names_that_are_not_bare_keys(config_path, name):
 def test_validate_returns_the_profile_config(config_path):
     cfg = editor.validate(editor.load_document(), active="cloud")
 
-    assert (cfg.provider, cfg.driver, cfg.model, cfg.num_ctx) == (
-        "cloud", "openai", "big-model", 131072,
-    )
+    assert (cfg.provider, cfg.driver, cfg.model) == ("cloud", "openai", "big-model")
 
 
 def test_validate_reports_field_errors_without_input_values(config_path):

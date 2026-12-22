@@ -13,7 +13,6 @@ EVREN_PROFILE = {
     "base_url": "https://evren-llmapi.ssyz.org.tr/v1",
     "api_key": "",
     "model": "deepseek-v4-flash",
-    "num_ctx": 131072,
 }
 
 

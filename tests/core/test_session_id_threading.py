@@ -138,7 +138,7 @@ def test_session_id_and_run_id_are_appended_last():
         if param.kind == inspect.Parameter.POSITIONAL_OR_KEYWORD
     ]
     assert positional == [
-        "model", "provider", "num_ctx", "max_output_tokens", "stop_sequences",
+        "model", "provider", "max_context_tokens", "max_output_tokens", "stop_sequences",
         "permissions", "tool_tags", "max_history", "max_iterations", "verbose",
         "pre_iteration_hook", "session_id", "run_id",
     ]

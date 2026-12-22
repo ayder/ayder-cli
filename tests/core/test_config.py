@@ -161,7 +161,7 @@ class TestLoadConfigFirstRun:
         assert 'base_url = "http://localhost:11434/v1"' in content
         assert 'api_key = "ollama"' in content
         assert 'model = "qwen3-coder:latest"' in content
-        assert "num_ctx = 65536" in content
+        assert "num_ctx" not in content
         # Verify anthropic section values
         assert 'model = "claude-sonnet-5-5"' in content
         # Verify gemini section values

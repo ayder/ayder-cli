@@ -9,6 +9,7 @@ import tomlkit
 from pydantic import (
     BaseModel,
     ConfigDict,
+    Field,
     ValidationError,
     field_validator,
     model_validator,
@@ -76,9 +77,10 @@ class AgentDefinition(BaseModel):
     tools: list[str] | None = None
     deny_tools: list[str] | None = None
     context: Literal["temp", "preserved"] = "temp"
-    num_ctx: int | None = None
+    # Caps on the context and on one reply; None: the provider profile's.
+    max_context_tokens: int | None = Field(default=None, gt=0)
     temperature: float | None = None
-    max_output_tokens: int | None = None
+    max_output_tokens: int | None = Field(default=None, gt=0)
     # LLM calls per run before the loop stops; None or 0 = unlimited. [app] is not inherited.
     max_iterations: int | None = None
     think: ThinkOption = None
@@ -102,7 +104,7 @@ class AgentDefinition(BaseModel):
             if key in CONNECTION_KEYS:
                 raise ValueError(f"{filename}: {key} belongs in a provider profile")
             if key in {"name", "system_prompt"} or (
-                key not in cls.model_fields and key != "thinking"
+                key not in cls.model_fields and key not in {"thinking", "num_ctx"}
             ):
                 raise ValueError(f"{filename}: unknown header key {key}")
         return cls.from_fields(filename, name=name, system_prompt=body, **header)
@@ -160,10 +162,12 @@ class AgentDefinition(BaseModel):
     @model_validator(mode="before")
     @classmethod
     def _coerce_aliases(cls, data: Any) -> Any:
-        """Accept ``thinking`` as an alias for ``think`` and coerce numeric strings."""
+        """Accept ``thinking`` as an alias for ``think``, drop the retired ``num_ctx`` and
+        coerce numeric strings."""
         if not isinstance(data, dict):
             return data
         new_data = dict(data)
+        new_data.pop("num_ctx", None)
         if "thinking" in new_data and "think" not in new_data:
             new_data["think"] = new_data.pop("thinking")
         for key in ("temperature",):
@@ -173,7 +177,7 @@ class AgentDefinition(BaseModel):
                     new_data[key] = float(val)
                 except ValueError:
                     pass
-        for key in ("num_ctx", "max_output_tokens", "max_iterations"):
+        for key in ("max_context_tokens", "max_output_tokens", "max_iterations"):
             val = new_data.get(key)
             if isinstance(val, str) and val.strip():
                 try:
@@ -187,7 +191,7 @@ class AgentDefinition(BaseModel):
         out: dict[str, Any] = {}
         for field in (
             "model",
-            "num_ctx",
+            "max_context_tokens",
             "temperature",
             "max_output_tokens",
             "think",

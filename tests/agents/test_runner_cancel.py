@@ -58,7 +58,7 @@ def _runtime(provider, registry=None):
     rt = MagicMock()
     rt.system_prompt = "sys"
     rt.config = MagicMock(
-        model="m", provider="p", num_ctx=1, max_output_tokens=1,
+        model="m", provider="p", max_context_tokens=1, max_output_tokens=1,
         stop_sequences=[], tool_tags=None, max_history_messages=30,
     )
     rt.llm_provider = provider

@@ -53,8 +53,8 @@ class ChatLoopConfig:
 
     model: str = "qwen3-coder:latest"
     provider: str = "ollama"  # Needed for provider initialization
-    num_ctx: int = 65536
-    max_output_tokens: int = 32768
+    max_context_tokens: int | None = None  # the user's caps; None: the provider's own
+    max_output_tokens: int | None = None
     stop_sequences: list = field(default_factory=list)
     permissions: set = field(default_factory=lambda: {"r"})
     tool_tags: frozenset | None = field(
@@ -440,6 +440,15 @@ class ChatLoop:
 
     # -- events --------------------------------------------------------------
 
+    def _request_options(self) -> dict[str, Any]:
+        """The profile's caps and stop sequences for one request; an unset one is left out."""
+        named = {
+            "max_context_tokens": self.config.max_context_tokens,
+            "max_output_tokens": self.config.max_output_tokens,
+            "stop_sequences": list(self.config.stop_sequences or ()),
+        }
+        return {name: value for name, value in named.items() if value}
+
     def _correlation(self) -> dict[str, Any]:
         """The correlation envelope every event from this loop carries.
 
@@ -796,21 +805,13 @@ class ChatLoop:
                         raw_tool_calls_for_history: list[dict] = []
                         assembler = _ToolCallAssembler(self._ui_keys)
 
-                        options: dict[str, Any] = {}
-                        if getattr(self.config, "num_ctx", None):
-                            options["num_ctx"] = self.config.num_ctx
-                        if getattr(self.config, "max_output_tokens", None):
-                            options["max_output_tokens"] = self.config.max_output_tokens
-                        if getattr(self.config, "stop_sequences", None):
-                            options["stop_sequences"] = self.config.stop_sequences
-
                         stage = "llm"
                         admitted, reply_facts = self.facts.snapshot, None
                         async_stream = self.llm.stream_with_tools(
                             llm_messages,
                             self.config.model,
                             tools=tool_schemas,
-                            options=options,
+                            options=self._request_options(),
                             verbose=self.config.verbose,
                         )
 

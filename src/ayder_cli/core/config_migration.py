@@ -19,6 +19,9 @@ _DRIVER_BY_PROVIDER: dict[str, str] = {
     "ollama": "ollama",
 }
 
+# A profile's own limits, written only where the user set them.
+_CAPS = ("max_context_tokens", "max_output_tokens")
+
 _MIGRATION_NOTICE = (
     "Notice: Your configuration has been updated to Version 2.0. "
     "A backup of your old config was saved to `config.toml.bak`. "
@@ -87,7 +90,6 @@ def render_v2_config(
             "base_url": str(defaults["openai"]["base_url"]),
             "api_key": str(defaults["openai"]["api_key"]),
             "model": str(defaults["openai"]["model"]),
-            "num_ctx": int(defaults["openai"]["num_ctx"]),
         }
 
     lines: list[str] = [
@@ -136,9 +138,9 @@ def render_v2_config(
             [
                 f'api_key = {_toml_str(str(profile.get("api_key", "")))}',
                 f'model = {_toml_str(str(profile.get("model", "")))}',
-                f"num_ctx = {int(profile.get('num_ctx', defaults['openai']['num_ctx']))}",
             ]
         )
+        lines.extend(f"{cap} = {profile[cap]}" for cap in _CAPS if type(profile.get(cap)) is int)
 
     lines.append("")
     return "\n".join(lines)
@@ -209,7 +211,7 @@ def _extract_legacy_overrides(
             section = {
                 k: v
                 for k, v in llm_legacy.items()
-                if k in {"base_url", "api_key", "model", "num_ctx", "driver"}
+                if k in {"base_url", "api_key", "model", "driver", *_CAPS}
             }
             if section:
                 section.setdefault(

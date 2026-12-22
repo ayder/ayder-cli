@@ -297,7 +297,6 @@ class TestMainPermissionHandling:
             base_url="http://localhost:11434/v1",
             api_key="test-key",
             model="test-model",
-            num_ctx=4096,
             verbose=False
         )
 
@@ -322,7 +321,6 @@ class TestMainPermissionHandling:
             base_url="http://localhost:11434/v1",
             api_key="test-key",
             model="test-model",
-            num_ctx=4096,
             verbose=False
         )
 
@@ -347,7 +345,6 @@ class TestMainPermissionHandling:
             base_url="http://localhost:11434/v1",
             api_key="test-key",
             model="test-model",
-            num_ctx=4096,
             verbose=False
         )
 
@@ -373,7 +370,6 @@ class TestMainPermissionHandling:
             base_url="http://localhost:11434/v1",
             api_key="test-key",
             model="test-model",
-            num_ctx=4096,
             verbose=False
         )
 
@@ -398,7 +394,6 @@ class TestMainPermissionHandling:
             base_url="http://localhost:11434/v1",
             api_key="test-key",
             model="test-model",
-            num_ctx=4096,
             verbose=False
         )
 
@@ -442,7 +437,6 @@ class TestMainConfigFlag:
             base_url="http://localhost:11434/v1",
             api_key="test-key",
             model="test-model",
-            num_ctx=4096,
             verbose=False,
         )
 
@@ -486,7 +480,6 @@ class TestMainSystemPromptFlag:
             base_url="http://localhost:11434/v1",
             api_key="test-key",
             model="test-model",
-            num_ctx=4096,
             verbose=False,
         )
 
@@ -630,7 +623,6 @@ class TestMainTaskOptions:
             base_url="http://localhost:11434/v1",
             api_key="test-key",
             model="test-model",
-            num_ctx=4096,
             verbose=False
         )
 
@@ -653,7 +645,6 @@ class TestMainTaskOptions:
             base_url="http://localhost:11434/v1",
             api_key="test-key",
             model="test-model",
-            num_ctx=4096,
             verbose=False
         )
 
@@ -676,7 +667,6 @@ class TestMainTaskOptions:
             base_url="http://localhost:11434/v1",
             api_key="test-key",
             model="test-model",
-            num_ctx=4096,
             verbose=False
         )
 
@@ -851,7 +841,6 @@ class TestCreateParser:
             base_url="http://localhost:11434/v1",
             api_key="test-key",
             model="test-model",
-            num_ctx=4096,
             verbose=False,
         )
         base.update(overrides)

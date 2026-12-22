@@ -4,6 +4,7 @@ from types import SimpleNamespace
 from unittest.mock import MagicMock, patch
 
 from ayder_cli.core.config import Config, RetryConfigSection
+from ayder_cli.loops.chat_loop import ChatLoopConfig
 from ayder_cli.providers.retry import RetryingProvider
 from ayder_cli.tui.commands import COMMAND_MAP, _apply_provider_switch, handle_provider
 from ayder_cli.tui.screens import CLISelectScreen
@@ -30,7 +31,7 @@ def _make_app() -> SimpleNamespace:
         messages=[],
         chat_loop=SimpleNamespace(
             llm=MagicMock(),
-            config=SimpleNamespace(model="qwen3-coder:latest", num_ctx=65536),
+            config=ChatLoopConfig(max_output_tokens=99, stop_sequences=["OLD"]),
             switch_facts=MagicMock(),
         ),
     )
@@ -105,7 +106,7 @@ def test_apply_provider_switch_updates_runtime_for_dynamic_profile():
         base_url="https://api.deepseek.com/v1",
         api_key="sk-deepseek",
         model="deepseek-chat",
-        num_ctx=32768,
+        max_context_tokens=32768,
     )
     new_llm = MagicMock()
 
@@ -128,7 +129,9 @@ def test_apply_provider_switch_updates_runtime_for_dynamic_profile():
     assert app.chat_loop.llm is app.llm
     assert app.model == "deepseek-chat"
     assert app.chat_loop.config.model == "deepseek-chat"
-    assert app.chat_loop.config.num_ctx == 32768
+    config = app.chat_loop.config
+    assert (config.max_context_tokens, config.max_output_tokens) == (32768, None)
+    assert config.stop_sequences == []
     app.update_system_prompt_model.assert_called_once()
     status_bar.set_model.assert_called_once_with("deepseek-chat")
     chat_view.add_system_message.assert_called_once_with(
@@ -175,7 +178,7 @@ def test_apply_provider_switch_rolls_back_on_invalid_driver():
     with (
         patch(
             "ayder_cli.tui.commands.load_config_for_provider",
-            return_value=SimpleNamespace(model="x", num_ctx=1),
+            return_value=SimpleNamespace(model="x"),
         ),
         patch(
             "ayder_cli.tui.commands.provider_orchestrator.create",

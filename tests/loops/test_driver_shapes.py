@@ -76,7 +76,7 @@ class _EchoRegistry(RecordingRegistry):
 
 def _history_of(provider):
     """Run one turn over ``provider`` and return the calls and results history ended with."""
-    loop = make_loop(provider, registry=_EchoRegistry())
+    loop = make_loop(provider, registry=_EchoRegistry(), max_output_tokens=1024)
     run_turn(loop)
     calls = {
         c["id"]: (c["function"]["name"], c["function"]["arguments"]) for c in assistant_calls(loop)
@@ -154,7 +154,6 @@ def _config() -> Config:
         base_url="http://localhost:11434/v1",
         api_key="test",
         model="m",
-        num_ctx=8192,
     )
 
 
@@ -203,7 +202,7 @@ def test_claude_argument_deltas_keyed_by_their_tool_use_block():
     """Claude: ``input_json_delta`` events carry only the block index; the provider maps each back
     to its ``tool_use`` id, so two sequential blocks become two calls."""
     provider = ClaudeProvider.__new__(ClaudeProvider)
-    provider.config = SimpleNamespace(max_output_tokens=1024)
+    provider.config = SimpleNamespace()
     provider.interaction_sink = None
     provider.client = SimpleNamespace(
         messages=_FakeMessages(
@@ -254,7 +253,7 @@ def test_gemini_thought_signature_travels_with_its_call():
         [response(types.Part(text="done"))],
     ]
     provider = GeminiProvider.__new__(GeminiProvider)
-    provider.config = SimpleNamespace(max_output_tokens=1024)
+    provider.config = SimpleNamespace()
     provider.interaction_sink = None
 
     async def generate_content_stream(**kwargs):

@@ -23,7 +23,7 @@ class TestChatLoopConfig:
     def test_defaults(self):
         cfg = ChatLoopConfig()
         assert cfg.model == "qwen3-coder:latest"
-        assert cfg.num_ctx == 65536
+        assert (cfg.max_context_tokens, cfg.max_output_tokens) == (None, None)
         assert cfg.permissions == {"r"}
         assert cfg.verbose is False
 

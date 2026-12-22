@@ -37,9 +37,9 @@ def profile(tmp_path, monkeypatch):
     monkeypatch.setattr(config_module, "CONFIG_DIR", tmp_path)
     monkeypatch.chdir(tmp_path)
 
-    def write(provider: str, num_ctx: int = 65536) -> None:
+    def write(provider: str) -> None:
         (tmp_path / "config.toml").write_text(
-            _PROFILE.replace('provider = "local"', f'provider = "{provider}"\nnum_ctx = {num_ctx}')
+            _PROFILE.replace('provider = "local"', f'provider = "{provider}"')
         )
 
     return write
@@ -106,12 +106,12 @@ async def test_measured_zero_and_estimate(profile, monkeypatch, start):
 async def test_total_is_the_manager_ceiling(profile, monkeypatch, start):
     """Baseline regression: past the budget the total grew with the used figure, so the bar said
     100 %. The model's served window is another figure and has no part in it."""
-    profile(start, num_ctx=2000)
-    models = Models(monkeypatch, **{start: (_reply(3000),)})
+    profile(start)
+    models = Models(monkeypatch, **{start: (_reply(98304),)})
     async with models.mounted(WIDE) as (app, pilot):
         await models.answer(0, 32768)
 
-        assert await _send(app, pilot, "hi") == "3K/2K (150%)"
+        assert await _send(app, pilot, "hi") == "98K/66K (150%)"
 
 
 @pytest.mark.asyncio

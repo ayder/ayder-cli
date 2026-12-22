@@ -19,7 +19,6 @@ def test_first_run_anthropic_profile(tmp_path, monkeypatch):
         "driver": "anthropic",
         "api_key": "",
         "model": "claude-sonnet-5-5",
-        "num_ctx": 200000,
     }
 
 

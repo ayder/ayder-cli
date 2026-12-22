@@ -50,7 +50,7 @@ file_path = "logs/custom.log"
     assert data["logging"]["file_path"] == "logs/custom.log"
     assert data["llm"]["openai"]["driver"] == "openai"
     assert data["llm"]["openai"]["model"] == "legacy-model"
-    assert data["llm"]["openai"]["num_ctx"] == 12345
+    assert "num_ctx" not in data["llm"]["openai"]
 
 
 def test_malformed_legacy_config_resets_to_fresh_v2_with_backup(tmp_path):

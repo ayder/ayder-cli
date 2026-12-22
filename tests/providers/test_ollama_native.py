@@ -42,7 +42,7 @@ async def test_stream_yields_content_chunks(monkeypatch):
               eval_duration=1000, load_duration=0),
     ))
 
-    results = await _stream(monkeypatch, server, "hi", tools=None, options={"num_ctx": 8192})
+    results = await _stream(monkeypatch, server, "hi", tools=None, options={"max_context_tokens": 8192})
 
     assert len(results) == 3
     assert results[0].content == "Hello"
@@ -133,18 +133,15 @@ async def test_keep_alive_set_to_infinite(monkeypatch):
     """Every chat call should set keep_alive=-1."""
     server = OllamaServer(stream(event("ok", done=True)))
 
-    await _stream(monkeypatch, server, "test", options={"num_ctx": 4096})
+    await _stream(monkeypatch, server, "test", options={"max_context_tokens": 4096})
 
     assert [body["keep_alive"] for body in server.chats] == [-1]
 
 
 @pytest.mark.asyncio
 async def test_native_stream_does_not_force_num_ctx(monkeypatch):
-    """Provider must let Ollama derive context from the model, not force num_ctx.
-
-    Recent Ollama versions size the context window from the model itself, so the
-    provider should not override it via options.
-    """
+    """Without a cap of the user's the server sizes the context from the model itself. The old
+    option's name is no cap."""
     server = OllamaServer(stream(event("ok", done=True)))
 
     await _stream(monkeypatch, server, "test", tools=None, options={"num_ctx": 4096})

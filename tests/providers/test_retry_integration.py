@@ -19,7 +19,6 @@ def _minimal_config(retry_enabled: bool, driver: str = "openai") -> Config:
         base_url="http://localhost:11434/v1",
         api_key="test",
         model="m",
-        num_ctx=8192,
         retry=RetryConfigSection(enabled=retry_enabled),
     )
 

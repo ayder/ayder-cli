@@ -71,6 +71,9 @@ READ = ("read_file", {"file_path": "a.py"})
 LIST = ("file_explorer", {"path": "."})
 UNKNOWN = Limits(None, None, None, {})
 
+# Every request here carries a reply cap, which Claude's must. It is no part of the length.
+OPTIONS = {"max_output_tokens": 64000}
+
 both_wrappings = pytest.mark.parametrize("wrapped", [False, True], ids=["bare", "wrapped"])
 both_modes = pytest.mark.parametrize("mode", MODES)
 
@@ -83,8 +86,8 @@ async def check_reply(
     ``parts`` are the request parts this driver must send, written out by the test. ``sent`` gives
     the parts that reached the server, one list per chat request.
     """
-    preflight = provider_request_chars(provider, MODEL, MESSAGES, TOOLS)
-    out = await collect(provider, mode)
+    preflight = provider_request_chars(provider, MODEL, MESSAGES, TOOLS, OPTIONS)
+    out = await collect(provider, mode, options=OPTIONS)
 
     assert out.error is None
     assert (out.text, out.reasoning, out.calls) == (reply.text, reply.reasoning, list(reply.calls))
@@ -101,7 +104,7 @@ async def check_refusal(
     request: int | None = None, prompt_only: bool = True, text: str = "",
 ) -> None:
     """Run one refused request and compare the exception it ends with."""
-    out = await collect(provider, mode)
+    out = await collect(provider, mode, options=OPTIONS)
 
     assert out.text == text
     assert type(out.error) is ContextOverflow
@@ -1433,7 +1436,7 @@ async def test_anthropic_replies(monkeypatch, mode, wrapped, reply):
     """Baseline regression: a stream says nothing of its prompt or its stop, and the SDK refuses a
     whole reply of this length before it sends the request."""
     server = _anthropic_server(monkeypatch, _anthropic_stream(*reply.stream))
-    provider = make_provider("anthropic", max_output_tokens=64000)
+    provider = make_provider("anthropic")
 
     await check_reply(
         wrap(provider) if wrapped else provider, reply, mode, lambda: _anthropic_sent(server),
@@ -1475,7 +1478,7 @@ async def test_anthropic_limits_and_refusal(
         lambda body: answer() if body.get("stream") else httpx2.Response(400, json=error),
         listing=anthropic_model(max_input_tokens=1000000, max_tokens=64000),
     )
-    provider = make_provider("anthropic", max_output_tokens=1000)
+    provider = make_provider("anthropic")
     if wrapper != "bare":
         provider = wrap(provider, enabled=wrapper == "retry-on")
 
@@ -1524,7 +1527,7 @@ async def test_anthropic_unrelated_argument_error(monkeypatch, loguru_caplog, mo
         monkeypatch, httpx2.Response(400, json=_anthropic_error("temperature: too high"))
     )
 
-    out = await collect(make_provider("anthropic", max_output_tokens=1000), mode)
+    out = await collect(make_provider("anthropic"), mode, options=OPTIONS)
 
     assert type(out.error).__name__ == "BadRequestError"
     assert len(loguru_caplog.only("ERROR").messages) == 1
@@ -1578,7 +1581,7 @@ def _serve_anthropic(monkeypatch, driver, reply, mode):
         monkeypatch, _anthropic_stream(*reply.stream) if reply
         else httpx2.Response(400, json=_anthropic_error(_PROMPT_LONG)),
     )
-    return make_provider(driver, max_output_tokens=64000), lambda: _anthropic_sent(server)
+    return make_provider(driver), lambda: _anthropic_sent(server)
 
 
 def _serve_google(monkeypatch, driver, reply, mode):

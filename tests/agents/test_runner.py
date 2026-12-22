@@ -156,7 +156,7 @@ class TestAgentRunner:
 def _fake_rt():
     rt = MagicMock()
     rt.system_prompt = "sys"
-    rt.config = MagicMock(model="m", provider="p", num_ctx=1, max_output_tokens=1,
+    rt.config = MagicMock(model="m", provider="p", max_context_tokens=1, max_output_tokens=1,
                           stop_sequences=[], tool_tags=None, max_history_messages=30)
     return rt
 

@@ -24,6 +24,8 @@ from tests.providers.llm_http_fakes import (
 )
 
 MESSAGES = [{"role": "user", "content": "hi"}]
+# Without a cap Claude's driver asks for the model's maximum first; these scripts answer chats.
+OPTIONS = {"max_output_tokens": 1024}
 # The default backoff's first delay lies in [5, 10] s (initial 10, equal jitter).
 BACKOFF = RetryConfig()
 
@@ -36,7 +38,7 @@ def _openai(monkeypatch, script: Script) -> OpenAIProvider:
 
 async def _delays(inner, sleep: RecordingSleep) -> list[float]:
     provider = RetryingProvider(inner, BACKOFF, sleep=sleep)
-    assert await drain(provider.stream_with_tools(MESSAGES, "m")) == "ok"
+    assert await drain(provider.stream_with_tools(MESSAGES, "m", options=OPTIONS)) == "ok"
     return sleep.delays
 
 
@@ -71,9 +73,6 @@ async def test_backoff_without_retry_after(monkeypatch):
 async def test_anthropic_waits_retry_after_seconds(monkeypatch):
     script = Script([status(429, headers={"Retry-After": "7"}), stream_ok("anthropic")])
     patch_anthropic(monkeypatch, script)
-    inner = ClaudeProvider(Config(
-        provider="p", driver="anthropic", api_key="k", model="m",
-        max_output_tokens=1024,  # without a cap the driver asks for the model's maximum first
-    ))
+    inner = ClaudeProvider(Config(provider="p", driver="anthropic", api_key="k", model="m"))
 
     assert await _delays(inner, RecordingSleep()) == [7.0]

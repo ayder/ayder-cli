@@ -24,6 +24,8 @@ from tests.providers.llm_http_fakes import (
 )
 
 MESSAGES = [{"role": "user", "content": "hi"}]
+# Without a cap Claude's driver asks for the model's maximum first; these scripts answer chats.
+OPTIONS = {"max_output_tokens": 1024}
 
 
 def _provider(driver: str, monkeypatch, script: Script):
@@ -33,8 +35,7 @@ def _provider(driver: str, monkeypatch, script: Script):
                      api_key="k", model="m")
         return OpenAIProvider(cfg)
     patch_anthropic(monkeypatch, script)
-    # Without a cap the driver asks for the model's maximum first; these scripts answer chats.
-    cfg = Config(provider="p", driver="anthropic", api_key="k", model="m", max_output_tokens=1024)
+    cfg = Config(provider="p", driver="anthropic", api_key="k", model="m")
     return ClaudeProvider(cfg)
 
 
@@ -53,7 +54,7 @@ async def test_one_request_per_attempt_on_429(driver, error, monkeypatch):
     provider = _retrying(_provider(driver, monkeypatch, script), attempts=2)
 
     with pytest.raises(error):
-        await drain(provider.stream_with_tools(MESSAGES, "m"))
+        await drain(provider.stream_with_tools(MESSAGES, "m", options=OPTIONS))
 
     assert len(script.requests) == 2
 
@@ -65,4 +66,4 @@ async def test_408_and_409_are_still_retried(driver, code, monkeypatch):
     script = Script([status(code), stream_ok(driver)])
     provider = _retrying(_provider(driver, monkeypatch, script), attempts=2)
 
-    assert await drain(provider.stream_with_tools(MESSAGES, "m")) == "ok"
+    assert await drain(provider.stream_with_tools(MESSAGES, "m", options=OPTIONS)) == "ok"
