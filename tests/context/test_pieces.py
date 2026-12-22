@@ -636,6 +636,9 @@ def _parts(*parts: Any) -> dict[str, Any]:
     pytest.param(_parts({"type": "text", "text": ["See"]}), id="text-is-a-list"),
     pytest.param(_parts("See"), id="no-part"),
     pytest.param({"role": "user", "content": {"text": "See"}}, id="no-list"),
+    pytest.param({"role": "user", "content": {}}, id="empty-object"),
+    pytest.param({"role": "user", "content": False}, id="false"),
+    pytest.param({"role": "user", "content": 0}, id="zero"),
     pytest.param({**user("See"), "images": ["aGk="]}, id="beside-the-content"),
 ])
 @pytest.mark.parametrize("way", ["automatic", "manual"])
@@ -651,7 +654,61 @@ def test_nothing_is_dropped_that_cannot_be_quoted(way, message):
     assert (done.status, done.folded) == (module.Status.STOPPED, 0)
     assert (talk.now.checkpoint, talk.now.view()) == (before.checkpoint, before.view())
     assert "read_file" in done.reason and "8,000 tokens" in done.reason
-    assert "hold more than text" in done.reason
+    assert "some messages before it cannot be quoted" in done.reason
+
+
+def _call(**changes: Any) -> dict[str, Any]:
+    """The message of ``calls("glob")``, with the call's parts as in ``changes``. None: without."""
+    message = calls("glob")
+    [call] = message["tool_calls"]
+    for name, value in changes.items():
+        inside = call if name == "id" else call["function"]
+        if value is None:
+            del inside[name]
+        else:
+            inside[name] = value
+    return message
+
+
+MALFORMED = {
+    "no-arguments": _call(arguments=None),
+    "arguments-parsed": _call(arguments={"file_path": "a.py"}),
+    "no-name": _call(name=None),
+    "name-is-no-text": _call(name=["glob"]),
+    "no-id": _call(id=None),
+    "id-is-no-text": _call(id={"n": 1}),
+    "no-function": {**_call(), "tool_calls": [{"id": "glob", "type": "function"}]},
+    "function-is-text": {**_call(), "tool_calls": [{"id": "glob", "function": "glob"}]},
+    "call-is-text": {**_call(), "tool_calls": ["glob"]},
+    "calls-are-no-list": {**_call(), "tool_calls": {"id": "glob"}},
+}
+
+
+@pytest.mark.parametrize("message", MALFORMED.values(), ids=MALFORMED)
+@pytest.mark.parametrize("where", ["quoted", "too-long", "alone"])
+@pytest.mark.parametrize("way", ["automatic", "manual"])
+def test_a_call_of_another_shape_stays(way, where, message):
+    """Baseline regression (R13): a resumed file holds a call that is not like the ones ayder
+    keeps, before the batch that is too long, or it is that batch, behind a greeting or alone.
+    The fold ends in a crash. Now everything stays, and the reason says so."""
+    module = part("compaction")
+    talk = Talk(1000, 4096) if where == "alone" else _greeted(held=60)
+    if where == "alone":
+        talk.folds(60)
+    talk.conversation.append(json.loads(json.dumps(message)))
+    if where == "quoted":
+        talk.conversation.append(result("glob", "a.py"))
+        talk.batch(8000)
+    else:
+        talk.conversation.append(filled(result("glob", ""), 4 * 8000))
+    before = talk.now
+    talk.answers(600)
+    done = getattr(talk, way)()
+    assert (done.status, done.folded) == (module.Status.STOPPED, 0)
+    assert (talk.now.checkpoint, talk.now.view()) == (before.checkpoint, before.view())
+    assert talk.now.read() == before.read()
+    reason = "some messages before it cannot be quoted" if where == "quoted" else "what they are"
+    assert "~8,0" in done.reason and reason in done.reason
 
 
 # ---- no message is too long by itself, and the first ones are shorter than a summary ------------

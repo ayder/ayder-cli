@@ -615,7 +615,7 @@ def test_a_message_in_parts_behind_a_greeting(version, readable):
     assert provider.kinds == ["refused request", "summary"]
     now, raw = loop.conversation.snapshot, history(loop)
     if not readable:
-        assert "hold more than text" in loop.outcome.message
+        assert "some messages before it cannot be quoted" in loop.outcome.message
         assert (now.checkpoint, now.view()) == (None, before.view())
         return
     assert now.covered == 6 and "user:\nRemember me\nand this\n\n" in now.checkpoint.summary
@@ -624,6 +624,56 @@ def test_a_message_in_parts_behind_a_greeting(version, readable):
     asyncio.run(_turns(loop, "And then?"))
     assert loop.outcome == TurnOutcome("completed")
     assert provider.requests[-1] == [*now.view(), {"role": "user", "content": "And then?"}]
+
+
+def _call_with(**function) -> dict:
+    return {
+        "role": "assistant", "content": "",
+        "tool_calls": [{"id": "a", "type": "function", "function": function}],
+    }
+
+
+@pytest.mark.parametrize("version", [1, 2])
+@pytest.mark.parametrize("where", ["before", "too-long"])
+@pytest.mark.parametrize("odd", [
+    pytest.param(_call_with(name="glob"), id="no-arguments"),
+    pytest.param(_call_with(arguments="{}"), id="no-name"),
+    pytest.param(_call_with(name="glob", arguments={"pattern": "*"}), id="arguments-parsed"),
+    pytest.param({"role": "assistant", "content": False}, id="false"),
+    pytest.param({"role": "assistant", "content": {}}, id="empty-object"),
+])
+def test_a_file_with_messages_of_another_shape(odd, where, version):
+    """Baseline regression (R13): what a note would have to quote or describe is not what ayder
+    writes. The turn fails as if the provider had, or the content is lost. Now all stays, and the
+    turn says why. A message that is too long itself is described by its role, whatever it holds:
+    that note is preservation."""
+    is_call = "tool_calls" in odd
+    if where == "before":
+        rest = [odd, *[result("glob", "Keep")] * is_call, call_of("read_file"), result("read_file", "z" * 32_000)]
+        rest = [{**m, "tool_call_id": "a"} if m.get("name") == "glob" else m for m in rest]
+    elif is_call:
+        rest = [odd, {**result("glob", "z" * 32_000), "tool_call_id": "a"}]
+    else:
+        rest = [{**odd, "reasoning_content": "z" * 32_000}]
+    record = {"messages": _greeted(*rest)}
+    if version == 2:
+        record = json.loads(json.dumps(load_conversation(record, 1).capture()))
+    provider = LimitedProvider([chunk("Fine.")], holds=4096, summaries=(ABOUT_IT,))
+    loop = ChatLoop(
+        provider, RecordingRegistry(), load_conversation(record, version), ChatLoopConfig(),
+        RecordingCallbacks(),
+    )
+    before, raw = loop.conversation.snapshot, history(loop)
+    asyncio.run(_turns(loop, "Go"))
+
+    now, said = loop.conversation.snapshot, loop.outcome.message
+    assert loop.outcome.stage == "context_overflow" and "~8,0" in said
+    assert provider.kinds == ["refused request", "summary"] and history(loop)[: len(raw)] == raw
+    if where == "too-long" and not is_call:
+        assert "a reply" in said and now.covered == len(before)
+        return
+    assert ("cannot be quoted" if where == "before" else "no note can say what they are") in said
+    assert (now.checkpoint, now.view()) == (None, before.view())
 
 
 # ---- batches that fit one by one, behind a greeting ---------------------------------------------

@@ -247,17 +247,18 @@ class Snapshot:
         for a result. What stands between a call and its result is part of their unit, and a
         result without a call goes with the message beside it."""
         units: list[Unit] = []
-        start, waiting, begun = self.covered, set(), False
+        waiting: list[str] = []
+        start, begun = self.covered, False
         for i in range(self.covered, len(self._raw)):
             message = self._raw[i]
             if message["role"] == "tool":
-                waiting.discard(message.get("tool_call_id"))
+                waiting = [call for call in waiting if call != message.get("tool_call_id")]
                 continue
             if begun and not waiting:
                 units.append(Unit(start, i))
                 start = i
             begun = True
-            waiting |= {call["id"] for call in message.get("tool_calls") or ()}
+            waiting += _ids(message.get("tool_calls"))
         if begun and not waiting:
             units.append(Unit(start, len(self._raw)))
         return [unit for unit in units if unit.start not in self.excluded]
@@ -625,6 +626,13 @@ def _measurement(
     if _counted(tokens) and _counted(chars):
         return Measurement(tokens, chars, target, estimated)
     return None
+
+
+def _ids(calls: Any) -> list[str]:
+    """The ids that results can name. A file may hold calls without one, which wait for none."""
+    calls = calls if isinstance(calls, list) else []
+    ids = [call.get("id") for call in calls if isinstance(call, dict)]
+    return [name for name in ids if isinstance(name, str)]
 
 
 def _copy(value: Any) -> Any:

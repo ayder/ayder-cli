@@ -15,7 +15,7 @@ is too long by itself, a size between that half and the ones that were too long 
 from __future__ import annotations
 
 import json
-from collections.abc import Awaitable, Callable, Iterator
+from collections.abc import Awaitable, Callable
 from dataclasses import dataclass, replace
 from enum import Enum
 from fractions import Fraction
@@ -375,9 +375,8 @@ class Compactor:
             return self._given_up(run, reason, Status.FULL)
         before, start = [now.checkpoint.summary] if now.checkpoint else [], excess[0].start
         quote = _word_for_word(now.quoted(start))
-        if quote is None:
-            note = _NOTE.format(next(self._notes(now, excess)))
-            reason = f"{note}; the messages before it hold more than text, which no summary can quote"
+        if quote is None and (notes := self._notes(now, excess)):
+            reason = f"{_NOTE.format(notes[0])}; some messages before it cannot be quoted"
             return self._given_up(run, reason, Status.STOPPED)
         if quote:
             before.append(_QUOTED.format(quote))
@@ -408,9 +407,14 @@ class Compactor:
     ) -> Ended:
         """Put ``before`` and a note about the last of ``units`` in the place of all messages up to
         there. ``before`` is the summary there is, with the messages before ``quoted`` word for
-        word. FAILED, with the shortest note, where not even that leaves room for a prompt."""
-        note = ""
-        for unit in self._notes(now, units):
+        word. FAILED, with the shortest note, where not even that leaves room for a prompt.
+        STOPPED, with everything as it is, where no note can say what was called."""
+        note, notes = "", self._notes(now, units)
+        if not notes:
+            what = f"a batch of calls, {self._taken(now, units[-1])}"
+            reason = f"{_NOTE.format(what)}; no note can say what they are"
+            return self._given_up(run, reason, Status.STOPPED)
+        for unit in notes:
             note = _NOTE.format(unit)
             text = f"{before}\n\n[{note[0].upper()}{note[1:]}.]"
             status, _ = self._install(run, units[-1].end, text, shorter=shorter, quoted=quoted)
@@ -560,27 +564,31 @@ class Compactor:
             f"in the {context}"
         )
 
-    def _notes(self, now: Snapshot, units: list[Unit]) -> Iterator[str]:
+    def _notes(self, now: Snapshot, units: list[Unit]) -> list[str]:
         """What can stand for the last of ``units``, and for a closed request before it, from the
-        fullest to the shortest."""
+        fullest to the shortest. None of it where its calls are not what calls look like."""
         budget = self.budget
         start, end = units[-1]
-        messages = [message for i, message in now.read(start) if i < end]
+        described = _described(now.read(start)[0][1], now.loads.get(start))
+        if described is None:
+            return []
         size = self._taken(now, units[-1])
         left = budget.left([*now.view(end), _INSTRUCTION])
         room = ""
         if left is not None:
             free = f"~{max(0, floor(left)):,} of {budget.ceiling:,} tokens"
             room = f", with {free} left for a summary"
-        full, short = _described(messages, now.loads.get(start))
+        full, short = described
         asked = quoted = ""
         if len(units) > 1 and units[0].start != now.open_request:
             text = now.request_text(units[0].start)
             asked = f"a request of the user, {self._taken(now, units[0])}, and "
             quoted = f'the request "{text}" and ' if _is_line(text) else asked
-        yield f"{quoted}{full}, {size}{room}"
-        yield f"{asked}{short}, {size}{room}"
-        yield f"{'a request and ' if asked else ''}{short}, {size}"
+        return [
+            f"{quoted}{full}, {size}{room}",
+            f"{asked}{short}, {size}{room}",
+            f"{'a request and ' if asked else ''}{short}, {size}",
+        ]
 
     def _taken(self, now: Snapshot, unit: Unit) -> str:
         """How long the unit is in a request."""
@@ -610,27 +618,42 @@ def _word_for_word(messages: list[Message]) -> str | None:
     None where one of them holds anything but text."""
     texts = []
     for message in messages:
-        said, called = _plain(message.get("content")), message.get("tool_calls") or ()
-        given = [call["function"]["arguments"] for call in called]
+        said, called = _plain(message.get("content")), _called(message)
+        who, answered = message["role"], message.get("tool_call_id")
         if (
             said is None
-            or not all(isinstance(arguments, str) for arguments in given)
+            or called is None
+            or not isinstance(answered, str if who == "tool" else str | None)
             or any(message[key] for key in message.keys() - _KNOWN)
         ):
             return None
-        calls = [
-            f"{call['id']}: {call['function']['name']}({arguments})"
-            for call, arguments in zip(called, given)
-        ]
-        answered = message.get("tool_call_id")
-        who = f"{message['role']} ({answered})" if answered else message["role"]
+        who = f"{who} ({answered})" if answered else who
+        calls = [f"{name}: {tool}({arguments})" for name, tool, arguments in called]
         texts.append("\n".join([f"{who}:", *([said] if said else []), *calls]))
     return "\n\n".join(texts)
 
 
+def _called(message: Message) -> list[tuple[str, str, str]] | None:
+    """The calls of a message: the id, the tool and the arguments as they were written. None where
+    one of them is not that: a file may hold anything."""
+    called = message.get("tool_calls")
+    if called is None:
+        return []
+    if not isinstance(called, list):
+        return None
+    calls = []
+    for call in called:
+        match call:
+            case {"id": str(name), "function": {"name": str(tool), "arguments": str(arguments)}}:
+                calls.append((name, tool, arguments))
+            case _:
+                return None
+    return calls
+
+
 def _plain(content: Any) -> str | None:
     """The text of a message, be it in parts. None where there is anything else in it."""
-    if not content or isinstance(content, str):
+    if content is None or isinstance(content, str):
         return content or ""
     if not isinstance(content, list):
         return None
@@ -647,13 +670,14 @@ def _is_line(text: str) -> bool:
     return len(text) <= _LINE and "\n" not in text
 
 
-def _described(messages: list[Message], load: SkillText | None) -> tuple[str, str]:
-    """What a unit is, with the arguments of its calls and without."""
-    first = messages[0]
-    calls = [call["function"] for call in first.get("tool_calls") or ()]
+def _described(first: Message, load: SkillText | None) -> tuple[str, str] | None:
+    """What a unit is by its ``first`` message, with the arguments of its calls and without."""
+    calls = _called(first)
+    if calls is None:
+        return None
     if calls:
-        names = ", ".join(dict.fromkeys(call["name"] for call in calls))
-        full = ", ".join(f"{call['name']}({_arguments(call['arguments'])})" for call in calls)
+        names = ", ".join(dict.fromkeys(tool for _, tool, _ in calls))
+        full = ", ".join(f"{tool}({_arguments(arguments)})" for _, tool, arguments in calls)
         return f"{full} with what came back", f"{names} with what came back"
     if load:
         what = f"the skill '{load.name}'"
