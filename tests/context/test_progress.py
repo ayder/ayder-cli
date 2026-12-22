@@ -231,7 +231,7 @@ def test_progress_is_compared_exactly():
     )
     line = budget.Budget(conversation, body_chars)
     line.completed(None, 0)
-    line.failed(budget.Trigger.ROOM)
+    line.failed(budget.Trigger.ROOM, 0)
     assert conversation.snapshot.progress.room_suppressed
 
     saved = json.loads(json.dumps(conversation.capture()))

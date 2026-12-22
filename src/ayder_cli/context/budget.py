@@ -115,13 +115,15 @@ class Budget:
             return None
         return Trigger.ROOM if _over(size + self.room, self.window) else None
 
-    def failed(self, trigger: Trigger) -> None:
-        """An automatic fold brought no summary that could be used."""
+    def failed(self, trigger: Trigger, covered: int) -> None:
+        """An automatic fold did not get to its end. ``covered`` messages were behind the
+        checkpoint when it began: if there are more now it did help, and the window can start
+        another."""
         snapshot = self.conversation.snapshot
         fixed = self.render(snapshot.fixed())
         progress = _suppressed(snapshot.progress, fixed)
-        if trigger is Trigger.HARD:
-            progress = replace(progress, hard_failed_key=(snapshot.covered, fixed))
+        if trigger is Trigger.HARD and snapshot.covered == covered:
+            progress = replace(progress, hard_failed_key=(covered, fixed))
         self.conversation.decided(progress, snapshot.limits_seen)
 
     def completed(self, trigger: Trigger | None, room: int) -> None:

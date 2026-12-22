@@ -393,3 +393,66 @@ def test_no_note_where_none_fits():
     assert talk.now.checkpoint == held
     assert "3,085" in done.reason and "4,096" in done.reason
     assert talk.budget.admits_prompt(talk.now.prefix())
+
+
+# ---- between two pieces, and before the first --------------------------------------------------
+
+
+def test_a_fold_that_got_somewhere_is_tried_again():
+    """One of three replies is behind the checkpoint when the next summary fails. The view is
+    still too long, and a fold did help."""
+    module = part("compaction")
+    talk = Talk(1000, 4096)
+    for _ in range(3):
+        talk.says(2000)
+
+    def nothing(chars: int) -> Any:
+        return module.Summary("")
+
+    talk.answers(500, nothing)
+    done = talk.automatic()
+    assert (done.status, done.folded) == (module.Status.FAILED, 1)
+
+    talk.answers(nothing)
+    again = talk.automatic()
+    assert again and (again.status, again.folded) == (module.Status.FAILED, 0)
+    assert talk.automatic() is None  # this one brought nothing
+
+
+def _too_long() -> Talk:
+    talk = Talk(1000, 4096)
+    talk.says(8000)
+    return talk
+
+
+def _no_room_for_a_reply() -> Talk:
+    talk = Talk(1000, 4096)
+    talk.conversation.measure(usage(1000, 600), 4000, talk.conversation.revision)
+    talk.says(2700)
+    return talk
+
+
+def _closed_request_in_the_checkpoint() -> Talk:
+    talk = Talk(1000, 4096)
+    talk.asks(100, accepted=True)
+    talk.folds(500)
+    talk.conversation.measure(usage(1000, 600), 4000, talk.conversation.revision)
+    talk.says(2200)
+    return talk
+
+
+@pytest.mark.parametrize("way", ["automatic", "manual", "supplied"])
+@pytest.mark.parametrize(
+    "build", [_too_long, _no_room_for_a_reply, _closed_request_in_the_checkpoint]
+)
+def test_nothing_happens_after_a_cancel(build, way):
+    """The user had cancelled before the fold began, whether it would have asked the model,
+    written a note itself, or been handed the summary."""
+    module = part("compaction")
+    talk = build()
+    before = talk.now
+    talk.folding.stopped = lambda: True
+    talk.answers(*[300] * 3)
+    done = talk.folding.supply("They talked.") if way == "supplied" else getattr(talk, way)()
+    assert done.status is module.Status.INTERRUPTED and talk.folding.seen == [done]
+    assert talk.ends() == [] and talk.now == before

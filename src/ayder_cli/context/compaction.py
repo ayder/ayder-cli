@@ -95,6 +95,16 @@ class Compaction:
         return f" {self.reason[0].upper()}{self.reason[1:]}." if self.reason else ""
 
 
+@dataclass(frozen=True)
+class _Run:
+    """One compaction, and what there was when it began."""
+
+    trigger: Trigger | None  # None: somebody asked for it
+    refusal: ContextOverflow | None  # the server just refused all that is there to fold
+    revision: int
+    covered: int
+
+
 class Compactor:
     """Folds one conversation. ``emit`` gets the outcome of every compaction, once. ``stopped``
     says that whoever asked for it no longer wants what a late reply brings."""
@@ -114,6 +124,8 @@ class Compactor:
 
     async def automatic(self) -> Compaction | None:
         """Fold if the next request is over the line and something can be folded, else None."""
+        if self.stopped():
+            return await self._fold()
         trigger = self.budget.trigger()
         if trigger is None or not self._units():
             return None
@@ -133,17 +145,23 @@ class Compactor:
     def supply(self, summary: str, keep: int = 0) -> Compaction:
         """Fold with a summary that is there already, without the newest ``keep`` exchanges."""
         ended, room = self._started(), self.budget.room
+        status, reason = self._supplied(summary, keep)
+        if status is Status.DONE:
+            self.budget.completed(None, room)
+        outcome = ended(status, reason)
+        self.emit(outcome)
+        return outcome
+
+    def _supplied(self, summary: str, keep: int) -> tuple[Status, str]:
+        if self.stopped():
+            return Status.INTERRUPTED, ""
+        self.budget.conversation.refresh()
         now = self.budget.conversation.snapshot
         end = now.exchange_start(keep) if self._units() else now.covered
         if end == now.covered:
-            outcome = ended(Status.NOTHING)
-        elif reason := self._install(end, summary):
-            outcome = ended(Status.FAILED, reason)
-        else:
-            self.budget.completed(None, room)
-            outcome = ended(Status.DONE)
-        self.emit(outcome)
-        return outcome
+            return Status.NOTHING, ""
+        reason = self._install(end, summary)
+        return (Status.FAILED, reason) if reason else (Status.DONE, "")
 
     def no_room(self) -> str | None:
         """Why no prompt fits in any request from here on, or None when one does."""
@@ -173,7 +191,6 @@ class Compactor:
         budget, conversation = self.budget, self.budget.conversation
         chars, covered = budget.render(conversation.snapshot.view()), conversation.snapshot.covered
         size = budget.tokens(chars)
-        conversation.refresh()
 
         def ended(status: Status, reason: str = "") -> Compaction:
             now = conversation.snapshot
@@ -188,37 +205,42 @@ class Compactor:
         self, trigger: Trigger | None, refusal: ContextOverflow | None
     ) -> tuple[Status, str]:
         """Fold everything there is now, in as many pieces as it takes."""
+        conversation = self.budget.conversation
+        run = _Run(trigger, refusal, conversation.revision, conversation.snapshot.covered)
+        if self._too_late(run):
+            return Status.INTERRUPTED, ""
+        conversation.refresh()
         if reason := self.no_room():
-            return self._given_up(trigger, reason, Status.FULL)
-        units, revision = self._units(), self.budget.conversation.revision
+            return self._given_up(run, reason, Status.FULL)
+        units = self._units()
         if not units:
             return Status.NOTHING, ""
         end, noted = units[-1].end, []
         while units := self._units(end):
-            status, reason = await self._piece(units, trigger, revision, refusal)
-            refusal = None
+            status, reason = await self._piece(units, run)
+            run = replace(run, refusal=None)
             if status is not Status.DONE:
                 return status, reason
             if reason:
                 noted.append(reason)
         return Status.DONE, "; ".join(noted)
 
-    async def _piece(
-        self,
-        units: list[Unit],
-        trigger: Trigger | None,
-        revision: int,
-        refusal: ContextOverflow | None,
-    ) -> tuple[Status, str]:
-        """Fold as many of the ``units`` as one summary request can hold, from the first on.
-        With a ``refusal``, all of them have just been refused."""
+    def _too_late(self, run: _Run) -> bool:
+        """Whether nothing may come of this compaction any more. Asked before each request, and
+        again after it; nothing waits between that and an installation."""
+        return self.stopped() or self.budget.conversation.revision != run.revision
+
+    async def _piece(self, units: list[Unit], run: _Run) -> tuple[Status, str]:
+        """Fold as many of the ``units`` as one summary request can hold, from the first on."""
         budget, conversation = self.budget, self.budget.conversation
         least, count = _least(units, conversation.snapshot), len(units)
-        cause: Cause | None = refusal
+        cause: Cause | None = run.refusal
         while True:
+            if self._too_late(run):
+                return Status.INTERRUPTED, ""
             if cause is not None:
                 if count == least:
-                    return self._unsummarized(units[:count], cause, trigger)
+                    return self._unsummarized(units[:count], cause, run)
                 count = max(least, count // 2)
             end = units[count - 1].end
             request = [*conversation.snapshot.view(end), _INSTRUCTION]
@@ -231,24 +253,22 @@ class Compactor:
             try:
                 reply = await self.summarize(request)
             except ContextOverflow as refused:
-                if self.stopped() or not conversation.refused(refused, revision):
+                if self._too_late(run):
                     return Status.INTERRUPTED, ""
+                conversation.refused(refused, run.revision)
                 cause = refused
                 continue
-            # From here to the installation nothing waits: what is checked now still holds then.
-            if self.stopped() or conversation.revision != revision:
+            if self._too_late(run):
                 return Status.INTERRUPTED, ""
             if reply.usage:
-                conversation.measure(reply.usage, chars, revision, summary=True)
+                conversation.measure(reply.usage, chars, run.revision, summary=True)
                 if reply.usage.stop in _CUT:
                     cause = reply.usage
                     continue
             reason = self._install(end, reply.text, reply.usage, written=True)
-            return self._given_up(trigger, reason) if reason else (Status.DONE, "")
+            return self._given_up(run, reason) if reason else (Status.DONE, "")
 
-    def _unsummarized(
-        self, units: list[Unit], cause: Cause, trigger: Trigger | None
-    ) -> tuple[Status, str]:
+    def _unsummarized(self, units: list[Unit], cause: Cause, run: _Run) -> tuple[Status, str]:
         """What becomes of the last of ``units``, which no smaller request can hold.
 
         It stays as it is unless the figures prove that the context has no room for it. A
@@ -260,20 +280,20 @@ class Compactor:
         without_it = now.folded(end, summary).prefix(request=False)
         fits = budget.admits_prompt(without_it) is not False
         if self._cut_by_cap(units, cause) or (
-            fits and not self._proven(units, cause, trigger)
+            fits and not self._proven(units, cause, run)
         ):
-            sends = trigger in (Trigger.HARD, Trigger.ROOM)
+            sends = run.trigger in (Trigger.HARD, Trigger.ROOM)
             status = Status.FAILED if sends else Status.STOPPED
-            return self._given_up(trigger, self._said(cause), status)
+            return self._given_up(run, self._said(cause), status)
         if fits:
             for unit in self._notes(units):
                 note = _NOTE.format(unit)
                 if not self._install(end, f"{summary}\n\n[{note[0].upper()}{note[1:]}.]"):
-                    return (Status.STOPPED if trigger else Status.DONE), note
+                    return (Status.STOPPED if run.trigger else Status.DONE), note
         # The next request may be fine all the same, if only the room for a reply was missing.
-        sends = trigger is Trigger.ROOM and not self.beyond(now.view())
+        sends = run.trigger is Trigger.ROOM and not self.beyond(now.view())
         status = Status.FAILED if sends else Status.FULL
-        return self._given_up(trigger, self._what_fills_it(now), status)
+        return self._given_up(run, self._what_fills_it(now), status)
 
     def _cut_by_cap(self, units: list[Unit], cause: Cause) -> bool:
         """Whether the summary was cut off by a limit on the reply, not by the window."""
@@ -281,14 +301,15 @@ class Compactor:
             return False
         if cause.stop is Stop.OUTPUT_CAP:
             return True
-        if self.beyond(self._alone(units)) or cause.completion_tokens is None:
+        left = self.budget.left(self._alone(units))
+        if left is None or left < 0 or cause.completion_tokens is None:
             return False
         cap = self.budget.caps.output
         if cap is not None and cause.completion_tokens >= cap:
             return True
         return self._filled_window(cause) is False
 
-    def _proven(self, units: list[Unit], cause: Cause, trigger: Trigger | None) -> bool:
+    def _proven(self, units: list[Unit], cause: Cause, run: _Run) -> bool:
         """Whether the figures show that the context has no room for ``units``."""
         now = self.budget.conversation.snapshot
         if self.beyond(self._alone(units)):
@@ -299,7 +320,7 @@ class Compactor:
             case ContextOverflow():
                 return now.checkpoint is None or self.beyond(now.view(units[-1].end))
             case _:
-                return trigger is Trigger.REFUSED or self.beyond(now.view())
+                return run.refusal is not None or self.beyond(now.view())
 
     def _filled_window(self, usage: Usage) -> bool | None:
         """Whether request and reply reached the window. None where a figure is missing."""
@@ -317,10 +338,10 @@ class Compactor:
         return left is not None and left < 0 and not self.budget.estimated
 
     def _given_up(
-        self, trigger: Trigger | None, reason: str, status: Status = Status.FAILED
+        self, run: _Run, reason: str, status: Status = Status.FAILED
     ) -> tuple[Status, str]:
-        if trigger:
-            self.budget.failed(trigger)
+        if run.trigger:
+            self.budget.failed(run.trigger, run.covered)
         return status, reason
 
     def _units(self, end: int | None = None) -> list[Unit]:
@@ -417,7 +438,9 @@ class Compactor:
 
 def _least(units: list[Unit], now: Snapshot) -> int:
     """How many units a summary request holds at least. A request goes with what came of it: the
-    open one stays word for word, so that a summary of it alone makes nothing shorter."""
+    open one stays word for word, so that a summary of it alone makes nothing shorter. The last
+    of these units is therefore never the open request: it is the first of two, or comes after
+    them, or is alone and not folded at all."""
     first, second = units[0].start, units[1].start if len(units) > 1 else None
     if second is None or first not in now.requests or first in now.cancelled:
         return 1
