@@ -7,12 +7,13 @@ limits say, and where the outcome of a fold is told.
 
 from __future__ import annotations
 
+import threading
 from collections.abc import AsyncIterator, Callable
 from dataclasses import dataclass, replace
 from fractions import Fraction
 from typing import Any
 
-from ayder_cli.context.budget import Budget, Caps
+from ayder_cli.context.budget import Budget, Caps, Reading
 from ayder_cli.context.compaction import Compaction, Compactor, Status, Summary
 from ayder_cli.context.conversation import Conversation, Message
 from ayder_cli.context.facts import ContextOverflow
@@ -88,6 +89,11 @@ class ContextRuntime:
         self.tell = tell
         self.session_id = session_id
         self.run_id = run_id  # of an agent's run
+        # Held where the facts and the conversation change together, so that a reading has both.
+        self.changing = threading.Lock()
+        # Called when a compaction, a switch, a refusal or a lookup may have changed the figures.
+        self.changed: Callable[[], object] = lambda: None
+        facts.published = lambda: self.changed()
         self.allowance = Allowance()
         self.summarizing = False  # the model is writing a summary, or was just asked for one
         self.budget = Budget(conversation, lambda view: self.target().chars(view))
@@ -105,6 +111,13 @@ class ContextRuntime:
             options.get("max_context_tokens"), options.get("max_output_tokens")
         )
         self.conversation.learn(self.facts.snapshot.limits)
+
+    def reading(self) -> Reading:
+        """The figures of one moment. It can be asked for on any thread."""
+        with self.changing:
+            facts, caps, now = self.facts.snapshot, self.budget.caps, self.conversation.copy()
+        now.learn(facts.limits)
+        return Budget(now, self.budget.render, caps).reading(facts.reply, facts.limits)
 
     async def known(self, counted: bool = False) -> None:
         """Wait for a lookup on its way, then go by it. Before the first count there is no size
@@ -165,6 +178,7 @@ class ContextRuntime:
         emit_event("context", "context_compaction", **fields)
         if outcome.trigger and outcome.status in (Status.STOPPED, Status.FULL):
             outcome = replace(outcome, reason="")  # the turn stops for it, and says so
+        self.changed()
         self.tell(outcome.line)
 
 

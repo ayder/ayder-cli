@@ -498,6 +498,8 @@ In the TUI everything the user asks for goes through one queue (`AyderApp.reques
 
 Esc, Ctrl+C and Ctrl+X take back a prompt whose request is not out, because the limits or a summary come first: it stays in the conversation and leaves the view. Quitting does the same, and ends the turn before the session is saved.
 
+The status bar shows the prompt of the last reply over the context window, as in `ctx: 15K/33K (46%)`. After a compaction, a switch or a resume the first figure is an estimate, marked `~`, until the next reply; an unknown figure is `—`. `/context` and the `context` tool's `stats` also say where the window and the room for a reply come from, how many compactions there were, and what the last summary request cost. Both show a `Reading` (`ContextRuntime.reading()`), whose figures are all of one moment.
+
 ### Context and Reply Caps
 
 Two optional settings of an `[llm.<name>]` profile, which an agent file's header can override:

@@ -11,7 +11,7 @@ TOOL_DEFINITIONS: Tuple[ToolDefinition, ...] = (
         description=(
             "Session context. action=save snapshots state by name; "
             "load restores by name; list enumerates slots; "
-            "stats reports the last reply's token counts and the model's limits; "
+            "stats reports the last reply's token counts, the limits and the compactions; "
             "clear puts the summary given in content in place of the conversation "
             "before it, once every call of the same batch has its result, and also "
             "saves it by name. The user's current request and the active skills stay."

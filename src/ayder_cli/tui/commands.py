@@ -149,7 +149,6 @@ def _apply_provider_switch(
         status_bar = app.query_one("#status-bar", StatusBar)
         status_bar.set_model(new_config.model)
         status_bar.set_effort(get_effort_label(new_config))
-        status_bar.reset_context_usage()
 
         chat_view.add_system_message(
             f"Switched to provider: {provider} (model: {new_config.model})"
@@ -303,9 +302,7 @@ def _request_model(
         app.chat_loop.config.model = model
         app.chat_loop.switch_facts(app.config)
         app.update_system_prompt_model()
-        status_bar = app.query_one("#status-bar", StatusBar)
-        status_bar.set_model(model)
-        status_bar.reset_context_usage()
+        app.query_one("#status-bar", StatusBar).set_model(model)
         chat_view.add_system_message(f"Switched to model: {model}")
 
     app.request_turn(prepare=_prepare, run_loop=False, kind=RequestKind.SWITCH)
@@ -1104,10 +1101,12 @@ def do_clear(app: AyderApp, chat_view: ChatView) -> None:
             agents.new_generation()
             app.query_one("#activity-bar", ActivityBar).set_agents_running(0)
             app._maybe_stop_activity_timer()
-        app.conversation.clear(app.conversation.snapshot.system)
+        context = app.chat_loop.context
+        with context.changing:
+            app.conversation.clear(app.conversation.snapshot.system)
+            app.chat_loop.facts.forget_reply()
+        context.changed()
         app.update_system_prompt_model()
-        app.chat_loop.facts.forget_reply()
-        app.query_one("#status-bar", StatusBar).reset_context_usage()
 
         chat_view.clear_messages()
         if recovery_slot is not None:
@@ -1235,16 +1234,25 @@ def _reply_lines(reply: dict | None) -> list[str]:
     ]
 
 
-def _limit_line(label: str, limits: dict, field: str) -> str:
-    if limits[field] is None:
+def _limit_line(label: str, tokens: int | None, source: str | None) -> str:
+    if tokens is None:
         return f"- {label}: unknown"
-    source = limits["source"].get(field)
-    return f"- {label}: {limits[field]:,}" + (f" ({_text_cell(source)})" if source else "")
+    return f"- {label}: {tokens:,}" + (f" ({_text_cell(source)})" if source else "")
+
+
+def _summary_line(summary: dict | None) -> str:
+    if summary is None:
+        return "- Last summary request: unavailable"
+    return (
+        f"- Last summary request: prompt tokens: {_count(summary['prompt_tokens'])}"
+        f" · from cache: {_count(summary['cached_tokens'])}"
+    )
 
 
 def format_context_stats(stats: dict) -> str:
     """The context tool's stats as Markdown lists: the conversation, what the server counted for
-    the last reply, and the limits it serves."""
+    the last reply, the limits with where each comes from, and the compactions."""
+    limits, room = stats["limits"], stats["reply_room"]
     return "\n".join([
         "**Context**",
         "",
@@ -1255,11 +1263,20 @@ def format_context_stats(stats: dict) -> str:
         "",
         *_reply_lines(stats["last_reply"]),
         "",
-        "**Model limits, as served**",
+        "**Limits**",
         "",
-        _limit_line("Window", stats["limits"], "window"),
-        _limit_line("Prompt", stats["limits"], "max_input"),
-        _limit_line("Reply", stats["limits"], "max_output"),
+        *(
+            _limit_line(label, limits[field], limits["source"].get(field))
+            for label, field in (
+                ("Window", "window"), ("Prompt", "max_input"), ("Reply", "max_output"),
+            )
+        ),
+        _limit_line("Room for a reply", room["tokens"], room["source"]),
+        "",
+        "**Compactions**",
+        "",
+        f"- Number: {stats['compactions']}",
+        *([_summary_line(stats["last_summary"])] if stats["compactions"] else []),
     ])
 
 

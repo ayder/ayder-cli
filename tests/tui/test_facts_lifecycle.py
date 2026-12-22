@@ -206,8 +206,8 @@ class Models:
             await self.answer(position, window)
 
     @asynccontextmanager
-    async def mounted(self, size: tuple[int, int] = (80, 24)):
-        app = AyderApp()
+    async def mounted(self, size: tuple[int, int] = (80, 24), **options):
+        app = AyderApp(**options)
         async with app.run_test(size=size) as pilot:
             await pilot.pause()
             try:

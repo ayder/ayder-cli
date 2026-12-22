@@ -122,22 +122,7 @@ class AppCallbacks:
 
     def on_token_usage(self, total_tokens: int) -> None:
         # The bar shows how full the context is, not the session's total.
-        self._app.call_later(self._show_context_usage)
-
-    def _show_context_usage(self) -> None:
-        """Paint the last reply's prompt over the window, both as the server counts them.
-
-        Everything is read here, when the call is delivered: a switch, /clear or a newer reply may
-        have come since it was made.
-        """
-        bar = self._app.query_one("#status-bar", StatusBar)
-        loop = self._app.chat_loop
-        loop.context.sync()
-        reply, window = loop.facts.snapshot.reply, loop.context.budget.window
-        if reply is None or reply.prompt_tokens is None or window is None:
-            bar.reset_context_usage()
-        else:
-            bar.update_context_usage(reply.prompt_tokens, window)
+        self._app.call_later(self._app.show_context_usage)
 
     def on_tool_start(self, call_id: str, name: str, arguments: dict) -> None:
         self._app.query_one("#chat-view", ChatView).tool_started(call_id, name, arguments)
@@ -511,6 +496,7 @@ class AyderApp(App):
             ),
             callbacks=self._callbacks,
         )
+        self.chat_loop.context.changed = lambda: self.call_later(self.show_context_usage)
 
         # /skill <name> completions: every skill the session's scope knows,
         # read once the ChatLoop has bound the scope.
@@ -730,6 +716,18 @@ class AyderApp(App):
             permissions=self.permissions,
             effort=get_effort_label(self.config),
             id="status-bar",
+        )
+
+    def show_context_usage(self) -> None:
+        """Paint the tokens of the conversation over the window.
+
+        Everything is read here, when the call is delivered: a switch, /clear or a newer reply may
+        have come since it was made.
+        """
+        context = self.chat_loop.context
+        used, estimated = context.budget.used()
+        self.query_one("#status-bar", StatusBar).update_context_usage(
+            used, context.reading().limits.window, estimated=estimated
         )
 
     def on_mount(self) -> None:

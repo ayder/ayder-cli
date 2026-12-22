@@ -60,6 +60,7 @@ class FactsSession:
         self._left: set[asyncio.Task[Limits]] = set()
         self._waiting: set[asyncio.Task[Any] | None] = set()
         self._first_request = True  # still to come in this epoch
+        self.published: Callable[[], object] = lambda: None  # called after each answer that counts
         self._use(provider, model, driver, timeout)
 
     @property
@@ -200,6 +201,7 @@ class FactsSession:
             if (epoch, seq) == (self._snapshot.epoch, self._snapshot.seq):
                 self._replace(limits=limits, pending=False)
                 self._answered.set()
+                self.published()
 
     def _replace(self, **changes: Any) -> None:
         with self._lock:

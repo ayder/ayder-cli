@@ -31,7 +31,7 @@ from ayder_cli.application.execution_policy import (
     ValidationError,
 )
 from ayder_cli.context.conversation import Conversation
-from ayder_cli.context.facts import ContextOverflow
+from ayder_cli.context.facts import ContextOverflow, Usage
 from ayder_cli.context.recovery import Next, Verdict
 from ayder_cli.context.settlement import Outcome, ToolResult, settle
 from ayder_cli.core.context_manager import truncate_tool_result
@@ -357,15 +357,15 @@ class ChatLoop:
 
         # The model's limits and the last reply. It looks nothing up until its owner starts it.
         self.facts = FactsSession(llm, config.model)
-        # For the context tool.
-        registry.read_facts = lambda: self.facts.snapshot
-        registry.read_conversation = lambda: conversation.snapshot
         self.context = ContextRuntime(
             conversation, self.facts, self._target,
             tell=lambda line: self._display(self.cb.on_system_message, line),
             stopped=lambda: self.cb.is_cancelled(),
             session_id=config.session_id, run_id=config.run_id,
         )
+        # For the context tool.
+        registry.read_facts = self.context.reading
+        registry.read_conversation = lambda: conversation.snapshot
 
         # Parallel worker tasks of every batch, held until they finish. A
         # cancelled batch does not await them (no shield), so Ctrl+C never
@@ -394,11 +394,14 @@ class ChatLoop:
     def switch_facts(self, active: Any) -> None:
         """The loop's provider or model was replaced: drop what is known of the earlier one, and
         look the new one up if the lookups have been started."""
-        self.conversation.retarget((active.provider, self.config.model))
-        self.facts.switch(
-            self.llm, self.config.model,
-            driver=active.driver, timeout=active.request_timeout_seconds,
-        )
+        with self.context.changing:
+            self.conversation.retarget((active.provider, self.config.model))
+            self.facts.switch(
+                self.llm, self.config.model,
+                driver=active.driver, timeout=active.request_timeout_seconds,
+            )
+            self.context.sync()
+        self.context.changed()
 
     @contextlib.asynccontextmanager
     async def session_facts(self, active: Any) -> AsyncIterator[None]:
@@ -879,6 +882,7 @@ class ChatLoop:
                             self.facts.request_ended(admitted.epoch)
                             stage = "llm"
                             verdict = await self.context.requests.refused(refusal, revision)
+                            self.context.changed()
                             continue
 
                         stage = "internal"
@@ -925,10 +929,11 @@ class ChatLoop:
                             normalized_tool_calls.append(tool_call_obj)
                             parsed_calls[raw_tc["id"]] = _ParsedCall.of(raw_tc["function"]["arguments"])
 
+                        msg_dict: dict | None = None
                         if final_content or normalized_tool_calls:
                             # A complete reply is recorded before anything that can fail
                             # (R3b): the stop, the cancel check and accounting come after.
-                            # Build and append assistant message dict to conversation history.
+                            # Build the assistant message dict for the conversation history.
                             # Sanitize tool call arguments: some models emit malformed JSON which
                             # gets stored in history. On the next API call, providers (e.g. Ollama)
                             # validate the history and reject requests with invalid arguments.
@@ -951,28 +956,29 @@ class ChatLoop:
                                             tc_entry["function"]["arguments"] = json.dumps(parsed_call.args)
 
                             reasoning_only = 0
-                            msg_dict: dict = {"role": "assistant", "content": final_content}
+                            msg_dict = {"role": "assistant", "content": final_content}
                             if raw_tool_calls_for_history:
                                 msg_dict["tool_calls"] = raw_tool_calls_for_history
                             if final_reasoning:
                                 msg_dict["reasoning_content"] = final_reasoning
 
-                            self.conversation.append(msg_dict)
-                            self._asked = self.conversation.snapshot
-                            # Hold its calls until the batch takes them: the turn's end
-                            # settles any that are left (R3b).
-                            end.unsettled = list(normalized_tool_calls)
-                            reply_saved = True
-
                         if final_content or normalized_tool_calls or final_reasoning:
                             # Published with the history, before the callbacks and the tools, which
                             # may read it or fail. The record is replaced whole: nothing of an
                             # earlier reply stays in it.
-                            self.facts.record_reply(
-                                admitted.epoch, reply_facts, admitted.reply_revision
-                            )
-                            if reply_facts is not None:
-                                self.conversation.measure(reply_facts, sent_chars, revision)
+                            counted = reply_facts or Usage(None, None, None, None, None)
+                            with self.context.changing:
+                                if msg_dict is not None:
+                                    self.conversation.append(msg_dict)
+                                    self._asked = self.conversation.snapshot
+                                    # Hold its calls until the batch takes them: the turn's end
+                                    # settles any that are left (R3b).
+                                    end.unsettled = list(normalized_tool_calls)
+                                    reply_saved = True
+                                self.facts.record_reply(
+                                    admitted.epoch, counted, admitted.reply_revision
+                                )
+                                self.conversation.measure(counted, sent_chars, revision)
 
                         # The loop's own telemetry is fallible (a sink can raise), so it comes after
                         # the complete reply is in history and its calls are held for settlement

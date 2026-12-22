@@ -382,7 +382,8 @@ class Compactor:
         replaces.
         """
         budget, now = self.budget, self.budget.conversation.snapshot
-        new, reason = now.folded(end, summary.strip(), usage), ""
+        further = now.covered > run.covered
+        new, reason = now.folded(end, summary.strip(), usage, further=further), ""
         if not summary.strip():
             reason = "the model wrote no summary"
         elif written and budget.render(new.view(end)) >= budget.render(now.view(end)):

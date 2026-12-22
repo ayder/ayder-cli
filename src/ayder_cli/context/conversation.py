@@ -74,6 +74,7 @@ class Checkpoint:
     summary: str
     summary_usage: Usage | None = None  # None: no model wrote it
     pinned: int | None = None  # the request it carries word for word
+    number: int = 1  # of the compaction it is from
 
 
 @dataclass(frozen=True)
@@ -135,6 +136,8 @@ class Snapshot:
     cancelled: frozenset[int] = frozenset()  # loads whose command the user took back
     checkpoint: Checkpoint | None = None
     measured: Measurement | None = None
+    # The prompt of the last reply, as long as the next request goes on from it.
+    counted: int | None = None
     served: Served = Served()
     progress: Progress = Progress()
     limits_seen: Limited = (None, None)
@@ -153,6 +156,11 @@ class Snapshot:
     @property
     def covered(self) -> int:
         return self.checkpoint.covered if self.checkpoint else 0
+
+    @property
+    def compactions(self) -> int:
+        """How many there were."""
+        return self.checkpoint.number if self.checkpoint else 0
 
     @property
     def open_request(self) -> int | None:
@@ -251,11 +259,15 @@ class Snapshot:
         starts = [unit.start for unit in units if self._raw[unit.start]["role"] == "user"]
         return starts[-keep] if keep <= len(starts) else self.covered
 
-    def folded(self, covered: int, summary: str, usage: Usage | None = None) -> Snapshot:
-        """This conversation with ``summary`` in place of the messages before ``covered``."""
+    def folded(
+        self, covered: int, summary: str, usage: Usage | None = None, *, further: bool = False
+    ) -> Snapshot:
+        """This conversation with ``summary`` in place of the messages before ``covered``.
+        ``further``: by the compaction that wrote the checkpoint there is."""
         request = self.open_request
         pinned = request if request is not None and request < covered else None
-        return self._frozen(Checkpoint("", covered, summary, usage, pinned))
+        number = self.compactions + (not further)
+        return self._frozen(Checkpoint("", covered, summary, usage, pinned, number))
 
     def without(self, loads: Iterable[int]) -> Snapshot:
         """This conversation with the skills that these messages loaded inactive."""
@@ -416,7 +428,7 @@ class Conversation:
         if now.pending is not None and checkpoint.covered > now.pending and replaced is None:
             replaced = (now.checkpoint, now.progress)
         progress = replace(now.progress, largest_reply=0)
-        self._set(checkpoint=checkpoint, progress=progress, replaced=replaced)
+        self._set(checkpoint=checkpoint, progress=progress, replaced=replaced, counted=None)
 
     def refresh(self) -> None:
         """Drop a request the checkpoint still carries although its turn is over. Only a fold
@@ -440,6 +452,9 @@ class Conversation:
         chars = sent_chars if usage.request_chars is None else usage.request_chars
         if measured := _measurement(usage.prompt_tokens, chars, now.target):
             self._set(measured=measured)
+        if not summary:
+            tokens = usage.prompt_tokens
+            self._set(counted=tokens if tokens == 0 or _counted(tokens) else None)
         if _counted(usage.completion_tokens) and not summary:
             largest = max(now.progress.largest_reply, usage.completion_tokens)
             self._set(progress=replace(now.progress, largest_reply=largest))
@@ -497,6 +512,7 @@ class Conversation:
         self._set(
             target=target,
             measured=measured and replace(measured, estimated=True),
+            counted=None,
             served=Served(),
             progress=Progress(),
             limits_seen=(None, None),

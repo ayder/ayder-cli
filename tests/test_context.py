@@ -3,14 +3,15 @@
 import asyncio
 import json
 import threading
+from contextlib import asynccontextmanager
 
 import pytest
 
-from ayder_cli.context.facts import Limits, Stop, Usage
+from ayder_cli.context.budget import Budget
+from ayder_cli.context.facts import UNKNOWN_LIMITS, Limits, Stop, Usage
 from ayder_cli.core.config import Config
 from ayder_cli.core.context import ProjectContext
 from ayder_cli.core.result import SuppliedSummary, ToolError, ToolSuccess
-from ayder_cli.providers.facts_session import FactsSession
 from ayder_cli.tools.builtins.context import (
     RECOVERY_SLOT_NAME,
     context,
@@ -18,7 +19,7 @@ from ayder_cli.tools.builtins.context import (
 )
 from ayder_cli.tools.registry import create_default_registry
 from tests.conversations import conversation, history
-from tests.loops.turn_fakes import ScriptedProvider, chunk, delta, make_loop
+from tests.loops.turn_fakes import LimitedProvider, ScriptedProvider, chunk, delta, make_loop
 from tests.providers.test_facts_session import HeldDriver, _served
 
 
@@ -269,12 +270,14 @@ def test_stats_returns_message_count_without_a_model_reply(project_ctx):
     owner = conversation([{"role": "system", "content": "s"}, {"role": "user", "content": "x"}])
 
     result = context(
-        project_ctx=project_ctx, action="stats", read_conversation=lambda: owner.snapshot
+        project_ctx=project_ctx, action="stats",
+        read_facts=lambda: Budget(owner, len).reading(None, UNKNOWN_LIMITS),
     )
 
     assert json.loads(str(result)) == {
         "message_count": 1, "saved_contexts_count": 0, "last_reply": None,
         "limits": {"window": None, "max_input": None, "max_output": None, "source": {}},
+        "reply_room": {"tokens": None, "source": None}, "compactions": 0, "last_summary": None,
     }
 
 
@@ -340,40 +343,83 @@ async def test_stats_reads_one_reply_and_limits(project_ctx):
     assert (now["message_count"], now["saved_contexts_count"]) == (8, 1)
 
 
+@asynccontextmanager
+async def _held_stats(registry):
+    """Statistics in a worker thread, which has read the facts and goes on after the block."""
+    running, read, go_on = asyncio.get_running_loop(), asyncio.Event(), threading.Event()
+    facts = registry.read_facts
+
+    def reader():
+        now = facts()
+        running.call_soon_threadsafe(read.set)
+        go_on.wait()
+        return now
+
+    registry.read_facts = reader
+    stats = asyncio.create_task(asyncio.to_thread(registry.execute, "context", {"action": "stats"}))
+    reading = asyncio.create_task(read.wait())
+    try:
+        await asyncio.wait({stats, reading}, return_when=asyncio.FIRST_COMPLETED)
+        yield stats
+    finally:
+        registry.read_facts = facts
+        go_on.set()
+        reading.cancel()
+
+
+@pytest.mark.asyncio
+async def test_stats_snapshot_during_replacement(project_ctx):
+    """Baseline regression: the statistics have the reply of one moment and the messages of a later
+    one. The worker has read when the conversation is compacted and answered anew."""
+    registry = create_default_registry(project_ctx)
+    provider = LimitedProvider(
+        [chunk("Sorted. " + "s" * 400)], [chunk("Done.")],
+        limits=Limits(32768, None, None, {"window": "model list"}),
+    )
+    loop = make_loop(provider, registry=registry, model="m")
+    async with loop.session_facts(Config(driver="openai", model="m")):
+        await loop.facts.wait(loop.facts.snapshot.epoch)
+        await loop.run()
+        async with _held_stats(registry) as held:
+            await loop.context.compact()
+            loop.conversation.ask("And now?")
+            await loop.run()
+        then = json.loads(str(await held))
+        now = json.loads(str(registry.execute("context", {"action": "stats"})))
+
+    first, summary, second = provider.sizes
+    assert (then["message_count"], then["last_reply"]["prompt_tokens"]) == (2, first)
+    assert (now["message_count"], now["last_reply"]["prompt_tokens"]) == (4, second)
+    assert [(stats["compactions"], stats["last_summary"]) for stats in (then, now)] == [
+        (0, None), (1, {"prompt_tokens": summary, "cached_tokens": None}),
+    ]
+    for stats in (then, now):
+        assert stats["limits"]["window"] == 32768
+        assert stats["reply_room"] == {
+            "tokens": provider.REPLY, "source": "longest reply since the last compaction"}
+
+
 @pytest.mark.asyncio
 @pytest.mark.parametrize("change, window", [("switch", 8192), ("answer", None)])
 async def test_stats_thread_sees_coherent_snapshot(project_ctx, change, window):
     """Baseline regression: no facts at all. The worker thread has read them when the model is
     switched, or when its lookup answers: the statistics are of one moment, the one they read."""
-    driver = HeldDriver(stubborn=False)
-    session = FactsSession(driver, "m")
-    session.start()
-    lookup = await driver.entered.get()
+    driver, registry = HeldDriver(stubborn=False), create_default_registry(project_ctx)
+    loop = make_loop(driver, registry=registry, model="m")
+    session, profile = loop.facts, Config(driver="openai", model="m")
+    loop.start_facts(profile)
+    lookup, epoch = await driver.entered.get(), session.snapshot.epoch
     if change == "switch":
         await lookup.release(_served(8192))
-        await session.wait(1)
-    session.record_reply(1, Usage(900, 20, None, 300, Stop.END))
-    running, read, go_on = asyncio.get_running_loop(), asyncio.Event(), threading.Event()
-
-    def reader():
-        snapshot = session.snapshot
-        running.call_soon_threadsafe(read.set)
-        go_on.wait()
-        return snapshot
-
-    registry = create_default_registry(project_ctx)
-    registry.read_facts = reader
-    stats = asyncio.create_task(asyncio.to_thread(registry.execute, "context", {"action": "stats"}))
-    reading = asyncio.create_task(read.wait())
-    await asyncio.wait({stats, reading}, return_when=asyncio.FIRST_COMPLETED)
-    if change == "switch":
-        session.switch(driver, "n")
-    else:
-        await lookup.release(_served(8192))
-        await session.wait(1)
-    go_on.set()
+        await session.wait(epoch)
+    session.record_reply(epoch, Usage(900, 20, None, 300, Stop.END))
+    async with _held_stats(registry) as stats:
+        if change == "switch":
+            loop.switch_facts(profile)
+        else:
+            await lookup.release(_served(8192))
+            await session.wait(epoch)
     payload = json.loads(str(await stats))
-    reading.cancel()
     await session.aclose()
 
     assert payload.get("last_reply") == _figures(900, 300, 20, None, "end")

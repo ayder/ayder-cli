@@ -36,8 +36,8 @@ class ToolRegistry:
         self.process_manager = process_manager
         self.app = app
         self.skill_scope: Any = None  # SkillScope; the runtime factory sets it
-        # Return the session's FactsSnapshot and its conversation's Snapshot, from any thread; the
-        # chat loop sets them.
+        # Return the figures of the session's context, a Reading, and its conversation's Snapshot,
+        # from any thread; the chat loop sets them.
         self.read_facts: Callable[[], Any] | None = None
         self.read_conversation: Callable[[], Any] | None = None
         # Imported here: loading curl_cffi with the module would slow every import of it.

@@ -1,8 +1,8 @@
 """The status bar shows the prompt the server counted (Context 1, step 15).
 
 The used figure is the last reply's prompt, the total the model's window or the user's cap, the
-smaller. Without a count, before the first reply, and after a switch, ``/clear`` or a resume, there
-is a dash.
+smaller. Without a count, and after a switch or a resume, it is an estimate by the last count there
+was, marked ``~``. Before the first count and after ``/clear`` there is a dash.
 
 The real ``AyderApp`` runs over a real temporary profile; the label is read from the painted
 screen. Environment: local-faked. Layer: tui.
@@ -74,7 +74,8 @@ def _reply(prompt: int | None, *, mapping: bool = True):
 @pytest.mark.asyncio
 @pytest.mark.parametrize("start", ["local", "other"])
 async def test_measured_zero_and_no_count(profile, monkeypatch, start):
-    """Baseline regression: an estimate stands for a count that the server did not give."""
+    """Baseline regression: a dash hides the window before the first reply, and the estimate where
+    the server gave no count."""
     profile(start)
     script = (_reply(14975), _reply(0), _reply(None))
     away = {"local": "other", "other": "local"}[start]
@@ -85,7 +86,7 @@ async def test_measured_zero_and_no_count(profile, monkeypatch, start):
             await models.answer_all(65536)  # once there is a count, a request waits for it
             shown.append(await _send(app, pilot, text))
 
-    assert shown == ["—", "15K/66K (23%)", "0/66K (0%)", "—", "—", "—"]
+    assert shown == ["—/66K", "15K/66K (23%)", "0/66K (0%)", *["~15K/66K (23%)"] * 3]
 
 
 @pytest.mark.asyncio
@@ -102,7 +103,8 @@ async def test_total_is_the_effective_window(profile, monkeypatch):
 @pytest.mark.asyncio
 @pytest.mark.parametrize(
     "change, shown",
-    [("/provider other", "—"), ("/model m2", "—"), ("/clear", "—"), ("again", "2K/66K (3%)")],
+    [("/provider other", "~15K/66K (23%)"), ("/model m2", "~15K/66K (23%)"),
+     ("/clear", "—/66K"), ("again", "2K/66K (3%)")],
     ids=["provider", "model", "clear", "newer-reply"],
 )
 async def test_old_paint_cannot_restore_usage(profile, monkeypatch, change, shown):
@@ -117,7 +119,7 @@ async def test_old_paint_cannot_restore_usage(profile, monkeypatch, change, show
                 paint(total_tokens)
 
         app._callbacks.on_token_usage = park
-        assert await _send(app, pilot, "hi") == "—"
+        assert await _send(app, pilot, "hi") == "—/66K"
         assert len(parked) == 1
         app._callbacks.on_token_usage = paint
         await models.answer_all(65536)
@@ -144,13 +146,14 @@ async def test_legacy_plugin_shows_no_count(profile, tmp_path, monkeypatch, retr
     app = AyderApp()
     async with app.run_test(size=WIDE) as pilot:
         await pilot.pause()
-        assert await _send(app, pilot, "hi") == "—"
+        assert await _send(app, pilot, "hi") == "—/66K"
         assert history(app)[-1]["content"] == "hello"
 
 
 @pytest.mark.asyncio
 async def test_resume_starts_unmeasured(profile, tmp_path, monkeypatch):
-    """Preservation: a restored history is no measurement, and neither is the limits' answer."""
+    """Baseline regression: a dash, though the session knows what its last reply came to. It is an
+    estimate now, also once the limits are known."""
     profile("local")
     models = Models(monkeypatch, local=(_reply(14975),))
     async with models.mounted(WIDE) as (app, pilot):
@@ -158,13 +161,14 @@ async def test_resume_starts_unmeasured(profile, tmp_path, monkeypatch):
         saved = save_session(app.conversation, root=tmp_path, model="m", provider="local")
     session = load_session(saved, tmp_path)
 
-    resumed = AyderApp(model="m", resume_conversation=session.conversation, resume_session_id=saved)
     before = len(models.asked)
-    async with resumed.run_test(size=WIDE) as pilot:
+    async with models.mounted(
+        WIDE, model="m", resume_conversation=session.conversation, resume_session_id=saved
+    ) as (resumed, pilot):
         await pilot.pause()
-        assert (_bar(resumed), len(history(resumed))) == ("—", 3)
+        assert (_bar(resumed), len(history(resumed))) == ("~15K/66K (23%)", 3)
         for position in range(before, len(models.asked)):
-            await models.answer(position, 4096)
+            await models.answer(position, 32768)
         await _until(pilot, lambda: not resumed.chat_loop.facts.snapshot.pending)
         await pilot.pause()
-        assert _bar(resumed) == "—"
+        assert _bar(resumed) == "~15K/33K (46%)"

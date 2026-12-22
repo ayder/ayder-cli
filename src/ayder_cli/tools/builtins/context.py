@@ -12,8 +12,9 @@ from datetime import datetime
 from pathlib import Path
 from typing import Any, Callable
 
+from ayder_cli.context.budget import Reading
 from ayder_cli.context.conversation import Snapshot
-from ayder_cli.context.facts import UNKNOWN_LIMITS, Limits, Usage
+from ayder_cli.context.facts import Limits, Usage
 from ayder_cli.core.context import PathOutsideSandboxError, ProjectContext
 from ayder_cli.core.result import SuppliedSummary, ToolError, ToolSuccess
 from ayder_cli.log import get_logger
@@ -106,7 +107,7 @@ def _dispatch(
     if action == "list":
         return _list(project_ctx)
     if action == "stats":
-        return _stats(project_ctx, read_facts, read_conversation)
+        return _stats(project_ctx, read_facts)
     if action == "clear":
         return _clear(project_ctx, name, content, keep_last_n, read_conversation)
 
@@ -252,6 +253,13 @@ def _reply_figures(reply: Usage | None) -> dict[str, Any] | None:
     }
 
 
+def _summary_figures(usage: Usage | None) -> dict[str, Any] | None:
+    """What the last summary cost; null where no request was made for it."""
+    if usage is None:
+        return None
+    return {"prompt_tokens": usage.prompt_tokens, "cached_tokens": usage.cached_tokens}
+
+
 def _limit_figures(limits: Limits) -> dict[str, Any]:
     return {
         "window": limits.window,
@@ -261,18 +269,17 @@ def _limit_figures(limits: Limits) -> dict[str, Any]:
     }
 
 
-def _stats(
-    project_ctx: ProjectContext,
-    read_facts: Callable[[], Any] | None,
-    read_conversation: Callable[[], Snapshot] | None,
-) -> str:
-    # One snapshot of each for the whole answer.
-    facts = read_facts() if read_facts is not None else None
+def _stats(project_ctx: ProjectContext, read_facts: Callable[[], Reading] | None) -> str:
+    # One reading for the whole answer.
+    now = read_facts() if read_facts is not None else Reading()
     payload = {
-        "message_count": len(read_conversation()) if read_conversation is not None else 0,
+        "message_count": now.messages,
         "saved_contexts_count": len(_current_slot_names(_get_context_dir(project_ctx))),
-        "last_reply": _reply_figures(facts.reply if facts else None),
-        "limits": _limit_figures(facts.limits if facts else UNKNOWN_LIMITS),
+        "last_reply": _reply_figures(now.reply),
+        "limits": _limit_figures(now.limits),
+        "reply_room": {"tokens": now.room, "source": now.room_source},
+        "compactions": now.compactions,
+        "last_summary": _summary_figures(now.summary),
     }
     return ToolSuccess(json.dumps(payload, indent=2))
 

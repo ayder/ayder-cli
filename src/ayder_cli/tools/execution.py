@@ -70,7 +70,7 @@ def execute_tool(
         process_manager: Optional process manager injected for shell tools.
         app: Optional TUI app handle, for a tool that asks for it.
         web_state: Optional per-agent fetch_web state (cookie jar, scratch dir).
-        read_facts: Optional reader of the session's model limits and last reply.
+        read_facts: Optional reader of the figures of the session's context.
         read_conversation: Optional reader of the session's conversation.
 
     Returns:

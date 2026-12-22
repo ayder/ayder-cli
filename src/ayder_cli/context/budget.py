@@ -12,6 +12,7 @@ from enum import Enum
 from fractions import Fraction
 
 from .conversation import LOADED, Conversation, Message, Progress
+from .facts import UNKNOWN_LIMITS, Limits, Usage
 
 # Characters of the request the driver would send for these messages, with the model, tools and
 # options in use when it is called.
@@ -34,6 +35,19 @@ class Caps:
 
     context: int | None = None
     output: int | None = None
+
+
+@dataclass(frozen=True)
+class Reading:
+    """What a session shows of its context, all of one moment."""
+
+    messages: int = 0
+    reply: Usage | None = None  # the last one
+    limits: Limits = UNKNOWN_LIMITS  # the window is the one in effect
+    room: int | None = None  # for the next reply
+    room_source: str | None = None
+    compactions: int = 0
+    summary: Usage | None = None  # of the last one's summary request, if a model wrote it
 
 
 class Budget:
@@ -70,6 +84,12 @@ class Budget:
         return self.conversation.snapshot.progress.largest_reply
 
     @property
+    def room_source(self) -> str | None:
+        if self.caps.output is not None:
+            return "max_output_tokens"
+        return "longest reply since the last compaction" if self.room else None
+
+    @property
     def estimated(self) -> bool:
         """Whether sizes go by a count of another model, or of an earlier session."""
         measured = self.conversation.snapshot.measured
@@ -84,6 +104,26 @@ class Budget:
 
     def size(self, view: list[Message]) -> Fraction | None:
         return self.tokens(self.render(view))
+
+    def used(self) -> tuple[int | None, bool]:
+        """The tokens of the conversation, and whether that is an estimate. It is the prompt of
+        the last reply until a compaction, another model or a resume changes what is sent."""
+        now = self.conversation.snapshot
+        if now.counted is not None:
+            return now.counted, False
+        size = self.size(now.view())
+        return (None if size is None else round(size)), True
+
+    def reading(self, reply: Usage | None, served: Limits) -> Reading:
+        """The figures now. ``reply`` is the last one, ``served`` the newest lookup's answer."""
+        now, source = self.conversation.snapshot, dict(served.source)
+        if self.window_source:
+            source["window"] = self.window_source
+        return Reading(
+            len(now), reply, replace(served, window=self.window, source=source),
+            self.room or None, self.room_source,
+            now.compactions, now.checkpoint.summary_usage if now.checkpoint else None,
+        )
 
     def left(self, view: list[Message]) -> Fraction | None:
         """The tokens below the ceiling that ``view`` leaves. None where a figure is missing."""
