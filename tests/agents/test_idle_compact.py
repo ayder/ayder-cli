@@ -308,20 +308,25 @@ async def test_a_driver_that_cannot_be_built(tmp_path, monkeypatch):
     assert set(await compact(registry)) == {"contexts"}
 
 
-@pytest.mark.asyncio
-async def test_a_failure_after_the_first_piece(tmp_path, monkeypatch):
-    """Baseline regression (R5): the server has room for one piece at a time, and its provider
-    fails at the second. The first stays, the answer says so, and the next compaction goes on."""
-    local = LimitedProvider(
-        [chunk("an answer")], summaries=("THE FIRST PIECE", [RuntimeError("quota 429")])
-    )
+async def one_piece_at_a_time(tmp_path, monkeypatch, *summaries):
+    """A context of two long tasks, whose server has room for a summary of one of them."""
+    local = LimitedProvider([chunk("an answer")], summaries=summaries)
     _, registry, request = staffed(tmp_path, monkeypatch, local)
     key = await kept_call(request, "x" * 20_000)
     await collect(request, 1, "an answer")
     await kept_call(request, "y" * 20_000, key=key)
     await collect(request, 2, "an answer")
     local.holds = local.sizes[-1] - 1000
+    return registry, key
 
+
+@pytest.mark.asyncio
+async def test_a_failure_after_the_first_piece(tmp_path, monkeypatch):
+    """Baseline regression (R5): the server has room for one piece at a time, and its provider
+    fails at the second. The first stays, the answer says so, and the next compaction goes on."""
+    registry, key = await one_piece_at_a_time(
+        tmp_path, monkeypatch, "THE FIRST PIECE", [RuntimeError("quota 429")]
+    )
     reply = await compact(registry, key=key)
     now, why = snapshot(registry, key), reply["failures"][key]
     assert now.covered == 2 and "THE FIRST PIECE" in now.view()[1]["content"]
@@ -329,6 +334,20 @@ async def test_a_failure_after_the_first_piece(tmp_path, monkeypatch):
     assert "stopped" in why and "first 2 of 4 messages" in why and "quota 429" in why
     assert set(await compact(registry, key=key)) == {"contexts"}
     assert snapshot(registry, key).covered == 4
+
+
+@pytest.mark.asyncio
+async def test_no_summary_after_the_first_piece(tmp_path, monkeypatch):
+    """Preservation (R5): the model writes nothing for the second piece. The answer has the sizes
+    before and after the first one, which stays, and the cause."""
+    registry, key = await one_piece_at_a_time(tmp_path, monkeypatch, "THE FIRST PIECE", "")
+    reply = await compact(registry, key=key)
+    now, why = snapshot(registry, key), reply["failures"][key]
+    assert now.covered == 2 and "THE FIRST PIECE" in now.view()[1]["content"]
+    assert re.fullmatch(
+        r"The context was compacted only in part: ~[\d,]+ → ~[\d,]+ tokens\. "
+        r"The model wrote no summary\.", why,
+    ), why
 
 
 def resumed(registry, kept):
