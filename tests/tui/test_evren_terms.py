@@ -4,7 +4,9 @@ HTTP is faked with httpx.MockTransport; the 403 body is the one the evren gatewa
 returned before the account accepted its terms (2026-09-29).
 """
 
+import asyncio
 import json
+from types import SimpleNamespace
 from typing import Callable
 from unittest.mock import patch
 
@@ -15,6 +17,7 @@ from textual.app import App
 from textual.widgets import Markdown
 
 from ayder_cli.core.config import Config
+from ayder_cli.providers.facts_session import FactsSession
 from ayder_cli.providers.impl.openai import OpenAIProvider
 from ayder_cli.tui.commands import _list_and_show_models
 from ayder_cli.tui.screens import CLISelectScreen, EvrenTermsScreen
@@ -61,6 +64,7 @@ class FakeGateway:
     def __init__(self, models: list[httpx.Response], terms_text: httpx.Response | None = None):
         self.models = models
         self.terms_text = terms_text or httpx.Response(200, json=TERMS_TEXT)
+        self.accepted = httpx.Response(200, json=ACCEPTED)
         self.requests: list[tuple[str, str, object]] = []
 
     def __call__(self, request: httpx.Request) -> httpx.Response:
@@ -71,7 +75,7 @@ class FakeGateway:
         if request.url.path == "/v1/terms/text":
             return self.terms_text
         if request.url.path == "/v1/terms/accept":
-            return httpx.Response(200, json=ACCEPTED)
+            return self.accepted
         return httpx.Response(404)
 
     def calls(self, method: str, path: str) -> list[object]:
@@ -101,24 +105,41 @@ class HarnessApp(App):
         )
         self.llm = OpenAIProvider(self.config)
         self.llm.client = self.client
+        self.chat_loop = SimpleNamespace(facts=FactsSession(self.llm, "m"))
         self.pushed: list[type] = []
+        self.decided = asyncio.Event()  # the answer to a dialog has been dealt with
+        self.on_worker: Callable[[], None] = lambda: None
 
-    def push_screen(self, screen, *args, **kwargs):  # type: ignore[override]
+    def switch(self) -> None:
+        """What a committed ``/provider other`` changes of this slice."""
+        self.config = Config(provider="other", driver="openai", api_key="k", model="n")
+        self.llm = OpenAIProvider(self.config)
+        self.chat_loop.facts.switch(self.llm, "n")
+
+    def push_screen(self, screen, callback=None, **kwargs):  # type: ignore[override]
         self.pushed.append(type(screen))
-        return super().push_screen(screen, *args, **kwargs)
+
+        def decided(result) -> None:
+            callback(result)
+            self.decided.set()
+
+        return super().push_screen(screen, decided if callback else None, **kwargs)
+
+    def run_worker(self, work, **kwargs):  # type: ignore[override]
+        worker = super().run_worker(work, **kwargs)
+        self.on_worker()  # the worker's task exists and has not started
+        return worker
+
+    async def settled(self) -> None:
+        """Return once the dialog's answer and all that it started are done."""
+        await self.decided.wait()
+        await self.workers.wait_for_complete()
 
     def request_turn(self, prepare: Callable[[], None], run_loop: bool = True) -> None:
         prepare()
 
     def update_system_prompt_model(self) -> None:
         pass
-
-
-async def _until(pilot, condition: Callable[[], bool]) -> None:
-    for _ in range(100):
-        if condition():
-            return
-        await pilot.pause(0.01)
 
 
 async def _run_listing(base_url: str, gateway: FakeGateway, then=None):
@@ -167,7 +188,8 @@ async def test_evren_terms_approve():
         seen["content"] = app.screen.query_one("#terms-content", Markdown).source
         seen["focused"] = app.focused.id if app.focused else None
         await pilot.click("#terms-approve")
-        await _until(pilot, lambda: isinstance(app.screen, CLISelectScreen))
+        await app.settled()
+        assert isinstance(app.screen, CLISelectScreen)
         seen["select_items"] = getattr(app.screen, "items", None)
 
     _app, chat = await _run_listing(EVREN, gateway, approve)
@@ -190,7 +212,7 @@ async def test_evren_terms_deny(how):
             await pilot.press("escape")
         else:
             await pilot.click("#terms-deny")
-        await _until(pilot, lambda: not isinstance(app.screen, EvrenTermsScreen))
+        await app.settled()
         assert not isinstance(app.screen, EvrenTermsScreen)
 
     _app, chat = await _run_listing(EVREN, gateway, deny)
@@ -206,11 +228,11 @@ async def test_evren_terms_second_refusal():
     async def approve(app, pilot):
         assert isinstance(app.screen, EvrenTermsScreen)
         await pilot.click("#terms-approve")
-        await _until(pilot, lambda: len(gateway.calls("GET", "/v1/models")) >= 2)
-        await pilot.pause(0.05)
+        await app.settled()
 
     app, chat = await _run_listing(EVREN, gateway, approve)
 
+    assert len(gateway.calls("GET", "/v1/models")) == 2
     assert app.pushed.count(EvrenTermsScreen) == 1
     assert len(gateway.calls("POST", "/v1/terms/accept")) == 1
     assert any(m.startswith("Error listing models:") for m in chat.messages), chat.messages
@@ -218,40 +240,52 @@ async def test_evren_terms_second_refusal():
 
 @pytest.mark.anyio
 @pytest.mark.parametrize(
-    "during, sent",
-    [("the text", []), ("the decision", []), ("the acceptance", [{"version": 1}])],
+    "during, answer, lines",
+    [
+        ("the text", 200, []),
+        ("the decision", 200, []),
+        ("the worker's start", 200, []),
+        ("the acceptance", 200, ["Accepted evren terms v1 for the profile 'openai'."]),
+        ("the acceptance", 500, ["Could not accept evren terms for the profile 'openai': "]),
+    ],
 )
-async def test_a_switch_ends_the_terms_flow(during, sent):
-    """Baseline regression: the terms, the acceptance or the new listing follow a profile that the
-    user has left. A switch replaces the app's provider; it happens here at each of the waits."""
+async def test_a_switch_ends_the_terms_flow(during, answer, lines):
+    """Baseline regression: the acceptance is sent for a profile that the user has left, or its
+    result passes for one of the new profile. The switch happens here at each of the waits, and
+    where the approval's worker is queued and has not started. What was sent before is reported."""
     apps: list[HarnessApp] = []
 
     class SwitchingGateway(FakeGateway):
         def __call__(self, request):
             waits = {"/v1/terms/text": "the text", "/v1/terms/accept": "the acceptance"}
             if waits.get(request.url.path) == during:
-                apps[0].llm = OpenAIProvider(Config(provider="other", driver="openai", api_key="k"))
+                apps[0].switch()
             return super().__call__(request)
 
     gateway = SwitchingGateway(
         [httpx.Response(403, json=TERMS_403), httpx.Response(200, json=MODELS)]
     )
+    if answer != 200:
+        gateway.accepted = httpx.Response(answer, json={"error": {"message": "boom"}})
     app, chat = HarnessApp(EVREN, gateway), ChatRecorder()
     apps.append(app)
+    if during == "the worker's start":
+        app.on_worker = app.switch
     with patch("ayder_cli.providers.evren.make_client", return_value=app.client):
         async with app.run_test() as pilot:
             await _list_and_show_models(app, chat)  # type: ignore[arg-type]
             await pilot.pause()
             if during == "the decision":
-                app.llm = OpenAIProvider(Config(provider="other", driver="openai", api_key="k"))
+                app.switch()
             if isinstance(app.screen, EvrenTermsScreen):
                 await pilot.click("#terms-approve")
-            await _until(pilot, lambda: len(gateway.calls("GET", "/v1/models")) == 2)
+                await app.settled()
 
     assert app.pushed == ([] if during == "the text" else [EvrenTermsScreen])
-    assert gateway.calls("POST", "/v1/terms/accept") == sent
+    assert gateway.calls("POST", "/v1/terms/accept") == ([{"version": 1}] if lines else [])
     assert len(gateway.calls("GET", "/v1/models")) == 1
-    assert chat.messages == (["Accepted evren terms v1."] if sent else [])
+    assert len(chat.messages) == len(lines)
+    assert all(shown.startswith(line) for shown, line in zip(chat.messages, lines)), chat.messages
 
 
 @pytest.mark.anyio

@@ -178,18 +178,23 @@ def handle_config(app: AyderApp, args: str, chat_view: ChatView) -> None:
     open_config_wizard(app, chat_view)
 
 
+def _epoch(app: AyderApp) -> int:
+    """The number of the profile and model in use: every switch of either raises it."""
+    return app.chat_loop.facts.snapshot.epoch
+
+
 async def _list_and_show_models(
     app: AyderApp, chat_view: ChatView, *, terms_prompted: bool = False
 ) -> None:
     """Async helper to list models and show selector.
 
-    A provider switch replaces ``app.llm``. Whatever arrives after that, a list, an error or a
-    choice, is about a profile the user has left, and is dropped.
+    Whatever arrives after a switch of the provider or model, a list, an error or a choice, belongs
+    to what the user has left, and is dropped.
     """
-    llm = app.llm
+    epoch = _epoch(app)
     try:
-        models = await llm.list_models()
-        if app.llm is not llm:
+        models = await app.llm.list_models()
+        if _epoch(app) != epoch:
             return
         if not models:
             chat_view.add_system_message(f"Current model: {app.model}")
@@ -200,7 +205,7 @@ async def _list_and_show_models(
 
         def on_model_selected(selected: str | None) -> None:
             if selected:
-                _request_model(app, chat_view, selected, listed_by=llm)
+                _request_model(app, chat_view, selected, listed_at=epoch)
 
         app.push_screen(
             CLISelectScreen(
@@ -213,7 +218,7 @@ async def _list_and_show_models(
         )
     except Exception as e:  # noqa: BLE001 - slash-command guard: /model reports listing failures in chat rather than killing the app
         logger.opt(exception=True).error("Model listing failed")
-        if app.llm is not llm:
+        if _epoch(app) != epoch:
             return
         if not terms_prompted and evren.is_evren_terms_error(app.config.base_url, e):
             await _prompt_evren_terms(app, chat_view)
@@ -242,33 +247,39 @@ async def _show_quota(app: AyderApp, chat_view: ChatView) -> None:
 async def _prompt_evren_terms(app: AyderApp, chat_view: ChatView) -> None:
     """Show the evren terms; on Approve accept them and list models again.
 
-    A provider switch meanwhile ends it: nothing more is shown, sent or listed.
+    A switch of the provider or model meanwhile ends it: nothing more is shown, sent or listed. An
+    acceptance that is already on its way still reports, under the name of its profile.
     """
-    llm = app.llm
+    epoch, profile = _epoch(app), app.config.provider
     client = evren.make_client(app.config)
     try:
         terms = await evren.fetch_terms(client)
     except (openai.APIError, ValueError) as e:
         logger.opt(exception=True).warning("Fetching evren terms failed")
-        if app.llm is llm:
+        if _epoch(app) == epoch:
             chat_view.add_system_message(f"Could not load evren terms: {e}")
         return
-    if app.llm is not llm:
+    if _epoch(app) != epoch:
         return
 
+    def left() -> str:
+        return "" if _epoch(app) == epoch else f" for the profile '{profile}'"
+
     async def _accept_and_relist() -> None:
+        if _epoch(app) != epoch:
+            return  # switched between the decision and this worker's start
         try:
             accepted = await evren.accept_terms(client, terms.version)
         except openai.APIError as e:
             logger.opt(exception=True).warning("Accepting evren terms failed")
-            chat_view.add_system_message(f"Could not accept evren terms: {e}")
+            chat_view.add_system_message(f"Could not accept evren terms{left()}: {e}")
             return
-        chat_view.add_system_message(f"Accepted evren terms v{accepted}.")
-        if app.llm is llm:
+        chat_view.add_system_message(f"Accepted evren terms v{accepted}{left()}.")
+        if _epoch(app) == epoch:
             await _list_and_show_models(app, chat_view, terms_prompted=True)
 
     def on_decision(approved: bool | None) -> None:
-        if app.llm is not llm:
+        if _epoch(app) != epoch:
             return
         if approved:
             app.run_worker(_accept_and_relist(), exclusive=False)
@@ -281,13 +292,13 @@ async def _prompt_evren_terms(app: AyderApp, chat_view: ChatView) -> None:
 
 
 def _request_model(
-    app: AyderApp, chat_view: ChatView, model: str, *, listed_by: Any = None
+    app: AyderApp, chat_view: ChatView, model: str, *, listed_at: int | None = None
 ) -> None:
-    """Switch to ``model`` once no turn runs. One picked from a provider's list is dropped when a
-    switch to another provider came first."""
+    """Switch to ``model`` once no turn runs. One picked from the list of epoch ``listed_at`` is
+    dropped when another switch came first."""
 
     def _prepare() -> None:
-        if listed_by is not None and app.llm is not listed_by:
+        if listed_at is not None and _epoch(app) != listed_at:
             return
         app.model = model
         app.chat_loop.config.model = model

@@ -32,6 +32,7 @@ from tests.providers.llm_http_fakes import anthropic_model, patch_anthropic, str
 from tests.providers.ollama_http import OllamaServer, event, ndjson, stream
 from tests.providers.test_claude_limits import HeldModels
 from tests.providers.test_facts_session import HeldDriver, Lookup, _served
+from tests.tui.pilot_wait import until as _until
 
 _PROFILE = """config_version = "2.0"
 [app]
@@ -59,13 +60,6 @@ def profile(tmp_path, monkeypatch):
     monkeypatch.setattr(config_module, "CONFIG_DIR", tmp_path)
     monkeypatch.chdir(tmp_path)
     (tmp_path / "config.toml").write_text(_PROFILE)
-
-
-async def _until(pilot, condition) -> None:
-    for _ in range(300):
-        if condition():
-            return
-        await pilot.pause()
 
 
 async def _type(pilot, text: str) -> None:
@@ -159,6 +153,7 @@ class Model(ScriptedProvider):
         self.listing: list | Exception = ["m1", "m3"]
         self.listed, self.release_list = asyncio.Event(), asyncio.Event()
         self.release_list.set()
+        self.lister: asyncio.Task | None = None  # the task of the command that lists
 
     async def limits(self, model: str):
         lookup = Lookup(model)
@@ -166,6 +161,7 @@ class Model(ScriptedProvider):
         return await lookup.result(stubborn=True)
 
     async def list_models(self) -> list:
+        self.lister = asyncio.current_task()
         self.listed.set()
         await self.release_list.wait()
         if isinstance(self.listing, Exception):
@@ -301,10 +297,14 @@ async def test_stale_model_picker_cannot_switch_profile(monkeypatch):
 
 
 @pytest.mark.asyncio
+@pytest.mark.parametrize("command, switched_to", [
+    ("/provider other", ("other", "n")), ("/model m2", ("local", "m2")),
+], ids=["provider", "model"])
 @pytest.mark.parametrize("listing", [["m1", "m3"], [], RuntimeError("boom")],
                          ids=["list", "empty", "error"])
-async def test_a_late_listing_is_dropped(monkeypatch, listing):
-    """Baseline regression: the old profile's list, or its error, appears under the new profile."""
+async def test_a_late_listing_is_dropped(monkeypatch, listing, command, switched_to):
+    """Baseline regression: a list asked for before a switch, or its error, appears after it. From
+    such a list the user would replace the model they have just typed."""
     models = Models(monkeypatch)
     async with models.mounted() as (app, pilot):
         first = models.built[0]
@@ -312,14 +312,13 @@ async def test_a_late_listing_is_dropped(monkeypatch, listing):
         first.release_list.clear()
         await _type(pilot, "/model")
         await _until(pilot, first.listed.is_set)
-        await _type(pilot, "/provider other")
-        await _until(pilot, lambda: app.config.provider == "other")
+        await _type(pilot, command)
+        await _until(pilot, lambda: (app.config.provider, app.model) == switched_to)
         await _idle(app, pilot)
         lines = _system_lines(app)
 
         first.release_list.set()
-        for _ in range(5):
-            await pilot.pause()
+        await asyncio.wait({first.lister})
 
         assert (len(app.screen_stack), _system_lines(app)) == (1, lines)
 
