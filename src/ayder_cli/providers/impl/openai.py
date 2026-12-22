@@ -234,12 +234,13 @@ class OpenAIProvider(AIProvider):
             chunk_count = 0
             with length_refusals(APIError, refusal):
                 async_stream = await self.client.chat.completions.create(**kwargs)
-                async for chunk in async_stream:
-                    chunk_count += 1
+                async with async_stream:  # a reader that leaves early ends the response too
+                    async for chunk in async_stream:
+                        chunk_count += 1
 
-                    normalized = self._normalize_chunk(chunk)
-                    read_chat_completion(facts, chunk, normalized.tool_calls)
-                    yield normalized
+                        normalized = self._normalize_chunk(chunk)
+                        read_chat_completion(facts, chunk, normalized.tool_calls)
+                        yield normalized
 
             if chunk_count == 0:
                 logger.warning("Stream yielded zero chunks")

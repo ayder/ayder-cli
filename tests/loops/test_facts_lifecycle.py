@@ -32,8 +32,8 @@ from tests.loops.turn_fakes import (
     delta,
     make_loop,
 )
-from tests.providers.facts_suite import ChatServer, make_provider, wrap
-from tests.providers.llm_http_fakes import patch_openai, stream_ok
+from tests.providers.facts_suite import ChatServer, HeldBody, make_provider, wrap
+from tests.providers.llm_http_fakes import OPENAI_SSE, patch_openai, stream_ok
 from tests.providers.ollama_http import OllamaServer, call, event, ndjson, refused
 from tests.test_cli_exit_codes import _runtime
 
@@ -286,3 +286,21 @@ async def test_reply_before_tool_and_fresh_each_iteration():
     await loop.run()
     assert loop.outcome.status == "failed"
     assert (loop.facts.snapshot.reply, loop.facts.snapshot.reply_revision) == (nothing, 2)
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("driver", ["openai", "deepseek"])
+@pytest.mark.parametrize("prepare", [lambda inner: inner, wrap], ids=["bare", "wrapped"])
+async def test_leaving_a_reply_closes_its_response(monkeypatch, driver, prepare):
+    """Baseline regression: a turn that ends in the middle of a reply leaves the response open until
+    the garbage collector finds it. The server here never ends the reply."""
+    body = HeldBody(OPENAI_SSE.partition("data: [DONE]")[0].encode(), b"")
+    reply = httpx2.Response(200, stream=body, headers={"content-type": "text/event-stream"})
+    patch_openai(monkeypatch, ChatServer(httpx2, reply))
+    provider = prepare(make_provider(driver))
+    loop = make_loop(
+        provider, callbacks=RecordingCallbacks(raises={"on_assistant_content": RuntimeError("no screen")})
+    )
+    await loop.run()
+
+    assert (loop.outcome.stage, body.closed) == ("ui", True)

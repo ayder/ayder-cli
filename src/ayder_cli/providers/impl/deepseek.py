@@ -2,6 +2,7 @@
 DeepSeek Provider implementation.
 """
 
+from contextlib import aclosing
 from typing import Any, AsyncGenerator, Dict, List, Optional
 
 from ayder_cli.context.facts import Limits
@@ -61,9 +62,10 @@ class DeepSeekProvider(AIProvider):
             messages, model, tools, options, verbose
         )
 
-        async for chunk in async_stream:
-            # DeepSeek might put reasoning in reasoning_content or within <think> tags in content.
-            # OpenAIProvider already captures reasoning_content.
-            # If it's in <think> tags, we might want to split it here or let the UI handle it.
-            # For now, we trust the OpenAIProvider's base normalization.
-            yield chunk
+        async with aclosing(async_stream):
+            async for chunk in async_stream:
+                # DeepSeek might put reasoning in reasoning_content or within <think> tags in content.
+                # OpenAIProvider already captures reasoning_content.
+                # If it's in <think> tags, we might want to split it here or let the UI handle it.
+                # For now, we trust the OpenAIProvider's base normalization.
+                yield chunk
