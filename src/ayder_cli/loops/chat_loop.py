@@ -829,12 +829,16 @@ class ChatLoop:
 
                         stage = "llm"
                         admitted, reply_facts = self.facts.snapshot, None
-                        sent_chars = target.chars(llm_messages)
-                        async_stream = target.stream(llm_messages, verbose=self.config.verbose)
 
                         try:
                             # Bound in this coroutine: the driver may wait for the session's lookup.
                             with self.facts.bound():
+                                target = await target.ready()
+                                sent_chars = target.chars(llm_messages)
+                                self.context.sent()
+                                async_stream = target.stream(
+                                    llm_messages, verbose=self.config.verbose
+                                )
                                 async with closing(async_stream):
                                     async for chunk in async_stream:
                                         if chunk.usage is not None:
@@ -875,7 +879,6 @@ class ChatLoop:
                             # The request was not sent. It is made anew, for the other model.
                             switched = True
                             iteration_n -= 1
-                            self.context.allowance = Allowance(self.config.max_iterations)
                             continue
                         except ContextOverflow as refusal:
                             self._unsent = False

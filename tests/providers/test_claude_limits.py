@@ -19,10 +19,11 @@ from ayder_cli.agents.definition import AgentDefinition
 from ayder_cli.application import runtime_factory
 from ayder_cli.context.facts import UNKNOWN_LIMITS
 from ayder_cli.core import config as config_module
-from ayder_cli.core.config import load_config_for_provider
+from ayder_cli.core.config import Config, load_config_for_provider
 from ayder_cli.core.context import ProjectContext
 from ayder_cli.providers.facts_session import FactsSession, ModelSwitched
 from ayder_cli.providers.request_slots import RequestSlots
+from tests.loops.turn_fakes import LimitedProvider, chunk, make_loop
 from tests.providers.facts_suite import (
     MODES,
     ChatServer,
@@ -363,3 +364,36 @@ async def test_a_waiting_request_is_never_sent(ends):
 
     assert session.server.chats == []
     await session.facts.aclose()
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("ends", ["cancel", "no-maximum", "switch"])
+async def test_only_a_request_that_goes_out_counts(ends):
+    """Baseline regression: a first request that was never sent counts among those since the last
+    fold, and as one of the turn's calls. Switch: preservation, the request goes out once."""
+    session = RunningSession(0 if ends == "no-maximum" else 64000, wrapped=True)
+    loop, other = make_loop(session.provider, model="m"), LimitedProvider([chunk("Fine.")])
+    loop.facts.start()
+    await session.models.entered.wait()
+    turn = asyncio.create_task(loop.run())
+    while not loop.facts.is_waiting(turn):
+        await asyncio.sleep(0)
+
+    if ends == "cancel":
+        loop.cb.cancelled = True
+        loop.conversation.abandon_request()
+        turn.cancel()
+    elif ends == "no-maximum":
+        session.models.release.set()
+    else:
+        loop.llm, loop.config.model = other, "other"
+        loop.switch_facts(Config(provider="other", driver="openai"))
+    await asyncio.wait({turn})
+    await loop.facts.aclose()
+
+    sent = int(ends == "switch")
+    assert (session.server.chats, other.calls) == ([], sent)
+    progress = loop.conversation.snapshot.progress
+    assert (progress.requests_since_compaction, loop.context.allowance.made) == (sent, sent)
+    status = {"cancel": "cancelled", "no-maximum": "failed", "switch": "completed"}[ends]
+    assert loop.outcome.status == status

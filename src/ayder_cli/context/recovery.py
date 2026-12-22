@@ -39,19 +39,20 @@ async def _nothing_to_wait_for() -> None:
 class Requests:
     """The ordinary requests of one conversation. ``tell`` gets a line for the user about what
     changed on the way. ``known`` waits until the limits are known, if they are being looked up.
-    ``charge`` is called for each request that is to be sent, and raises where no more may be."""
+    ``admit`` raises where no more may be sent. Whoever sends the request says so to the
+    conversation, once it goes out."""
 
     def __init__(
         self,
         compactor: Compactor,
         tell: Callable[[str], None] = lambda line: None,
         known: Callable[[], Awaitable[None]] = _nothing_to_wait_for,
-        charge: Callable[[], None] = lambda: None,
+        admit: Callable[[], None] = lambda: None,
     ) -> None:
         self.compactor = compactor
         self.tell = tell
         self.known = known
-        self.charge = charge
+        self.admit = admit
         self._revision = compactor.budget.conversation.revision  # when the request was asked for
         self._sent: list[Message] = []
         self._window: int | None = None  # as it was known then
@@ -206,11 +207,9 @@ class Requests:
     def _send(self, *, again: bool = False) -> Verdict:
         if self._too_late():
             return Verdict(Next.CANCELLED)
-        self.charge()
+        self.admit()
         self._replayed, self._window = again, self.compactor.budget.window
-        conversation = self.compactor.budget.conversation
-        conversation.sent()
-        self._sent = conversation.snapshot.view()
+        self._sent = self.compactor.budget.conversation.snapshot.view()
         return Verdict(Next.SEND)
 
     def _stop(self, reason: str, *, exclude: bool = False) -> Verdict:

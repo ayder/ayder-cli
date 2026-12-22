@@ -20,7 +20,13 @@ from ayder_cli.context.facts import ContextOverflow
 from ayder_cli.context.recovery import Requests
 from ayder_cli.log import emit_event
 from ayder_cli.parser import content_processor
-from ayder_cli.providers.base import NormalizedStreamChunk, closing, provider_request_chars
+from ayder_cli.providers.base import (
+    NormalizedStreamChunk,
+    closing,
+    prepared_provider,
+    provider_limits,
+    provider_request_chars,
+)
 from ayder_cli.providers.facts_session import FactsSession
 
 
@@ -37,6 +43,14 @@ class Target:
         return provider_request_chars(
             self.provider, self.model, view, self.tools, self.options
         )
+
+    async def ready(self) -> Target:
+        """This target with its driver ready for one request, which may wait for the limits."""
+        driver = await prepared_provider(
+            self.provider, self.model, lambda model: provider_limits(self.provider, model),
+            self.options,
+        )
+        return replace(self, provider=driver)
 
     def stream(
         self, view: list[Message], *, verbose: bool = False
@@ -101,7 +115,7 @@ class ContextRuntime:
             self.budget, self.summarize, emit=self._report, stopped=stopped
         )
         self.requests = Requests(
-            self.compactor, tell, self.known, lambda: self.allowance.charge()
+            self.compactor, tell, self.known, lambda: self.allowance.check()
         )
 
     def sync(self) -> None:
@@ -126,6 +140,11 @@ class ContextRuntime:
         while counted and self.facts.snapshot.pending:
             await self.facts.wait(self.facts.snapshot.epoch)
         self.sync()
+
+    def sent(self) -> None:
+        """An ordinary request goes out."""
+        self.allowance.charge()
+        self.conversation.sent()
 
     async def compact(self) -> Compaction:
         """Fold between two turns. It is no part of either, and as many calls as it takes."""
