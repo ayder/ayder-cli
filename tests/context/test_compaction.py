@@ -270,7 +270,7 @@ def test_a_cancelled_task_leaves_the_conversation():
         return folding
 
     folding = asyncio.run(scenario())
-    assert conversation.snapshot == held
+    assert conversation.snapshot.view() == held.view()
     assert [done.status for done in folding.seen] == [module.Status.INTERRUPTED]
 
 
@@ -281,5 +281,5 @@ def test_a_provider_failure_is_raised():
     folding = compactor(conversation, Model(ConnectionError("gone")))
     with pytest.raises(ConnectionError):
         asyncio.run(folding.automatic())
-    assert conversation.snapshot == held
+    assert conversation.snapshot.view() == held.view()
     assert [done.status for done in folding.seen] == [module.Status.INTERRUPTED]

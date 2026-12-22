@@ -19,6 +19,7 @@ from .facts import ContextOverflow, Limits, Stop, Usage
 Message = dict[str, Any]
 Span = tuple[int, int]  # of a message's content
 Target = tuple[str, str]  # a profile's name and its model
+Limited = tuple[int | None, int | None]  # the window and the ceiling at the last decision
 
 LOADED = "loaded by the server"  # the source of a window the server loaded the model with
 
@@ -97,9 +98,19 @@ class Served:
 
 @dataclass(frozen=True)
 class Progress:
-    """What the automatic folds go by. A refused turn gets back the one from before it."""
+    """What the automatic folds go by. A refused turn gets back the one from before it.
+
+    Whether a fold brought anything is told by rendered characters where it can be: a new count
+    of the same text by the server is no progress.
+    """
 
     largest_reply: int = 0  # in tokens, since the last fold
+    requests_since_compaction: int = 0
+    last_compacted_size: float | None = None  # in tokens, when the last fold was complete
+    last_compacted_fixed_chars: int | None = None
+    room_suppressed: bool = False  # no fold for the room of a reply
+    room_suppressed_fixed_chars: int | None = None
+    hard_failed_key: tuple[int, int] | None = None  # covered messages and fixed characters
 
 
 def _nothing() -> Mapping[int, Any]:
@@ -125,6 +136,7 @@ class Snapshot:
     measured: Measurement | None = None
     served: Served = Served()
     progress: Progress = Progress()
+    limits_seen: Limited = (None, None)
 
     def __len__(self) -> int:
         return len(self._raw)
@@ -298,6 +310,7 @@ class Conversation:
         if request:
             changes["requests"] = MappingProxyType({**now.requests, index: request})
             changes |= {"latest": index, "stage": Stage.PENDING}
+            changes["progress"] = replace(now.progress, hard_failed_key=None)
         if load:
             changes["loads"] = MappingProxyType({**now.loads, index: load})
         self._set(**changes)
@@ -318,6 +331,16 @@ class Conversation:
     def deactivate(self, indices: Iterable[int]) -> None:
         """Take the skills these messages loaded out of the view: their text does not fit."""
         self._now = self._now.without(indices)
+
+    def sent(self) -> None:
+        """An ordinary request goes out."""
+        progress = self._now.progress
+        count = progress.requests_since_compaction + 1
+        self._set(progress=replace(progress, requests_since_compaction=count))
+
+    def decided(self, progress: Progress, limits: Limited) -> None:
+        """Keep what the automatic folds go by next, and the limits they were decided for."""
+        self._set(progress=progress, limits_seen=limits)
 
     def accept_request(self) -> None:
         """The server answered the open turn."""
@@ -391,6 +414,7 @@ class Conversation:
         if refusal.request and refusal.request_chars and refusal.request_is_prompt_only:
             counted = Measurement(refusal.request, refusal.request_chars, self._now.target)
             self._set(measured=counted)
+        self._set(progress=replace(self._now.progress, hard_failed_key=None))
         return True
 
     def clear(self, system: str | None = None) -> None:
@@ -414,6 +438,7 @@ class Conversation:
             measured=measured and replace(measured, estimated=True),
             served=Served(),
             progress=Progress(),
+            limits_seen=(None, None),
         )
         self._revision += 1
         return True
@@ -443,6 +468,9 @@ class Conversation:
     def restore(cls, saved: Mapping[str, Any], system: str | None = None) -> Conversation:
         """The conversation ``capture`` described. No turn of it is open."""
         held, measured = saved["checkpoint"], saved["measurement"]
+        progress = {**saved["progress"]}
+        if key := progress["hard_failed_key"]:
+            progress["hard_failed_key"] = (key[0], key[1])
         conversation = cls(system)
         conversation._set(
             _raw=tuple(_copy(message) for message in saved["messages"]),
@@ -463,7 +491,7 @@ class Conversation:
                 _target_in(measured["target"]),
                 estimated=True,
             ),
-            progress=Progress(**saved["progress"]),
+            progress=Progress(**progress),
         )
         return conversation
 

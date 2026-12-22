@@ -11,7 +11,7 @@ from dataclasses import dataclass
 from enum import Enum
 from fractions import Fraction
 
-from .budget import Budget
+from .budget import Budget, Trigger
 from .conversation import Message, Unit
 from .facts import ContextOverflow, Stop, Usage
 
@@ -91,9 +91,10 @@ class Compactor:
 
     async def automatic(self) -> Compaction | None:
         """Fold if the next request is over the line and something can be folded, else None."""
-        if self.budget.trigger() is None or not self._units():
+        trigger = self.budget.trigger()
+        if trigger is None or not self._units():
             return None
-        return await self._fold()
+        return await self._fold(trigger)
 
     async def manual(self) -> Compaction:
         """Fold because the user, or another agent, asked for it."""
@@ -101,7 +102,7 @@ class Compactor:
 
     def supply(self, summary: str, keep: int = 0) -> Compaction:
         """Fold with a summary that is there already, without the newest ``keep`` exchanges."""
-        ended = self._started()
+        ended, room = self._started(), self.budget.room
         now = self.budget.conversation.snapshot
         end = now.exchange_start(keep) if self._units() else now.covered
         if end == now.covered:
@@ -109,15 +110,22 @@ class Compactor:
         elif reason := self._install(end, summary):
             outcome = ended(Status.FAILED, reason)
         else:
+            self.budget.completed(None, room)
             outcome = ended(Status.DONE)
         self.emit(outcome)
         return outcome
 
-    async def _fold(self) -> Compaction:
-        ended = self._started()
+    async def _fold(self, trigger: Trigger | None = None) -> Compaction:
+        # The room that was missing: an installed summary sets the longest reply back.
+        ended, room = self._started(), self.budget.room
         outcome = None
         try:
-            outcome = ended(*await self._folded())
+            status, reason = await self._folded()
+            if status is Status.DONE:
+                self.budget.completed(trigger, room)
+            elif status is Status.FAILED and trigger:
+                self.budget.failed(trigger)
+            outcome = ended(status, reason)
             return outcome
         finally:
             # A cancelled task and a provider's failure pass through here.

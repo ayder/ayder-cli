@@ -7,11 +7,11 @@ set. Where a figure is missing, whatever needs it does not apply, and the server
 from __future__ import annotations
 
 from collections.abc import Callable
-from dataclasses import dataclass
+from dataclasses import dataclass, replace
 from enum import Enum
 from fractions import Fraction
 
-from .conversation import LOADED, Conversation, Message
+from .conversation import LOADED, Conversation, Message, Progress
 
 # Characters of the request the driver would send for these messages, with the model, tools and
 # options in use when it is called.
@@ -96,24 +96,69 @@ class Budget:
         return None if left is None else left > 0
 
     def trigger(self) -> Trigger | None:
-        """Why the next request calls for a fold, or None: also where a fold cannot help."""
+        """Why the next request calls for a fold, or None: also where a fold cannot help, or
+        brought nothing the last time and nothing has changed since."""
         snapshot = self.conversation.snapshot
-        size, fixed = self.size(snapshot.view()), self.size(snapshot.fixed())
+        fixed_chars = self.render(snapshot.fixed())
+        progress = self._rearmed(fixed_chars)
+        size, fixed = self.size(snapshot.view()), self.tokens(fixed_chars)
         if size is None or fixed is None or not self.foldable(fixed):
             return None
-        window = self.window
-        if _over(size, snapshot.served.max_input) or _over(size, window):
-            return Trigger.HARD
-        if _over(size + self.room, window) and not self._cap_never_fits(fixed):
-            return Trigger.ROOM
-        return None
+        if self._over_input(size):
+            return None if progress.hard_failed_key else Trigger.HARD
+        if progress.room_suppressed or self._cap_never_fits(fixed):
+            return None
+        return Trigger.ROOM if _over(size + self.room, self.window) else None
+
+    def failed(self, trigger: Trigger) -> None:
+        """An automatic fold brought no summary that could be used."""
+        snapshot = self.conversation.snapshot
+        fixed = self.render(snapshot.fixed())
+        progress = _suppressed(snapshot.progress, fixed)
+        if trigger is Trigger.HARD:
+            progress = replace(progress, hard_failed_key=(snapshot.covered, fixed))
+        self.conversation.decided(progress, snapshot.limits_seen)
+
+    def completed(self, trigger: Trigger | None, room: int) -> None:
+        """A fold ended with everything folded. ``trigger`` is None where somebody asked for it,
+        and ``room`` is the one it started with."""
+        snapshot = self.conversation.snapshot
+        progress, fixed = snapshot.progress, self.render(snapshot.fixed())
+        exact, last = self.size(snapshot.view()), progress.last_compacted_size
+        size = None if exact is None else float(exact)
+        if size is not None and last is not None and size < last:
+            progress = replace(progress, room_suppressed=False, room_suppressed_fixed_chars=None)
+        if trigger and exact is not None:
+            still_over = self._over_input(exact) or _over(exact + room, self.window)
+            if still_over or (trigger is Trigger.ROOM and _in_circles(progress, size, fixed)):
+                progress = _suppressed(progress, fixed)
+        progress = replace(
+            progress,
+            requests_since_compaction=0,
+            last_compacted_size=size,
+            last_compacted_fixed_chars=fixed,
+        )
+        self.conversation.decided(progress, snapshot.limits_seen)
+
+    def _rearmed(self, fixed_chars: int) -> Progress:
+        """What the folds go by, after whatever changed since they brought nothing."""
+        snapshot, limits = self.conversation.snapshot, (self.window, self.ceiling)
+        progress, pairs = snapshot.progress, list(zip(limits, snapshot.limits_seen))
+        higher = any(new and old and new > old for new, old in pairs)
+        stopped_at, key = progress.room_suppressed_fixed_chars, progress.hard_failed_key
+        if higher or (stopped_at is not None and fixed_chars < stopped_at):
+            progress = replace(progress, room_suppressed=False, room_suppressed_fixed_chars=None)
+        if key and (higher or key[0] != snapshot.covered or fixed_chars < key[1]):
+            progress = replace(progress, hard_failed_key=None)
+        # A limit that is not known right now is not a lower one.
+        window, ceiling = (old if new is None else new for new, old in pairs)
+        self.conversation.decided(progress, (window, ceiling))
+        return progress
 
     def foldable(self, fixed: Fraction) -> bool:
         """Whether a fold can bring a request with this fixed part under the limits."""
         window = self.window
-        return not _over(fixed, self.conversation.snapshot.served.max_input) and (
-            window is None or fixed < window
-        )
+        return not self._over_input(fixed) and (window is None or fixed < window)
 
     def cap_warning(self) -> str | None:
         """That the user's reply cap leaves no room for a prompt, once for each profile."""
@@ -129,6 +174,10 @@ class Budget:
             f"max_output_tokens ({cap:,}) leaves too little of the {window:,}-token context "
             "for a prompt, so the conversation is not compacted to make room for a reply."
         )
+
+    def _over_input(self, size: Fraction) -> bool:
+        """Whether a prompt of this size is longer than the model takes."""
+        return _over(size, self.window) or _over(size, self.conversation.snapshot.served.max_input)
 
     def _cap_never_fits(self, fixed: Fraction) -> bool:
         return self.caps.output is not None and _over(fixed + self.caps.output, self.window)
@@ -146,6 +195,20 @@ class Budget:
 
 def _least(first: int | None, second: int | None) -> int | None:
     return min((n for n in (first, second) if n is not None), default=None)
+
+
+def _suppressed(progress: Progress, fixed_chars: int) -> Progress:
+    return replace(progress, room_suppressed=True, room_suppressed_fixed_chars=fixed_chars)
+
+
+def _in_circles(progress: Progress, size: float | None, fixed_chars: int) -> bool:
+    """Whether a fold for the room of a reply left as much as the one right before it."""
+    last_size, last_fixed = progress.last_compacted_size, progress.last_compacted_fixed_chars
+    return (
+        progress.requests_since_compaction <= 1
+        and size is not None and last_size is not None and size >= last_size
+        and last_fixed is not None and fixed_chars >= last_fixed
+    )
 
 
 def _over(size: Fraction, limit: int | None) -> bool:
