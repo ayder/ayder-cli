@@ -38,6 +38,8 @@ class ToolRegistry:
         self.context_manager = context_manager
         self.app = app
         self.skill_scope: Any = None  # SkillScope; the runtime factory sets it
+        # Returns the session's FactsSnapshot, from any thread; the chat loop sets it.
+        self.read_facts: Callable[[], Any] | None = None
         # Imported here: loading curl_cffi with the module would slow every import of it.
         from ayder_cli.tools.builtins.web import WebState
 
@@ -133,6 +135,7 @@ class ToolRegistry:
             app=self.app,
             skill_scope=self.skill_scope,
             web_state=self.web_state,
+            read_facts=self.read_facts,
         )
 
     def get_system_prompts(self, tags: frozenset | None = None) -> str:

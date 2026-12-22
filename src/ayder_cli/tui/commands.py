@@ -1253,8 +1253,32 @@ def format_context_list(entries: list[dict]) -> str:
     return "\n".join(lines)
 
 
+def _count(n: int | None) -> str:
+    return "not reported" if n is None else f"{n:,}"
+
+
+def _reply_lines(reply: dict | None) -> list[str]:
+    if reply is None:
+        return ["- No reply yet"]
+    return [
+        f"- Prompt tokens: {_count(reply['prompt_tokens'])}"
+        f" · from cache: {_count(reply['cached_tokens'])}",
+        f"- Reply tokens: {_count(reply['completion_tokens'])}"
+        f" · reasoning: {_count(reply['reasoning_tokens'])}",
+        f"- Stopped: {(reply['stop'] or 'not reported').replace('_', ' ')}",
+    ]
+
+
+def _limit_line(label: str, limits: dict, field: str) -> str:
+    if limits[field] is None:
+        return f"- {label}: unknown"
+    source = limits["source"].get(field)
+    return f"- {label}: {limits[field]:,}" + (f" ({_text_cell(source)})" if source else "")
+
+
 def format_context_stats(stats: dict) -> str:
-    """The context tool's stats as a Markdown list."""
+    """The context tool's stats as Markdown lists: ayder's own estimate, what the server counted
+    for the last reply, and the limits it serves."""
     total, available = stats["total_tokens"], stats["available_tokens"]
     cache = str(stats.get("cache_state") or "n/a")
     ratio = stats.get("cache_hit_ratio")
@@ -1268,6 +1292,16 @@ def format_context_stats(stats: dict) -> str:
         f" ({stats['messages_compacted']} messages compacted)",
         f"- Cache: {cache}",
         f"- Saved contexts: {stats['saved_contexts_count']}",
+        "",
+        "**Last reply, as the server counted it**",
+        "",
+        *_reply_lines(stats["last_reply"]),
+        "",
+        "**Model limits, as served**",
+        "",
+        _limit_line("Window", stats["limits"], "window"),
+        _limit_line("Prompt", stats["limits"], "max_input"),
+        _limit_line("Reply", stats["limits"], "max_output"),
     ])
 
 

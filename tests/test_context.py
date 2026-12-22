@@ -1,13 +1,23 @@
 """Unit tests for the unified context tool."""
 
+import asyncio
 import json
+import threading
 from unittest.mock import MagicMock
 
 import pytest
 
+from ayder_cli.context.facts import Limits, Stop, Usage
+from ayder_cli.core.config import Config, ContextManagerConfigSection
 from ayder_cli.core.context import ProjectContext
+from ayder_cli.core.default_context_manager import DefaultContextManager
+from ayder_cli.core.ollama_context_manager import OllamaContextManager
 from ayder_cli.core.result import ToolError, ToolSuccess
+from ayder_cli.providers.facts_session import FactsSession
 from ayder_cli.tools.builtins.context import context
+from ayder_cli.tools.registry import create_default_registry
+from tests.loops.turn_fakes import ScriptedProvider, chunk, delta, make_loop
+from tests.providers.test_facts_session import HeldDriver, _served
 
 
 @pytest.fixture
@@ -318,6 +328,161 @@ def test_stats_no_context_manager_returns_error(project_ctx):
     result = context(project_ctx=project_ctx, action="stats")
     assert isinstance(result, ToolError)
     assert "context_manager" in str(result).lower()
+
+
+MANAGERS = {
+    "default": lambda: DefaultContextManager(
+        ContextManagerConfigSection(max_context_tokens=2000), model="m"
+    ),
+    "ollama": lambda: OllamaContextManager(provisional_context_length=2000, model="m"),
+}
+both_managers = pytest.mark.parametrize("manager", list(MANAGERS))
+
+
+def _legacy(manager, saved: int) -> dict:
+    """The nine figures the statistics had before the facts, read from their sources."""
+    stats = manager.get_stats()
+    monitor = getattr(manager, "_cache_monitor", None)
+    status = monitor.last_status if monitor is not None else None
+    return {
+        "total_tokens": stats.total_tokens,
+        "available_tokens": stats.available_tokens,
+        "utilization_percent": stats.utilization_percent,
+        "message_count": stats.message_count,
+        "compaction_count": stats.compaction_count,
+        "messages_compacted": stats.messages_compacted,
+        "cache_state": status.state if status else "n/a",
+        "cache_hit_ratio": status.hit_ratio if status else None,
+        "saved_contexts_count": saved,
+    }
+
+
+def _figures(prompt=None, cached=None, completion=None, reasoning=None, stop=None) -> dict:
+    return {"prompt_tokens": prompt, "cached_tokens": cached, "completion_tokens": completion,
+            "reasoning_tokens": reasoning, "stop": stop}
+
+
+class ServedModel(ScriptedProvider):
+    async def limits(self, model):
+        return Limits(32768, None, 4096, {"window": "context_window", "max_output": "max_output_tokens"})
+
+
+@pytest.mark.asyncio
+@both_managers
+async def test_stats_reads_one_reply_and_limits(project_ctx, manager):
+    """Baseline regression: the statistics know neither the last reply nor the served limits.
+
+    In a real turn the model asks for them after each of three replies: with figures, with zeros
+    and with none. The older mapping, which the manager reads, has other figures on purpose."""
+    budget = MANAGERS[manager]()
+    registry = create_default_registry(project_ctx, context_manager=budget)
+    context(project_ctx=project_ctx, action="save", name="kept", content="x")
+
+    def asks(facts):
+        reply = chunk(usage={"prompt_tokens": 500, "completion_tokens": 7, "total_tokens": 507},
+                      calls=[delta("c1", "context", '{"action": "stats"}')])
+        reply.facts = facts
+        return [reply]
+
+    provider = ServedModel(
+        asks(Usage(14975, 120, 30, 9000, Stop.TOOL_CALLS)),
+        asks(Usage(0, 0, 0, 0, Stop.OUTPUT_CAP)),
+        asks(None),
+        [chunk("done")],
+    )
+    loop = make_loop(provider, registry=registry, context=budget, model="m")
+    async with loop.session_facts(Config(driver="openai", model="m")):
+        await loop.facts.wait(loop.facts.snapshot.epoch)
+        await loop.run()
+        now = json.loads(str(registry.execute("context", {"action": "stats"})))
+
+    # The third identical call in a row has the loop's note after its result.
+    answers = [json.JSONDecoder().raw_decode(m["content"])[0]
+               for m in loop.messages if m["role"] == "tool"]
+    assert [answer.get("last_reply") for answer in answers] == [
+        _figures(14975, 9000, 120, 30, "tool_calls"), _figures(0, 0, 0, 0, "output_cap"), _figures(),
+    ]
+    assert [answer["limits"] for answer in answers] == [{
+        "window": 32768, "max_input": None, "max_output": 4096,
+        "source": {"window": "context_window", "max_output": "max_output_tokens"},
+    }] * 3
+    assert {key: now[key] for key in _legacy(budget, 1)} == _legacy(budget, 1)
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("change, window", [("switch", 8192), ("answer", None)])
+async def test_stats_thread_sees_coherent_snapshot(project_ctx, change, window):
+    """Baseline regression: no facts at all. The worker thread has read them when the model is
+    switched, or when its lookup answers: the statistics are of one moment, the one they read."""
+    driver = HeldDriver(stubborn=False)
+    session = FactsSession(driver, "m")
+    session.start()
+    lookup = await driver.entered.get()
+    if change == "switch":
+        await lookup.release(_served(8192))
+        await session.wait(1)
+    session.record_reply(1, Usage(900, 20, None, 300, Stop.END))
+    running, read, go_on = asyncio.get_running_loop(), asyncio.Event(), threading.Event()
+
+    def reader():
+        snapshot = session.snapshot
+        running.call_soon_threadsafe(read.set)
+        go_on.wait()
+        return snapshot
+
+    registry = create_default_registry(project_ctx, context_manager=MANAGERS["default"]())
+    registry.read_facts = reader
+    stats = asyncio.create_task(asyncio.to_thread(registry.execute, "context", {"action": "stats"}))
+    reading = asyncio.create_task(read.wait())
+    await asyncio.wait({stats, reading}, return_when=asyncio.FIRST_COMPLETED)
+    if change == "switch":
+        session.switch(driver, "n")
+    else:
+        await lookup.release(_served(8192))
+        await session.wait(1)
+    go_on.set()
+    payload = json.loads(str(await stats))
+    reading.cancel()
+    await session.aclose()
+
+    assert payload.get("last_reply") == _figures(900, 300, 20, None, "end")
+    assert payload["limits"]["window"] == window
+
+
+def test_a_model_cannot_supply_the_facts(project_ctx):
+    """New interface. The reader is the harness's: the model's value for it is never used, and the
+    hint about valid arguments does not name it."""
+    registry = create_default_registry(project_ctx, context_manager=MANAGERS["default"]())
+
+    answer = registry.execute("context", {"action": "stats", "read_facts": "mine"})
+    assert isinstance(answer, ToolSuccess), answer
+    assert json.loads(answer)["last_reply"] is None
+    refused = registry.execute("context", {"action": "stats", "verbose": True})
+    assert refused.category == "validation" and "read_facts" not in refused
+
+
+@both_managers
+def test_legacy_stats_values_survive(project_ctx, manager):
+    """Preservation: the nine figures of 2.6.0, after timings and a history over the budget."""
+    budget = MANAGERS[manager]()
+    history = [{"role": "system", "content": "s"}]
+    for turn in range(30):
+        history += [{"role": "user", "content": f"q{turn} " + "word " * 60},
+                    {"role": "assistant", "content": f"a{turn} " + "word " * 60}]
+    for prompt, nanoseconds in ((1900, 19_000_000), (900, 90_000)):
+        budget.prepare_messages(history)
+        budget.update_from_response({"prompt_tokens": prompt, "completion_tokens": 5,
+                                     "prompt_eval_ns": nanoseconds, "eval_ns": 1})
+        history = [*history, {"role": "user", "content": "more"}]
+    context(project_ctx=project_ctx, action="save", name="one", content="x")
+    context(project_ctx=project_ctx, action="save", name="two", content="x")
+
+    payload = json.loads(str(context(project_ctx=project_ctx, action="stats", context_manager=budget)))
+
+    expected = _legacy(budget, 2)
+    assert {key: payload[key] for key in expected} == expected
+    seen = (payload["available_tokens"], payload["messages_compacted"], payload["cache_state"])
+    assert seen == ((0, 0, "n/a") if manager == "default" else (1100, 30, "hot"))
 
 
 def test_clear_creates_auto_compact_slot(project_ctx):

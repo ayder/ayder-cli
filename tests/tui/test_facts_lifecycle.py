@@ -198,9 +198,9 @@ class Models:
         await self._lookups[position][1].release(_served(window))
 
     @asynccontextmanager
-    async def mounted(self):
+    async def mounted(self, size: tuple[int, int] = (80, 24)):
         app = AyderApp()
-        async with app.run_test() as pilot:
+        async with app.run_test(size=size) as pilot:
             await pilot.pause()
             try:
                 yield app, pilot

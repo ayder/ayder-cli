@@ -430,7 +430,7 @@ You can also manually manage context with the `context` tool and its slash comma
 | `/logging` | Set log level for current session (NONE, ERROR, WARNING, INFO, DEBUG, TRACE) |
 | `/clear` | Clear the conversation (same as Ctrl+L); it is saved first as the `latest-context-before-clear` context slot |
 | `/compact` | Summarize and reload the conversation. Busy agents block compaction and are listed immediately. |
-| `/context [stats]` | Show current token and cache usage |
+| `/context [stats]` | Show ayder's token estimate, the last reply as the server counted it, and the model's served limits |
 | `/context list` | List saved context slots |
 | `/context save <name>` | Summarize conversation and save it to a named context slot (no clear) |
 | `/context load <name>` | Load a saved context slot and restore it |

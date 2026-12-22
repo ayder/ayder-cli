@@ -368,6 +368,7 @@ class ChatLoop:
 
         # The model's limits and the last reply. It looks nothing up until its owner starts it.
         self.facts = FactsSession(llm, config.model)
+        registry.read_facts = lambda: self.facts.snapshot  # for the context tool
 
         # Parallel worker tasks of every batch, held until they finish. A
         # cancelled batch does not await them (no shield), so Ctrl+C never

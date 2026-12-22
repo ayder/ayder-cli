@@ -10,8 +10,9 @@ import json
 import re
 from datetime import datetime
 from pathlib import Path
-from typing import Any
+from typing import Any, Callable
 
+from ayder_cli.context.facts import UNKNOWN_LIMITS, Limits, Usage
 from ayder_cli.core.context import PathOutsideSandboxError, ProjectContext
 from ayder_cli.core.result import ToolError, ToolSuccess
 from ayder_cli.log import get_logger
@@ -67,6 +68,7 @@ def context(
     keep_last_n: int = 0,
     context_manager: Any = None,
     app: Any = None,
+    read_facts: Callable[[], Any] | None = None,
 ) -> str:
     if not action:
         return ToolError("action is required", "validation")
@@ -78,7 +80,7 @@ def context(
     try:
         return _dispatch(
             project_ctx, action, name, content, overwrite, keep_last_n,
-            context_manager, app,
+            context_manager, app, read_facts,
         )
     except PathOutsideSandboxError as exc:
         # An unconfined context dir or slot (e.g. a symlink leaving the project).
@@ -96,6 +98,7 @@ def _dispatch(
     keep_last_n: int,
     context_manager: Any,
     app: Any,
+    read_facts: Callable[[], Any] | None,
 ) -> str:
     if action == "save":
         return _save(project_ctx, name, content, overwrite)
@@ -104,7 +107,7 @@ def _dispatch(
     if action == "list":
         return _list(project_ctx)
     if action == "stats":
-        return _stats(project_ctx, context_manager)
+        return _stats(project_ctx, context_manager, read_facts)
     if action == "clear":
         return _clear(project_ctx, name, content, keep_last_n, app)
 
@@ -237,13 +240,38 @@ def _list(project_ctx: ProjectContext) -> str:
     return ToolSuccess(json.dumps(entries, indent=2))
 
 
-def _stats(project_ctx: ProjectContext, context_manager: Any) -> str:
+def _reply_figures(reply: Usage | None) -> dict[str, Any] | None:
+    """What the server counted for the last reply; null where it did not say."""
+    if reply is None:
+        return None
+    return {
+        "prompt_tokens": reply.prompt_tokens,
+        "cached_tokens": reply.cached_tokens,
+        "completion_tokens": reply.completion_tokens,
+        "reasoning_tokens": reply.reasoning_tokens,
+        "stop": reply.stop.value if reply.stop else None,
+    }
+
+
+def _limit_figures(limits: Limits) -> dict[str, Any]:
+    return {
+        "window": limits.window,
+        "max_input": limits.max_input,
+        "max_output": limits.max_output,
+        "source": dict(limits.source),
+    }
+
+
+def _stats(
+    project_ctx: ProjectContext, context_manager: Any, read_facts: Callable[[], Any] | None
+) -> str:
     if context_manager is None:
         return ToolError(
             "stats requires an active context_manager (none injected)",
             "execution",
         )
 
+    facts = read_facts() if read_facts is not None else None  # one snapshot for the whole answer
     stats = context_manager.get_stats()
 
     cache_state = "n/a"
@@ -265,6 +293,8 @@ def _stats(project_ctx: ProjectContext, context_manager: Any) -> str:
         "cache_state": cache_state,
         "cache_hit_ratio": cache_hit_ratio,
         "saved_contexts_count": len(_current_slot_names(_get_context_dir(project_ctx))),
+        "last_reply": _reply_figures(facts.reply if facts else None),
+        "limits": _limit_figures(facts.limits if facts else UNKNOWN_LIMITS),
     }
     return ToolSuccess(json.dumps(payload, indent=2))
 
