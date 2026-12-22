@@ -821,6 +821,70 @@ def test_a_search_ends_when_all_of_it_fits():
     assert (talk.ends(), done.status, done.reason) == ([2, 6], module.Status.FAILED, NOT_SHORTER)
 
 
+def _denser(chars: int) -> Any:
+    """9,000 characters from a server that now counts one token for eight."""
+    counted = usage(-(-chars // 8), 2250, request_chars=chars)
+    return part("compaction").Summary("s" * 9000, counted)
+
+
+def _larger(talk: Talk, limit: int = 8192) -> Any:
+    """The same text, and the window turns out to be larger."""
+    def answered(chars: int) -> Any:
+        talk.conversation.learn(window(limit))
+        return part("compaction").Summary("s" * 9000, usage(-(-chars // 4), 2250, request_chars=chars))
+    return answered
+
+
+@pytest.mark.parametrize("way", ["automatic", "manual"])
+@pytest.mark.parametrize(("change", "ends"), [
+    ("count", [2, 4, 8, 10, 12, 14]), ("window", [2, 4, 8, 14]),
+])
+def test_a_try_can_make_room_for_a_longer_one(change, ends, way):
+    """Baseline regression (R14, J119): greeting, greeting with one batch, and all is lost. Two
+    batches were too many by the figures alone, and by those of the last try they are not."""
+    module = part("compaction")
+    talk = _medium(6, 2000)
+    changed = _denser if change == "count" else _larger(talk)
+    talk.answers(300, changed, *[200] * 5)
+    done = getattr(talk, way)()
+    assert talk.ends() == ends
+    assert (done.status, talk.now.covered) == (module.Status.DONE, 14)
+
+
+@pytest.mark.parametrize("way", ["automatic", "manual"])
+def test_what_was_sent_in_vain_stays_the_bound(way):
+    """Preservation (R14): four batches are cut off by the reply's cap, and the answer to three
+    says that five would fit. Four and more have had their try."""
+    module = part("compaction")
+    talk = _medium(6, 600)
+    talk.answers(1500, cut(Stop.OUTPUT_CAP, completion=32), _larger(talk, 4400))
+    done = getattr(talk, way)()
+    assert talk.ends() == [6, 10, 8] and "32 out" in done.reason
+    assert done.status is module.Status["STOPPED" if way == "manual" else "FAILED"]
+    assert talk.now.checkpoint is None
+
+
+@pytest.mark.parametrize("way", ["automatic", "manual"])
+@pytest.mark.parametrize(
+    ("first", "figures"),
+    [
+        pytest.param(cut(Stop.OUTPUT_CAP, completion=32), ["output_cap", "32 out"], id="reply-cap"),
+        pytest.param(cut(Stop.LENGTH, prompt=False, completion=40), ["length", "40 out"], id="inconclusive"),
+    ],
+)
+def test_a_cut_before_the_search_is_told(first, figures, way):
+    """Baseline regression (R14, J119): the first request is cut off by something else than the
+    window, and nothing after it helps. Only the last summary, too long, is told."""
+    module = part("compaction")
+    talk = _medium(6, 1400)
+    before = talk.now
+    talk.answers(first, 300, 1500)
+    done = getattr(talk, way)()
+    assert done.status is module.Status["STOPPED" if way == "manual" else "FAILED"]
+    assert all(figure in done.reason for figure in ["cut off", *figures])
+    assert (talk.now.checkpoint, talk.now.view()) == (before.checkpoint, before.view())
+
+
 def test_a_search_can_show_that_a_batch_is_too_long():
     """Baseline regression (R13, R14): the refusal on the way names a smaller window, in which no
     batch fits. The first one then gets its note, with the greeting kept."""

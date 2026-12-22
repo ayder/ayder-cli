@@ -247,7 +247,8 @@ class Compactor:
         """Fold as many of the ``units`` as one summary request can hold, from the first on."""
         now = self.budget.conversation.snapshot
         count, least = len(units), _least(units, now)
-        sent = count  # the fewest that were sent and were too many
+        sent = count  # the fewest that were sent in vain
+        cut: Usage | None = None
         came: Cause | Ended | None = run.refusal
         refused = came is not None
         if came is None:
@@ -258,35 +259,42 @@ class Compactor:
             if not isinstance(came, Fraction):
                 sent = count
             refused = refused or isinstance(came, ContextOverflow)
+            cut = self._cut_otherwise(came) or cut
             count = max(least, count // 2)
             came = await self._tried(units, count, run)
         if came != (Status.FAILED, _NOT_SHORTER) or count == len(units):
             return self._given_up(run, came[1]) if came[0] is Status.FAILED else came
-        if self._oversized(self.budget.conversation.snapshot, units):
+        now = self.budget.conversation.snapshot
+        if self._oversized(now, units) or not self._none_goes_out(run, refused):
             return self._passed_over(units, run)
-        return await self._searched(units, count, sent, run, refused)
+        return await self._searched(units, count, sent, run, refused, cut)
 
     async def _searched(
-        self, units: list[Unit], low: int, high: int, run: _Run, refused: bool
+        self, units: list[Unit], low: int, sent: int, run: _Run, refused: bool, cut: Usage | None
     ) -> Ended:
         """Fold a number of the ``units`` between ``low``, which no summary was shorter than, and
-        ``high``, which was too many. Every try leaves fewer between them.
+        ``sent``, the fewest that were sent in vain. No number is sent twice, and every try leaves
+        fewer between the two.
 
-        What only the figures said was too long is worked out again: they may have changed.
+        ``high`` is only too many by the figures, which each try may change. It holds until then.
+        ``cut``: the last summary that something else than the window cut off.
         """
-        cut: Usage | None = None
+        high = sent
         while high - low > 1 and self._none_goes_out(run, refused):
             count = (low + high + 1) // 2
             came = await self._tried(units, count, run)
+            if isinstance(came, Fraction):
+                high = count
+                continue
             if came == (Status.FAILED, _NOT_SHORTER):
                 low = count
             elif isinstance(came, tuple):
                 return self._given_up(run, came[1]) if came[0] is Status.FAILED else came
             else:
-                high = count
+                sent = count
                 refused = refused or isinstance(came, ContextOverflow)
-                if isinstance(came, Usage) and not self._cut_by_window(came):
-                    cut = came
+                cut = self._cut_otherwise(came) or cut
+            high = sent
         return self._passed_over(units, run, cut)
 
     def _none_goes_out(self, run: _Run, refused: bool) -> bool:
@@ -449,6 +457,11 @@ class Compactor:
                 return now.checkpoint is None or self.beyond(now.view(units[-1].end))
             case _:
                 return run.refusal is not None or self.beyond(now.view())
+
+    def _cut_otherwise(self, cause: Cause) -> Usage | None:
+        """The ``cause``, if it is a reply that was not cut off for want of room, as far as is
+        known."""
+        return cause if isinstance(cause, Usage) and not self._cut_by_window(cause) else None
 
     def _cut_by_window(self, usage: Usage) -> bool:
         """Whether a reply that was cut off had no more room."""

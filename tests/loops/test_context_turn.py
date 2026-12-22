@@ -724,3 +724,39 @@ def test_each_try_is_a_call_of_the_turn():
         # The first summary, of the greeting, is not shorter than it. The second is put in place.
         assert (loop.conversation.snapshot.checkpoint is not None) == (limit > 2)
         assert loop.outcome.stage == (None if limit == len(kinds) else "limit")
+
+
+class Denser(LimitedProvider):
+    """From its second summary on, this server counts a token for every eight characters."""
+
+    def answer(self, messages, tools):
+        given = super().answer(messages, tools)
+        if "summary" in self.kinds:
+            self.per = 8
+        return given
+
+
+def _denser(**config) -> ChatLoop:
+    loop = _medium(7, **config)
+    summaries = (SHORT, "z" * 14_000, *[SHORT] * 9)
+    loop.llm = Denser([chunk("Fine.")], holds=9469, summaries=summaries)
+    return loop
+
+
+def test_a_try_that_counts_less_makes_room_for_a_longer_one():
+    """Baseline regression (R14, J119): the summary of one batch is longer than it, and by its
+    count four fit where two did not. The turn gives up at the two. Now it goes on up to what fits,
+    asks for nothing twice, sends the prompt once more, and pays for each of these."""
+    loop = _denser()
+    asyncio.run(_turns(loop, "Go"))
+    kinds, views = loop.llm.kinds, [json.dumps(view) for view in loop.llm.requests]
+
+    assert loop.outcome == TurnOutcome("completed")
+    assert kinds == ["refused request", *["summary"] * (len(kinds) - 2), "request"]
+    assert len(set(views)) == len(views) == loop.context.allowance.made
+
+    for limit in (len(kinds) - 1, len(kinds)):
+        loop = _denser(max_iterations=limit)
+        asyncio.run(_turns(loop, "Go"))
+        assert loop.llm.kinds == kinds[:limit]
+        assert loop.outcome.stage == (None if limit == len(kinds) else "limit")

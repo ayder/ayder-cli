@@ -133,11 +133,12 @@ class ScriptedProvider:
 
 
 class CountingProvider(ScriptedProvider):
-    """Also counts as a server does, from request ``counts_from`` on: a token for every four
+    """Also counts as a server does, from request ``counts_from`` on: a token for every ``per``
     characters, and 500 for each reply. Whoever asks for its limits waits until ``serve`` names
     the window."""
 
     REPLY = 500
+    per = 4
 
     def __init__(self, *iterations: list[Any], counts_from: int = 0) -> None:
         super().__init__(*iterations)
@@ -154,12 +155,12 @@ class CountingProvider(ScriptedProvider):
         return self._served
 
     async def stream_with_tools(self, messages, model=None, tools=None, options=None, verbose=False):
-        tokens = ceil(rendered_chars(messages, tools) / 4)
+        tokens, per = ceil(rendered_chars(messages, tools) / self.per), self.per
         async for item in super().stream_with_tools(messages, model, tools, options, verbose):
             yield item
         if self.calls > self._counts_from:
             yield NormalizedStreamChunk(
-                facts=Usage(tokens, self.REPLY, None, None, None, request_chars=4 * tokens)
+                facts=Usage(tokens, self.REPLY, None, None, None, request_chars=per * tokens)
             )
 
 
@@ -190,7 +191,7 @@ class LimitedProvider(CountingProvider):
         return [view for what, view in zip(self.kinds, self.requests) if what == kind]
 
     def answer(self, messages, tools) -> list[Any]:
-        size = ceil(rendered_chars(messages, tools) / 4)
+        size = ceil(rendered_chars(messages, tools) / self.per)
         kind = "request"
         if str(messages[-1]["content"]).startswith("A summary is about to"):
             kind = "summary"
@@ -202,7 +203,7 @@ class LimitedProvider(CountingProvider):
                 f"request ({size} tokens) exceeds the available context size ({self.holds} tokens)"
             )
             if self.numbered:
-                return [available_size_refusal(words, 4 * size)]
+                return [available_size_refusal(words, self.per * size)]
             return [ContextOverflow("the prompt is too long")]
         if kind == "summary":
             given = self.summaries.pop(0) if self.summaries else "They read the files."
