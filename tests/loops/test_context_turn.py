@@ -672,8 +672,8 @@ def test_a_file_with_messages_of_another_shape(odd, where, version):
     if where == "too-long" and not is_call:
         assert "a reply" in said and now.covered == len(before)
         return
-    assert ("cannot be quoted" if where == "before" else "no note can say what they are") in said
     assert (now.checkpoint, now.view()) == (None, before.view())
+    assert ("cannot be quoted" if where == "before" else "no note can say what they are") in said
 
 
 # ---- batches that fit one by one, behind a greeting ---------------------------------------------
