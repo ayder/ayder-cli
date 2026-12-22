@@ -19,11 +19,12 @@ from textual._compositor import LayoutUpdate
 
 from ayder_cli.context.facts import Limits
 from ayder_cli.providers import provider_orchestrator
+from ayder_cli.tools.builtins import context as context_tool
 from ayder_cli.tui.screens import CLIConfirmScreen, CLISelectScreen
 from tests.agents.test_integration import KEPT, READ, HoldCancellation, calls, role
 from tests.agents.test_worktree_isolation import _git, _init_repo
 from tests.conversations import history
-from tests.loops.turn_fakes import LimitedProvider, ScriptedProvider, Stall, chunk
+from tests.loops.turn_fakes import Late, LimitedProvider, ScriptedProvider, Stall, chunk
 from tests.providers.test_facts_session import Lookup
 from tests.tools.test_skill_tool import _write_skill
 from tests.tui.pilot_wait import until
@@ -371,16 +372,6 @@ async def test_escape_while_a_counted_turn_waits(tmp_path, monkeypatch, key, fus
 # -- /clear and Ctrl+L ---------------------------------------------------------------------------
 
 
-class Late(asyncio.Event):
-    """A reply on its way whose server does not heed the cancellation, but answers after it."""
-
-    async def wait(self):
-        try:
-            return await super().wait()
-        except asyncio.CancelledError:
-            return await super().wait()
-
-
 async def _queue_work(session) -> None:
     """One request of each kind behind what runs: a prompt, a skill from the picker, a saved
     context, a compaction, a shell command, and at last a switch and a plugin's tools."""
@@ -402,8 +393,8 @@ async def _queue_work(session) -> None:
 async def test_clear_intent_beats_reply(tmp_path, monkeypatch, running):
     """Baseline regression (A19, A36, R11): /clear waits its turn, so all that was asked before it
     is still done and sent. Now it ends what runs at once and drops what waits for the old
-    conversation, however late a reply comes. The switch stays, and so does what is asked next,
-    which is all the model gets."""
+    conversation, however late a reply comes: the copy that /clear saves is without it. The switch
+    stays, and so does what is asked next, which is all the model gets."""
     held, working = Stall(), Stall()
     held.release, hold = Late(), HoldCancellation()
     working.release = hold
@@ -432,7 +423,14 @@ async def test_clear_intent_beats_reply(tmp_path, monkeypatch, running):
             await entered(held)
         await _queue_work(session)
         asked, revision, task = local.calls, app.conversation.revision, app._run_task
+        before, saved = (history(app), app.chat_loop.facts.snapshot.reply), []
 
+        def save(project_ctx, messages):
+            saved.append((messages, app.chat_loop.facts.snapshot.reply, _lines(app)))
+            return save_copy(project_ctx, messages)
+
+        save_copy = context_tool.snapshot_conversation_for_clear
+        monkeypatch.setattr(context_tool, "snapshot_conversation_for_clear", save)
         app._handle_command("/clear")
         try:
             assert app.conversation.revision > revision
@@ -444,6 +442,8 @@ async def test_clear_intent_beats_reply(tmp_path, monkeypatch, running):
                 writer.close()
         await until(session.pilot, hold.stopping.is_set)
         assert len(history(app)) > 8  # until the agent has stopped
+        [(*kept, shown)] = saved
+        assert kept == list(before) and ("TOO LATE" in shown) == (running == "shell-command")
         await _type_ahead(app, session.pilot, "The new question?")
         await session.pilot.pause()
         assert (local.calls, small.calls) == (asked, 0)
@@ -484,8 +484,10 @@ async def _agent_with_a_checkout(session) -> None:
 @pytest.mark.asyncio
 async def test_a_failed_clear_replays_nothing(tmp_path, monkeypatch):
     """Baseline regression (R11): the prompt that waited is sent. An agent's checkout cannot be
-    removed here, so the conversation stays, without what was asked before /clear and not done."""
+    removed here, so the conversation stays, without what was asked before /clear and not done,
+    and without the reply that came after it."""
     held = Stall()
+    held.release = Late()
     session = Session(
         tmp_path, monkeypatch,
         Server([chunk("Noted.")], [chunk("Hello.")], [held, chunk("TOO LATE")], [chunk("Fine.")]),
@@ -504,12 +506,14 @@ async def test_a_failed_clear_replays_nothing(tmp_path, monkeypatch):
             held.release.set()
             await _settle(app, session.pilot)
             assert "Could not clear all agent contexts" in _lines(app)
+            assert "TOO LATE" not in _lines(app)
             await _submit(app, session.pilot, "The new question?")
 
         asked = ("Hi", "The running question?", "The old question?", "The new question?")
         said = [m["content"] for m in session.local.requests[-1] if m["content"] in asked]
         assert said == ["Hi", "The running question?", "The new question?"]
         assert "The old question?" not in str(session.local.requests)
+        assert "TOO LATE" not in str(history(app))
 
 
 @needs_git

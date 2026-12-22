@@ -81,6 +81,16 @@ class Stall:
         self.release = asyncio.Event()
 
 
+class Late(asyncio.Event):
+    """A reply on its way whose server does not heed the cancellation, but answers after it."""
+
+    async def wait(self):
+        try:
+            return await super().wait()
+        except asyncio.CancelledError:
+            return await super().wait()
+
+
 class ScriptedProvider:
     """Replays one scripted item list per LLM call; the last list repeats.
 

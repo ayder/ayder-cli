@@ -700,6 +700,15 @@ class ChatLoop:
         limits it can go on with another model."""
         return self._unsent and not self.context.summarizing
 
+    def _outdated(self, revision: int, epoch: int) -> bool:
+        """Whether nobody wants the request of then any more: the turn was cancelled, or its
+        conversation cleared or given another model."""
+        return (
+            self.cb.is_cancelled()
+            or self.conversation.revision != revision
+            or self.facts.snapshot.epoch != epoch
+        )
+
     async def compact(self) -> None:
         """Fold the conversation, between two turns. Provider retries are announced as in one."""
         notice_token = retry_notice.set(self.cb.on_system_message)
@@ -835,12 +844,18 @@ class ChatLoop:
                             with self.facts.bound():
                                 target = await target.ready()
                                 sent_chars = target.chars(llm_messages)
+                                if self._outdated(revision, admitted.epoch):
+                                    end.decided = TurnOutcome("cancelled")
+                                    return
                                 self.context.sent()
                                 async_stream = target.stream(
                                     llm_messages, verbose=self.config.verbose
                                 )
                                 async with closing(async_stream):
                                     async for chunk in async_stream:
+                                        stage = "ui"
+                                        if self._outdated(revision, admitted.epoch):
+                                            break
                                         if chunk.usage is not None:
                                             usage_obj = chunk.usage
                                         # A plugin's own chunk type may be older than the facts.
@@ -888,8 +903,13 @@ class ChatLoop:
                             self.context.changed()
                             continue
 
-                        stage = "internal"
+                        stage = "ui"
                         self._unsent = False
+                        if self._outdated(revision, admitted.epoch):
+                            # A server may answer after all. Nothing keeps what came.
+                            end.decided = TurnOutcome("cancelled")
+                            return
+                        stage = "internal"
 
                         # Some models pack multiple parallel tool calls into one entry
                         # with concatenated JSON args (e.g. '{...}{...}{...}'). Expand
@@ -1170,8 +1190,9 @@ class ChatLoop:
             # Publish once, whatever happened; nothing assigns the outcome earlier.
             self.outcome = end.final()
             self.error = self.outcome.message
-            self.conversation.close_request()
-            self._skill_stays()
+            if self.conversation.snapshot.follows(asked):  # else the request is another turn's
+                self.conversation.close_request()
+                self._skill_stays()
             self._no_tools = self._unsent = False
             retry_notice.reset(notice_token)
 
