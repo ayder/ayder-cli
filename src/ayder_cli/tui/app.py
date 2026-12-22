@@ -82,15 +82,17 @@ class TurnRequest:
     teardown before pulling the next request.
 
     ``prompt`` says that the message ``prepare`` ends the history with is what the
-    user asks for in this turn: all of it (True), or the text it ends with. Esc
+    user asks for in this turn: all of it (True), or the text it ends with. A cancel
     takes that back while it is unsent. Without it the message stays, as a record
-    of something that happened.
+    of something that happened. ``undo`` does this for a request whose ``prepare``
+    changed more than that.
     """
 
     prepare: Callable[[], None | Awaitable[None]] | None = None
     run_loop: bool | Callable[[], bool] = True
     no_tools: bool = False
     prompt: bool | str = False
+    undo: Callable[[], None] | None = None
 
 
 class AppCallbacks:
@@ -330,8 +332,8 @@ class AyderApp(App):
 
         self._requests: asyncio.Queue[TurnRequest] = asyncio.Queue()
         self._run_task: asyncio.Task | None = None
-        # The turn's own request and the history it was added to, see _take_back_prompt.
-        self._turn_prompt: tuple[TurnRequest, dict, list[dict]] | None = None
+        # The running turn's request and the prompt it added, see _take_back_prompt.
+        self._turn_prompt: tuple[TurnRequest, dict] | None = None
         # The prompt a confirmation waits on: its dialog and a resolver that answers the wait with
         # no result. Set only while the wait lasts (R14).
         self._pending_confirmation: tuple[CLIConfirmScreen, Callable[[], None]] | None = None
@@ -894,9 +896,10 @@ class AyderApp(App):
         next request. This is the single point of serialization that replaces
         Textual's non-awaiting ``exclusive=True`` worker.
         """
+        req: TurnRequest | None
         while True:
+            req = None  # it may hold a whole conversation, and the next one may be long in coming
             req = await self._requests.get()
-            earlier = list(self.messages)
             try:
                 if req.prepare is not None:
                     maybe_awaitable = req.prepare()    # quiescent: no turn running here
@@ -914,7 +917,7 @@ class AyderApp(App):
             if callbacks is not None:
                 callbacks._cancel_event = self._cancel_event
             self._set_inbox_status("busy")
-            self._turn_prompt = (req, self.messages[-1], earlier) if req.prompt else None
+            self._turn_prompt = (req, self.messages[-1]) if req.prompt else None
             self._run_task = asyncio.create_task(self.chat_loop.run(no_tools=req.no_tools))
             try:
                 await self._run_task
@@ -942,7 +945,7 @@ class AyderApp(App):
                     # The callbacks could not show the failure: show it once.
                     self._report_turn_message(outcome.message)
             finally:
-                self._run_task = None
+                self._run_task = self._turn_prompt = None
                 self._after_turn_finished()
 
     def request_turn(
@@ -952,14 +955,15 @@ class AyderApp(App):
                      run_loop: bool | Callable[[], bool] = True,
                      no_tools: bool = False,
                      interrupt: bool = False,
-                     prompt: bool | str = False) -> None:
+                     prompt: bool | str = False,
+                     undo: Callable[[], None] | None = None) -> None:
         """Enqueue a unit of work for the serial turn consumer.
 
         ``prepare`` runs when quiescent (no turn active). With ``interrupt`` the
         active turn is cancelled so this request runs sooner; queued requests
-        are never discarded. For ``prompt`` see ``TurnRequest``.
+        are never discarded. For ``prompt`` and ``undo`` see ``TurnRequest``.
         """
-        self._requests.put_nowait(TurnRequest(prepare, run_loop, no_tools, prompt))
+        self._requests.put_nowait(TurnRequest(prepare, run_loop, no_tools, prompt, undo))
         if interrupt and self._run_task is not None:
             cancel_event = getattr(self, "_cancel_event", None)
             if cancel_event is not None:
@@ -1289,6 +1293,9 @@ class AyderApp(App):
         leading-``!`` command): Ctrl+C rejects it, and nothing else happens (R14). A dialog that was
         answered is already off the screen stack while its answer waits for delivery, so its answer
         stands.
+
+        A turn that still waits for the model's limits has sent nothing: its prompt leaves the
+        history with it.
         """
         pending = getattr(self, "_pending_confirmation", None)
         if self._run_task is None and pending is not None:
@@ -1305,6 +1312,7 @@ class AyderApp(App):
         if cancel_event is not None:
             cancel_event.set()
         if self._run_task is not None:
+            self._take_back_prompt()
             self._run_task.cancel()          # active turn only — do NOT drain self._requests
 
         activity = self.query_one("#activity-bar", ActivityBar)
@@ -1322,33 +1330,37 @@ class AyderApp(App):
             return self._esc_cancels_the_wait()
         return super().check_action(action, parameters)
 
+    def _waits_for_limits(self) -> bool:
+        return self._run_task is not None and self.chat_loop.facts.is_waiting(self._run_task)
+
     def _esc_cancels_the_wait(self) -> bool:
-        if self._run_task is None or not self.chat_loop.facts.is_waiting(self._run_task):
+        if not self._waits_for_limits():
             return False
         if len(self.screen_stack) > 1 or self.screen.selections:
             return False
         return not (isinstance(self.focused, _SubmitTextArea) and self.focused.takes_escape)
 
     def action_cancel_wait(self) -> None:
-        """Esc: the turn ends as with Ctrl+C, and its prompt leaves the history. The lookup goes
-        on, for the next request."""
-        self._take_back_prompt()
+        """Esc: the turn ends as with Ctrl+C. The lookup goes on, for the next request."""
         self.action_cancel()
 
     def _take_back_prompt(self) -> None:
-        """Put the history back to what it was before the waiting turn's prompt, which the next
-        request would send otherwise. The chat still shows it. A prompt that the model has replied
-        to in this turn stays."""
-        if self._turn_prompt is None:
+        """Take the prompt of a turn that waits for the model's limits out of the history, or the
+        next request sends it. The chat still shows it. A prompt that the model has replied to in
+        this turn stays."""
+        if self._turn_prompt is None or not self._waits_for_limits():
             return
-        request, message, earlier = self._turn_prompt
+        request, message = self._turn_prompt
         at = next((i for i, m in enumerate(self.messages) if m is message), None)
         if at is None or any(m.get("role") == "assistant" for m in self.messages[at:]):
+            return
+        if request.undo is not None:
+            request.undo()
             return
         rest = ""
         if isinstance(request.prompt, str):
             rest = message["content"].removesuffix(request.prompt).rstrip()
-        self.messages[:] = [*earlier, {**message, "content": rest}] if rest else earlier
+        self.messages[at:at + 1] = [{**message, "content": rest}] if rest else []
 
     def action_toggle_tools(self) -> None:
         """Ctrl+O: expand (or collapse) every tool and agent item in the chat."""

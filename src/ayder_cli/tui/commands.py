@@ -629,11 +629,14 @@ def handle_compact(app: AyderApp, args: str, chat_view: ChatView) -> None:
 
     chat_view.add_system_message("Compacting: summarize → save → clear → load")
     prepared = False
+    earlier: list[dict] = []
+    revoke: Callable[[], None] | None = None
 
     def _prepare() -> None:
-        nonlocal prepared
+        nonlocal prepared, revoke
         if blocked():
             return
+        earlier.extend(app.messages)
         # Read post-turn state (not a stale snapshot taken at dispatch).
         from ayder_cli.application.message_contract import (
             get_message_role,
@@ -659,10 +662,16 @@ def handle_compact(app: AyderApp, args: str, chat_view: ChatView) -> None:
         )
         app.messages.append({"role": "user", "content": compact_prompt})
         if registry is not None:
-            registry.new_generation()
+            revoke = registry.revocable_generation()
         prepared = True
 
-    app.request_turn(prepare=_prepare, run_loop=lambda: prepared, prompt=True)
+    def _undo() -> None:
+        """The conversation goes on uncompacted, and its agent results stay within reach."""
+        app.messages[:] = earlier
+        if revoke is not None:
+            revoke()
+
+    app.request_turn(prepare=_prepare, run_loop=lambda: prepared, prompt=True, undo=_undo)
 
 
 def handle_plan(app: AyderApp, args: str, chat_view: ChatView) -> None:

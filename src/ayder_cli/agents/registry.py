@@ -245,6 +245,20 @@ class AgentRegistry:
                      self._current_generation, len(self._runs))
         return self._current_generation
 
+    def revocable_generation(self) -> Callable[[], None]:
+        """Start a new generation, and return the function that takes this back: the earlier
+        conversation goes on, with its runs and with every run dispatched since."""
+        earlier, settled = self._current_generation, self._settled
+        self.new_generation()
+
+        def revoke() -> None:
+            for run in self._runs.values():
+                run.generation = min(run.generation, earlier)
+            self._current_generation = earlier
+            self._settled = {**settled, **self._settled}
+
+        return revoke
+
     async def _on_loop_coro(self, fn):
         return fn()
 

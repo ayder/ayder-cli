@@ -11,7 +11,9 @@ The real ``AyderApp`` runs over a real temporary profile. Environment: local-fak
 from __future__ import annotations
 
 import asyncio
+import gc
 import json
+import weakref
 from contextlib import asynccontextmanager
 
 import httpx
@@ -139,6 +141,7 @@ async def test_ctrl_c_closes_ollama_response(monkeypatch):
 
         assert body.closed
         assert [chat["messages"][-1]["content"] for chat in server.chats] == ["first", "second"]
+        assert "first" in [message["content"] for message in server.chats[1]["messages"]]  # sent
         assert app.messages[-1]["content"] == "the next reply"
 
 
@@ -442,7 +445,29 @@ async def test_clear_resets_reply_only(monkeypatch):
         assert (server.lookups.count("ps"), lookups) == (2, 2)
 
 
-# -- Esc while a turn waits for the limits (step 13) ---------------------------------------------
+@pytest.mark.asyncio
+@pytest.mark.parametrize("command", ["/clear", "/compact"])
+async def test_a_finished_request_keeps_no_history(monkeypatch, command):
+    """Baseline regression: what has left the history stays in memory until the next request, which
+    may be hours away."""
+    class Message(dict):
+        """A dict that can be watched."""
+
+    models = Models(monkeypatch)
+    async with models.mounted() as (app, pilot):
+        await _type(pilot, "hi")
+        await _until(pilot, lambda: app.messages[-1]["content"] == "ok")
+        app.messages.append(Message(role="user", content="an earlier request"))
+        gone = weakref.ref(app.messages[-1])
+        await _type(pilot, command)
+        await _until(pilot, lambda: gone() not in app.messages)
+        await _idle(app, pilot)
+
+        gc.collect()
+        assert (gone(), app._turn_prompt) == (None, None)
+
+
+# -- A turn that waits for the limits is cancelled (step 13) -------------------------------------
 
 
 @pytest.fixture
@@ -468,9 +493,16 @@ def _asked(body: dict) -> str:
     return json.dumps([message["content"] for message in body["messages"]])
 
 
+async def _cancel(app, pilot, key: str) -> None:
+    if key == "ctrl+x":
+        app.set_focus(None)  # the input box cuts with it
+    await pilot.press(key)
+
+
 @pytest.mark.asyncio
+@pytest.mark.parametrize("key", ["escape", "ctrl+c", "ctrl+x"])
 @pytest.mark.parametrize("queued", [True, False], ids=["queued-before", "typed-after"])
-async def test_escape_cancels_wait_only(claude, queued):
+async def test_escape_cancels_wait_only(claude, queued, key):
     """Baseline regression: the next request sends the abandoned prompt too, and the model does what
     the user cancelled. The lookup goes on, for the next prompt, and the chat still shows both."""
     app, server, entry = claude
@@ -478,7 +510,7 @@ async def test_escape_cancels_wait_only(claude, queued):
         await _waits(app, pilot, "the abandoned one")
         if queued:
             await _type(pilot, "the next one")
-        await pilot.press("escape")
+        await _cancel(app, pilot, key)
         if not queued:
             await _idle(app, pilot)
             await _type(pilot, "the next one")

@@ -3,6 +3,7 @@
 import asyncio
 import json
 
+import httpx2
 import pytest
 from textual.widgets import TextArea
 
@@ -13,6 +14,10 @@ from ayder_cli.tui.widgets import ChatView
 from tests.agents.test_integration import CREATION, KEPT, calls, create, role
 from tests.agents.test_worktree_isolation import _init_repo, needs_git
 from tests.loops.turn_fakes import ScriptedProvider, Stall, chunk
+from tests.providers.facts_suite import ChatServer
+from tests.providers.llm_http_fakes import anthropic_model, patch_anthropic, stream_ok
+from tests.providers.test_claude_limits import HeldModels
+from tests.tui.pilot_wait import until
 from tests.tui.test_agent_visibility import agent_app, setup_case, wait_for_child
 from tests.tui.test_plugin_toggle_skills import _command, _settle, _submit
 
@@ -318,6 +323,61 @@ async def test_busy_compact_names_queued_and_working(tmp_path, monkeypatch, defe
         assert app.messages[-1]["content"] == "summary ready"
         row = reg.list_agents()[0]
         assert row["source"] == "session" and row["contexts"][0]["id"] == key
+
+
+CLAUDE = """
+[llm.claude]
+driver = "anthropic"
+model = "m"
+api_key = "k"
+"""
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("key", ["escape", "ctrl+c"])
+@pytest.mark.parametrize("meanwhile", [False, True], ids=["nothing-else", "another-run"])
+async def test_a_cancelled_compact_keeps_agent_results(tmp_path, monkeypatch, meanwhile, key):
+    """Baseline regression: the conversation comes back, with the notice of a result to collect,
+    and the result is out of its reach. A run the user started meanwhile belongs to it too."""
+    real = provider_orchestrator.create
+    limits = HeldModels(anthropic_model(max_tokens=64000))
+    server = ChatServer(httpx2, lambda body: stream_ok("anthropic"), listing=limits)
+    patch_anthropic(monkeypatch, server)
+    second = Stall()
+    child = ScriptedProvider([chunk("the finding")], [second, chunk("another finding")])
+    env, app = project(tmp_path, monkeypatch, child)
+    env.cfg.write_text(env.cfg.read_text() + CLAUDE)
+    role(env.work / ".ayder/agents")
+    reg = app._agent_registry
+    async with app.run_test() as pilot:
+        await _submit(app, pilot, "/agent a inspect")
+        await wait_for_child(app, pilot, 1)
+        monkeypatch.setattr(provider_orchestrator, "create", real)
+        await _command(app, pilot, "/provider claude")
+        monkeypatch.setattr(provider_orchestrator, "create", lambda cfg: child)
+        before, runs = app.messages.copy(), reg.snapshot()
+        assert [(run["run_id"], run["status"]) for run in runs] == [(1, "done")]
+        assert any("unread" in str(message["content"]) for message in before[1:])
+
+        app._handle_command("/compact")
+        await until(pilot, lambda: app._run_task and app.chat_loop.facts.is_waiting(app._run_task))
+        assert app.messages != before
+        try:
+            if meanwhile:
+                app._handle_command("/agent a again")
+                await entered(second)
+            await pilot.press(key)
+            await _settle(app, pilot)
+
+            assert (server.chats, app.messages) == ([], before)
+            assert [run["run_id"] for run in reg.snapshot()] == ([2, 1] if meanwhile else [1])
+            assert (reg.read_result(1) or {}).get("result") == "the finding"
+        finally:
+            limits.release.set()
+            second.release.set()
+        if meanwhile:
+            await wait_for_child(app, pilot, 2)
+            assert reg.read_result(2)["result"] == "another finding"
 
 
 @pytest.mark.asyncio
