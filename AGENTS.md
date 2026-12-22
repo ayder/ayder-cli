@@ -437,7 +437,7 @@ Plans and reviews use these values.
   - `unit` — a function or class, without a Textual app.
   - `tui` — a Textual app driven under `App.run_test()`.
 - **Environment**
-  - `local-faked` — the only one. No network: HTTP is faked with `httpx.MockTransport` passed to the SDK client; other I/O uses `unittest.mock`. No test reaches a real provider: the autouse fixture `provider_guard` (`tests/offline_guard.py`) answers metadata requests of the SDKs' default clients and fails the test on any other request.
+  - `local-faked` — the only one. No network: HTTP is faked with `httpx.MockTransport` passed to the SDK client; other I/O uses `unittest.mock`. No test reaches a real provider: the autouse fixture `provider_guard` (`tests/offline_guard.py`) answers metadata requests of the SDKs' default clients (`httpx`, `httpx2`, `aiohttp`, `requests`) and fails the test on any other request, except the download of `tiktoken`'s vocabulary where it is not cached.
 
 The gate procedure lives in [docs/GATE.md](docs/GATE.md).
 

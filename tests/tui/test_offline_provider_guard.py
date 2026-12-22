@@ -9,18 +9,22 @@ Layer: tui.
 
 from __future__ import annotations
 
+import asyncio
 from contextlib import asynccontextmanager
 
 import aiohttp
 import httpx
 import httpx2
 import pytest
+import requests
 
 from ayder_cli.context.facts import Limits
 from ayder_cli.core import config as config_module
 from ayder_cli.tui.app import AyderApp
 from ayder_cli.tui.widgets import _SubmitTextArea
-from tests.offline_guard import GUARD_MODEL, Seen
+from tests.tui.pilot_wait import until
+from tests.offline_guard import GUARD_MODEL, Seen, install
+from tests.providers.facts_suite import MODES, make_provider
 
 HI = [{"role": "user", "content": "hi"}]
 _PROFILE = """config_version = "2.0"
@@ -116,12 +120,74 @@ async def test_blocking_client_in_a_worker_thread(provider_guard, mounted):
 
 
 @pytest.mark.asyncio
-@pytest.mark.parametrize("stack", ["httpx", "httpx2", "aiohttp"])
+@pytest.mark.parametrize("mode", MODES)
+async def test_requests_guard_on_qwen(provider_guard, mode):
+    """The DashScope SDK blocks as well, and has a stack of its own. The refusal is on record also
+    when nobody sees it: here the request's task ends with it, and nothing asks that task."""
+    provider = make_provider("qwen", base_url=None)
+
+    async def ask():
+        if mode == "chat":
+            return await provider.chat(HI, GUARD_MODEL)
+        return [part async for part in provider.stream_with_tools(HI, GUARD_MODEL)]
+
+    await asyncio.gather(ask(), return_exceptions=True)
+    assert provider_guard.take_refusals() == [Seen("requests", "POST", "chat")]
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("lib", [httpx, httpx2], ids=lambda lib: lib.__name__)
+@pytest.mark.parametrize("path, route", [("/v1/chat/completions", "chat"), ("/api/show", "other")])
+async def test_a_streamed_body_is_refused_too(provider_guard, lib, path, route):
+    """Such a body cannot be read before it is sent, and an error of that reading would pass for
+    one of the client. The only request whose body counts is refused without it."""
+    async def body():
+        yield b"{}"
+
+    async with lib.AsyncClient() as client:
+        await asyncio.gather(client.post(f"https://llm.test{path}", content=body()),
+                             return_exceptions=True)
+    assert provider_guard.take_refusals() == [Seen(lib.__name__, "POST", route)]
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("body", [b"", b"{", b"[]"])
+async def test_a_malformed_metadata_request_is_refused(provider_guard, body):
+    async with httpx.AsyncClient() as client:
+        await asyncio.gather(client.post("http://ollama.test/api/show", content=body),
+                             return_exceptions=True)
+    assert provider_guard.take_refusals() == [Seen("httpx", "POST", "other")]
+
+
+def test_the_tokenizer_may_fetch_its_vocabulary(monkeypatch):
+    """A machine without tiktoken's cached file, such as a new CI runner, gets it from the network.
+    That is no provider's address, and it is the only one the guard lets pass."""
+    sent = []
+
+    def network(self, request, **kwargs):
+        sent.append(request.url)
+        return requests.Response()
+
+    monkeypatch.setattr(requests.adapters.HTTPAdapter, "send", network)
+    guard = install(monkeypatch)
+    vocabulary = "https://openaipublic.blob.core.windows.net/encodings/cl100k_base.tiktoken"
+
+    requests.get(vocabulary)
+    with pytest.raises(pytest.fail.Exception, match="^unexpected network request$"):
+        requests.get(vocabulary.replace("openaipublic", "elsewhere"))
+
+    assert (sent, guard.take_refusals()) == ([vocabulary], [Seen("requests", "GET", "other")])
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("stack", ["httpx", "httpx2", "aiohttp", "requests"])
 async def test_any_other_request_is_refused(provider_guard, stack):
     async def ask():
         if stack == "aiohttp":
             async with aiohttp.ClientSession() as session:
                 await session.get("https://elsewhere.test/v1/usage?key=k")
+        elif stack == "requests":
+            await asyncio.to_thread(requests.get, "https://elsewhere.test/v1/usage?key=k")
         else:
             async with {"httpx": httpx, "httpx2": httpx2}[stack].AsyncClient() as client:
                 await client.get("https://elsewhere.test/v1/usage?key=k")
@@ -140,10 +206,7 @@ async def test_a_refusal_in_a_turn_still_fails_the_test(provider_guard, mounted)
         box.focus()
         box.text = "hi"
         await pilot.press("enter")
-        for _ in range(300):
-            if provider_guard.refused():
-                break
-            await pilot.pause()
+        await until(pilot, provider_guard.refused)
 
         with pytest.raises(pytest.fail.Exception, match=r"unexpected provider chat \(httpx POST chat\)"):
             provider_guard.check()

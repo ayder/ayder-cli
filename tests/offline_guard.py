@@ -2,9 +2,10 @@
 
 ayder looks a model's limits up when a session starts, so any test that builds a real app or runtime
 makes provider requests. The guard stands where the SDKs' default clients would open a connection:
-the transports of ``httpx`` (ollama, zhipuai) and ``httpx2`` (openai, anthropic), and ``aiohttp``'s
-session (google-genai). It answers metadata from memory and refuses everything else. A test that
-injects its own ``MockTransport`` or client never comes here, and nothing is ever passed on.
+the transports of ``httpx`` (ollama, zhipuai) and ``httpx2`` (openai, anthropic), ``aiohttp``'s
+session (google-genai) and the adapter of ``requests`` (dashscope). It answers metadata from memory
+and refuses everything else. A test that injects its own ``MockTransport`` or client never comes
+here. One request is passed on: ``tiktoken`` fetches its public vocabulary where no copy is cached.
 
 ``pytest.fail`` raises a ``BaseException``, which no SDK's ``except Exception`` swallows. A task that
 nobody awaits still can, so each refusal is also recorded, and the fixture fails the test at its end
@@ -15,6 +16,7 @@ from __future__ import annotations
 
 import functools
 import json
+from collections.abc import Callable
 from dataclasses import dataclass
 from typing import Any
 from unittest.mock import AsyncMock, Mock
@@ -24,6 +26,7 @@ import aiohttp
 import httpx
 import httpx2
 import pytest
+import requests
 
 GUARD_MODEL = "guard-model"
 LOADABLE = {"model_info": {"llama.context_length": 32768}, "capabilities": ["tools"],
@@ -32,7 +35,11 @@ OPENAI_LIMITS = {"context_window": 1048576, "max_output_tokens": 393216}
 ANTHROPIC_LIMITS = {"max_input_tokens": 1000000, "max_tokens": 64000}
 GOOGLE_LIMITS = {"inputTokenLimit": 1048576, "outputTokenLimit": 65536}
 
-_CHATS = ("/api/chat", "/chat/completions", "/messages", ":generateContent", ":streamGenerateContent")
+_CHATS = (
+    "/api/chat", "/chat/completions", "/messages", ":generateContent", ":streamGenerateContent",
+    "/aigc/text-generation/generation", "/aigc/multimodal-generation/generation",
+)
+_VOCABULARY = "https://openaipublic.blob.core.windows.net/encodings/"
 
 
 @dataclass(frozen=True)
@@ -69,10 +76,13 @@ class OfflineGuard:
                 f"{why} ({seen.stack} {seen.method} {seen.route})" for why, seen in self._refused
             ), pytrace=False)
 
-    def answer(self, stack: str, method: str, url: Any, headers: Any, body: Any) -> dict:
-        """The JSON answer to one request, or the failure that refuses it."""
+    def answer(
+        self, stack: str, method: str, url: Any, headers: Any, read_body: Callable[[], Any]
+    ) -> dict:
+        """The JSON answer to one request, or the failure that refuses it. The body is read only
+        for the route that needs it: a streamed one cannot be."""
         path = "/" + urlsplit(str(url)).path.strip("/")
-        route, payload = _route(method, path, {name.lower() for name in headers or ()}, body)
+        route, payload = _route(method, path, {name.lower() for name in headers or ()}, read_body)
         seen = Seen(stack, method, route)
         self.requests.append(seen)
         if payload is None:
@@ -82,14 +92,22 @@ class OfflineGuard:
         return payload
 
 
-def _route(method: str, path: str, headers: set[str], body: Any) -> tuple[str, dict | None]:
+def _route(
+    method: str, path: str, headers: set[str], read_body: Callable[[], Any]
+) -> tuple[str, dict | None]:
     """The request's category and its answer, None where it is refused. Only the path's end counts:
     a profile's host and any prefix before the API are its own."""
     if method == "POST":
         if path.endswith(_CHATS):
             return "chat", None
         if path.endswith("/api/show"):
-            known = json.loads(body or b"{}").get("model") == GUARD_MODEL
+            try:
+                asked = json.loads(read_body())
+            except (ValueError, TypeError, httpx.RequestNotRead, httpx2.RequestNotRead):
+                asked = None
+            if not isinstance(asked, dict):
+                return "other", None
+            known = asked.get("model") == GUARD_MODEL
             return "show", LOADABLE if known else {"model_info": {}, "details": {}}
     if method == "GET":
         if path.endswith(("/api/ps", "/api/tags")):
@@ -124,13 +142,14 @@ def _model_list(headers: set[str]) -> dict:
 
 
 def install(monkeypatch: pytest.MonkeyPatch) -> OfflineGuard:
-    """Put a new guard in front of all three stacks."""
+    """Put a new guard in front of all four stacks."""
     guard = OfflineGuard()
 
     for lib in (httpx, httpx2):
         def answer(request: Any, lib: Any = lib) -> Any:
             payload = guard.answer(
-                lib.__name__, request.method, request.url, request.headers, request.content
+                lib.__name__, request.method, request.url, request.headers,
+                lambda: request.content,
             )
             return lib.Response(200, json=payload, request=request)
 
@@ -147,7 +166,8 @@ def install(monkeypatch: pytest.MonkeyPatch) -> OfflineGuard:
     @functools.wraps(aiohttp.ClientSession._request)
     async def _request(self: Any, method: str, str_or_url: Any, **kwargs: Any) -> Any:
         payload = guard.answer(
-            "aiohttp", method.upper(), str_or_url, kwargs.get("headers"), kwargs.get("data")
+            "aiohttp", method.upper(), str_or_url, kwargs.get("headers"),
+            lambda: kwargs.get("data"),
         )
         response = Mock(spec=aiohttp.ClientResponse)
         response.status, response.headers = 200, {"Content-Type": "application/json"}
@@ -156,4 +176,20 @@ def install(monkeypatch: pytest.MonkeyPatch) -> OfflineGuard:
         return response
 
     monkeypatch.setattr(aiohttp.ClientSession, "_request", _request)
+
+    connect = requests.adapters.HTTPAdapter.send
+
+    def send(self: Any, request: Any, **kwargs: Any) -> requests.Response:
+        if request.method == "GET" and request.url.startswith(_VOCABULARY):
+            return connect(self, request, **kwargs)
+        payload = guard.answer(
+            "requests", request.method, request.url, request.headers, lambda: request.body
+        )
+        response = requests.Response()
+        response.status_code, response.url, response.request = 200, request.url, request
+        response.headers["Content-Type"] = "application/json"
+        response._content = json.dumps(payload).encode()
+        return response
+
+    monkeypatch.setattr(requests.adapters.HTTPAdapter, "send", send)
     return guard
