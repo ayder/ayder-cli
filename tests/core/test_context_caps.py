@@ -14,6 +14,7 @@ import tomllib
 from unittest.mock import MagicMock
 
 import pytest
+import tomlkit
 
 from ayder_cli.agents.catalog import AgentCatalog
 from ayder_cli.agents.definition import AgentDefinition
@@ -22,7 +23,8 @@ from ayder_cli.agents.runner import AgentRunner
 from ayder_cli.application.runtime_factory import create_agent_runtime
 from ayder_cli.cli_runner import run_command
 from ayder_cli.core import config as config_module
-from ayder_cli.core.config import Config, load_config
+from ayder_cli.core.config import Config, load_config, load_config_for_provider
+from ayder_cli.core.config_editor import validate
 from tests.agents.test_catalog import setup_project
 from tests.providers.ollama_http import OllamaServer, event, stream
 
@@ -103,6 +105,27 @@ def test_profile_caps_and_legacy_files(tmp_path, monkeypatch):
         for bad in (0, -1):
             with pytest.raises(ValueError, match=f"{name} must be positive"):
                 Config(llm={"openai": {name: bad}})
+
+
+@pytest.mark.parametrize("app, rest", [
+    ("", "[context_manager]\nreserve_ratio = 0"),
+    ("max_history_messages = -5", ""),
+], ids=["table", "history"])
+def test_a_retired_setting_cannot_be_wrong(tmp_path, monkeypatch, app, rest):
+    """Baseline regression: one bad value of the old context managers costs the user the whole
+    file, and the wizard refuses to save it. A cap in use is still checked."""
+    path = tmp_path / "config.toml"
+    monkeypatch.setattr(config_module, "CONFIG_PATH", path)
+    path.write_text(_V2.format(app=app, own="max_output_tokens = 1001", rest=rest))
+
+    active = load_config()
+    assert (active.provider, active.model, *_caps(active)) == ("local", "m", None, 1001)
+    edited = tomlkit.parse(path.read_text())
+    assert load_config_for_provider("local") == validate(edited, active="local") == active
+
+    path.write_text(path.read_text().replace("= 1001", "= 0"))
+    with pytest.raises(ValueError, match="max_output_tokens must be positive"):
+        load_config_for_provider("local")
 
 
 _PROFILE = '[llm.capped]\ndriver = "openai"\nmodel = "C"\napi_key = "k"\n'

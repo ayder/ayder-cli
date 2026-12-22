@@ -551,6 +551,15 @@ class Config(BaseModel):
         return {k: str(val).strip().upper() for k, val in v.items()}
 
 
+def config_from(data: dict[str, Any]) -> Config:
+    """The config that a file's tables make. What a file still says about the old context
+    managers is read by nobody, so it cannot be wrong either."""
+    app = data.get("app")
+    if isinstance(app, dict):
+        data = {**data, "app": {k: v for k, v in app.items() if k != "max_history_messages"}}
+    return Config(**{key: value for key, value in data.items() if key != "context_manager"})
+
+
 def load_config_for_provider(provider: str) -> Config:
     """Load config from ~/.ayder/config.toml with a specific provider active.
 
@@ -580,7 +589,7 @@ def load_config_for_provider(provider: str) -> Config:
         app["provider"] = provider
     else:
         data["app"] = {"provider": provider}
-    return Config(**data)
+    return config_from(data)
 
 
 def list_provider_profiles() -> list[str]:
@@ -632,8 +641,8 @@ def load_config(
     with open(CONFIG_PATH, "rb") as f:
         try:
             data = tomllib.load(f)
-            return Config(**data)
-        except Exception:  # noqa: BLE001 - config-read boundary: parse plus Config(**data) over arbitrary user keys
+            return config_from(data)
+        except Exception:  # noqa: BLE001 - config-read boundary: parse plus validation over arbitrary user keys
             logger.opt(exception=True).warning(
                 "Failed to load config at {}; using defaults",
                 CONFIG_PATH,
