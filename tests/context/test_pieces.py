@@ -585,6 +585,34 @@ def test_no_note_where_what_comes_before_it_takes_the_room(held, way):
     assert "no prompt would fit" in done.reason
 
 
+def _parts(*parts: Any) -> dict[str, Any]:
+    return {"role": "user", "content": list(parts)}
+
+
+@pytest.mark.parametrize("message", [
+    pytest.param(_parts({"type": "text", "text": "See"}, {"type": "image_url", "image_url": {"url": "u"}}), id="image"),
+    pytest.param(_parts({"type": "text", "text": "See", "citations": ["c"]}), id="more-than-text"),
+    pytest.param(_parts({"type": "text", "text": ["See"]}), id="text-is-a-list"),
+    pytest.param(_parts("See"), id="no-part"),
+    pytest.param({"role": "user", "content": {"text": "See"}}, id="no-list"),
+    pytest.param({**user("See"), "images": ["aGk="]}, id="beside-the-content"),
+])
+@pytest.mark.parametrize("way", ["automatic", "manual"])
+def test_nothing_is_dropped_that_cannot_be_quoted(way, message):
+    """Baseline regression (R13): what came before the batch is lost, or the fold crashes."""
+    module = part("compaction")
+    talk = _greeted(held=60)
+    talk.conversation.append(message)
+    talk.batch(8000)
+    before = talk.now
+    talk.answers(600)
+    done = getattr(talk, way)()
+    assert (done.status, done.folded) == (module.Status.STOPPED, 0)
+    assert (talk.now.checkpoint, talk.now.view()) == (before.checkpoint, before.view())
+    assert "read_file" in done.reason and "8,000 tokens" in done.reason
+    assert "hold more than text" in done.reason
+
+
 # ---- between two pieces, and before the first --------------------------------------------------
 
 

@@ -19,6 +19,7 @@ from dataclasses import dataclass, replace
 from enum import Enum
 from fractions import Fraction
 from math import floor
+from typing import Any
 
 from .budget import Budget, Trigger
 from .conversation import Message, Progress, SkillText, Snapshot, Unit
@@ -39,6 +40,8 @@ _NOTE = "not summarized, for its length: {}"
 _NOT_SHORTER = "the summary is not shorter than what it would replace"
 _QUOTED = "[Messages kept word for word]\n\n{}"
 _LINE = 80  # characters of a text that a note quotes; a longer one is named by its length
+# What a quote shows of a message, or leaves out because it is no part of what was said.
+_KNOWN = frozenset({"role", "content", "tool_calls", "tool_call_id", "name", "reasoning_content"})
 
 # Why a summary request did not do: the server refused it, the reply was cut off after so much, or
 # it was not sent at all, being this many tokens long.
@@ -318,8 +321,13 @@ class Compactor:
         if reason := self.no_room():
             return self._given_up(run, reason, Status.FULL)
         before, start = [now.checkpoint.summary] if now.checkpoint else [], excess[0].start
-        if quoted := now.quoted(start):
-            before.append(_QUOTED.format(_word_for_word(quoted)))
+        quote = _word_for_word(now.quoted(start))
+        if quote is None:
+            note = _NOTE.format(next(self._notes(now, excess)))
+            reason = f"{note}; the messages before it hold more than text, which no summary can quote"
+            return self._given_up(run, reason, Status.STOPPED)
+        if quote:
+            before.append(_QUOTED.format(quote))
         status, note = self._noted(run, now, excess, "\n\n".join(before), quoted=start)
         if status is Status.FAILED:
             reason = f"{note}; beside the messages before it, no prompt would fit"
@@ -540,19 +548,42 @@ def _figure(tokens: Fraction | None) -> str:
     return "—" if tokens is None else f"~{round(tokens):,}"
 
 
-def _word_for_word(messages: list[Message]) -> str:
-    """The messages as one text: who said it, and the ids that join the calls and their results."""
+def _word_for_word(messages: list[Message]) -> str | None:
+    """The messages as one text: who said it, and the ids that join the calls and their results.
+    None where one of them holds anything but text."""
     texts = []
     for message in messages:
-        answered = message.get("tool_call_id")
+        said, called = _plain(message.get("content")), message.get("tool_calls") or ()
+        given = [call["function"]["arguments"] for call in called]
+        if (
+            said is None
+            or not all(isinstance(arguments, str) for arguments in given)
+            or any(message[key] for key in message.keys() - _KNOWN)
+        ):
+            return None
         calls = [
-            f"{call['id']}: {call['function']['name']}({call['function']['arguments']})"
-            for call in message.get("tool_calls") or ()
+            f"{call['id']}: {call['function']['name']}({arguments})"
+            for call, arguments in zip(called, given)
         ]
-        said = [message["content"]] if message.get("content") else []
+        answered = message.get("tool_call_id")
         who = f"{message['role']} ({answered})" if answered else message["role"]
-        texts.append("\n".join([f"{who}:", *said, *calls]))
+        texts.append("\n".join([f"{who}:", *([said] if said else []), *calls]))
     return "\n\n".join(texts)
+
+
+def _plain(content: Any) -> str | None:
+    """The text of a message, be it in parts. None where there is anything else in it."""
+    if not content or isinstance(content, str):
+        return content or ""
+    if not isinstance(content, list):
+        return None
+    texts = [
+        part["text"]
+        for part in content
+        if isinstance(part, dict) and part.keys() == {"type", "text"}
+        and part["type"] == "text" and isinstance(part["text"], str)
+    ]
+    return "\n".join(texts) if len(texts) == len(content) else None
 
 
 def _is_line(text: str) -> bool:

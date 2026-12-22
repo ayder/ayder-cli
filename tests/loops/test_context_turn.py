@@ -13,6 +13,7 @@ from math import ceil
 
 import pytest
 
+from ayder_cli.agents.contexts import load_conversation
 from ayder_cli.agents.tool import AGENT_TOOL_DEFINITION, create_agent_handler
 from ayder_cli.context.conversation import Conversation, SkillText
 from ayder_cli.context.facts import ContextOverflow, Limits
@@ -21,6 +22,8 @@ from ayder_cli.core.session import load_session
 from ayder_cli.loops.chat_loop import ChatLoop, ChatLoopConfig, TurnOutcome
 from ayder_cli.providers.base import rendered_chars
 from tests.agents.test_integration import calls, result_of, role, session
+from tests.context.kit import calls as call_of
+from tests.context.kit import result
 from tests.conversations import history
 from tests.core.test_session import session_file
 from tests.loops.test_context_overflow import NOTICE
@@ -31,6 +34,7 @@ from tests.loops.turn_fakes import (
     TURN_TIMEOUT,
     LimitedProvider,
     RecordingCallbacks,
+    RecordingRegistry,
     Stall,
     chunk,
     delta,
@@ -526,3 +530,52 @@ def test_a_batch_behind_greetings(tmp_path, way, greetings):
     asyncio.run(_turns(loop, "And then?"))
     assert loop.outcome == TurnOutcome("completed") and small.kinds == [*kinds, "request"]
     assert small.requests[-1][: len(now.view())] == now.view() and history(loop)[: len(raw)] == raw
+
+
+def _greeted(*more: dict) -> list[dict]:
+    """The messages of a file: a greeting, a request and what came of it."""
+    return [
+        {"role": "system", "content": "sys"}, {"role": "user", "content": "Hi"},
+        {"role": "assistant", "content": HELLO}, {"role": "user", "content": "Read everything."},
+        *more,
+    ]
+
+
+@pytest.mark.parametrize("version", [1, 2])
+@pytest.mark.parametrize("readable", [True, False], ids=["text", "image"])
+def test_a_message_in_parts_behind_a_greeting(version, readable):
+    """Baseline regression (R13): a file may hold a message as a list of parts. The turn fails as
+    if the provider had, with nothing folded. Now its text is kept. A part that is no text cannot
+    be, so all stays, and the turn says why."""
+    parts = [{"type": "text", "text": "Remember me"}, {"type": "text", "text": "and this"}]
+    if not readable:
+        parts[1] = {"type": "image_url", "image_url": {"url": "data:image/png;base64,aGk="}}
+    record = {"messages": _greeted(
+        {"role": "user", "content": parts}, call_of("read_file"), result("read_file", "z" * 32_000)
+    )}
+    if version == 2:
+        record = json.loads(json.dumps(load_conversation(record, 1).capture()))
+    provider = LimitedProvider([chunk("Fine.")], holds=4096, summaries=(ABOUT_IT,))
+    loop = ChatLoop(
+        provider, RecordingRegistry(), load_conversation(record, version), ChatLoopConfig(),
+        RecordingCallbacks(),
+    )
+    before = loop.conversation.snapshot
+    asyncio.run(_turns(loop, "Go"))
+
+    assert loop.outcome.stage == "context_overflow" and "read_file" in loop.outcome.message
+    assert provider.kinds == ["refused request", "summary"]
+    now, raw = loop.conversation.snapshot, history(loop)
+    if not readable:
+        assert "hold more than text" in loop.outcome.message
+        assert (now.checkpoint, now.view()) == (None, before.view())
+        return
+    assert now.covered == 6 and "user:\nRemember me\nand this\n\n" in now.checkpoint.summary
+    again = Conversation.restore(json.loads(json.dumps(loop.conversation.capture()))).snapshot
+    assert (again.view(), again.messages()) == (now.view(), raw)
+    asyncio.run(_turns(loop, "And then?"))
+    assert loop.outcome == TurnOutcome("completed")
+    assert provider.requests[-1] == [*now.view(), {"role": "user", "content": "And then?"}]
+
+
+# ---- batches that fit one by one, behind a greeting ---------------------------------------------
