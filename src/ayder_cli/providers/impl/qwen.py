@@ -77,11 +77,17 @@ class QwenNativeProvider(AIProvider):
     Optimized for Qwen's specific ReAct tool-calling and reasoning patterns.
     """
 
+    # The profile's own endpoint. None: the SDK's default.
+    _endpoint: Optional[str] = None
+
     def __init__(self, config: Config, interaction_sink=None):
         self.config = config
         self.interaction_sink = interaction_sink
         # DashScope often uses an environment variable or explicit key
         self.api_key = config.api_key or os.environ.get("DASHSCOPE_API_KEY")
+        # Without a base_url in the profile, the config names a local Ollama there.
+        if "base_url" in config.model_fields_set:
+            self._endpoint = config.base_url
 
     async def chat(
         self,
@@ -107,6 +113,7 @@ class QwenNativeProvider(AIProvider):
                 Generation.call,
                 model=model,
                 api_key=self.api_key,
+                base_address=self._endpoint,
                 messages=cast("List[Message]", messages),
                 tools=tools,
                 result_format='message',
@@ -143,6 +150,7 @@ class QwenNativeProvider(AIProvider):
                 Generation.call,
                 model=model,
                 api_key=self.api_key,
+                base_address=self._endpoint,
                 messages=cast("List[Message]", messages),
                 tools=tools,
                 result_format='message',
