@@ -6,7 +6,7 @@ import asyncio
 import copy
 import os
 import re
-from itertools import chain
+import threading
 from typing import TYPE_CHECKING, Any, AsyncGenerator, Dict, List, Optional, cast
 
 from ayder_cli.context.facts import ContextOverflow
@@ -22,7 +22,7 @@ from ayder_cli.providers.base import (
 )
 
 if TYPE_CHECKING:
-    from collections.abc import Iterable
+    from collections.abc import Generator
 
     from dashscope import GenerationResponse, Message
 
@@ -111,40 +111,49 @@ class QwenNativeProvider(AIProvider):
         if "base_url" in config.model_fields_set:
             self._endpoint = config.base_url
 
-    def _send(
-        self, model: str, messages: List[Dict[str, Any]], tools: Any, **streaming: bool
-    ) -> Any:
-        """Ask on the path that serves the model. Runs in a worker thread.
-
-        DashScope serves text models and multimodal ones on separate paths and refuses a model
-        on the other one, so the first refusal tells which path a model needs.
-        """
-        # Lazy import DashScope
-        from dashscope import Generation, MultiModalConversation
-
+    def _request(self, model: str, messages: List[Dict[str, Any]], tools: Any) -> Dict[str, Any]:
         # Qwen prefers 'result_format="message"' for tool calling.
         # dashscope types `messages` as List[Message] (a dict subclass; plain
         # dicts are accepted at runtime).
-        request: Dict[str, Any] = dict(
+        return dict(
             model=model,
             api_key=self.api_key,
             base_address=self._endpoint,
             messages=cast("List[Message]", messages),
             tools=tools,
             result_format='message',
-            **streaming,
         )
-        if model not in self._multimodal:
-            reply: Any = Generation.call(**request)
-            first = reply
-            if streaming:
-                events = iter(reply)
-                first = next(events, None)
-                reply = events if first is None else chain((first,), events)
-            if not _on_wrong_path(first):
+
+    # DashScope serves text models and multimodal ones on separate paths and refuses a model on
+    # the other one, so the first refusal tells which path a model needs. Both methods below
+    # block, so they belong in a worker thread.
+
+    def _reply(self, request: Dict[str, Any]) -> Any:
+        """The whole reply, from the path that serves the model."""
+        from dashscope import Generation, MultiModalConversation
+
+        if request["model"] not in self._multimodal:
+            reply = Generation.call(**request)
+            if not _on_wrong_path(reply):
                 return reply
-            self._multimodal |= {model}
+            self._multimodal |= {request["model"]}
         return MultiModalConversation.call(**request)
+
+    def _events(self, request: Dict[str, Any]) -> "Generator[Any, None, None]":
+        """The events of a streamed reply, from the path that serves the model."""
+        from dashscope import Generation, MultiModalConversation
+
+        # incremental_output: Qwen specific streaming
+        request = {**request, "stream": True, "incremental_output": True}
+        if request["model"] not in self._multimodal:
+            for event in cast("Generator[Any, None, None]", Generation.call(**request)):
+                if _on_wrong_path(event):
+                    break
+                yield event
+            else:
+                return
+            self._multimodal |= {request["model"]}
+        yield from cast("Generator[Any, None, None]", MultiModalConversation.call(**request))
 
     async def chat(
         self,
@@ -159,7 +168,7 @@ class QwenNativeProvider(AIProvider):
         request_chars = self.request_chars(model, messages, tools, options)
         response = cast(
             "GenerationResponse",
-            await asyncio.to_thread(self._send, model, messages, tools),
+            await asyncio.to_thread(self._reply, self._request(model, messages, tools)),
         )
         
         if response.status_code != 200:
@@ -184,36 +193,43 @@ class QwenNativeProvider(AIProvider):
         messages, tools = copy.deepcopy(messages), copy.deepcopy(tools)
         request_chars = self.request_chars(model, messages, tools, options)
         facts = RequestFacts(CHAT_COMPLETION_STOPS, request_chars)
-        responses = cast(
-            "Iterable[GenerationResponse]",
-            await asyncio.to_thread(
-                self._send, model, messages, tools,
-                stream=True,
-                incremental_output=True,  # Qwen specific streaming
-            ),
-        )
+        events = self._events(self._request(model, messages, tools))
+        reading = threading.Lock()
 
-        for response in responses:
-            if response.status_code != 200:
-                if refusal := _length_refusal(response, request_chars):
-                    raise refusal
-                # Read once: the message is arbitrary upstream text, so only
-                # its size reaches the log. `is None`, not truthiness — a
-                # falsy-but-present message still has a real length.
-                message = response.message
-                message_chars = len("" if message is None else str(message))
-                logger.error(
-                    "Qwen streaming error: status={} message_chars={}",
-                    response.status_code, message_chars,
-                )
-                # Raise, never end the stream quietly: a stream cut off by an
-                # upstream error would otherwise look like a finished reply (R13).
-                raise QwenStreamError(
-                    response.status_code, "" if message is None else str(message)
-                )
-            normalized = self._normalize_chunk(response)
-            _read_facts(facts, response, normalized.tool_calls)
-            yield normalized
+        def read() -> "Optional[GenerationResponse]":
+            with reading:
+                return next(events, None)
+
+        def leave() -> None:
+            with reading:
+                events.close()
+
+        # The SDK blocks until the next event is there, so worker threads do the reading. A
+        # cancelled request ends at once, and its connection with the read still on its way.
+        try:
+            while (response := await asyncio.to_thread(read)) is not None:
+                if response.status_code != 200:
+                    if refusal := _length_refusal(response, request_chars):
+                        raise refusal
+                    # Read once: the message is arbitrary upstream text, so only
+                    # its size reaches the log. `is None`, not truthiness — a
+                    # falsy-but-present message still has a real length.
+                    message = response.message
+                    message_chars = len("" if message is None else str(message))
+                    logger.error(
+                        "Qwen streaming error: status={} message_chars={}",
+                        response.status_code, message_chars,
+                    )
+                    # Raise, never end the stream quietly: a stream cut off by an
+                    # upstream error would otherwise look like a finished reply (R13).
+                    raise QwenStreamError(
+                        response.status_code, "" if message is None else str(message)
+                    )
+                normalized = self._normalize_chunk(response)
+                _read_facts(facts, response, normalized.tool_calls)
+                yield normalized
+        finally:
+            asyncio.get_running_loop().run_in_executor(None, leave)
         yield NormalizedStreamChunk(facts=facts.usage())
 
     def _normalize_response(self, response: Any) -> NormalizedStreamChunk:

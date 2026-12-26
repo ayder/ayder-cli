@@ -1,17 +1,18 @@
-"""C2: Qwen provider must not block the event loop with sync Generation.call()."""
+"""C2: Qwen provider must not block the event loop with the SDK's blocking calls and streams."""
 
 import asyncio
-import sys
+import io
+import json
+import threading
+import weakref
 from unittest.mock import AsyncMock, MagicMock, patch
 
 import pytest
+import pytest_asyncio
+import requests
 
 
 def _make_provider():
-    # Mock dashscope before importing to avoid ModuleNotFoundError
-    fake_dashscope = MagicMock()
-    sys.modules.setdefault("dashscope", fake_dashscope)
-
     from ayder_cli.providers.impl.qwen import QwenNativeProvider
 
     config = MagicMock()
@@ -50,33 +51,84 @@ def test_qwen_chat_uses_asyncio_to_thread():
     assert call_count == 1, "asyncio.to_thread was not called — Generation.call blocks the event loop"
 
 
-def test_qwen_stream_with_tools_uses_asyncio_to_thread():
-    """C2: stream_with_tools() must wrap Generation.call in asyncio.to_thread."""
-    provider = _make_provider()
+class _PausingBody(io.RawIOBase):
+    """A streamed reply of two events. The server is silent before the second one, until
+    ``go_on`` is set or a second has passed."""
 
-    mock_chunk = MagicMock()
-    mock_chunk.status_code = 200
+    def __init__(self) -> None:
+        self._loop, self._reads = asyncio.get_running_loop(), 0
+        self.silent, self.go_on, self.left = asyncio.Event(), threading.Event(), threading.Event()
+        self.told_to_go_on: bool | None = None
 
-    async def _run():
-        with (
-            patch(
-                "ayder_cli.providers.impl.qwen.asyncio.to_thread",
-                new=AsyncMock(return_value=[mock_chunk]),
-            ) as mock_to_thread,
-            patch(
-                "ayder_cli.providers.impl.qwen.QwenNativeProvider._normalize_chunk",
-                return_value=MagicMock(),
-            ),
-        ):
-            async for _ in provider.stream_with_tools(
-                messages=[{"role": "user", "content": "hi"}],
-                model="qwen-turbo",
-            ):
-                pass
-            return mock_to_thread.call_count
+    def read(self, size: int = -1) -> bytes:
+        self._reads += 1
+        if self._reads == 1:
+            return self._event("ta", "null")
+        if self._reads > 2:
+            return b""
+        self._loop.call_soon_threadsafe(self.silent.set)
+        self.told_to_go_on = self.go_on.wait(1)
+        return self._event("mam", "stop")
 
-    call_count = asyncio.run(_run())
-    assert call_count == 1, "asyncio.to_thread was not called in stream_with_tools"
+    @staticmethod
+    def _event(text: str, finish: str) -> bytes:
+        choice = {"finish_reason": finish, "message": {"role": "assistant", "content": text}}
+        return f"data:{json.dumps({'request_id': 'r', 'output': {'choices': [choice]}})}\n\n".encode()
+
+
+@pytest_asyncio.fixture
+async def body(monkeypatch) -> _PausingBody:
+    """The reply to the next request of the real SDK; only the adapter of ``requests`` is faked."""
+    pausing = _PausingBody()
+
+    def send(self, request, **kwargs):
+        answer = requests.Response()
+        answer.status_code, answer.url, answer.request = 200, request.url, request
+        answer.headers["Content-Type"] = "text/event-stream"
+        answer.raw = pausing
+        # The SDK closes no stream: the connection goes when the last user of the answer does.
+        weakref.finalize(answer, pausing.left.set)
+        return answer
+
+    monkeypatch.setattr(requests.adapters.HTTPAdapter, "send", send)
+    return pausing
+
+
+async def _read_stream(heard: list[str]) -> None:
+    messages = [{"role": "user", "content": "hi"}]
+    async for chunk in _make_provider().stream_with_tools(messages=messages, model="qwen-turbo"):
+        heard.append(chunk.content)
+
+
+@pytest.mark.asyncio
+async def test_the_loop_runs_while_the_server_is_silent(body):
+    """Baseline regression: the event loop stands still until the next event is there."""
+
+    async def app():
+        await body.silent.wait()
+        body.go_on.set()
+
+    heard: list[str] = []
+    await asyncio.gather(_read_stream(heard), app())
+
+    assert "".join(heard) == "tamam"
+    assert body.told_to_go_on is True
+
+
+@pytest.mark.asyncio
+async def test_a_stream_is_cancelled_while_the_server_is_silent(body):
+    """Baseline regression: the cancellation is not heard before the reply has ended."""
+    heard: list[str] = []
+    turn = asyncio.create_task(_read_stream(heard))
+    await body.silent.wait()
+    turn.cancel()
+    await asyncio.wait({turn})
+
+    assert turn.cancelled()
+    assert (heard, body.told_to_go_on) == (["ta"], None)
+    # The worker leaves the connection as soon as its read returns.
+    body.go_on.set()
+    assert await asyncio.to_thread(body.left.wait, 2)
 
 
 @pytest.mark.parametrize(
@@ -106,10 +158,7 @@ def test_non_200_response_logs_status_and_chars_only(
     mock_chunk.message = message
 
     async def _run():
-        with patch(
-            "ayder_cli.providers.impl.qwen.asyncio.to_thread",
-            new=AsyncMock(return_value=[mock_chunk]),
-        ):
+        with patch("dashscope.Generation.call", return_value=[mock_chunk]):
             return [
                 c
                 async for c in provider.stream_with_tools(
