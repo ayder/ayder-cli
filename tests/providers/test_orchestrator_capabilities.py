@@ -3,7 +3,8 @@ from types import SimpleNamespace
 
 import pytest
 
-from ayder_cli.providers import ProviderUnavailableError
+from ayder_cli.core.config import Config
+from ayder_cli.providers import ProviderUnavailableError, provider_orchestrator
 from ayder_cli.providers.orchestrator import (
     ProviderOrchestrator, DriverCapability, _installed,
 )
@@ -13,7 +14,7 @@ def test_provider_unavailable_error_message_is_ascii_and_actionable():
     err = ProviderUnavailableError(
         "anthropic", "anthropic",
         {"openai": True, "ollama": True, "deepseek": True,
-         "anthropic": False, "google": False, "qwen": False, "glm": False},
+         "anthropic": False, "google": False, "glm": False},
     )
     msg = str(err)
     assert "the 'anthropic' driver is not installed" in msg
@@ -28,7 +29,7 @@ def test_provider_unavailable_error_message_is_ascii_and_actionable():
 def _hide_optional(monkeypatch):
     """Make all optional SDKs look uninstalled; keep everything else real."""
     real = importlib.util.find_spec
-    hidden = {"anthropic", "google.genai", "dashscope", "zhipuai"}
+    hidden = {"anthropic", "google.genai", "zhipuai"}
 
     def fake(name, *a, **k):
         if name in hidden:
@@ -43,8 +44,8 @@ def test_core_drivers_always_available(monkeypatch):
     avail = ProviderOrchestrator().available_drivers()
     assert avail["openai"] and avail["ollama"] and avail["deepseek"]
     assert not avail["anthropic"] and not avail["google"]
-    assert not avail["qwen"] and not avail["glm"]
-    assert "dashscope" not in avail and "zhipu" not in avail
+    assert not avail["glm"]
+    assert "zhipu" not in avail
 
 
 def test_installed_treats_find_spec_exception_as_unavailable(monkeypatch):
@@ -66,20 +67,19 @@ def test_create_raises_provider_unavailable_for_missing_optional(monkeypatch):
 
 def test_alias_resolves_to_same_capability():
     o = ProviderOrchestrator()
-    assert o._capabilities["qwen"].provider_path.endswith("qwen.QwenNativeProvider")
-    assert o._canonical("dashscope") == "qwen"
+    assert o._capabilities["glm"].provider_path.endswith("glm.GLMNativeProvider")
     assert o._canonical("zhipu") == "glm"
 
 
 def test_create_via_alias_uses_user_value_and_canonical_extra(monkeypatch):
     _hide_optional(monkeypatch)
     from ayder_cli.providers import ProviderUnavailableError
-    cfg = SimpleNamespace(driver="dashscope")
+    cfg = SimpleNamespace(driver="zhipu")
     with pytest.raises(ProviderUnavailableError) as ei:
         ProviderOrchestrator().create(cfg)
     msg = str(ei.value)
-    assert "the 'dashscope' driver is not installed" in msg
-    assert "pip install ayder-cli[qwen]" in msg
+    assert "the 'zhipu' driver is not installed" in msg
+    assert "pip install ayder-cli[glm]" in msg
 
 
 def test_register_backward_compatible_two_args():
@@ -119,7 +119,7 @@ def test_command_runner_prints_provider_error_without_double_prefix(monkeypatch,
         raise ProviderUnavailableError(
             "anthropic", "anthropic",
             {"openai": True, "ollama": True, "deepseek": True,
-             "anthropic": False, "google": False, "qwen": False, "glm": False},
+             "anthropic": False, "google": False, "glm": False},
         )
     monkeypatch.setattr(cli_runner, "_run_loop", boom)
 
@@ -129,3 +129,19 @@ def test_command_runner_prints_provider_error_without_double_prefix(monkeypatch,
     assert rc == 1
     assert "pip install ayder-cli[anthropic]" in err
     assert "Error: Error:" not in err  # no double prefix
+
+
+@pytest.mark.parametrize("name", ["qwen", "dashscope"])
+@pytest.mark.parametrize("explicit", [True, False], ids=["driver", "by-profile-name"])
+def test_a_removed_driver_names_its_replacement(name, explicit):
+    """Baseline regression: such a profile builds the native driver. One that got the driver by its
+    name must not become an OpenAI one: its key would go to that driver's default address."""
+    profile = {"model": "qwen4-max", "api_key": "k"} | ({"driver": name} if explicit else {})
+    config = Config(app={"provider": name}, llm={name: profile})
+
+    with pytest.raises(ProviderUnavailableError) as raised:
+        provider_orchestrator.create(config)
+
+    said = str(raised.value)
+    assert said.startswith(f"Error: the '{name}' driver was removed in 2.6.2.")
+    assert 'driver = "openai"' in said and "PROVIDERS.md" in said

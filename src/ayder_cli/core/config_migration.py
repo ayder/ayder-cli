@@ -17,6 +17,9 @@ _DRIVER_BY_PROVIDER: dict[str, str] = {
     "anthropic": "anthropic",
     "gemini": "google",
     "ollama": "ollama",
+    # Removed. Under their own name they are refused, and no other profile gets their key.
+    "qwen": "qwen",
+    "dashscope": "dashscope",
 }
 
 # A profile's own limits, written only where the user set them.
@@ -153,7 +156,8 @@ def _extract_legacy_overrides(
     logging_overrides: dict[str, Any] = {}
     llm_overrides: dict[str, dict[str, Any]] = {}
 
-    provider = data.get("provider")
+    app = data.get("app")
+    provider = data.get("provider") or (app.get("provider") if isinstance(app, dict) else None)
     if isinstance(provider, str) and provider.strip():
         app_overrides["provider"] = provider.strip()
 
@@ -194,20 +198,14 @@ def _extract_legacy_overrides(
 
         # Legacy flat [llm] schema (pre-[llm.<name>]) support.
         if all(not isinstance(v, dict) for v in llm_legacy.values()):
-            legacy_provider = llm_legacy.get("provider")
-            if (
-                isinstance(legacy_provider, str)
-                and legacy_provider.strip()
-                and "provider" not in app_overrides
-            ):
-                app_overrides["provider"] = legacy_provider.strip()
+            named = llm_legacy.get("provider")
+            named = named.strip() if isinstance(named, str) else ""
+            if named:
+                app_overrides.setdefault("provider", named)
 
-            target_provider = llm_legacy.get("provider") or app_overrides.get(
-                "provider", "openai"
-            )
-            target_provider = (
-                target_provider if target_provider in LEGACY_PROVIDER_TABLES else "openai"
-            )
+            target_provider = named or app_overrides.get("provider", "openai")
+            if target_provider not in (*LEGACY_PROVIDER_TABLES, "qwen", "dashscope"):
+                target_provider = "openai"
             section = {
                 k: v
                 for k, v in llm_legacy.items()

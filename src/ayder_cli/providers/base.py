@@ -402,3 +402,11 @@ class ProviderUnavailableError(RuntimeError):
             f"  available:      {', '.join(installed)}\n"
             f"  not installed:  {', '.join(missing)}"
         )
+
+
+class DriverRemovedError(ProviderUnavailableError):
+    """Raised for a profile whose driver ayder no longer has. ``instead`` says what to do."""
+
+    def __init__(self, driver: str, instead: str) -> None:
+        self.driver = driver
+        RuntimeError.__init__(self, f"Error: the '{driver}' driver was removed in {instead}")

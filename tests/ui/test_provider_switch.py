@@ -1,7 +1,7 @@
 from types import SimpleNamespace
 
-from ayder_cli.tui import commands
 from ayder_cli.providers import ProviderUnavailableError
+from ayder_cli.tui import commands
 
 
 def test_switch_to_unavailable_provider_keeps_current_state(monkeypatch):
@@ -21,7 +21,7 @@ def test_switch_to_unavailable_provider_keeps_current_state(monkeypatch):
         raise ProviderUnavailableError(
             "anthropic", "anthropic",
             {"openai": True, "ollama": True, "deepseek": True,
-             "anthropic": False, "google": False, "qwen": False, "glm": False},
+             "anthropic": False, "google": False, "glm": False},
         )
     monkeypatch.setattr(commands.provider_orchestrator, "create", boom, raising=False)
 

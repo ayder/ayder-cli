@@ -222,8 +222,8 @@ CHAIN_TALLY: dict[str, int] = {"bind": 6, "opt": 93, "patch": 0}
 FROZEN_TALLY: dict[str, int] = {
     "R-name": 97,
     "R-id": 39,
-    "R-count": 61,
-    "R-status": 29,
+    "R-count": 60,
+    "R-status": 28,
     "R-class": 12,
     "R-path": 22,
     # Both 5-04 deferrals are closed: the two asyncio rows now interpolate the

@@ -64,7 +64,7 @@ ayder-cli is an AI agent chat client with a modular, layered architecture:
 │  providers/base.py         (AIProvider, NormalizedStreamChunk) │
 │  providers/orchestrator.py (driver → provider factory)         │
 │  providers/impl/<driver>.py (ollama, openai, claude, gemini,   │
-│                              deepseek, qwen, glm)              │
+│                              deepseek, glm)                    │
 └────────────────────────────────────────────────────────────────┘
                             │
                             ▼
@@ -281,7 +281,6 @@ All LLM provider implementations live here. Previously some sat under `services/
 | `providers/impl/claude.py` | Anthropic Claude backend | `ClaudeProvider` |
 | `providers/impl/gemini.py` | Google Gemini backend | `GeminiProvider` |
 | `providers/impl/deepseek.py` | DeepSeek backend | `DeepseekProvider` |
-| `providers/impl/qwen.py` | Qwen backend | `QwenProvider` |
 | `providers/impl/glm.py` | GLM backend | `GLMProvider` |
 
 #### `providers/impl/ollama_drivers/` — Per-family Ollama chat drivers

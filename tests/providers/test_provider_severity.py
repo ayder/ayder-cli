@@ -91,7 +91,6 @@ EXPECTED = {
     "providers/impl/ollama.py :: OllamaProvider.stream_with_tools :: Ollama driver=": "info",
     "providers/impl/openai.py :: OpenAIProvider.stream_with_tools :: Stream completed:": "debug",
     "providers/impl/openai.py :: OpenAIProvider.stream_with_tools :: Stream yielded zero chunks": "warning",
-    "providers/impl/qwen.py :: QwenNativeProvider.stream_with_tools :: Qwen streaming error": "error",
     "providers/retry.py :: RetryingProvider.stream_with_tools :: Empty response from provider": "info",
 }
 

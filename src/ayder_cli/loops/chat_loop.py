@@ -2080,7 +2080,7 @@ class _ToolCallAssembler:
     padded to reach a later index takes the id and name of the first delta that fills it. A slot no
     delta fills is absent. Arguments accumulate in a parts list, joined once per call.
 
-    A fragment with no key at all (no index, id or name; GLM and Qwen drop the index) continues the
+    A fragment with no key at all (no index, id or name; GLM drops the index) continues the
     most recent call only while every earlier call is sealed, that is, its arguments are non-empty
     text that decodes to a JSON object. A call is judged once, when the next call opens, so a long
     argument stream is never decoded per fragment. Any other fragment is refused (R9b, D6): it joins

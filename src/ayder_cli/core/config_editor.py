@@ -322,7 +322,7 @@ GENERIC_FIELDS = DriverFields(True, True, ("max_context_tokens", *_REQUEST_LIMIT
 
 
 def driver_fields(driver: str) -> DriverFields:
-    """The fields for ``driver``; other drivers (qwen, glm) get the generic set."""
+    """The fields for ``driver``; another driver (glm) gets the generic set."""
     return DRIVER_FIELDS.get(driver, GENERIC_FIELDS)
 
 

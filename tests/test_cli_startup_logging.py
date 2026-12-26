@@ -15,7 +15,7 @@ from pathlib import Path
 
 import pytest
 
-from tests.cli_harness import run_ayder as _run_ayder
+from tests.cli_harness import make_cli_env, run_ayder as _run_ayder
 
 LOGURU_LINE = re.compile(r"\| (TRACE|DEBUG|INFO|SUCCESS|WARNING|ERROR|CRITICAL) +\|")
 
@@ -47,3 +47,19 @@ def test_config_flag_leaves_skills_in_home(tmp_path):
     user_dir, builtin_home = json.loads(proc.stdout.splitlines()[-1])
     assert Path(user_dir).resolve() == (home / ".ayder" / "skills").resolve()
     assert Path(builtin_home).resolve() == (home / ".ayder" / "builtin").resolve()
+
+
+@pytest.mark.parametrize("argv", [["hello"], ["--implement", "1"], ["--implement-all"]],
+                         ids=["prompt", "implement", "implement-all"])
+def test_a_removed_driver_ends_a_run_with_its_replacement(tmp_path, argv):
+    """Baseline regression: a run goes to the native driver."""
+    env = make_cli_env(tmp_path)
+    env.cfg.write_text(env.cfg.read_text().replace('driver = "openai"', 'driver = "qwen"'))
+    tasks = env.work / ".ayder" / "tasks"
+    tasks.mkdir(parents=True)
+    (tasks / "TASK-001-test.md").write_text("# Test\n")
+
+    proc = env.run(f"--config={env.cfg}", *argv)
+
+    assert proc.returncode == 1
+    assert proc.stderr.startswith("Error: the 'qwen' driver was removed in 2.6.2.")

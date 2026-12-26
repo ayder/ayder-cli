@@ -82,6 +82,8 @@ _DRIVER_BY_PROVIDER = {
     "gemini": "google",
     "google": "google",
     "deepseek": "deepseek",
+    # Removed, and refused where the provider is built. As an "openai" profile, one of these would
+    # send its key to that driver's default address.
     "qwen": "qwen",
     "dashscope": "dashscope",
     "glm": "glm",
@@ -389,7 +391,8 @@ class Config(BaseModel):
         valid = (
             "openai", "ollama", "deepseek",
             "anthropic", "google",
-            "qwen", "dashscope", "glm", "zhipu",
+            "glm", "zhipu",
+            "qwen", "dashscope",  # removed: the orchestrator says what to use instead
         )
         if v not in valid:
             logger.error(
