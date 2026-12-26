@@ -9,7 +9,12 @@ from pathlib import Path
 from ayder_cli.version import get_app_version
 from ayder_cli.diagnostics import install_exception_hooks
 from ayder_cli.log import LOG_LEVELS, get_logger
-from ayder_cli.logging_config import LoggingSettings, set_log_dir, setup_logging
+from ayder_cli.logging_config import (
+    LoggingSettings,
+    hide_values_in_early_tracebacks,
+    set_log_dir,
+    setup_logging,
+)
 
 logger = get_logger("core")
 
@@ -333,6 +338,8 @@ def build_logging_settings(args, cfg) -> LoggingSettings:
 
 def main():
     """Main entry point for the CLI."""
+    hide_values_in_early_tracebacks()
+
     # Find the command the way the parser reads the arguments, so options that
     # take a value (`-c x.toml plugin list`) don't hide it. The full parser,
     # whose subcommands reject any other word, is used only for management commands.

@@ -49,6 +49,26 @@ def test_config_flag_leaves_skills_in_home(tmp_path):
     assert Path(builtin_home).resolve() == (home / ".ayder" / "builtin").resolve()
 
 
+@pytest.mark.parametrize("text", [
+    'config_version = "2.0"\n[app]\nprovider = "p"\n[llm.p]\napi_key = "CANARY"\nmodel = \n',
+    'config_version = "2.0"\n[app]\nprovider = ""\n[llm.p]\napi_key = "CANARY"\n',
+    # An error of the whole model, which Pydantic shows with all of its input.
+    'config_version = "2.0"\n[app]\nprovider = "ollama"\n[llm.ollama]\nreasoning_effort = "max"\n'
+    '[llm.p]\napi_key = "CANARY"\n',
+], ids=["not-toml", "not-valid", "not-valid-together"])
+def test_a_config_that_cannot_load_does_not_show_its_keys(tmp_path, text):
+    """Baseline regression: Loguru's stderr default, in place until setup_logging(), prints the
+    values of the variables beside a traceback, and Pydantic the input of the model."""
+    env = make_cli_env(tmp_path)
+    env.cfg.write_text(text)
+
+    proc = env.run(f"--config={env.cfg}", "--tasks")
+
+    assert "Failed to" in proc.stderr
+    written = [f.read_text() for f in [*env.work.rglob("*.log"), *env.logs.rglob("*")] if f.is_file()]
+    assert not [out for out in (proc.stdout, proc.stderr, *written) if "CANARY" in out]
+
+
 @pytest.mark.parametrize("argv", [["hello"], ["--implement", "1"], ["--implement-all"]],
                          ids=["prompt", "implement", "implement-all"])
 def test_a_removed_driver_ends_a_run_with_its_replacement(tmp_path, argv):

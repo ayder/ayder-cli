@@ -221,7 +221,8 @@ def _coerce_skills_setting(value: Any) -> Any:
 class Config(BaseModel):
     """Unified configuration model with validation."""
 
-    model_config = ConfigDict(frozen=True, populate_by_name=True)
+    # The input is the parsed file: an error that quoted it would show API keys.
+    model_config = ConfigDict(frozen=True, populate_by_name=True, hide_input_in_errors=True)
 
     config_version: str = Field(default="2.0")
     provider: str = Field(default="openai")

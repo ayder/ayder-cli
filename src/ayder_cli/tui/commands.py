@@ -15,11 +15,13 @@ from typing import TYPE_CHECKING, Any, Callable
 from ayder_cli.context.conversation import SkillText
 from ayder_cli.context.settlement import load_refusal
 from ayder_cli.core.config import list_provider_profiles, load_config_for_provider
+from ayder_cli.core.config_editor import validation_text
 from ayder_cli.core.context import ProjectContext
 from ayder_cli.core.reasoning import get_effort_label
 from ayder_cli.log import LOG_LEVELS, get_logger
 from ayder_cli.logging_config import setup_logging
 import openai
+from pydantic import ValidationError
 
 from ayder_cli.providers import evren, provider_orchestrator, ProviderUnavailableError
 from ayder_cli.application.runtime_factory import _maybe_wrap_with_retry, apply_skill_setting
@@ -110,15 +112,17 @@ def _apply_provider_switch(
     reports immediately without enqueuing a turn. Only the state COMMIT is
     deferred into ``prepare`` (run when quiescent) so it never races a turn.
     """
-    new_config = load_config_for_provider(provider)
-
     # Create FIRST - only mutate app state after a successful build.
     try:
+        new_config = load_config_for_provider(provider)
         # Wrap like the startup path, so the new provider keeps retry and the
         # stall timeout.
         new_llm = _maybe_wrap_with_retry(provider_orchestrator.create(new_config), new_config)
     except ProviderUnavailableError as e:
         chat_view.add_system_message(str(e))   # already actionable; keep current provider
+        return
+    except ValidationError as e:
+        chat_view.add_system_message(f"Cannot switch to {provider}: {validation_text(e)}")
         return
     except (ModuleNotFoundError, ImportError, ValueError) as e:
         chat_view.add_system_message(f"Cannot switch to {provider}: {e}")

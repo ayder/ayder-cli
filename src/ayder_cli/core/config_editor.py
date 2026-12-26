@@ -207,11 +207,15 @@ def _error_text(error: Mapping[str, Any]) -> str:
     return f"{loc}: {msg}"
 
 
+def validation_text(exc: ValidationError) -> str:
+    """The errors as ``loc: msg`` without input values, so an API key never reaches the message."""
+    return "; ".join(_error_text(err) for err in exc.errors(include_input=False))
+
+
 def validate(doc: TOMLDocument, *, active: str) -> Config:
     """Build the ``Config`` the file yields with ``active`` as the provider.
 
-    Errors are reported as ``loc: msg`` without input values, so an API key never
-    reaches the message.
+    Errors are reported as ``validation_text`` gives them.
     """
     if active not in _profiles(doc):
         raise ProfileEditError(f"No profile named '{active}'.")
@@ -221,9 +225,7 @@ def validate(doc: TOMLDocument, *, active: str) -> Config:
     try:
         return Config(**data)
     except ValidationError as e:
-        raise ProfileEditError(
-            "; ".join(_error_text(err) for err in e.errors(include_input=False))
-        ) from e
+        raise ProfileEditError(validation_text(e)) from e
 
 
 def _agents_using(project_root: Path | None, name: str) -> list[str]:
