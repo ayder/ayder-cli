@@ -232,7 +232,7 @@ max_concurrent_requests = 0   # requests this profile may have in flight at once
 [llm.qwen]
 driver = "qwen"
 api_key = "sk-..."
-model = "qwen-plus"
+model = "qwen-plus"           # text-only and multimodal models (such as qwen4-max) both work
 # base_url = "https://<workspace>.<region>.maas.aliyuncs.com/api/v1"  # optional: the native API of another region or workspace (default: Beijing)
 ```
 

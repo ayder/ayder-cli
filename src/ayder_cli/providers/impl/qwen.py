@@ -6,6 +6,7 @@ import asyncio
 import copy
 import os
 import re
+from itertools import chain
 from typing import TYPE_CHECKING, Any, AsyncGenerator, Dict, List, Optional, cast
 
 from ayder_cli.context.facts import ContextOverflow
@@ -21,7 +22,7 @@ from ayder_cli.providers.base import (
 )
 
 if TYPE_CHECKING:
-    from collections.abc import Generator
+    from collections.abc import Iterable
 
     from dashscope import GenerationResponse, Message
 
@@ -45,6 +46,23 @@ def _length_refusal(response: Any, request_chars: int) -> ContextOverflow | None
     )
 
 
+def _on_wrong_path(response: Any) -> bool:
+    """Whether the server refused the model on this path, not the request."""
+    message = getattr(response, "message", None)
+    return (
+        getattr(response, "status_code", None) == 400
+        and isinstance(message, str)
+        and message.startswith("url error")
+    )
+
+
+def _text(content: Any) -> str:
+    """A message's text: a string on the text path, a list of parts on the multimodal one."""
+    if isinstance(content, list):
+        return "".join(part.get("text") or "" for part in content)
+    return content or ""
+
+
 def _read_facts(facts: RequestFacts, response: Any, tool_calls: List[ToolCallDef]) -> None:
     """Take in one stream event or one whole response."""
     usage = getattr(response, "usage", None)
@@ -53,6 +71,8 @@ def _read_facts(facts: RequestFacts, response: Any, tool_calls: List[ToolCallDef
         # The SDK fills in 0 for a count the server did not send.
         prompt=(field_at(usage, "input_tokens") or None,),
         completion=(field_at(usage, "output_tokens") or None,),
+        reasoning=field_at(usage, "output_tokens_details", "reasoning_tokens"),
+        cached=field_at(usage, "prompt_tokens_details", "cached_tokens"),
         reason=None if reason == "null" else reason,  # "null" while the reply is written
         calls=tool_calls,
     )
@@ -79,6 +99,8 @@ class QwenNativeProvider(AIProvider):
 
     # The profile's own endpoint. None: the SDK's default.
     _endpoint: Optional[str] = None
+    # Models the server refused on the text path.
+    _multimodal: frozenset[str] = frozenset()
 
     def __init__(self, config: Config, interaction_sink=None):
         self.config = config
@@ -89,6 +111,41 @@ class QwenNativeProvider(AIProvider):
         if "base_url" in config.model_fields_set:
             self._endpoint = config.base_url
 
+    def _send(
+        self, model: str, messages: List[Dict[str, Any]], tools: Any, **streaming: bool
+    ) -> Any:
+        """Ask on the path that serves the model. Runs in a worker thread.
+
+        DashScope serves text models and multimodal ones on separate paths and refuses a model
+        on the other one, so the first refusal tells which path a model needs.
+        """
+        # Lazy import DashScope
+        from dashscope import Generation, MultiModalConversation
+
+        # Qwen prefers 'result_format="message"' for tool calling.
+        # dashscope types `messages` as List[Message] (a dict subclass; plain
+        # dicts are accepted at runtime).
+        request: Dict[str, Any] = dict(
+            model=model,
+            api_key=self.api_key,
+            base_address=self._endpoint,
+            messages=cast("List[Message]", messages),
+            tools=tools,
+            result_format='message',
+            **streaming,
+        )
+        if model not in self._multimodal:
+            reply: Any = Generation.call(**request)
+            first = reply
+            if streaming:
+                events = iter(reply)
+                first = next(events, None)
+                reply = events if first is None else chain((first,), events)
+            if not _on_wrong_path(first):
+                return reply
+            self._multimodal |= {model}
+        return MultiModalConversation.call(**request)
+
     async def chat(
         self,
         messages: List[Dict[str, Any]],
@@ -97,27 +154,12 @@ class QwenNativeProvider(AIProvider):
         options: Optional[Dict[str, Any]] = None,
         verbose: bool = False,
     ) -> NormalizedStreamChunk:
-        # Lazy import DashScope
-        from dashscope import Generation
-        
-        # Qwen prefers 'result_format="message"' for tool calling.
-        # dashscope types `messages` as List[Message] (a dict subclass; plain
-        # dicts are accepted at runtime) and returns a response|generator
-        # union with no overload on `stream`, so narrow at the boundary.
         # The SDK reads its arguments in a worker thread: it gets a copy of its own.
         messages, tools = copy.deepcopy(messages), copy.deepcopy(tools)
         request_chars = self.request_chars(model, messages, tools, options)
         response = cast(
             "GenerationResponse",
-            await asyncio.to_thread(
-                Generation.call,
-                model=model,
-                api_key=self.api_key,
-                base_address=self._endpoint,
-                messages=cast("List[Message]", messages),
-                tools=tools,
-                result_format='message',
-            ),
+            await asyncio.to_thread(self._send, model, messages, tools),
         )
         
         if response.status_code != 200:
@@ -139,21 +181,13 @@ class QwenNativeProvider(AIProvider):
         options: Optional[Dict[str, Any]] = None,
         verbose: bool = False,
     ) -> AsyncGenerator[NormalizedStreamChunk, None]:
-        from dashscope import Generation
-        
         messages, tools = copy.deepcopy(messages), copy.deepcopy(tools)
         request_chars = self.request_chars(model, messages, tools, options)
         facts = RequestFacts(CHAT_COMPLETION_STOPS, request_chars)
         responses = cast(
-            "Generator[GenerationResponse, None, None]",
+            "Iterable[GenerationResponse]",
             await asyncio.to_thread(
-                Generation.call,
-                model=model,
-                api_key=self.api_key,
-                base_address=self._endpoint,
-                messages=cast("List[Message]", messages),
-                tools=tools,
-                result_format='message',
+                self._send, model, messages, tools,
                 stream=True,
                 incremental_output=True,  # Qwen specific streaming
             ),
@@ -184,7 +218,7 @@ class QwenNativeProvider(AIProvider):
 
     def _normalize_response(self, response: Any) -> NormalizedStreamChunk:
         msg = response.output.choices[0].message
-        content = msg.get("content", "") or ""
+        content = _text(msg.get("content"))
         tool_calls = []
         
         raw_calls = msg.get("tool_calls", [])
@@ -200,6 +234,7 @@ class QwenNativeProvider(AIProvider):
         
         return NormalizedStreamChunk(
             content=content,
+            reasoning=msg.get("reasoning_content") or "",
             tool_calls=tool_calls,
             raw_chunk=response
         )
@@ -207,7 +242,7 @@ class QwenNativeProvider(AIProvider):
     def _normalize_chunk(self, response: Any) -> NormalizedStreamChunk:
         # DashScope incremental output sends the delta in the message
         msg = response.output.choices[0].message
-        content = msg.get("content", "") or ""
+        content = _text(msg.get("content"))
         tool_calls = []
         
         raw_calls = msg.get("tool_calls", [])
@@ -223,6 +258,7 @@ class QwenNativeProvider(AIProvider):
                 
         return NormalizedStreamChunk(
             content=content,
+            reasoning=msg.get("reasoning_content") or "",
             tool_calls=tool_calls,
             raw_chunk=response
         )
