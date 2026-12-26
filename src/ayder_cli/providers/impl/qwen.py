@@ -146,11 +146,13 @@ class QwenNativeProvider(AIProvider):
         # incremental_output: Qwen specific streaming
         request = {**request, "stream": True, "incremental_output": True}
         if request["model"] not in self._multimodal:
-            for event in cast("Generator[Any, None, None]", Generation.call(**request)):
-                if _on_wrong_path(event):
-                    break
-                yield event
-            else:
+            events = iter(cast("Generator[Any, None, None]", Generation.call(**request)))
+            first = next(events, None)
+            # Only a refusal before any output is about the path; a later error ends the reply.
+            if not _on_wrong_path(first):
+                if first is not None:
+                    yield first
+                    yield from events
                 return
             self._multimodal |= {request["model"]}
         yield from cast("Generator[Any, None, None]", MultiModalConversation.call(**request))

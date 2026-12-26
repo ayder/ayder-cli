@@ -409,6 +409,7 @@ def test_the_reasoning_only_limit_logs_one_error_record_without_a_traceback(logu
 # ``Generation.call`` (third-party) is faked, one stream per request.
 
 _QWEN_REASON = "InvalidParameter: max_tokens is too large"
+_QWEN_WRONG_PATH = "url error, please check url！ For details, see: https://www.alibabacloud.com/help"
 
 
 def _qwen_chunk(content: str = "", tool_calls: list | None = None):
@@ -420,8 +421,8 @@ def _qwen_chunk(content: str = "", tool_calls: list | None = None):
     )
 
 
-def _qwen_error_chunk(status: int = 400):
-    return SimpleNamespace(status_code=status, message=_QWEN_REASON)
+def _qwen_error_chunk(status: int = 400, message: str = _QWEN_REASON):
+    return SimpleNamespace(status_code=status, message=message)
 
 
 @contextlib.contextmanager
@@ -510,6 +511,31 @@ def test_a_qwen_error_after_a_complete_tool_call_does_not_run_it():
     _, registry = _qwen_error_after_a_complete_call()
 
     assert registry.calls == []
+
+
+def test_a_late_qwen_path_error_does_not_start_the_reply_again():
+    """Baseline regression: the driver asks again on the multimodal path, the turn completes, and
+    the call of the reply that failed runs. Only a refusal before any output names the path."""
+    dashscope = pytest.importorskip("dashscope")
+    call = {"id": "c1", "function": {"name": "read_file", "arguments": '{"file_path": "a.py"}'}}
+    registry = RecordingRegistry()
+    with (
+        patch.object(
+            dashscope.MultiModalConversation, "call", return_value=[_qwen_chunk("done")]
+        ) as other_path,
+        _qwen_streams(
+            [_qwen_chunk(tool_calls=[call]), _qwen_error_chunk(400, _QWEN_WRONG_PATH)],
+            [_qwen_chunk("done")],
+        ) as provider,
+    ):
+        loop = make_loop(provider, registry=registry)
+        run_turn(loop)
+
+    assert registry.calls == []
+    assert other_path.call_count == 0
+    assert loop.outcome == TurnOutcome(
+        "failed", "llm", f"Error: Error code: 400 - {_QWEN_WRONG_PATH}", True
+    )
 
 
 def test_a_qwen_error_after_a_complete_tool_call_fails_the_turn_at_the_llm_stage():
