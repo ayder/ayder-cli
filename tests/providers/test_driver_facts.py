@@ -440,6 +440,10 @@ UNNUMBERED = (
     "the prompt is longer than the context length currently available to the model; shorten the "
     "prompt, adjust the context length in settings, or use a model with a longer context length"
 )
+# The MLX runner's, and the only one it has (Ollama v0.40.25, mlxrunner/pipeline.go:172).
+MODEL_MAXIMUM = (
+    "input length (270000 tokens) exceeds the model's maximum context length (262144 tokens)"
+)
 
 
 def _ollama_parts(protocol: str) -> list:
@@ -541,8 +545,12 @@ async def test_ollama_replies(monkeypatch, mode, wrapped, protocol, reply):
 @pytest.mark.parametrize("arrives", ["http-400", "first-line", "after-text"])
 @pytest.mark.parametrize(
     "message, figures",
-    [(NUMBERED, {"window": 4096, "request": 8215}), (UNNUMBERED, {})],
-    ids=["numbered", "unnumbered"],
+    [
+        (NUMBERED, {"window": 4096, "request": 8215}),
+        (UNNUMBERED, {}),
+        (MODEL_MAXIMUM, {"window": 262144, "request": 270000}),
+    ],
+    ids=["numbered", "unnumbered", "model-maximum"],
 )
 async def test_ollama_refusals(
     monkeypatch, loguru_caplog, protocol, wrapper, mode, arrives, message, figures

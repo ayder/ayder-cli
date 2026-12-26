@@ -278,8 +278,8 @@ Set `OLLAMA_CONTEXT_LENGTH` for the server, or `max_context_tokens` in the profi
 `ollama ps` shows the context in use. The probe above sends neither the system
 prompt nor `num_ctx`, so its verdict does not depend on this.
 
-Ollama's MLX runner does not refuse a long prompt. There a conversation is kept
-within the context by the server's token counts alone, see
+Ollama's MLX runner refuses a prompt only at the model's own maximum. Below that, a
+conversation is kept within the context by the server's token counts alone, see
 [Context Management](../README.md#context-management).
 
 ## Currently-verified routing

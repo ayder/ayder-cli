@@ -2,6 +2,7 @@
 
 import copy
 import json
+import re
 from collections.abc import Mapping
 from contextlib import aclosing
 from typing import Any, AsyncGenerator, Dict, List, Literal, Optional
@@ -47,6 +48,11 @@ _OPTIONS = {
 # What the server says with ``shift`` off when the prompt leaves no room for a reply
 # (Ollama v0.40.25, llm/llama_server.go:2805). It names no figures.
 _NO_ROOM = "the prompt is longer than the context length currently available to the model"
+# The MLX runner refuses only at the model's own maximum (Ollama v0.40.25,
+# mlxrunner/pipeline.go:172). Its request figure is the prompt alone.
+_MODEL_MAXIMUM = re.compile(
+    r"input length \((\d+) tokens\) exceeds the model's maximum context length \((\d+) tokens\)"
+)
 
 
 def _request_error(error: str, status: int, request_chars: int) -> Exception:
@@ -57,6 +63,11 @@ def _request_error(error: str, status: int, request_chars: int) -> Exception:
         return failure
     if _NO_ROOM in message:
         return ContextOverflow(message, request_chars=request_chars)
+    if named := _MODEL_MAXIMUM.search(message):
+        request, window = int(named[1]), int(named[2])
+        return ContextOverflow(
+            message, window=window, request=request, request_chars=request_chars
+        )
     return available_size_refusal(message, request_chars) or failure
 
 
