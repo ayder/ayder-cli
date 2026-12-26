@@ -280,7 +280,7 @@ prompt nor `num_ctx`, so its verdict does not depend on this.
 
 Ollama's MLX runner refuses a prompt only at the model's own maximum. Below that, a
 conversation is kept within the context by the server's token counts alone, see
-[Context Management](../README.md#context-management).
+[Context Management](CONTEXT_MANAGEMENT.md).
 
 ## Currently-verified routing
 

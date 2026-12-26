@@ -1634,7 +1634,7 @@ COMMAND_MAP: dict[str, Callable] = {
 }
 
 # What /help shows for each command: (usage, description). Every COMMAND_MAP
-# key has an entry; the wording follows the README's command table.
+# key has an entry; the wording follows the table in docs/USAGE.md.
 COMMAND_HELP: dict[str, tuple[str, str]] = {
     "/help": ("/help", "List the slash commands"),
     "/clear": ("/clear", "Clear the conversation; it is saved first as the "

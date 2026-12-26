@@ -92,7 +92,7 @@ can produce a warning. An explicit list of built-in names also excludes plugin t
 
 At run start ayder takes the enabled tools and session grants into account.
 An agent cannot open a confirmation dialog to obtain a missing grant.
-Agents can reach [directories you added](../README.md#additional-directories)
+Agents can reach [directories you added](USAGE.md#additional-directories)
 under the same session permissions.
 
 ### Create a role during a session
@@ -148,7 +148,7 @@ Calls on one context run in order. Separate contexts can run concurrently.
 
 ### When a conversation gets long
 
-An agent's conversation follows the [same rules](../README.md#context-management)
+An agent's conversation follows the [same rules](CONTEXT_MANAGEMENT.md)
 as the main one, with the limits of its own model. When the next request would not
 fit, the agent's model writes a summary, and the run goes on from it. Its summaries
 count towards `max_iterations`.

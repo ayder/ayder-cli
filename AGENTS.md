@@ -190,7 +190,7 @@ ayder-cli/
 ├── .ayder/                     # Project data (tasks, notes, sessions, skills); gitignored
 ├── pyproject.toml              # Project configuration
 ├── AGENTS.md                   # This file
-└── README.md                   # Project overview
+└── README.md                   # Introduction; the user documentation is in docs/
 ```
 
 ### Key Files Reference
@@ -217,6 +217,9 @@ ayder-cli/
 | `providers/impl/ollama_drivers/` | Per-family Ollama chat-driver package (matrix, registry, drivers, error classifier) |
 | `providers/impl/ollama_inspector.py` | `OllamaInspector` with `probe_native_tool_calling()` for empirical model verification |
 | `docs/README_OLLAMA.md` | **Ollama tool-call compatibility guide.** Read before adding/changing any matrix routing for an Ollama model. Covers the `OllamaInspector.probe_native_tool_calling()` API, equivalent `curl` recipes, the markup-leak detection table, and the decision flow for new families. |
+| `docs/PROVIDERS.md` | Supported providers and their setup, Alibaba Cloud and evren included |
+| `docs/CONFIGURATION.md` | Config wizard, profiles, every setting, reasoning effort, logging, colours |
+| `docs/USAGE.md` | Command line, permissions, slash commands (the wording of `/help`), shortcuts, tasks |
 | `docs/GATE.md` | The gate procedure every PR's final SHA passes |
 
 ## Environment Setup

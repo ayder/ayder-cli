@@ -33,7 +33,7 @@ logger = get_logger("core")
 # Layer roots. Module globals so tests can point them at temporary
 # directories (tests/conftest.py does this for every test).
 PACKAGED_SKILLS_DIR = Path(__file__).resolve().parent.parent / "skills"
-# Always ~/.ayder, never the -c config's directory (README, "Skills"). Not
+# Always ~/.ayder, never the -c config's directory (docs/SKILLS.md). Not
 # CONFIG_DIR: set_config_path() moves that, and this module may load after it.
 _AYDER_HOME = Path("~/.ayder").expanduser()
 USER_SKILLS_DIR = _AYDER_HOME / "skills"
