@@ -272,7 +272,7 @@ async def test_openai_and_deepseek_replies(monkeypatch, driver, mode, wrapped, r
                      id="deepseek"),
         pytest.param({"context_length": 1048576, "default_max_output_tokens": 65536},
                      Limits(1048576, None, None, {"window": "context_length"}), id="evren"),
-        pytest.param({}, UNKNOWN, id="alibaba-de"),
+        pytest.param({}, UNKNOWN, id="only-an-id"),
         pytest.param({"context_length": 3, "context_window": 2, "max_model_len": 1},
                      Limits(1, None, None, {"window": "max_model_len"}), id="all-three"),
         pytest.param({"context_length": 3, "context_window": 2, "max_model_len": None},
@@ -308,6 +308,96 @@ async def test_openai_and_deepseek_limits(monkeypatch, driver, wrapped, entry, e
     assert (server.lookups, len(server.chats)) == (["/v1/models"], 1)
 
 
+# Alibaba Cloud: the entry of its OpenAI-compatible list has no figures, its own API has them.
+# Entries recorded live 2026-12-26, in the fields used here.
+ALIBABA = "https://ws.eu-central-1.maas.aliyuncs.com/compatible-mode/v1"
+_QWEN4_MAX = {"model": "m", "model_info": {
+    "context_window": 1000000, "max_input_tokens": 991808, "max_output_tokens": 131072,
+    "max_reasoning_tokens": 262144, "reasoning_max_input_tokens": 983616,
+    "reasoning_max_output_tokens": 262144}}
+_CHARACTER = {"model": "m", "model_info": {
+    "context_window": 32768, "max_input_tokens": 32768, "max_output_tokens": 4096,
+    "max_reasoning_tokens": None, "reasoning_max_input_tokens": None,
+    "reasoning_max_output_tokens": None}}
+_OWN, _COMPATIBLE = ("ws.eu-central-1.maas.aliyuncs.com", "/api/v1/models", "m"), (
+    "ws.eu-central-1.maas.aliyuncs.com", "/compatible-mode/v1/models", None)
+
+
+def _alibaba_list(*models: dict) -> dict:
+    return {"code": None, "message": None, "success": True, "request_id": "r",
+            "output": {"total": len(models), "page_no": 1, "page_size": 20, "models": [*models]}}
+
+
+class AlibabaServer(ChatServer):
+    """Both lists of one host: ``answer`` is its own one's, a body, its text or a status alone."""
+
+    def __init__(self, answer: Any) -> None:
+        super().__init__(httpx2)
+        self._answer, self.asked = answer, []
+
+    def __call__(self, request: Any) -> httpx2.Response:
+        url = request.url
+        self.asked.append((url.host, url.path, url.params.get("model")))
+        assert request.headers["authorization"] == "Bearer k"
+        if url.path == "/compatible-mode/v1/models":
+            return httpx2.Response(200, json={"object": "list", "data": [
+                {"id": "m", "object": "model", "created": 0, "owned_by": "system"}]})
+        if isinstance(self._answer, int):
+            return httpx2.Response(self._answer)
+        if isinstance(self._answer, str):
+            return httpx2.Response(200, headers={"content-type": "application/json"},
+                                   text=self._answer)
+        return httpx2.Response(200, json=self._answer)
+
+
+@pytest.mark.asyncio
+@openai_drivers
+@both_wrappings
+@pytest.mark.parametrize(
+    "answer, expected, asked",
+    [
+        pytest.param(_alibaba_list(_QWEN4_MAX), Limits(1000000, 983616, 131072, {
+            "window": "context_window", "max_input": "reasoning_max_input_tokens",
+            "max_output": "max_output_tokens"}), [_OWN], id="thinking-model"),
+        pytest.param(_alibaba_list(_CHARACTER), Limits(32768, 32768, 4096, {
+            "window": "context_window", "max_input": "max_input_tokens",
+            "max_output": "max_output_tokens"}), [_OWN], id="plain-model"),
+        # Without the figures there, the compatible list is asked as for every other server.
+        pytest.param(_alibaba_list(), UNKNOWN, [_OWN, _COMPATIBLE], id="not-listed"),
+        pytest.param(_alibaba_list({**_QWEN4_MAX, "model": "m-other"}), UNKNOWN,
+                     [_OWN, _COMPATIBLE], id="another-model"),
+        pytest.param(_alibaba_list({"model": "m", "model_info": None}), UNKNOWN,
+                     [_OWN, _COMPATIBLE], id="no-info"),
+        pytest.param({"output": {"models": "none"}}, UNKNOWN, [_OWN, _COMPATIBLE], id="malformed"),
+        pytest.param([], UNKNOWN, [_OWN, _COMPATIBLE], id="not-an-object"),
+        pytest.param(404, UNKNOWN, [_OWN, _COMPATIBLE], id="token-plan-host"),
+        pytest.param("{", UNKNOWN, [_OWN, _COMPATIBLE], id="not-json"),
+    ],
+)
+async def test_alibaba_limits(monkeypatch, driver, wrapped, answer, expected, asked):
+    """Baseline regression: a model on Alibaba Cloud has no limits. The token plan's host has no
+    list of its own (empty HTTP 404, live)."""
+    server = AlibabaServer(answer)
+    patch_openai(monkeypatch, server)
+    provider = make_provider(driver, base_url=ALIBABA)
+
+    assert await provider_limits(wrap(provider) if wrapped else provider, "m") == expected
+    assert server.asked == asked
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("base_url", [
+    "https://llm.test/compatible-mode/v1", "https://aliyuncs.com.llm.test/v1",
+    "https://notaliyuncs.com/v1",
+])
+async def test_only_alibaba_is_asked_for_its_own_list(monkeypatch, base_url):
+    """Preservation: any other server gets one request, for the list it is known to have."""
+    server = _openai_server(monkeypatch, listing=httpx2.Response(200, json={"data": []}))
+
+    assert await provider_limits(make_provider("openai", base_url=base_url), "m") == UNKNOWN
+    assert server.lookups == [f"{httpx2.URL(base_url).path}/models"]
+
+
 _CODE = {"message": "Your input is too long.", "type": "invalid_request_error", "param": "messages",
          "code": "context_length_exceeded"}
 _COMBINED = {"message": "This model's maximum context length is 8192 tokens. However, you requested "
@@ -318,6 +408,22 @@ _VLLM = {"message": "This model's maximum context length is 8192 tokens. However
                     "9000 input tokens.", "code": 400, "type": "BadRequestError"}
 _AVAILABLE = {"message": "request (8215 tokens) exceeds the available context size (4096 tokens), "
                          "try increasing it", "code": 400, "type": "exceed_context_size_error"}
+# Alibaba Cloud, recorded live 2026-12-26 (qwen-plus-character).
+_RANGE = {"message": "Range of input length should be [1, 32768]"}
+_ALIBABA = {"message": f"<400> InternalError.Algo.InvalidParameter: {_RANGE['message']}",
+            "type": "invalid_request_error", "code": "invalid_parameter_error", "param": None}
+
+
+def _alibaba_streamed(message: str) -> httpx2.Response:
+    """Its refusal of a streamed request: HTTP 400 with an event inside an event for a body, which
+    is no JSON to the SDK."""
+    event = {"code": "InvalidParameter", "message": message, "request_id": "r"}
+    inner = f"id:1\nevent:error\n:HTTP_STATUS/400\ndata:{json.dumps(event)}\n\n"
+    body = {"error": {**_ALIBABA, "message": inner}, "request_id": "r"}
+    return httpx2.Response(400, headers={"content-type": "text/event-stream"},
+                           text=f"data: {json.dumps(body)}\n\n")
+
+
 def _refused(error: dict, *, status: int = 400) -> httpx2.Response:
     return httpx2.Response(status, json={"error": error})
 
@@ -336,6 +442,9 @@ OPENAI_REFUSALS = [
      {"window": 8192, "request": 9000}),
     ("available-size", MODES, lambda: _refused(_AVAILABLE), _AVAILABLE,
      {"window": 4096, "request": 8215}),
+    ("alibaba", MODES, lambda: _refused(_ALIBABA), _RANGE, {"window": 32768}),
+    ("alibaba-streamed", ("stream",), lambda: _alibaba_streamed(_ALIBABA["message"]), _RANGE,
+     {"window": 32768}),
     ("stream-opened", ("stream",), lambda: _refused_in_stream(_CODE), _CODE, {}),
     ("after-text", ("stream",), lambda: _refused_in_stream(_CODE, _event({"content": "yarım"})),
      _CODE, {"text": "yarım"}),
@@ -369,9 +478,16 @@ async def test_openai_and_deepseek_refusals(
 @pytest.mark.asyncio
 @openai_drivers
 @both_modes
-async def test_openai_invalid_schema_is_not_overflow(monkeypatch, loguru_caplog, driver, mode):
+@pytest.mark.parametrize("message", [
+    "Invalid schema for function 'read_file': maximum depth is 5.",
+    # Alibaba Cloud's words about a prompt, from another server about something else.
+    "Tool result field: Range of input length should be [1, 32], got 0",
+], ids=["schema", "another-length"])
+async def test_another_openai_error_is_not_overflow(
+    monkeypatch, loguru_caplog, driver, mode, message
+):
     """Preservation: another HTTP 400 stays the SDK's error and keeps its traceback in the log."""
-    error = {"message": "Invalid schema for function 'read_file': maximum depth is 5.",
+    error = {"message": message,
              "type": "invalid_request_error", "code": "invalid_function_parameters"}
     _openai_server(monkeypatch, _refused(error))
 

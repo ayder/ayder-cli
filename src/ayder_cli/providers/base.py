@@ -111,13 +111,13 @@ def reported_limit(value: Any) -> Optional[int]:
 
 
 def served_limits(entry: Any, **fields: Sequence[str]) -> Limits:
-    """The limits on ``entry``, a model's own record: for each figure of ``Limits``, the first
-    of its ``fields`` that reports one, which is then named as its source."""
+    """The limits on ``entry``, a model's own record, object or mapping: for each figure of
+    ``Limits``, the first of its ``fields`` that reports one, which is then named as its source."""
     figures: Dict[str, Optional[int]] = dict.fromkeys(("window", "max_input", "max_output"))
     source: Dict[str, str] = {}
     for figure, names in fields.items():
         for name in names:
-            if (value := reported_limit(getattr(entry, name, None))) is not None:
+            if (value := reported_limit(field_at(entry, name))) is not None:
                 figures[figure], source[figure] = value, name
                 break
     return Limits(**figures, source=source)
