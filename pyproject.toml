@@ -55,8 +55,6 @@ glm = ["zhipuai>=2", "pydantic<2.14"]
 all = ["ayder-cli[anthropic,google,qwen,glm]"]
 # Compatibility extra: MCP is now included in every installation.
 mcp = []
-# Optional: required only by plugins that do CST-based code transforms.
-libcst = ["libcst>=1.0.0"]
 
 [project.urls]
 Homepage = "https://github.com/ayder/ayder-cli"
