@@ -25,6 +25,7 @@ from ayder_cli.agents import runner as agent_runner
 from ayder_cli.agents.catalog import AgentCatalog
 from ayder_cli.application.runtime_factory import create_runtime
 from ayder_cli.context import facts
+from ayder_cli.context.conversation import Conversation
 from ayder_cli.core import config as config_module
 from ayder_cli.core.config import load_config
 from ayder_cli.loops.chat_loop import ChatLoop, ChatLoopConfig
@@ -32,7 +33,7 @@ from tests.agents.test_catalog import setup_project
 from tests.context.kit import answered, ask
 from tests.conversations import history
 from tests.loops.turn_fakes import RecordingCallbacks
-from tests.providers.ollama_http import OllamaServer, call, event, stream
+from tests.providers.ollama_http import OllamaServer, call, event, show, stream
 
 CONTEXT = Path(facts.__file__).resolve().parent
 PACKAGE = "ayder_cli.context"
@@ -189,6 +190,16 @@ def _done(content: str = "ok", **more) -> dict:
     return event(content, done=True, done_reason="stop", **more)
 
 
+def _not_loaded() -> OllamaServer:
+    """The model is not loaded, and the server would load it with far less than its maximum."""
+    def reply(body: dict):
+        return stream(_done(prompt_eval_count=len(json.dumps(body)) // 4, eval_count=3))
+
+    return OllamaServer(
+        reply, ps={"models": []}, show={**show("qwen3", 262144), "serving_context_length": 8192}
+    )
+
+
 @pytest.mark.parametrize("server_says", ["everything", "nothing"])
 def test_legacy_limits_cannot_shorten_history(
     tmp_path, monkeypatch, install_global_plugins, server_says
@@ -314,3 +325,74 @@ def test_both_bounds_from_file_and_agent(
         ({"num_predict": 1024}, (*window, *own_room)),
         nothing,
     ]
+
+
+def test_restored_ollama_conversation_compacts_before_chat(
+    tmp_path, monkeypatch, install_global_plugins
+):
+    """Baseline regression: a conversation that comes back is measured against the maximum of a
+    model that is not loaded, and is sent whole to a server that will load far less."""
+    install_global_plugins()
+    setup_project(tmp_path, monkeypatch)
+    config_module.CONFIG_PATH.write_text(_CONFIG.format(app="", own=""))
+    server = _not_loaded().patch(monkeypatch)
+    rt = create_runtime()
+    talk = rt.conversation
+    for number in range(10):
+        ask(talk, f"Question {number}. " + "x" * 4000)
+        answered(talk, f"Answer {number}. " + "y" * 4000)
+    assert talk.measure(facts.Usage(20_000, 5, None, None, None), 80_000, talk.revision)
+    loop = ChatLoop(
+        llm=rt.llm_provider, registry=rt.tool_registry,
+        conversation=Conversation.restore(json.loads(json.dumps(talk.capture()))),
+        config=ChatLoopConfig(model=rt.config.model, provider=rt.config.provider),
+        callbacks=RecordingCallbacks(),
+    )
+
+    async def turn() -> facts.Limits:
+        async with loop.session_facts(rt.config):
+            await loop.facts.wait(loop.facts.snapshot.epoch)
+            loop.conversation.ask("And now?")
+            known = loop.context.reading().limits
+            assert server.chats == []
+            await loop.run()
+            return known
+
+    known = asyncio.run(turn())
+
+    first = server.chats[0]["messages"][-1]["content"]
+    assert (known.window, known.source["window"], first[:21]) == (
+        8192, "to be loaded by the server", "A summary is about to",
+    )
+    assert loop.outcome.status == "completed"
+
+
+def test_agent_ollama_lookup_uses_chat_cap(tmp_path, monkeypatch, install_global_plugins):
+    """Baseline regression: the lookup does not say which context the agent's requests will ask
+    for. The cap in the agent's file goes before the profile's, in both."""
+    install_global_plugins()
+    ctx = setup_project(tmp_path, monkeypatch)
+    folder = ctx.harness_dir("agents")
+    folder.mkdir(parents=True)
+    (folder / "a.md").write_text(
+        '---\ndescription = "x"\nmax_context_tokens = 16384\n---\nReview.'
+    )
+    config_module.CONFIG_PATH.write_text(_CONFIG.format(app="", own="max_context_tokens = 32768"))
+    server = _not_loaded().patch(monkeypatch)
+    role = AgentCatalog(ctx).scan().definitions["a"]
+    agent = agent_runner.AgentRunner(role, load_config(), ctx, MagicMock(), {"r"})
+    rt, loop = agent._prepared(RecordingCallbacks())
+
+    async def turn() -> list[dict]:
+        async with loop.session_facts(rt.config):
+            await loop.facts.wait(loop.facts.snapshot.epoch)
+            # Later the model's driver is chosen by another ``/api/show``, which has no options.
+            asked = [json.loads(r.content) for r in server.requests if r.url.path == "/api/show"]
+            loop.conversation.ask("hi")
+            await loop.run()
+            return asked
+
+    asked = asyncio.run(turn())
+
+    assert [body["options"] for body in server.chats] == [{"num_ctx": 16384}]
+    assert asked == [{"model": "m", "options": {"num_ctx": 16384}}]

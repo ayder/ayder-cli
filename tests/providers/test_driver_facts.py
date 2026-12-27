@@ -693,6 +693,8 @@ def _running(*rows: tuple[str, int | None]) -> dict:
 
 LOADED = {"window": "loaded by the server"}
 MAXIMUM = {"window": "model maximum"}
+# ``/api/show`` for a model that is not loaded: its maximum, and the context the server would load.
+SERVED = {**ollama_http.show("qwen3", 262144), "serving_context_length": 8192}
 
 
 @pytest.mark.asyncio
@@ -723,10 +725,27 @@ MAXIMUM = {"window": "model maximum"}
         pytest.param("m", {"ps": httpx.ConnectError("refused")}, ["ps"], UNKNOWN, id="no-server"),
         pytest.param("m", {"ps": _running(), "show": ollama_http.refused(404, "not found")},
                      ["ps", "show"], UNKNOWN, id="show-404"),
+        pytest.param("", {"ps": _running(), "show": SERVED}, ["ps"], UNKNOWN, id="no-name"),
+        *(pytest.param("m", {"ps": _running(), "show": {**SERVED, "serving_context_length": figure}},
+                       ["ps", "show"], Limits(262144, None, None, MAXIMUM), id=f"serving-{figure!r}")
+          for figure in (0, -1, "8192", True, 1.5)),
+        *(pytest.param("m", {"ps": _running(), "show": answer}, ["ps", "show"], UNKNOWN, id=name)
+          for name, answer in {
+              "show-500": httpx.Response(500, json=SERVED),
+              "show-cut-off": httpx.Response(200, content=json.dumps(SERVED).encode()[:-1]),
+              "model-info-list": {**SERVED, "model_info": [SERVED["model_info"]]},
+              "model-info-left-out": {"serving_context_length": 8192},
+              "model-info-null": {"model_info": None},
+              "bad-date": {**SERVED, "modified_at": "not a date"},
+              "show-200-array": httpx.Response(200, json=[]),
+              "show-500-array": httpx.Response(500, json=[]),
+          }.items()),
     ],
 )
 async def test_ollama_served_limit(monkeypatch, wrapped, model, metadata, asked, expected):
-    """Baseline regression: neither the loaded context nor the model's maximum is reported."""
+    """Baseline regression, the two ``array`` rows: an answer that is JSON and no object ends the
+    lookup with an exception. Preservation, the others: the context a model was loaded with, else
+    its maximum, and unknown where the server does not say."""
     server = OllamaServer(**metadata).patch(monkeypatch)
     provider = make_provider("ollama")
 
@@ -734,6 +753,38 @@ async def test_ollama_served_limit(monkeypatch, wrapped, model, metadata, asked,
 
     assert (server.lookups, server.chats) == (asked, [])
     assert limits == expected
+
+
+@pytest.mark.asyncio
+@both_wrappings
+@pytest.mark.parametrize(
+    "cap, details, options, window",
+    [
+        pytest.param(None, SERVED["model_info"], {}, 8192, id="server's"),
+        pytest.param(None, None, {}, 8192, id="no-maximum"),
+        pytest.param(32768, SERVED["model_info"], {"options": {"num_ctx": 32768}}, 32768, id="cap"),
+    ],
+)
+async def test_ollama_window_before_load(monkeypatch, wrapped, cap, details, options, window):
+    """Baseline regression: a model that is not loaded counts with its own maximum, though the
+    server names the context it would load it with. A request's ``num_ctx`` decides that one, so
+    the lookup sends the cap that the chat request will."""
+    def answer(body):
+        asked = body.get("options", {}).get("num_ctx")
+        return httpx.Response(200, json={
+            "model_info": details, "serving_context_length": min(asked, 262144) if asked else 8192,
+        })
+
+    server = OllamaServer(ps=_running(), show=answer).patch(monkeypatch)
+    provider = make_provider("ollama", max_context_tokens=cap)
+
+    limits = await provider_limits(wrap(provider) if wrapped else provider, "qwen3-coder")
+
+    assert (server.lookups, server.chats) == (["ps", "show"], [])
+    assert (json.loads(server.requests[-1].content), limits) == (
+        {"model": "qwen3-coder", **options},
+        Limits(window, None, None, {"window": "to be loaded by the server"}),
+    )
 
 
 @pytest.mark.asyncio

@@ -260,10 +260,18 @@ Run probe (method 1) or curl test A (method 2).
 
 ayder sends `num_ctx` only when the profile or the agent file sets
 `max_context_tokens`, and `num_predict` only for a `max_output_tokens`. Otherwise
-the server decides: `OLLAMA_CONTEXT_LENGTH`, or its own default, which can be as
-small as 4,096 tokens. Before the first request ayder asks `/api/ps` for the context
-the model is loaded with, and `/api/show` for the model's maximum if it is not
-loaded. After the first request it asks again, since that request loads the model.
+the server decides: `num_ctx` in the Modelfile, `OLLAMA_CONTEXT_LENGTH`, or its own
+default, which can be as small as 4,096 tokens.
+
+When a session starts, ayder asks `/api/ps` for the context the model is loaded with.
+If the model is not loaded, it asks `/api/show` for the context the server would load
+it with (`serving_context_length`, Ollama 0.40.20 or later), and sends the `num_ctx`
+of the coming requests along if there is one. The server names that context only for a
+local GGUF model, and not when it chooses the size itself while loading. Without it,
+ayder goes by the model's maximum, if the server reports one. A resumed conversation
+waits for the answer, so that it can be compacted before its first request; a new one
+does not have to. After the first reply, or the first refusal for length, ayder asks
+again, since that request loads the model.
 
 Requests carry `"truncate": false` and `"shift": false`, so Ollama refuses a prompt
 that is too long instead of dropping its beginning without a word. ayder's system

@@ -8,9 +8,9 @@ from contextlib import aclosing
 from typing import Any, AsyncGenerator, Dict, List, Literal, Optional
 
 import httpx
-from ollama import AsyncClient, ChatResponse, ResponseError
+from ollama import AsyncClient, ChatResponse, ResponseError, ShowResponse
 from ollama._client import _copy_messages, _copy_tools
-from ollama._types import ChatRequest
+from ollama._types import ChatRequest, ShowRequest
 
 from ayder_cli.context.facts import UNKNOWN_LIMITS, ContextOverflow, Limits, Stop
 from ayder_cli.core.reasoning import validate_effort
@@ -22,6 +22,7 @@ from ayder_cli.providers.base import (
     ToolCallDef,
     available_size_refusal,
     rendered_chars,
+    reported_int,
     reported_limit,
 )
 from ayder_cli.providers.impl.ollama_drivers._errors import (
@@ -119,9 +120,10 @@ class OllamaProvider(AIProvider):
             return []
 
     async def limits(self, model: str) -> Limits:
-        """The context ``model`` is loaded with, or its own maximum while it is not loaded. A
-        server that does not say what it loaded the model with leaves that unknown: the maximum
-        can be far above it."""
+        """The context ``model`` is loaded with. While it is not loaded, the context the server
+        would load it with for a request of this profile, or the model's own maximum where the
+        server does not name one. A server that does not say what it loaded the model with leaves
+        that unknown: the maximum can be far above it."""
         try:
             loaded = [
                 row for row in (await self._client.ps()).models
@@ -132,9 +134,20 @@ class OllamaProvider(AIProvider):
                     return Limits(window, None, None, {"window": "loaded by the server"})
             if loaded:
                 return UNKNOWN_LIMITS
-            details = (await self._client.show(model)).modelinfo or {}
+            # The SDK's show() can neither send options nor return the context, hence its HTTP
+            # client, as in ``_post_chat``. A chat request's ``num_ctx`` decides the context.
+            body = ShowRequest(model=model).model_dump(exclude_none=True)
+            cap = reported_int(getattr(self.config, "max_context_tokens", None))
+            if cap is not None and cap > 0:
+                body["options"] = {"num_ctx": cap}
+            response = await self._client._client.post("/api/show", json=body)
+            response.raise_for_status()
+            shown = response.json()
+            details = ShowResponse.model_validate(shown).modelinfo or {}
         except (ResponseError, ConnectionError, httpx.HTTPError, ValueError):
             return UNKNOWN_LIMITS
+        if window := reported_limit(shown.get("serving_context_length")):  # 0 is not known
+            return Limits(window, None, None, {"window": "to be loaded by the server"})
         for key, value in details.items():
             if not key.endswith(".context_length"):
                 continue
