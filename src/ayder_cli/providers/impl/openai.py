@@ -36,6 +36,9 @@ _OUTPUT_FIELDS = ("max_output_tokens",)
 _ALIBABA_INPUT_FIELDS = ("reasoning_max_input_tokens", "max_input_tokens")
 
 _OVERFLOW_CODE = "context_length_exceeded"
+# oMLX's memory does not hold the prompt: refused, or stopped after it was accepted. How much it
+# holds changes with what else runs, and its figures are bytes, so it says nothing of the window.
+_MEMORY_CODES = ("prefill_memory_exceeded", "prefill_memory_aborted")
 _MAXIMUM = "maximum context length"
 _MAXIMUM_FIGURE = re.compile(rf"{_MAXIMUM} is (\d+) tokens")
 _REQUESTED = re.compile(r"you requested (\d+) tokens")  # the requested reply included
@@ -74,6 +77,8 @@ def _length_refusal(exc: APIError, request_chars: int) -> ContextOverflow | None
         body = body["error"]
     said = body.get("message")
     message = said if isinstance(said, str) else exc.message
+    if body.get("code") in _MEMORY_CODES:
+        return ContextOverflow(message, request_chars=request_chars)
     if not opened and (refusal := available_size_refusal(message, request_chars)):
         return refusal
     # Alibaba Cloud refuses a streamed request with an event for a body, which the SDK leaves as text.

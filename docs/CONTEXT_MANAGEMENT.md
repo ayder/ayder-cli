@@ -28,7 +28,9 @@ line ayder keeps to.
 If there is nothing to summarize, or it is refused again, the turn ends with the
 server's reason. That prompt is left out of later requests, so a shorter one can
 follow. A new session on Ollama can meet this at its first prompt, see
-[Ollama setup](PROVIDERS.md#ollama).
+[Ollama setup](PROVIDERS.md#ollama). oMLX also refuses or stops a prompt that its free
+memory does not hold, which can happen below the model's limit. ayder treats that the
+same way, and the limit it shows does not change.
 
 **Tool results.** Once the limit and a count are known, a result that does not fit
 in what is left is replaced by a notice for the model that says whether the tool

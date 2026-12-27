@@ -2,8 +2,8 @@
 
 One suite for all drivers, and the blueprint for a new one: implement the interface, add its
 replies here, pass. Each reply runs through the real SDK client over a scripted transport, streamed
-and not, bare and inside the retry wrapper. No fixture here was recorded byte for byte: a note
-names the server where the figures in it were measured.
+and not, bare and inside the retry wrapper. oMLX's memory errors are as recorded. No other fixture
+here was recorded byte for byte: a note names the server where the figures in it were measured.
 
 Environment: local-faked. Layer: unit.
 """
@@ -52,8 +52,12 @@ from tests.providers.facts_suite import (
     wrap,
 )
 from tests.providers.llm_http_fakes import (
+    OMLX_ABORTED,
+    OMLX_EXCEEDED,
+    OMLX_TOO_LARGE,
     anthropic_model,
     anthropic_sse,
+    omlx_stream,
     patch_anthropic,
     patch_openai,
 )
@@ -428,8 +432,17 @@ def _refused(error: dict, *, status: int = 400) -> httpx2.Response:
     return httpx2.Response(status, json={"error": error})
 
 
+def _bad_request(message: str) -> dict:
+    return {"message": message, "type": "invalid_request_error",
+            "code": "invalid_function_parameters"}
+
+
 def _refused_in_stream(error: dict, *before: dict) -> httpx2.Response:
     return _sse_response(_sse(*before, {"error": error}, done=False))
+
+
+# Each of oMLX's two codes also comes in the other's form, which is from its code and not recorded.
+_EXCEEDED, _ABORTED = OMLX_EXCEEDED["error"], OMLX_ABORTED["error"]
 
 
 OPENAI_REFUSALS = [
@@ -448,6 +461,12 @@ OPENAI_REFUSALS = [
     ("stream-opened", ("stream",), lambda: _refused_in_stream(_CODE), _CODE, {}),
     ("after-text", ("stream",), lambda: _refused_in_stream(_CODE, _event({"content": "yarım"})),
      _CODE, {"text": "yarım"}),
+    ("omlx-exceeded", MODES, lambda: httpx2.Response(400, json=OMLX_EXCEEDED), _EXCEEDED, {}),
+    ("omlx-exceeded-in-stream", ("stream",),
+     lambda: _refused_in_stream(_EXCEEDED, _event({"role": "assistant", "content": ""})),
+     _EXCEEDED, {}),
+    ("omlx-aborted", MODES, lambda: httpx2.Response(400, json=OMLX_ABORTED), _ABORTED, {}),
+    ("omlx-aborted-in-stream", ("stream",), omlx_stream, _ABORTED, {}),
 ]
 
 
@@ -478,23 +497,25 @@ async def test_openai_and_deepseek_refusals(
 @pytest.mark.asyncio
 @openai_drivers
 @both_modes
-@pytest.mark.parametrize("message", [
-    "Invalid schema for function 'read_file': maximum depth is 5.",
+@pytest.mark.parametrize("status, error, kind", [
+    pytest.param(400, _bad_request("Invalid schema for function 'read_file': maximum depth is 5."),
+                 openai.BadRequestError, id="schema"),
     # Alibaba Cloud's words about a prompt, from another server about something else.
-    "Tool result field: Range of input length should be [1, 32], got 0",
-], ids=["schema", "another-length"])
+    pytest.param(400, _bad_request("Tool result field: Range of input length should be [1, 32], got 0"),
+                 openai.BadRequestError, id="another-length"),
+    # The model does not fit: no shorter prompt helps.
+    pytest.param(507, OMLX_TOO_LARGE["error"], openai.InternalServerError, id="omlx-507"),
+])
 async def test_another_openai_error_is_not_overflow(
-    monkeypatch, loguru_caplog, driver, mode, message
+    monkeypatch, loguru_caplog, driver, mode, status, error, kind
 ):
-    """Preservation: another HTTP 400 stays the SDK's error and keeps its traceback in the log."""
-    error = {"message": message,
-             "type": "invalid_request_error", "code": "invalid_function_parameters"}
-    _openai_server(monkeypatch, _refused(error))
+    """Preservation: another error stays the SDK's and keeps its traceback in the log."""
+    _openai_server(monkeypatch, _refused(error, status=status))
 
     out = await collect(make_provider(driver), mode)
 
-    assert type(out.error) is openai.BadRequestError
-    assert out.error.code == "invalid_function_parameters"
+    assert type(out.error) is kind
+    assert out.error.code == error["code"]
     assert [r["message"] for r in loguru_caplog.records if r["exception"]] == [
         "OpenAI chat failed" if mode == "chat" else "OpenAI streaming failed"
     ]

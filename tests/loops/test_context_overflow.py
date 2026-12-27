@@ -1,8 +1,10 @@
-"""A request the server refuses for its length ends the turn, once (Context 1, step 10, R4).
+"""A request the server refuses for its length ends the turn, once (Context 1, step 10, R4), unless
+there is something to compact.
 
 The user sees one line: the server's figures, or its message where it names none. A partial reply
 that was shown is announced on that same line. The log has one fixed warning and nothing the server
-wrote, because a refusal is an expected outcome.
+wrote, because a refusal is an expected outcome. oMLX refuses for its memory, below the window that
+its model list names: that is a refusal for length too.
 
 Kind: baseline regression. Environment: local-faked (the real SDK clients over a mock transport).
 Layer: unit.
@@ -17,11 +19,20 @@ import httpx2
 import pytest
 
 from ayder_cli.loops.chat_loop import TurnOutcome
+from ayder_cli.providers.retry import RetryConfig, RetryingProvider
 from tests.conversations import history
 from tests.loops.turn_fakes import TURN_TIMEOUT, make_loop
 from tests.providers import ollama_http
-from tests.providers.facts_suite import make_provider, wrap
-from tests.providers.llm_http_fakes import Script, patch_openai, status
+from tests.providers.facts_suite import ChatServer, make_provider, wrap
+from tests.providers.llm_http_fakes import (
+    OMLX_EXCEEDED,
+    OMLX_STOPPED_TEXT,
+    RecordingSleep,
+    Script,
+    omlx_stream,
+    patch_openai,
+    status,
+)
 from tests.providers.ollama_http import OllamaServer
 
 NOTICE = "The partial reply above was not saved."
@@ -115,3 +126,106 @@ async def test_refusal_reported_once(
     assert [len(ends) for ends in loop.cb.completes_by_key().values()] == [1] * after_text
     sent = [r for r in server.requests if r.url.path.endswith(("/api/chat", "/chat/completions"))]
     assert len(sent) == 1
+
+
+# ---- oMLX's memory guard -------------------------------------------------------------------------
+
+SYSTEM = {"role": "system", "content": "sys"}
+LONG = "alpha beta gamma delta " * 2250  # 9,000 words
+EARLIER = [SYSTEM, {"role": "user", "content": LONG}, {"role": "assistant", "content": "ready"}]
+PROMPT = {"role": "user", "content": f"{LONG}And now the second text."}
+SUMMARY = "The user sent a long text of four Greek letters."
+
+
+def _streamed(text: str, prompt_tokens: int) -> httpx2.Response:
+    head = {"id": "c", "object": "chat.completion.chunk", "created": 0, "model": "m"}
+    usage = {"prompt_tokens": prompt_tokens, "completion_tokens": 12,
+             "total_tokens": prompt_tokens + 12}
+    events = [
+        {**head, "choices": [{"index": 0, "delta": {"content": text}, "finish_reason": "stop"}]},
+        {**head, "choices": [], "usage": usage},
+    ]
+    return httpx2.Response(
+        200, headers={"content-type": "text/event-stream"},
+        text="".join(f"data: {json.dumps(e)}\n\n" for e in events) + "data: [DONE]\n\n",
+    )
+
+
+async def _omlx_loop(monkeypatch, messages: list[dict], *replies: httpx2.Response):
+    """A loop on an oMLX server whose model list names a window far above what its memory holds."""
+    listing = httpx2.Response(200, json={"object": "list", "data": [
+        {"id": "m", "object": "model", "created": 0, "owned_by": "omlx", "max_model_len": 262144}]})
+    server = ChatServer(httpx2, *replies, listing=listing)
+    patch_openai(monkeypatch, server)
+    loop = make_loop(
+        RetryingProvider(make_provider("openai"), RetryConfig(), sleep=RecordingSleep()),
+        model="m", messages=messages,
+    )
+    loop.facts.start()
+    await loop.facts.wait(loop.facts.snapshot.epoch)
+    assert loop.facts.snapshot.limits.window == 262144
+    return loop, server
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("refusal, shown_as", [
+    pytest.param(lambda: status(400, OMLX_EXCEEDED), None, id="refused"),
+    pytest.param(omlx_stream, "on_thinking_content", id="stopped-while-thinking"),
+    pytest.param(lambda: omlx_stream(field="content"), "on_assistant_content", id="stopped-in-reply"),
+])
+async def test_omlx_refusal_recovers(monkeypatch, refusal, shown_as):
+    """Baseline regression: the memory guard's refusal is an ordinary error, so the turn fails
+    after one request and the prompt stays in the way of the next."""
+    loop, server = await _omlx_loop(
+        monkeypatch, [*EARLIER, PROMPT], refusal(), _streamed(SUMMARY, 9400), _streamed("done", 9100)
+    )
+
+    await asyncio.wait_for(loop.run(), TURN_TIMEOUT)
+
+    assert loop.outcome == TurnOutcome("completed"), loop.cb.system
+    refused, summary, again = (body["messages"] for body in server.chats)
+    assert refused == [*EARLIER, PROMPT]
+    assert summary[:3] == EARLIER and PROMPT not in summary
+    system, covering, prompt = again
+    assert (system, prompt) == (SYSTEM, PROMPT)
+    assert SUMMARY in covering["content"] and LONG not in covering["content"]
+
+    compacted, *rest = loop.cb.system
+    assert compacted.startswith("Context compacted: ")
+    assert rest == [NOTICE] * (shown_as == "on_assistant_content")
+    stopped = [args for name, args in loop.cb.of("on_thinking_content", "on_assistant_content")
+               if name == shown_as and args != ("done",)]
+    assert stopped == [(text,) for text in OMLX_STOPPED_TEXT] * (shown_as is not None)
+    assert loop.cb.of("on_assistant_content")[-1][1] == ("done",)
+
+    # The stopped reply is neither kept nor sent, and the window in use is still the list's.
+    assert [(m["role"], m["content"]) for m in history(loop)[3:]] == [
+        ("user", PROMPT["content"]), ("assistant", "done")]
+    assert OMLX_STOPPED_TEXT[1] not in json.dumps([summary, again])
+    assert loop.context.reading().limits.window == 262144
+    await loop.facts.aclose()
+
+
+@pytest.mark.asyncio
+async def test_omlx_refused_prompt_leaves_the_view(monkeypatch):
+    """Baseline regression: with nothing to compact the turn fails as any error does, and the next
+    request carries the refused prompt again."""
+    loop, server = await _omlx_loop(
+        monkeypatch, [SYSTEM, PROMPT], status(400, OMLX_EXCEEDED), _streamed("done", 20)
+    )
+
+    await asyncio.wait_for(loop.run(), TURN_TIMEOUT)
+
+    line = PREFIX + OMLX_EXCEEDED["error"]["message"]
+    assert loop.outcome == TurnOutcome("failed", "context_overflow", line, reported=True)
+    assert loop.cb.system == [line]
+    assert len(server.chats) == 1
+
+    loop.conversation.ask("A short question?")
+    await asyncio.wait_for(loop.run(), TURN_TIMEOUT)
+
+    assert loop.outcome == TurnOutcome("completed")
+    assert server.chats[1]["messages"] == [
+        SYSTEM, {"role": "user", "content": "A short question?"}]
+    assert len(server.chats) == 2
+    await loop.facts.aclose()
