@@ -82,6 +82,8 @@ _DRIVER_BY_PROVIDER = {
     "gemini": "google",
     "google": "google",
     "deepseek": "deepseek",
+    # Removed, and refused where the provider is built. As an "openai" profile, one of these would
+    # send its key to that driver's default address.
     "qwen": "qwen",
     "dashscope": "dashscope",
     "glm": "glm",
@@ -219,7 +221,8 @@ def _coerce_skills_setting(value: Any) -> Any:
 class Config(BaseModel):
     """Unified configuration model with validation."""
 
-    model_config = ConfigDict(frozen=True, populate_by_name=True)
+    # The input is the parsed file: an error that quoted it would show API keys.
+    model_config = ConfigDict(frozen=True, populate_by_name=True, hide_input_in_errors=True)
 
     config_version: str = Field(default="2.0")
     provider: str = Field(default="openai")
@@ -389,7 +392,8 @@ class Config(BaseModel):
         valid = (
             "openai", "ollama", "deepseek",
             "anthropic", "google",
-            "qwen", "dashscope", "glm", "zhipu",
+            "glm", "zhipu",
+            "qwen", "dashscope",  # removed: the orchestrator says what to use instead
         )
         if v not in valid:
             logger.error(

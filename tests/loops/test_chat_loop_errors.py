@@ -126,7 +126,7 @@ def test_an_anthropic_error_is_unchanged():
 
 def test_a_plain_exception_is_unchanged():
     """Preservation: an exception without a status or body prints as before."""
-    assert _reported(RuntimeError("Qwen API failed: boom")) == ["Error: Qwen API failed: boom"]
+    assert _reported(RuntimeError("the upstream failed: boom")) == ["Error: the upstream failed: boom"]
 
 
 def test_a_long_body_is_cut_at_2000_characters_with_a_tail():

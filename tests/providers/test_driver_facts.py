@@ -2,8 +2,8 @@
 
 One suite for all drivers, and the blueprint for a new one: implement the interface, add its
 replies here, pass. Each reply runs through the real SDK client over a scripted transport, streamed
-and not, bare and inside the retry wrapper. No fixture here was recorded byte for byte: a note
-names the server where the figures in it were measured.
+and not, bare and inside the retry wrapper. oMLX's memory errors are as recorded. No other fixture
+here was recorded byte for byte: a note names the server where the figures in it were measured.
 
 Environment: local-faked. Layer: unit.
 """
@@ -22,11 +22,6 @@ import httpx2
 import openai
 import pytest
 import zhipuai
-from dashscope import Generation
-from dashscope.legacy_1x.api_entities.dashscope_response import (
-    DashScopeAPIResponse,
-    GenerationResponse,
-)
 from google import genai
 from google.genai import errors as genai_errors
 from google.genai import types
@@ -39,7 +34,6 @@ from ayder_cli.providers.base import (
     provider_request_chars,
 )
 from ayder_cli.providers.impl.ollama_drivers.generic_xml import GenericXMLDriver
-from ayder_cli.providers.impl.qwen import QwenStreamError
 from ayder_cli.providers.orchestrator import ProviderOrchestrator
 from tests.providers import ollama_http
 from tests.providers.facts_suite import (
@@ -58,8 +52,12 @@ from tests.providers.facts_suite import (
     wrap,
 )
 from tests.providers.llm_http_fakes import (
+    OMLX_ABORTED,
+    OMLX_EXCEEDED,
+    OMLX_TOO_LARGE,
     anthropic_model,
     anthropic_sse,
+    omlx_stream,
     patch_anthropic,
     patch_openai,
 )
@@ -278,7 +276,7 @@ async def test_openai_and_deepseek_replies(monkeypatch, driver, mode, wrapped, r
                      id="deepseek"),
         pytest.param({"context_length": 1048576, "default_max_output_tokens": 65536},
                      Limits(1048576, None, None, {"window": "context_length"}), id="evren"),
-        pytest.param({}, UNKNOWN, id="alibaba-de"),
+        pytest.param({}, UNKNOWN, id="only-an-id"),
         pytest.param({"context_length": 3, "context_window": 2, "max_model_len": 1},
                      Limits(1, None, None, {"window": "max_model_len"}), id="all-three"),
         pytest.param({"context_length": 3, "context_window": 2, "max_model_len": None},
@@ -314,6 +312,96 @@ async def test_openai_and_deepseek_limits(monkeypatch, driver, wrapped, entry, e
     assert (server.lookups, len(server.chats)) == (["/v1/models"], 1)
 
 
+# Alibaba Cloud: the entry of its OpenAI-compatible list has no figures, its own API has them.
+# Entries recorded live 2026-12-26, in the fields used here.
+ALIBABA = "https://ws.eu-central-1.maas.aliyuncs.com/compatible-mode/v1"
+_QWEN4_MAX = {"model": "m", "model_info": {
+    "context_window": 1000000, "max_input_tokens": 991808, "max_output_tokens": 131072,
+    "max_reasoning_tokens": 262144, "reasoning_max_input_tokens": 983616,
+    "reasoning_max_output_tokens": 262144}}
+_CHARACTER = {"model": "m", "model_info": {
+    "context_window": 32768, "max_input_tokens": 32768, "max_output_tokens": 4096,
+    "max_reasoning_tokens": None, "reasoning_max_input_tokens": None,
+    "reasoning_max_output_tokens": None}}
+_OWN, _COMPATIBLE = ("ws.eu-central-1.maas.aliyuncs.com", "/api/v1/models", "m"), (
+    "ws.eu-central-1.maas.aliyuncs.com", "/compatible-mode/v1/models", None)
+
+
+def _alibaba_list(*models: dict) -> dict:
+    return {"code": None, "message": None, "success": True, "request_id": "r",
+            "output": {"total": len(models), "page_no": 1, "page_size": 20, "models": [*models]}}
+
+
+class AlibabaServer(ChatServer):
+    """Both lists of one host: ``answer`` is its own one's, a body, its text or a status alone."""
+
+    def __init__(self, answer: Any) -> None:
+        super().__init__(httpx2)
+        self._answer, self.asked = answer, []
+
+    def __call__(self, request: Any) -> httpx2.Response:
+        url = request.url
+        self.asked.append((url.host, url.path, url.params.get("model")))
+        assert request.headers["authorization"] == "Bearer k"
+        if url.path == "/compatible-mode/v1/models":
+            return httpx2.Response(200, json={"object": "list", "data": [
+                {"id": "m", "object": "model", "created": 0, "owned_by": "system"}]})
+        if isinstance(self._answer, int):
+            return httpx2.Response(self._answer)
+        if isinstance(self._answer, str):
+            return httpx2.Response(200, headers={"content-type": "application/json"},
+                                   text=self._answer)
+        return httpx2.Response(200, json=self._answer)
+
+
+@pytest.mark.asyncio
+@openai_drivers
+@both_wrappings
+@pytest.mark.parametrize(
+    "answer, expected, asked",
+    [
+        pytest.param(_alibaba_list(_QWEN4_MAX), Limits(1000000, 983616, 131072, {
+            "window": "context_window", "max_input": "reasoning_max_input_tokens",
+            "max_output": "max_output_tokens"}), [_OWN], id="thinking-model"),
+        pytest.param(_alibaba_list(_CHARACTER), Limits(32768, 32768, 4096, {
+            "window": "context_window", "max_input": "max_input_tokens",
+            "max_output": "max_output_tokens"}), [_OWN], id="plain-model"),
+        # Without the figures there, the compatible list is asked as for every other server.
+        pytest.param(_alibaba_list(), UNKNOWN, [_OWN, _COMPATIBLE], id="not-listed"),
+        pytest.param(_alibaba_list({**_QWEN4_MAX, "model": "m-other"}), UNKNOWN,
+                     [_OWN, _COMPATIBLE], id="another-model"),
+        pytest.param(_alibaba_list({"model": "m", "model_info": None}), UNKNOWN,
+                     [_OWN, _COMPATIBLE], id="no-info"),
+        pytest.param({"output": {"models": "none"}}, UNKNOWN, [_OWN, _COMPATIBLE], id="malformed"),
+        pytest.param([], UNKNOWN, [_OWN, _COMPATIBLE], id="not-an-object"),
+        pytest.param(404, UNKNOWN, [_OWN, _COMPATIBLE], id="token-plan-host"),
+        pytest.param("{", UNKNOWN, [_OWN, _COMPATIBLE], id="not-json"),
+    ],
+)
+async def test_alibaba_limits(monkeypatch, driver, wrapped, answer, expected, asked):
+    """Baseline regression: a model on Alibaba Cloud has no limits. The token plan's host has no
+    list of its own (empty HTTP 404, live)."""
+    server = AlibabaServer(answer)
+    patch_openai(monkeypatch, server)
+    provider = make_provider(driver, base_url=ALIBABA)
+
+    assert await provider_limits(wrap(provider) if wrapped else provider, "m") == expected
+    assert server.asked == asked
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("base_url", [
+    "https://llm.test/compatible-mode/v1", "https://aliyuncs.com.llm.test/v1",
+    "https://notaliyuncs.com/v1",
+])
+async def test_only_alibaba_is_asked_for_its_own_list(monkeypatch, base_url):
+    """Preservation: any other server gets one request, for the list it is known to have."""
+    server = _openai_server(monkeypatch, listing=httpx2.Response(200, json={"data": []}))
+
+    assert await provider_limits(make_provider("openai", base_url=base_url), "m") == UNKNOWN
+    assert server.lookups == [f"{httpx2.URL(base_url).path}/models"]
+
+
 _CODE = {"message": "Your input is too long.", "type": "invalid_request_error", "param": "messages",
          "code": "context_length_exceeded"}
 _COMBINED = {"message": "This model's maximum context length is 8192 tokens. However, you requested "
@@ -324,14 +412,37 @@ _VLLM = {"message": "This model's maximum context length is 8192 tokens. However
                     "9000 input tokens.", "code": 400, "type": "BadRequestError"}
 _AVAILABLE = {"message": "request (8215 tokens) exceeds the available context size (4096 tokens), "
                          "try increasing it", "code": 400, "type": "exceed_context_size_error"}
+# Alibaba Cloud, recorded live 2026-12-26 (qwen-plus-character).
+_RANGE = {"message": "Range of input length should be [1, 32768]"}
+_ALIBABA = {"message": f"<400> InternalError.Algo.InvalidParameter: {_RANGE['message']}",
+            "type": "invalid_request_error", "code": "invalid_parameter_error", "param": None}
+
+
+def _alibaba_streamed(message: str) -> httpx2.Response:
+    """Its refusal of a streamed request: HTTP 400 with an event inside an event for a body, which
+    is no JSON to the SDK."""
+    event = {"code": "InvalidParameter", "message": message, "request_id": "r"}
+    inner = f"id:1\nevent:error\n:HTTP_STATUS/400\ndata:{json.dumps(event)}\n\n"
+    body = {"error": {**_ALIBABA, "message": inner}, "request_id": "r"}
+    return httpx2.Response(400, headers={"content-type": "text/event-stream"},
+                           text=f"data: {json.dumps(body)}\n\n")
 
 
 def _refused(error: dict, *, status: int = 400) -> httpx2.Response:
     return httpx2.Response(status, json={"error": error})
 
 
+def _bad_request(message: str) -> dict:
+    return {"message": message, "type": "invalid_request_error",
+            "code": "invalid_function_parameters"}
+
+
 def _refused_in_stream(error: dict, *before: dict) -> httpx2.Response:
     return _sse_response(_sse(*before, {"error": error}, done=False))
+
+
+# Each of oMLX's two codes also comes in the other's form, which is from its code and not recorded.
+_EXCEEDED, _ABORTED = OMLX_EXCEEDED["error"], OMLX_ABORTED["error"]
 
 
 OPENAI_REFUSALS = [
@@ -344,9 +455,18 @@ OPENAI_REFUSALS = [
      {"window": 8192, "request": 9000}),
     ("available-size", MODES, lambda: _refused(_AVAILABLE), _AVAILABLE,
      {"window": 4096, "request": 8215}),
+    ("alibaba", MODES, lambda: _refused(_ALIBABA), _RANGE, {"window": 32768}),
+    ("alibaba-streamed", ("stream",), lambda: _alibaba_streamed(_ALIBABA["message"]), _RANGE,
+     {"window": 32768}),
     ("stream-opened", ("stream",), lambda: _refused_in_stream(_CODE), _CODE, {}),
     ("after-text", ("stream",), lambda: _refused_in_stream(_CODE, _event({"content": "yarım"})),
      _CODE, {"text": "yarım"}),
+    ("omlx-exceeded", MODES, lambda: httpx2.Response(400, json=OMLX_EXCEEDED), _EXCEEDED, {}),
+    ("omlx-exceeded-in-stream", ("stream",),
+     lambda: _refused_in_stream(_EXCEEDED, _event({"role": "assistant", "content": ""})),
+     _EXCEEDED, {}),
+    ("omlx-aborted", MODES, lambda: httpx2.Response(400, json=OMLX_ABORTED), _ABORTED, {}),
+    ("omlx-aborted-in-stream", ("stream",), omlx_stream, _ABORTED, {}),
 ]
 
 
@@ -377,16 +497,25 @@ async def test_openai_and_deepseek_refusals(
 @pytest.mark.asyncio
 @openai_drivers
 @both_modes
-async def test_openai_invalid_schema_is_not_overflow(monkeypatch, loguru_caplog, driver, mode):
-    """Preservation: another HTTP 400 stays the SDK's error and keeps its traceback in the log."""
-    error = {"message": "Invalid schema for function 'read_file': maximum depth is 5.",
-             "type": "invalid_request_error", "code": "invalid_function_parameters"}
-    _openai_server(monkeypatch, _refused(error))
+@pytest.mark.parametrize("status, error, kind", [
+    pytest.param(400, _bad_request("Invalid schema for function 'read_file': maximum depth is 5."),
+                 openai.BadRequestError, id="schema"),
+    # Alibaba Cloud's words about a prompt, from another server about something else.
+    pytest.param(400, _bad_request("Tool result field: Range of input length should be [1, 32], got 0"),
+                 openai.BadRequestError, id="another-length"),
+    # The model does not fit: no shorter prompt helps.
+    pytest.param(507, OMLX_TOO_LARGE["error"], openai.InternalServerError, id="omlx-507"),
+])
+async def test_another_openai_error_is_not_overflow(
+    monkeypatch, loguru_caplog, driver, mode, status, error, kind
+):
+    """Preservation: another error stays the SDK's and keeps its traceback in the log."""
+    _openai_server(monkeypatch, _refused(error, status=status))
 
     out = await collect(make_provider(driver), mode)
 
-    assert type(out.error) is openai.BadRequestError
-    assert out.error.code == "invalid_function_parameters"
+    assert type(out.error) is kind
+    assert out.error.code == error["code"]
     assert [r["message"] for r in loguru_caplog.records if r["exception"]] == [
         "OpenAI chat failed" if mode == "chat" else "OpenAI streaming failed"
     ]
@@ -439,6 +568,10 @@ NUMBERED = "request (8215 tokens) exceeds the available context size (4096 token
 UNNUMBERED = (
     "the prompt is longer than the context length currently available to the model; shorten the "
     "prompt, adjust the context length in settings, or use a model with a longer context length"
+)
+# The MLX runner's, and the only one it has (Ollama v0.40.25, mlxrunner/pipeline.go:172).
+MODEL_MAXIMUM = (
+    "input length (270000 tokens) exceeds the model's maximum context length (262144 tokens)"
 )
 
 
@@ -541,8 +674,12 @@ async def test_ollama_replies(monkeypatch, mode, wrapped, protocol, reply):
 @pytest.mark.parametrize("arrives", ["http-400", "first-line", "after-text"])
 @pytest.mark.parametrize(
     "message, figures",
-    [(NUMBERED, {"window": 4096, "request": 8215}), (UNNUMBERED, {})],
-    ids=["numbered", "unnumbered"],
+    [
+        (NUMBERED, {"window": 4096, "request": 8215}),
+        (UNNUMBERED, {}),
+        (MODEL_MAXIMUM, {"window": 262144, "request": 270000}),
+    ],
+    ids=["numbered", "unnumbered", "model-maximum"],
 )
 async def test_ollama_refusals(
     monkeypatch, loguru_caplog, protocol, wrapper, mode, arrives, message, figures
@@ -577,6 +714,8 @@ def _running(*rows: tuple[str, int | None]) -> dict:
 
 LOADED = {"window": "loaded by the server"}
 MAXIMUM = {"window": "model maximum"}
+# ``/api/show`` for a model that is not loaded: its maximum, and the context the server would load.
+SERVED = {**ollama_http.show("qwen3", 262144), "serving_context_length": 8192}
 
 
 @pytest.mark.asyncio
@@ -607,10 +746,27 @@ MAXIMUM = {"window": "model maximum"}
         pytest.param("m", {"ps": httpx.ConnectError("refused")}, ["ps"], UNKNOWN, id="no-server"),
         pytest.param("m", {"ps": _running(), "show": ollama_http.refused(404, "not found")},
                      ["ps", "show"], UNKNOWN, id="show-404"),
+        pytest.param("", {"ps": _running(), "show": SERVED}, ["ps"], UNKNOWN, id="no-name"),
+        *(pytest.param("m", {"ps": _running(), "show": {**SERVED, "serving_context_length": figure}},
+                       ["ps", "show"], Limits(262144, None, None, MAXIMUM), id=f"serving-{figure!r}")
+          for figure in (0, -1, "8192", True, 1.5)),
+        *(pytest.param("m", {"ps": _running(), "show": answer}, ["ps", "show"], UNKNOWN, id=name)
+          for name, answer in {
+              "show-500": httpx.Response(500, json=SERVED),
+              "show-cut-off": httpx.Response(200, content=json.dumps(SERVED).encode()[:-1]),
+              "model-info-list": {**SERVED, "model_info": [SERVED["model_info"]]},
+              "model-info-left-out": {"serving_context_length": 8192},
+              "model-info-null": {"model_info": None},
+              "bad-date": {**SERVED, "modified_at": "not a date"},
+              "show-200-array": httpx.Response(200, json=[]),
+              "show-500-array": httpx.Response(500, json=[]),
+          }.items()),
     ],
 )
 async def test_ollama_served_limit(monkeypatch, wrapped, model, metadata, asked, expected):
-    """Baseline regression: neither the loaded context nor the model's maximum is reported."""
+    """Baseline regression, the two ``array`` rows: an answer that is JSON and no object ends the
+    lookup with an exception. Preservation, the others: the context a model was loaded with, else
+    its maximum, and unknown where the server does not say."""
     server = OllamaServer(**metadata).patch(monkeypatch)
     provider = make_provider("ollama")
 
@@ -618,6 +774,38 @@ async def test_ollama_served_limit(monkeypatch, wrapped, model, metadata, asked,
 
     assert (server.lookups, server.chats) == (asked, [])
     assert limits == expected
+
+
+@pytest.mark.asyncio
+@both_wrappings
+@pytest.mark.parametrize(
+    "cap, details, options, window",
+    [
+        pytest.param(None, SERVED["model_info"], {}, 8192, id="server's"),
+        pytest.param(None, None, {}, 8192, id="no-maximum"),
+        pytest.param(32768, SERVED["model_info"], {"options": {"num_ctx": 32768}}, 32768, id="cap"),
+    ],
+)
+async def test_ollama_window_before_load(monkeypatch, wrapped, cap, details, options, window):
+    """Baseline regression: a model that is not loaded counts with its own maximum, though the
+    server names the context it would load it with. A request's ``num_ctx`` decides that one, so
+    the lookup sends the cap that the chat request will."""
+    def answer(body):
+        asked = body.get("options", {}).get("num_ctx")
+        return httpx.Response(200, json={
+            "model_info": details, "serving_context_length": min(asked, 262144) if asked else 8192,
+        })
+
+    server = OllamaServer(ps=_running(), show=answer).patch(monkeypatch)
+    provider = make_provider("ollama", max_context_tokens=cap)
+
+    limits = await provider_limits(wrap(provider) if wrapped else provider, "qwen3-coder")
+
+    assert (server.lookups, server.chats) == (["ps", "show"], [])
+    assert (json.loads(server.requests[-1].content), limits) == (
+        {"model": "qwen3-coder", **options},
+        Limits(window, None, None, {"window": "to be loaded by the server"}),
+    )
 
 
 @pytest.mark.asyncio
@@ -986,23 +1174,11 @@ async def test_interleaved_google_requests(monkeypatch):
         {"role": "user", "parts": [{"text": "kısa"}]}))]
 
 
-# -- Qwen: DashScope's own response types, scripted at Generation.call -----------------------------
-
-
-def _qwen(message=None, finish=None, usage=None, *, status=200, error="") -> GenerationResponse:
-    """One response the way the SDK builds it from the server's answer."""
-    choice = {"message": {"role": "assistant", "content": "", **(message or {})}}
-    if finish is not None:
-        choice["finish_reason"] = finish
-    return GenerationResponse.from_api_response(DashScopeAPIResponse(
-        status_code=status, request_id="r", code="InvalidParameter" if error else "",
-        message=error, output={"choices": [choice]} if status == 200 else None, usage=usage,
-        headers={},
-    ))
+# -- GLM: chat completions through ZhipuAI's client over httpx --------------------------------------
 
 
 def _fragment(arguments, call_id="", name=None, index=0) -> dict:
-    """A tool call, whole or in part: DashScope and GLM name it in the first part only."""
+    """A tool call, whole or in part: GLM names it in the first part only."""
     function = {"arguments": arguments} | ({"name": name} if name else {})
     return {"tool_calls": [
         {"index": index, "id": call_id, "type": "function", "function": function}]}
@@ -1016,77 +1192,14 @@ def _whole_calls(*calls: tuple[str, dict]) -> dict:
     ]}
 
 
-_QWEN_USAGE = {"input_tokens": 120, "output_tokens": 8}
-_QWEN_CALL_PARTS = [
+_GLM_CALL_PARTS = [
     _fragment('{"file_path": ', "call_0", "read_file"), _fragment('"a.py"}'),
     _fragment('{"path": ', "call_1", "file_explorer", 1), _fragment('"."}', index=1),
 ]
 
 
-def _qwen_reply(name, usage, *, finish="stop", reported=_QWEN_USAGE) -> Reply:
-    return Reply(
-        name, CONSTRUCTED, usage, text="tamam",
-        stream=[_qwen({"content": "ta"}, "null"), _qwen({"content": "mam"}, finish, reported)],
-        whole=_qwen({"content": "tamam"}, finish, reported),
-    )
-
-
-QWEN_REPLIES = [
-    _qwen_reply("stop", Usage(120, 8, None, None, Stop.END)),
-    _qwen_reply("no-usage", Usage(None, None, None, None, Stop.END), reported=None),
-    _qwen_reply("no-input-count", Usage(None, 8, None, None, Stop.END),
-                reported={"output_tokens": 8}),
-    _qwen_reply("no-output-count", Usage(120, None, None, None, Stop.END),
-                reported={"input_tokens": 120, "output_tokens": 0}),
-    _qwen_reply("length", Usage(120, 8, None, None, Stop.LENGTH), finish="length"),
-    _qwen_reply("unknown-stop", Usage(120, 8, None, None, Stop.OTHER), finish="content_filter"),
-    _qwen_reply("no-stop", Usage(120, 8, None, None, None), finish=None),
-    Reply("incremental-calls", CONSTRUCTED, Usage(120, 8, None, None, Stop.TOOL_CALLS),
-          calls=(READ, LIST),
-          stream=[*(_qwen(part, "null") for part in _QWEN_CALL_PARTS),
-                  _qwen(None, "tool_calls", _QWEN_USAGE)],
-          whole=_qwen(_whole_calls(READ, LIST), "tool_calls", _QWEN_USAGE)),
-]
-
-
-class QwenServer:
-    """Stands in at ``Generation.call``, the SDK's one entry, and answers with its own types."""
-
-    def __init__(self, *replies: Any) -> None:
-        self._replies, self.chats = replies, []
-
-    def __call__(self, **kwargs: Any) -> Any:
-        self.chats.append(kwargs)
-        reply = self._replies[min(len(self.chats), len(self._replies)) - 1]
-        reply = reply(kwargs) if callable(reply) else reply
-        return iter(reply) if isinstance(reply, list) else reply
-
-    def patch(self, monkeypatch) -> QwenServer:
-        monkeypatch.setattr(Generation, "call", self)
-        return self
-
-
 def _sent(server: Any) -> list:
     return [[*chat["messages"], *chat["tools"]] for chat in server.chats]
-
-
-@pytest.mark.asyncio
-@both_modes
-@both_wrappings
-@pytest.mark.parametrize("reply", QWEN_REPLIES, ids=lambda r: r.id)
-async def test_qwen_replies(monkeypatch, mode, wrapped, reply):
-    """Baseline regression: the driver reports nothing about a request. The SDK fills a missing
-    count with 0, so on this driver a 0 is not a figure."""
-    server = QwenServer(reply.whole if mode == "chat" else reply.stream).patch(monkeypatch)
-    provider = make_provider("qwen", base_url=None)
-
-    await check_reply(
-        wrap(provider) if wrapped else provider, reply, mode, lambda: _sent(server),
-        [*MESSAGES, *TOOLS],
-    )
-
-
-# -- GLM: chat completions through ZhipuAI's client over httpx --------------------------------------
 
 
 def _glm_whole(message: dict, finish: str | None, usage: dict | None) -> dict:
@@ -1114,7 +1227,7 @@ GLM_REPLIES = [
     _glm_reply("no-stop", Usage(120, 8, None, None, None), finish=None),
     Reply("parallel-calls", CONSTRUCTED, Usage(120, 8, None, None, Stop.TOOL_CALLS),
           calls=(READ, LIST),
-          stream=[*(_event(part) for part in _QWEN_CALL_PARTS), _event({}, "tool_calls"),
+          stream=[*(_event(part) for part in _GLM_CALL_PARTS), _event({}, "tool_calls"),
                   _event(usage=_PLAIN)],
           whole=_glm_whole({"content": None, **_whole_calls(READ, LIST)}, "tool_calls", _PLAIN),
           old_chat={"total_tokens": 128}),
@@ -1155,10 +1268,8 @@ async def test_glm_replies(monkeypatch, mode, wrapped, reply):
     )
 
 
-# -- Qwen and GLM: errors, copies and threads -------------------------------------------------------
+# -- GLM: errors, copies and threads ---------------------------------------------------------------
 
-_RANGE = "Range of input length should be [1, 129024]"
-_OVER = f"{_RANGE}, but got 250000"
 _GLM_LONG = "Prompt exceeds max length"
 
 
@@ -1166,55 +1277,32 @@ def _glm_error(code, message=_GLM_LONG) -> dict:
     return {"error": {"code": code, "message": message}}
 
 
-NATIVE_REFUSALS = [
-    # id, driver, modes, reply, message, expected figures
-    ("qwen", "qwen", MODES, lambda mode: _qwen(status=400, error=_OVER), _OVER,
-     {"window": 129024, "request": 250000}),
-    ("qwen-after-text", "qwen", ("stream",),
-     lambda mode: [_qwen({"content": "yarım"}, "null"), _qwen(status=400, error=_OVER)], _OVER,
-     {"window": 129024, "request": 250000, "text": "yarım"}),
-    ("glm-text-code", "glm", MODES, lambda mode: httpx.Response(400, json=_glm_error("1261")),
-     _GLM_LONG, {}),
-    ("glm-number-code", "glm", MODES, lambda mode: httpx.Response(400, json=_glm_error(1261)),
-     _GLM_LONG, {}),
-    ("glm-stream-text-code", "glm", ("stream",),
-     lambda mode: _glm_stream(_glm_error("1261"), done=False), _GLM_LONG, {}),
-    ("glm-stream-number-code", "glm", ("stream",),
-     lambda mode: _glm_stream(_event({"content": "yarım"}), _glm_error(1261), done=False),
-     _GLM_LONG, {"text": "yarım"}),
-    ("glm-stream-nested", "glm", ("stream",),
-     lambda mode: _glm_stream({"error": _glm_error("1261")}, done=False), _GLM_LONG, {}),
+GLM_REFUSALS = [
+    # id, modes, reply, text before it
+    ("text-code", MODES, lambda: httpx.Response(400, json=_glm_error("1261")), ""),
+    ("number-code", MODES, lambda: httpx.Response(400, json=_glm_error(1261)), ""),
+    ("stream-text-code", ("stream",), lambda: _glm_stream(_glm_error("1261"), done=False), ""),
+    ("stream-number-code", ("stream",),
+     lambda: _glm_stream(_event({"content": "yarım"}), _glm_error(1261), done=False), "yarım"),
+    ("stream-nested", ("stream",),
+     lambda: _glm_stream({"error": _glm_error("1261")}, done=False), ""),
 ]
-
-
-def _native(monkeypatch, driver: str, reply: Any) -> tuple[Any, Any]:
-    """A scripted server and a fresh provider; a single Qwen response also ends a stream."""
-    if driver == "glm":
-        return _glm_server(monkeypatch, reply), _glm_provider()
-
-    def answer(kwargs):
-        return [reply] if kwargs.get("stream") and not isinstance(reply, list) else reply
-
-    return QwenServer(answer).patch(monkeypatch), make_provider("qwen", base_url=None)
 
 
 @pytest.mark.asyncio
 @pytest.mark.parametrize("wrapper", ["bare", "retry-on", "retry-off"])
 @pytest.mark.parametrize(
-    "driver, mode, reply, message, expected",
-    [pytest.param(driver, mode, *rest, id=f"{name}-{mode}")
-     for name, driver, modes, *rest in NATIVE_REFUSALS for mode in modes],
+    "mode, reply, text",
+    [pytest.param(mode, *rest, id=f"{name}-{mode}")
+     for name, modes, *rest in GLM_REFUSALS for mode in modes],
 )
-async def test_native_sdk_refusals(
-    monkeypatch, loguru_caplog, wrapper, driver, mode, reply, message, expected
-):
-    """Baseline regression: a refusal for length is the SDK's error or the driver's own, and the
-    Qwen driver logs it as a fault."""
-    server, provider = _native(monkeypatch, driver, reply(mode))
+async def test_glm_refusals(monkeypatch, loguru_caplog, wrapper, mode, reply, text):
+    """Baseline regression: a refusal for length is the SDK's error or the driver's own."""
+    server, provider = _glm_server(monkeypatch, reply()), _glm_provider()
     if wrapper != "bare":
         provider = wrap(provider, enabled=wrapper == "retry-on")
 
-    await check_refusal(provider, mode, [*MESSAGES, *TOOLS], message=message, **expected)
+    await check_refusal(provider, mode, [*MESSAGES, *TOOLS], message=_GLM_LONG, text=text)
     assert len(server.chats) == 1
     assert loguru_caplog.only("ERROR").messages == []
 
@@ -1222,72 +1310,48 @@ async def test_native_sdk_refusals(
 @pytest.mark.asyncio
 @both_modes
 @pytest.mark.parametrize(
-    "driver, reply, errors",
+    "reply",
     [
-        pytest.param("qwen", lambda: _qwen(status=400, error=f"{_RANGE}, but got 0"),
-                     {"chat": RuntimeError, "stream": QwenStreamError}, id="qwen-below-range"),
-        pytest.param("qwen", lambda: _qwen(status=400, error=_RANGE),
-                     {"chat": RuntimeError, "stream": QwenStreamError}, id="qwen-range-alone"),
-        pytest.param("glm", lambda: httpx.Response(400, json=_glm_error("1210", "bad argument")),
-                     dict.fromkeys(MODES, zhipuai.APIRequestFailedError), id="glm-other-code"),
-        pytest.param("glm", lambda: httpx.Response(400, text="1261"),
-                     dict.fromkeys(MODES, zhipuai.APIRequestFailedError), id="glm-no-json"),
+        pytest.param(lambda: httpx.Response(400, json=_glm_error("1210", "bad argument")),
+                     id="other-code"),
+        pytest.param(lambda: httpx.Response(400, text="1261"), id="no-json"),
     ],
 )
-async def test_native_sdk_non_length_errors(
-    monkeypatch, loguru_caplog, mode, driver, reply, errors
-):
+async def test_glm_non_length_errors(monkeypatch, loguru_caplog, mode, reply):
     """Preservation: an error that does not show the input was too long stays as it is."""
-    _, provider = _native(monkeypatch, driver, reply())
+    _glm_server(monkeypatch, reply())
 
-    out = await collect(provider, mode)
+    out = await collect(_glm_provider(), mode)
 
-    assert type(out.error) is errors[mode]
-    logged = [m.split(":")[0] for m in loguru_caplog.only("ERROR").messages]
-    assert logged == (["Qwen streaming error"] if (driver, mode) == ("qwen", "stream") else [])
+    assert type(out.error) is zhipuai.APIRequestFailedError
+    assert loguru_caplog.only("ERROR").messages == []
 
 
-def _hold_entry(monkeypatch, driver: str) -> HeldEntry:
+def _hold_entry(monkeypatch) -> HeldEntry:
     """Hold the first request at the SDK's blocking entry, before the SDK reads its arguments."""
-    if driver == "qwen":
-        held = HeldEntry(Generation.call)
-        monkeypatch.setattr(Generation, "call", held)
-    else:
-        held = HeldEntry(Completions.create)
-        monkeypatch.setattr(
-            Completions, "create", lambda self, **kwargs: held(self, **kwargs)
-        )
+    held = HeldEntry(Completions.create)
+    monkeypatch.setattr(Completions, "create", lambda self, **kwargs: held(self, **kwargs))
     return held
 
 
-def _native_replies(driver: str, mode: str) -> tuple[Any, Any]:
-    """A reply with two calls and a text reply cut for length, by the request's length."""
-    replies = {"qwen": (QWEN_REPLIES[-1], QWEN_REPLIES[4]), "glm": (GLM_REPLIES[-1], GLM_REPLIES[3])}
-    forms = [r.whole if mode == "chat" else r.stream for r in replies[driver]]
-    if driver == "glm":
-        forms = [httpx.Response(200, json=f) if mode == "chat" else _glm_stream(*f) for f in forms]
-    return forms[0], forms[1]
-
-
-def _scripted(monkeypatch, driver: str, mode: str) -> tuple[Any, Any]:
-    long, short = _native_replies(driver, mode)
-
-    def answer(chat):
-        return long if len(chat["messages"]) > 1 else short
-
-    if driver == "glm":
-        return _glm_server(monkeypatch, answer), _glm_provider()
-    return QwenServer(answer).patch(monkeypatch), make_provider("qwen", base_url=None)
+def _glm_scripted(monkeypatch, mode: str) -> tuple[Any, Any]:
+    """Answers a long request with two calls and a short one with a text cut for length."""
+    long, short = (
+        httpx.Response(200, json=r.whole) if mode == "chat" else _glm_stream(*r.stream)
+        for r in (GLM_REPLIES[-1], GLM_REPLIES[3])
+    )
+    return _glm_server(
+        monkeypatch, lambda chat: long if len(chat["messages"]) > 1 else short
+    ), _glm_provider()
 
 
 @pytest.mark.asyncio
 @both_modes
-@pytest.mark.parametrize("driver", ["qwen", "glm"])
-async def test_worker_attempt_snapshot(monkeypatch, driver, mode):
+async def test_worker_attempt_snapshot(monkeypatch, mode):
     """Baseline regression: the worker thread reads the caller's own lists, which may have changed
     by the time the SDK gets to them."""
-    server, provider = _scripted(monkeypatch, driver, mode)
-    held = _hold_entry(monkeypatch, driver)
+    server, provider = _glm_scripted(monkeypatch, mode)
+    held = _hold_entry(monkeypatch)
     history, offered = json.loads(json.dumps(MESSAGES)), list(TOOLS)
 
     async def change():
@@ -1304,12 +1368,11 @@ async def test_worker_attempt_snapshot(monkeypatch, driver, mode):
 
 @pytest.mark.asyncio
 @both_modes
-@pytest.mark.parametrize("driver", ["qwen", "glm"])
-async def test_interleaved_qwen_and_glm_requests(monkeypatch, driver, mode):
+async def test_interleaved_glm_requests(monkeypatch, mode):
     """Baseline regression: no facts. The second request runs whole while the first one waits in
     its worker, and neither takes the other's calls, figures or stop."""
-    _, provider = _scripted(monkeypatch, driver, mode)
-    held = _hold_entry(monkeypatch, driver)
+    _, provider = _glm_scripted(monkeypatch, mode)
+    held = _hold_entry(monkeypatch)
     other = [{"role": "user", "content": "kısa"}]
 
     first, second = await run_between(
@@ -1591,21 +1654,14 @@ def _serve_google(monkeypatch, driver, reply, mode):
     return make_provider(driver, base_url=None), lambda: _google_sent(server)
 
 
-def _serve_qwen(monkeypatch, driver, reply, mode):
-    answer = (reply.whole if mode == "chat" else reply.stream) if reply else _qwen(
-        status=400, error=_OVER)
-    server, provider = _native(monkeypatch, driver, answer)
-    return provider, lambda: _sent(server)
-
-
 def _serve_glm(monkeypatch, driver, reply, mode):
     if reply is None:
         answer = httpx.Response(400, json=_glm_error("1261"))
     else:
         answer = (httpx.Response(200, json=reply.whole) if mode == "chat"
                   else _glm_stream(*reply.stream))
-    server, provider = _native(monkeypatch, driver, answer)
-    return provider, lambda: _sent(server)
+    server = _glm_server(monkeypatch, answer)
+    return _glm_provider(), lambda: _sent(server)
 
 
 _GOOGLE_LONG = ("The input token count (1200000) exceeds the maximum number of tokens allowed "
@@ -1624,11 +1680,9 @@ FAMILIES = {
                   {"message": _PROMPT_LONG, "window": 200000, "request": 250000}),
     "google": (GOOGLE_REPLIES, GOOGLE_PARTS, _serve_google,
                {"message": _GOOGLE_LONG, "window": 1048576, "request": 1200000}),
-    "qwen": (QWEN_REPLIES, _CHAT_PARTS, _serve_qwen,
-             {"message": _OVER, "window": 129024, "request": 250000}),
     "glm": (GLM_REPLIES, _CHAT_PARTS, _serve_glm, {"message": _GLM_LONG}),
 }
-CANONICAL = ("openai", "ollama", "deepseek", "anthropic", "google", "qwen", "glm")
+CANONICAL = ("openai", "ollama", "deepseek", "anthropic", "google", "glm")
 
 
 @pytest.mark.asyncio

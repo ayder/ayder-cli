@@ -27,7 +27,7 @@ This document provides coding standards, tool configurations, and workflows for 
 | **python-dotenv** | Environment variable management | >=1.0.0 |
 | **tomlkit** | Comment-preserving `config.toml` edits (config wizard) | >=0.13 |
 
-Optional extras: `anthropic`, `google` (google-genai), `qwen` (dashscope), `glm` (zhipuai>=2, with pydantic<2.14 because zhipuai holds mcp at 1.19.0), `all` (the four provider extras), `libcst` (for plugins that do CST code transforms); `mcp` is an empty compatibility extra.
+Optional extras: `anthropic`, `google` (google-genai), `glm` (zhipuai>=2, with pydantic<2.14 because zhipuai holds mcp at 1.19.0), `all` (the three provider extras); `mcp` is an empty compatibility extra.
 
 ### Development Dependencies
 
@@ -44,7 +44,7 @@ Optional extras: `anthropic`, `google` (google-genai), `qwen` (dashscope), `glm`
 | **mypy** | Static type checker | >=1.20.2 |
 | **pyright** | Static type checker (Microsoft) | >=1.1.409 |
 
-The dev group also installs the optional provider SDKs (`anthropic`, `google-genai`, `dashscope`, `zhipuai>=2`) so their tests run.
+The dev group also installs the optional provider SDKs (`anthropic`, `google-genai`, `zhipuai>=2`) so their tests run.
 
 ### Build System
 
@@ -126,7 +126,6 @@ ayder-cli/
 │   │       ├── claude.py       # ClaudeProvider (Anthropic SDK)
 │   │       ├── gemini.py       # GeminiProvider (Google GenAI SDK)
 │   │       ├── deepseek.py     # DeepSeekProvider (OpenAI-compatible)
-│   │       ├── qwen.py         # QwenNativeProvider (DashScope SDK)
 │   │       └── glm.py          # GLMNativeProvider (ZhipuAI SDK)
 │   │
 │   ├── services/
@@ -191,7 +190,7 @@ ayder-cli/
 ├── .ayder/                     # Project data (tasks, notes, sessions, skills); gitignored
 ├── pyproject.toml              # Project configuration
 ├── AGENTS.md                   # This file
-└── README.md                   # Project overview
+└── README.md                   # Introduction; the user documentation is in docs/
 ```
 
 ### Key Files Reference
@@ -218,6 +217,9 @@ ayder-cli/
 | `providers/impl/ollama_drivers/` | Per-family Ollama chat-driver package (matrix, registry, drivers, error classifier) |
 | `providers/impl/ollama_inspector.py` | `OllamaInspector` with `probe_native_tool_calling()` for empirical model verification |
 | `docs/README_OLLAMA.md` | **Ollama tool-call compatibility guide.** Read before adding/changing any matrix routing for an Ollama model. Covers the `OllamaInspector.probe_native_tool_calling()` API, equivalent `curl` recipes, the markup-leak detection table, and the decision flow for new families. |
+| `docs/PROVIDERS.md` | Supported providers and their setup, Alibaba Cloud and evren included |
+| `docs/CONFIGURATION.md` | Config wizard, profiles, every setting, reasoning effort, logging, colours |
+| `docs/USAGE.md` | Command line, permissions, slash commands (the wording of `/help`), shortcuts, tasks |
 | `docs/GATE.md` | The gate procedure every PR's final SHA passes |
 
 ## Environment Setup

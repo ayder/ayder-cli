@@ -121,17 +121,17 @@ def _call_key(call: Any, joined: dict) -> Any:
 
 async def collect(
     provider: Any, mode: str, messages: list | None = None, tools: list | None = TOOLS,
-    options: dict | None = None,
+    options: dict | None = None, model: str = MODEL,
 ) -> Outcome:
     """Run one request and gather its reply, call fragments joined by the driver's index or id."""
     out, joined = Outcome(), {}
     messages = MESSAGES if messages is None else messages
     try:
         if mode == "chat":
-            chunks = [await provider.chat(messages, MODEL, tools, options)]
+            chunks = [await provider.chat(messages, model, tools, options)]
             _gather(out, joined, chunks[0])
         else:
-            async for chunk in provider.stream_with_tools(messages, MODEL, tools, options):
+            async for chunk in provider.stream_with_tools(messages, model, tools, options):
                 _gather(out, joined, chunk)
     except Exception as exc:  # the caller asserts on its type
         out.error = exc

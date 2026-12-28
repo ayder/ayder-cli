@@ -21,6 +21,7 @@ from ayder_cli.providers.base import (
     AIProvider,
     NormalizedStreamChunk,
     PreparedDriver,
+    describe_llm_error,
     prepared_provider,
     provider_limits,
     provider_request_chars,
@@ -205,15 +206,6 @@ def classify_error(
         and getattr(exc, "code", None) == 429
     ):
         return RetryVerdict.RETRYABLE
-    # The native Qwen driver raises one error for every non-200 status; 429 and 5xx are
-    # transient, anything else is not. Matched by name and module, like Gemini's 429.
-    if (
-        type(exc).__name__ == "QwenStreamError"
-        and type(exc).__module__ == "ayder_cli.providers.impl.qwen"
-    ):
-        status = getattr(exc, "status_code", None)
-        if isinstance(status, int) and (status == 429 or 500 <= status <= 599):
-            return RetryVerdict.RETRYABLE
     return RetryVerdict.FATAL
 
 
@@ -387,31 +379,39 @@ class RetryingProvider(PreparedDriver, AIProvider):
             return nullcontext()
         return self._slots.hold(self._limit_from)
 
-    def _announce(self, reason: str, delay: float, attempt: int) -> None:
-        """Tell the waiting chat why the next attempt is delayed and for how long."""
+    def _announce(
+        self, reason: str, delay: float, attempt: int, error: Optional[BaseException]
+    ) -> None:
+        """Tell the waiting chat why the next attempt is delayed and for how long, on one line
+        that ends with ``error``'s text, as the turn would show it if it failed now."""
         notice = retry_notice.get()
         if notice is None:
             return
         try:
-            notice(
+            said = "" if error is None else describe_llm_error(error)
+            notice(" ".join([
                 f"{reason}: retrying in {round(delay, 1):g} s "
-                f"(attempt {attempt + 2} of {self._retry.max_attempts})."
-            )
+                f"(attempt {attempt + 2} of {self._retry.max_attempts}).",
+                *said.split(),
+            ]))
         except Exception:  # noqa: BLE001 - notice boundary: a chat that cannot show the notice must not abort the retry
             logger.opt(exception=True).warning("Retry notice callback raised")
 
-    async def _back_off(self, reason: str, delay: float, attempt: int) -> None:
-        self._announce(reason, delay, attempt)
+    async def _back_off(
+        self, reason: str, delay: float, attempt: int, error: Optional[BaseException] = None
+    ) -> None:
+        self._announce(reason, delay, attempt, error)
         _check()  # the notice may have ended the turn
         await self._sleep(delay)
         _check()
 
-    def _reason(self, exc: BaseException) -> str:
+    def _busy(self, exc: BaseException) -> str:
+        """``exc`` as the provider's limit on requests at a time, or "" for any other error."""
         limit = self._limit_from(exc) if self._limit_from is not None else None
-        if limit:
-            code = getattr(exc, "code", None)
-            return f"Provider busy ({getattr(exc, 'status_code', '?')} {code}, limit {limit})"
-        return type(exc).__name__
+        if not limit:
+            return ""
+        code = getattr(exc, "code", None)
+        return f"Provider busy ({getattr(exc, 'status_code', '?')} {code}, limit {limit})"
 
     async def list_models(self) -> List[str]:
         return await self._inner.list_models()
@@ -584,7 +584,10 @@ class RetryingProvider(PreparedDriver, AIProvider):
                     "retrying in {:.2f}s ({} attempts left)",
                     type(exc).__name__, delay, remaining,
                 )
-                await self._back_off(self._reason(exc), delay, attempt)
+                if busy := self._busy(exc):
+                    await self._back_off(busy, delay, attempt)
+                else:
+                    await self._back_off(type(exc).__name__, delay, attempt, exc)
                 continue
 
         if last_error is not None:

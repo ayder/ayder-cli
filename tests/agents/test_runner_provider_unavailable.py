@@ -11,7 +11,7 @@ def test_agent_with_missing_provider_returns_error_summary(monkeypatch):
         raise ProviderUnavailableError(
             "anthropic", "anthropic",
             {"openai": True, "ollama": True, "deepseek": True,
-             "anthropic": False, "google": False, "qwen": False, "glm": False},
+             "anthropic": False, "google": False, "glm": False},
         )
     monkeypatch.setattr(runner_mod, "create_agent_runtime", boom)
 

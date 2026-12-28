@@ -258,6 +258,9 @@ class TaskRunner:
 
             print(f"No tasks found matching: {task_query}", file=sys.stderr)
             return 1
+        except ProviderUnavailableError as e:
+            print(str(e), file=sys.stderr)
+            return 1
         except Exception as e:  # noqa: BLE001 - CLI exit-code boundary: task implementation failure becomes exit 1, not a traceback
             logger.opt(exception=True).error("Task implementation failed")
             print(f"Error: {e}", file=sys.stderr)
@@ -302,6 +305,9 @@ class TaskRunner:
                 TASK_EXECUTION_ALL_PROMPT_TEMPLATE,
                 permissions=permissions,
             )
+        except ProviderUnavailableError as e:
+            print(str(e), file=sys.stderr)
+            return 1
         except Exception as e:  # noqa: BLE001 - CLI exit-code boundary: implement-all failure becomes exit 1, not a traceback
             logger.opt(exception=True).error("Implement-all run failed")
             print(f"Error: {e}", file=sys.stderr)

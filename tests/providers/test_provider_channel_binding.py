@@ -9,7 +9,6 @@ MODULES = [
     ("ayder_cli.providers.impl.claude", "llm"),
     ("ayder_cli.providers.impl.gemini", "llm"),
     ("ayder_cli.providers.impl.ollama_drivers.registry", "llm"),
-    ("ayder_cli.providers.impl.qwen", "llm"),
     ("ayder_cli.providers.impl.ollama_drivers.generic_xml", "llm"),
     ("ayder_cli.providers.retry", "llm"),
 ]

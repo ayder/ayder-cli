@@ -480,6 +480,16 @@ def _remove_handlers(handler_ids: list[int], failure: BaseException) -> None:
                 f"handler {hid}")
 
 
+def hide_values_in_early_tracebacks() -> None:
+    """Loguru's own stderr sink, in place until ``setup_logging``, prints the values of variables
+    beside a traceback: for a config that cannot load, its API keys."""
+    try:
+        logger.remove(0)
+    except ValueError:
+        return  # already replaced
+    logger.add(sys.stderr, diagnose=False)
+
+
 def setup_logging(settings: LoggingSettings) -> str:
     """Configure all sinks from fully-resolved settings. Returns effective level.
 

@@ -100,7 +100,6 @@
 {"class":"R-count","site":{"arg_index":"pos:0","expr":"reasoning_only","message":"Turn stopped: the model returned only reasoning {} times in a row","method":"error","path":"loops/chat_loop.py","qualname":"ChatLoop.run"}}
 {"class":"R-path","site":{"arg_index":"pos:0","expr":"rel_path","message":"Line count failed for {}","method":"debug","path":"tools/builtins/filesystem.py","qualname":"file_explorer"}}
 {"class":"R-path","site":{"arg_index":"pos:0","expr":"relative","message":"Extracting {}","method":"trace","path":"tools/plugin_github.py","qualname":"_plugin_members"}}
-{"class":"R-status","site":{"arg_index":"pos:0","expr":"response.status_code","message":"Qwen streaming error: status={} message_chars={}","method":"error","path":"providers/impl/qwen.py","qualname":"QwenNativeProvider.stream_with_tools"}}
 {"class":"R-status","site":{"arg_index":"pos:0","expr":"result.category","message":"Recovery snapshot save returned error: category={} chars={}","method":"warning","path":"tools/builtins/context.py","qualname":"snapshot_conversation_for_clear"}}
 {"class":"R-name","site":{"arg_index":"pos:0","expr":"result.tool_name","message":"Post-execute callback failed for {}","method":"warning","path":"tools/hooks.py","qualname":"HookManager.run_post_callbacks"}}
 {"class":"R-id","site":{"arg_index":"pos:0","expr":"run.run_id","message":"agent done: run #{} agent='{}' status='{}' {}s","method":"debug","path":"agents/registry.py","qualname":"AgentRegistry._settle"}}
@@ -177,7 +176,6 @@
 {"class":"R-status","site":{"arg_index":"pos:1","expr":"m.get('role')","message":"  Message {} [{}] content_type={} content_len={}","method":"trace","path":"loops/chat_loop.py","qualname":"ChatLoop.run"}}
 {"class":"R-status","site":{"arg_index":"pos:1","expr":"manifest.version","message":"Installed plugin '{}' v{}","method":"info","path":"tools/plugin_manager.py","qualname":"install_plugin_from_github"}}
 {"class":"R-status","site":{"arg_index":"pos:1","expr":"manifest.version","message":"Installed plugin '{}' v{}","method":"info","path":"tools/plugin_manager.py","qualname":"install_plugin_from_local"}}
-{"class":"R-count","site":{"arg_index":"pos:1","expr":"message_chars","message":"Qwen streaming error: status={} message_chars={}","method":"error","path":"providers/impl/qwen.py","qualname":"QwenNativeProvider.stream_with_tools"}}
 {"class":"R-name","site":{"arg_index":"pos:1","expr":"missing","message":"Tool '{}' called with missing args {} ({} chars raw, keys={})","method":"warning","path":"loops/chat_loop.py","qualname":"ChatLoop._execute_tool_calls"}}
 {"class":"R-name","site":{"arg_index":"pos:1","expr":"model","message":"Driver {} self-claimed {!r}","method":"debug","path":"providers/impl/ollama_drivers/registry.py","qualname":"DriverRegistry.resolve"}}
 {"class":"R-name","site":{"arg_index":"pos:1","expr":"name","message":"Discovered {} tools from {}","method":"debug","path":"tools/definition.py","qualname":"_discover_definitions"}}

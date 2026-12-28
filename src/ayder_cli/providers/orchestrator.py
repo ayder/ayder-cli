@@ -12,7 +12,7 @@ import importlib.util
 from dataclasses import dataclass
 
 from ayder_cli.core.config import Config
-from ayder_cli.providers.base import AIProvider, ProviderUnavailableError
+from ayder_cli.providers.base import AIProvider, DriverRemovedError, ProviderUnavailableError
 
 
 @dataclass(frozen=True)
@@ -53,11 +53,19 @@ _CAPABILITIES: dict[str, DriverCapability] = {
     "deepseek":  DriverCapability(f"{_IMPL}.deepseek.DeepSeekProvider"),
     "anthropic": DriverCapability(f"{_IMPL}.claude.ClaudeProvider",    "anthropic",    "anthropic"),
     "google":    DriverCapability(f"{_IMPL}.gemini.GeminiProvider",    "google.genai", "google"),
-    "qwen":      DriverCapability(f"{_IMPL}.qwen.QwenNativeProvider",  "dashscope",    "qwen"),
     "glm":       DriverCapability(f"{_IMPL}.glm.GLMNativeProvider",    "zhipuai",      "glm"),
 }
 # Vendor-name aliases -> canonical family name.
-_ALIASES: dict[str, str] = {"dashscope": "qwen", "zhipu": "glm"}
+_ALIASES: dict[str, str] = {"zhipu": "glm"}
+
+# Config still loads a profile with one of these. Refused there, ayder would start with its
+# default provider instead of this message.
+_QWEN_REMOVED = """2.6.2.
+  For Alibaba Cloud, set these in the profile in your config.toml:
+    driver = "openai"
+    base_url = "https://<your address>/compatible-mode/v1"
+  The addresses: https://github.com/ayder/ayder-cli/blob/main/docs/PROVIDERS.md#alibaba-cloud-qwen"""
+_REMOVED: dict[str, str] = {"qwen": _QWEN_REMOVED, "dashscope": _QWEN_REMOVED}
 
 
 class ProviderOrchestrator:
@@ -101,7 +109,9 @@ class ProviderOrchestrator:
         return getattr(module, class_name)
 
     def create(self, config: Config, interaction_sink=None) -> AIProvider:
-        """Instantiate the provider for config.driver, or raise if its SDK is missing."""
+        """Instantiate the provider for config.driver, or raise if its SDK or the driver is gone."""
+        if config.driver in _REMOVED:
+            raise DriverRemovedError(config.driver, _REMOVED[config.driver])
         driver = self._canonical(config.driver)
         cap = self._capabilities.get(driver)
         if cap is None:
@@ -116,7 +126,7 @@ class ProviderOrchestrator:
             # extra_name — guaranteed by DriverCapability's invariant.
             assert cap.extra_name is not None
             # Report the user's verbatim driver name; install command uses the
-            # canonical extra (e.g. driver="dashscope" -> ayder-cli[qwen]).
+            # canonical extra (e.g. driver="zhipu" -> ayder-cli[glm]).
             raise ProviderUnavailableError(config.driver, cap.extra_name, self.available_drivers())
         provider_cls = self._import_provider(cap.provider_path)
         return provider_cls(config, interaction_sink=interaction_sink)

@@ -115,30 +115,46 @@ def test_key_files_exist():
     assert not missing, missing
 
 
-def test_dynamic_agents_guide_link():
-    readme = ROOT / "README.md"
-    guide = ROOT / "docs/README_AGENTS.md"
-    config = ROOT / "docs/config.toml.example"
-    fleet = ROOT / "docs/agents"
+PAGES = [ROOT / "README.md", *sorted((ROOT / "docs").glob("*.md"))]
 
-    def links(page):
-        for target in re.findall(r"\]\(([^)]+)\)", page.read_text(encoding="utf-8")):
-            path, _, anchor = target.partition("#")
-            if "://" not in path:
-                yield (page.parent / path).resolve() if path else page, anchor
 
-    entry = set(links(readme))
-    assert (guide, "") in entry
-    assert guide.is_file()
-    references = set(links(guide))
-    assert (config, "") in references and config.is_file()
-    assert (fleet, "") in references and fleet.is_dir()
+def _links(page: Path) -> set[tuple[Path, str]]:
+    """The links to files of this repo: each target, and the heading in it or ""."""
+    found = set()
+    for target in re.findall(r"\]\(([^)\s]+)\)", page.read_text(encoding="utf-8")):
+        path, _, anchor = target.partition("#")
+        if "://" not in path:
+            found.add(((page.parent / path).resolve() if path else page, anchor))
+    return found
+
+
+def _anchors(page: Path) -> set[str]:
+    """What GitHub calls the headings of ``page``. A comment in a code block is none."""
+    text = re.sub(r"^ *```.*?^ *```", "", page.read_text(encoding="utf-8"), flags=re.M | re.S)
+    return {
+        re.sub(r"[^\w -]", "", heading.lower()).replace(" ", "-")
+        for heading in re.findall(r"^#+ (.+)$", text, re.M)
+    }
+
+
+@pytest.mark.parametrize("page", PAGES, ids=lambda page: page.name)
+def test_links_lead_somewhere(page):
+    """Every relative link names a file, and a heading in it where it has an anchor."""
+    broken = [
+        f"{target.name}#{anchor}" for target, anchor in sorted(_links(page))
+        if not target.exists() or anchor and anchor not in _anchors(target)
+    ]
+    assert not broken
+
+
+def test_the_readme_leads_to_every_user_page():
+    internal = {"GATE.md", "PROJECT_STRUCTURE.md", "PLUGIN_GITHUB_SOURCES.md"}
+    linked = {target for target, _ in _links(ROOT / "README.md")}
+    assert {page.name for page in PAGES[1:] if page not in linked} == internal
+
+
+def test_dynamic_agents_guide_links_its_examples():
+    guide, config = ROOT / "docs/README_AGENTS.md", ROOT / "docs/config.toml.example"
+    linked = {target for target, _ in _links(guide)}
+    assert {config, ROOT / "docs/agents"} <= linked
     assert guide.name in config.read_text(encoding="utf-8")
-    for page, links_to_page in ((readme, references), (guide, entry)):
-        anchors = {anchor for target, anchor in links_to_page if target == page and anchor}
-        assert anchors
-        headings = re.findall(r"^#+ (.+)$", page.read_text(encoding="utf-8"), re.M)
-        assert anchors <= {
-            re.sub(r"[^\w -]", "", heading.lower()).replace(" ", "-")
-            for heading in headings
-        }

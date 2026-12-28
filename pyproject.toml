@@ -4,7 +4,7 @@ build-backend = "hatchling.build"
 
 [project]
 name = "ayder-cli"
-version = "2.6.1"
+version = "2.6.2"
 description = "AI agent for any LLMs"
 readme = "README.md"
 requires-python = ">=3.12"
@@ -46,17 +46,14 @@ dependencies = [
 [project.optional-dependencies]
 anthropic = ["anthropic"]
 google = ["google-genai"]
-qwen = ["dashscope"]
 # The provider uses the v2 client; do not let MCP's shared PyJWT dependency
 # make the resolver select the incompatible v1 SDK.
 # zhipuai 2 caps PyJWT below 2.9, which holds mcp at 1.19.0; mcp 1.19.0 imports
 # a private pydantic helper that pydantic 2.14 removed.
 glm = ["zhipuai>=2", "pydantic<2.14"]
-all = ["ayder-cli[anthropic,google,qwen,glm]"]
+all = ["ayder-cli[anthropic,google,glm]"]
 # Compatibility extra: MCP is now included in every installation.
 mcp = []
-# Optional: required only by plugins that do CST-based code transforms.
-libcst = ["libcst>=1.0.0"]
 
 [project.urls]
 Homepage = "https://github.com/ayder/ayder-cli"
@@ -83,7 +80,7 @@ dev = [
     "pyright>=1.1.409",
     "anthropic",
     "google-genai",
-    "dashscope",
+    "aiohttp",  # google-genai uses it where it is installed
     "zhipuai>=2",
 ]
 
@@ -135,7 +132,7 @@ help = "Upload the package to the real PyPI"
 ignore_missing_imports = false
 
 [[tool.mypy.overrides]]
-module = ["zhipuai", "dashscope", "regex"]
+module = ["zhipuai", "regex"]
 ignore_missing_imports = true
 
 [tool.ruff.lint]

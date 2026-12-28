@@ -5,6 +5,8 @@ OpenAI Provider implementation.
 import re
 from functools import partial
 from typing import Any, AsyncGenerator, Dict, List, Optional
+from urllib.parse import urlsplit
+
 from openai import APIError, APIStatusError, AsyncOpenAI, BadRequestError
 
 from ayder_cli.context.facts import UNKNOWN_LIMITS, ContextOverflow, Limits
@@ -18,6 +20,7 @@ from ayder_cli.providers.base import (
     RequestFacts,
     ToolCallDef,
     available_size_refusal,
+    field_at,
     length_refusals,
     read_chat_completion,
     served_limits,
@@ -29,17 +32,34 @@ logger = get_logger("llm")
 # oMLX and vLLM, DeepSeek, evren.
 _WINDOW_FIELDS = ("max_model_len", "context_window", "context_length")
 _OUTPUT_FIELDS = ("max_output_tokens",)
+# Alibaba Cloud: thinking, which its newer models do unless told otherwise, takes from the prompt.
+_ALIBABA_INPUT_FIELDS = ("reasoning_max_input_tokens", "max_input_tokens")
 
 _OVERFLOW_CODE = "context_length_exceeded"
+# oMLX's memory does not hold the prompt: refused, or stopped after it was accepted. How much it
+# holds changes with what else runs, and its figures are bytes, so it says nothing of the window.
+_MEMORY_CODES = ("prefill_memory_exceeded", "prefill_memory_aborted")
 _MAXIMUM = "maximum context length"
 _MAXIMUM_FIGURE = re.compile(rf"{_MAXIMUM} is (\d+) tokens")
 _REQUESTED = re.compile(r"you requested (\d+) tokens")  # the requested reply included
 _PROMPT = re.compile(r"your (?:messages resulted in|request has) (\d+) (?:input )?tokens")
+# The figure is the longest prompt. Taken for the window, it is never too high.
+_ALIBABA_RANGE = re.compile(
+    r"InternalError\.Algo\.InvalidParameter: (Range of input length should be \[1, (\d+)\])"
+)
 
 
 def _figure(pattern: re.Pattern[str], message: str) -> int | None:
     named = pattern.search(message)
     return int(named[1]) if named else None
+
+
+def _alibaba_models_url(base_url: str | None) -> str | None:
+    """Alibaba Cloud's own model list, on ``base_url``'s host; None for any other server."""
+    url = urlsplit(base_url or "")
+    if not (url.hostname or "").endswith(".aliyuncs.com"):
+        return None
+    return f"{url.scheme}://{url.netloc}/api/v1/models"
 
 
 def _length_refusal(exc: APIError, request_chars: int) -> ContextOverflow | None:
@@ -57,8 +77,14 @@ def _length_refusal(exc: APIError, request_chars: int) -> ContextOverflow | None
         body = body["error"]
     said = body.get("message")
     message = said if isinstance(said, str) else exc.message
+    if body.get("code") in _MEMORY_CODES:
+        return ContextOverflow(message, request_chars=request_chars)
     if not opened and (refusal := available_size_refusal(message, request_chars)):
         return refusal
+    # Alibaba Cloud refuses a streamed request with an event for a body, which the SDK leaves as text.
+    answer = exc.body if isinstance(exc.body, str) else message
+    if not opened and (named := _ALIBABA_RANGE.search(answer)):
+        return ContextOverflow(named[1], window=int(named[2]), request_chars=request_chars)
     if body.get("code") != _OVERFLOW_CODE and (opened or _MAXIMUM not in message):
         return None
     requested = _figure(_REQUESTED, message)
@@ -103,13 +129,32 @@ class OpenAIProvider(AIProvider):
         """The figures on ``model``'s entry in the server's model list; unknown without them.
 
         The list is what every measured server answers; the single-model lookup is not.
+        Alibaba Cloud's has no figures: they are in the list of its own API.
         """
+        if (url := _alibaba_models_url(self.config.base_url)) is not None:
+            limits = await self._alibaba_limits(url, model)
+            if limits != UNKNOWN_LIMITS:
+                return limits
         try:
             listed = (await self.client.models.list()).data
         except APIError:
             return UNKNOWN_LIMITS
         entry = next((m for m in listed or () if getattr(m, "id", None) == model), None)
         return served_limits(entry, window=_WINDOW_FIELDS, max_output=_OUTPUT_FIELDS)
+
+    async def _alibaba_limits(self, url: str, model: str) -> Limits:
+        """Unknown also where the host has no such list, like the token plan's, or no JSON for it."""
+        try:
+            answer = await self.client.get(url, cast_to=object, options={"params": {"model": model}})
+        except (APIError, ValueError):
+            return UNKNOWN_LIMITS
+        listed = field_at(answer, "output", "models")
+        entries = listed if isinstance(listed, list) else ()
+        entry = next((m for m in entries if field_at(m, "model") == model), None)
+        return served_limits(
+            field_at(entry, "model_info"),
+            window=("context_window",), max_input=_ALIBABA_INPUT_FIELDS, max_output=_OUTPUT_FIELDS,
+        )
 
     async def chat(
         self,

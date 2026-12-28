@@ -3,7 +3,7 @@
 ayder looks a model's limits up when a session starts, so any test that builds a real app or runtime
 makes provider requests. The guard stands where the SDKs' default clients would open a connection:
 the transports of ``httpx`` (ollama, zhipuai) and ``httpx2`` (openai, anthropic), ``aiohttp``'s
-session (google-genai) and the adapter of ``requests`` (dashscope, which asks for no metadata). It
+session (google-genai) and the adapter of ``requests`` (google-genai's credentials, which are no metadata). It
 answers metadata from memory and refuses everything else. A test that injects its own
 ``MockTransport`` or client never comes here.
 
@@ -37,7 +37,6 @@ GOOGLE_LIMITS = {"inputTokenLimit": 1048576, "outputTokenLimit": 65536}
 
 _CHATS = (
     "/api/chat", "/chat/completions", "/messages", ":generateContent", ":streamGenerateContent",
-    "/aigc/text-generation/generation", "/aigc/multimodal-generation/generation",
 )
 
 

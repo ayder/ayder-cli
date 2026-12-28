@@ -472,7 +472,7 @@ def test_driver_fields():
     )
     assert f("google") == editor.DriverFields(False, True, (*caps, *limits), False)
     assert f("deepseek") == editor.DriverFields(True, True, (*caps, *limits), False)
-    for other in ("qwen", "glm", "dashscope", "zhipu"):
+    for other in ("glm", "zhipu"):
         assert f(other) == editor.DriverFields(True, True, ("max_context_tokens", *limits), False)
 
 

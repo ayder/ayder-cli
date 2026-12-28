@@ -709,6 +709,7 @@ def test_a_file_with_a_request_that_is_no_text(folded, content):
     now = loop.conversation.snapshot
     assert now.covered == 5 and history(loop)[: len(raw)] == raw
     assert "ot summarized, for its length: a request of the user, " in now.checkpoint.text
+    assert ", with ~0 of 4,096 tokens left for a summary" in now.checkpoint.text
     assert ("They said hello." if folded else HELLO) in now.checkpoint.text
     asyncio.run(_turns(loop, "And then?"))
     assert loop.outcome == TurnOutcome("completed")

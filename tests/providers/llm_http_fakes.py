@@ -27,6 +27,61 @@ OPENAI_SSE = (
     + "\n\ndata: [DONE]\n\n"
 )
 
+# oMLX 0.8.8 under a memory limit of 3 GB, recorded 2026-12-27. The byte figures are no tokens.
+_OMLX_CEILING = (
+    "Raise custom_ceiling_bytes in admin Memory settings (currently pinned at 3.00 GB), or reduce "
+    "context length."
+)
+# HTTP 507: the model does not fit.
+OMLX_TOO_LARGE = {"error": {
+    "message": "Model 'Molmo3-8B-MLX-8bit' (10.07GB) does not fit under the dynamic memory ceiling "
+               "(3.00GB). Raise custom_ceiling_bytes in admin Memory settings (currently pinned at "
+               "3.00GB), or use a smaller model.",
+    "type": "server_error", "param": None, "code": None}}
+# HTTP 400: the prompt is refused before it is read.
+OMLX_EXCEEDED = {"error": {
+    "message": "oMLX prefill memory guard rejected this prompt: Prefill would require ~3.10 GB peak "
+               "(current 2.40 GB + KV+SDPA 716.15 MB) but the prefill limit is 2.85 GB (dynamic "
+               f"ceiling 3.00 GB - safety margin 153.60 MB). {_OMLX_CEILING} To continue, set Memory "
+               "Guard to aggressive, raise the custom memory guard ceiling, free system memory, or "
+               "compact/reduce context.",
+    "type": "invalid_request_error", "param": None, "code": "prefill_memory_exceeded",
+    "omlx_code": "prefill_memory_exceeded", "estimated_bytes": 3330318973,
+    "limit_bytes": 3060164198}, "type": "error"}
+# An event in an open stream: the prompt was accepted, then stopped.
+_OMLX_STOP = (
+    "Request aborted during generation: process memory limit exceeded (usage 2.8 GB, abort "
+    f"threshold (hard watermark) 2.9 GB, dynamic ceiling 3.0 GB). {_OMLX_CEILING}"
+)
+OMLX_ABORTED = {"error": {
+    "message": f"oMLX memory guard: {_OMLX_STOP}",
+    "type": "invalid_request_error", "param": None, "code": "prefill_memory_aborted",
+    "omlx_code": "prefill_memory_aborted", "limit_bytes": 3124588707}, "type": "error"}
+# What the stopped reply showed: its own text, then the error once more.
+OMLX_STOPPED_TEXT = (
+    "We", " need to parse the user's message. The user wrote a huge block of",
+    f"\n\n[Error: {_OMLX_STOP}]",
+)
+
+
+def omlx_stream(field: str = "reasoning_content") -> httpx.Response:
+    """The recorded stream of the stopped reply. ``field`` is where its text goes: ``content`` for
+    a model that does not think, which is from oMLX's code and not recorded."""
+    opening = {"role": "assistant", "content": ""}
+    deltas = [opening, {"role": "assistant"}, opening, opening]
+    deltas += [{field: text} for text in OMLX_STOPPED_TEXT]
+    chunks = [
+        {"id": "chatcmpl-8dc5d0c1", "object": "chat.completion.chunk", "created": 1798394505,
+         "model": "LFM3-1.7B-MLX-8bit", "choices": [{"index": 0, "delta": delta}]}
+        for delta in deltas
+    ]
+    lines = [json.dumps(event) for event in [*chunks, OMLX_ABORTED]] + ["[DONE]"]
+    return httpx.Response(
+        200, headers={"content-type": "text/event-stream; charset=utf-8"},
+        text="".join(f"data: {line}\n\n" for line in lines),
+    )
+
+
 _ANTHROPIC_EVENTS: list[dict[str, Any]] = [
     {"type": "message_start", "message": {
         "id": "msg_1", "type": "message", "role": "assistant", "model": "m", "content": [],

@@ -2,7 +2,10 @@
 
 import tomllib
 
-from ayder_cli.core.config import DEFAULTS
+import pytest
+
+from ayder_cli.core import config as config_module
+from ayder_cli.core.config import DEFAULTS, Config, load_config, load_config_for_provider
 from ayder_cli.core.config_migration import ensure_latest_config
 
 
@@ -137,3 +140,36 @@ num_ctx = 65536
         "_DRIVER_BY_PROVIDER in config_migration.py is missing 'ollama' entry"
     )
 
+
+@pytest.mark.parametrize("name", ["qwen", "dashscope"])
+@pytest.mark.parametrize("text", [
+    'provider = "{0}"\n[llm.{0}]\napi_key = "CANARY"\nmodel = "m"\n',
+    '[app]\nprovider = "{0}"\n[llm.{0}]\napi_key = "CANARY"\nmodel = "m"\n',
+    '[openai]\napi_key = "own"\n[llm]\nprovider = "{0}"\napi_key = "CANARY"\nmodel = "m"\n',
+    '[openai]\napi_key = "own"\n[llm]\nprovider = "{0} "\napi_key = "CANARY"\nmodel = "m"\n',
+], ids=["nested", "app-table", "flat", "flat-with-a-space"])
+def test_migration_keeps_a_removed_driver_and_its_key_apart(tmp_path, monkeypatch, name, text):
+    """Baseline regression: without a config_version, such a profile became an OpenAI one or gave
+    its key to the one there was, and with an [app] table ayder started with another provider."""
+    monkeypatch.setattr(config_module, "CONFIG_PATH", tmp_path / "config.toml")
+    (tmp_path / "config.toml").write_text(text.format(name))
+
+    config = load_config()
+
+    assert (config.provider, config.driver, config.api_key) == (name, name, "CANARY")
+    own = "own" if "own" in text else DEFAULTS["openai"]["api_key"]
+    assert load_config_for_provider("openai").api_key == own
+
+
+@pytest.mark.parametrize("name", ["google", "glm", "deepseek"])
+def test_migration_keeps_a_gateway_and_its_key_together(tmp_path, name):
+    """Preservation: such a profile without a driver is an OpenAI-compatible one. The native
+    drivers of that name would send its key to their own service."""
+    path = tmp_path / "config.toml"
+    path.write_text(f'provider = "{name}"\n[llm.{name}]\nbase_url = "https://gw.test/v1"\n'
+                    'api_key = "k"\nmodel = "m"\n')
+
+    ensure_latest_config(path, defaults=DEFAULTS)
+
+    config = Config(**tomllib.loads(path.read_text(encoding="utf-8")))
+    assert (config.driver, config.base_url, config.api_key) == ("openai", "https://gw.test/v1", "k")

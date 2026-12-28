@@ -24,7 +24,6 @@ from ayder_cli.tui.app import AyderApp
 from ayder_cli.tui.widgets import _SubmitTextArea
 from tests.tui.pilot_wait import until
 from tests.offline_guard import GUARD_MODEL, Seen, install
-from tests.providers.facts_suite import MODES, make_provider
 
 HI = [{"role": "user", "content": "hi"}]
 _PROFILE = """config_version = "2.0"
@@ -117,22 +116,6 @@ async def test_blocking_client_in_a_worker_thread(provider_guard, mounted):
     """The GLM SDK blocks, so the driver runs it in a thread."""
     async with mounted("glm") as (app, _):
         await _refused(app, provider_guard, "httpx")
-
-
-@pytest.mark.asyncio
-@pytest.mark.parametrize("mode", MODES)
-async def test_requests_guard_on_qwen(provider_guard, mode):
-    """The DashScope SDK blocks as well, and has a stack of its own. The refusal is on record also
-    when nobody sees it: here the request's task ends with it, and nothing asks that task."""
-    provider = make_provider("qwen", base_url=None)
-
-    async def ask():
-        if mode == "chat":
-            return await provider.chat(HI, GUARD_MODEL)
-        return [part async for part in provider.stream_with_tools(HI, GUARD_MODEL)]
-
-    await asyncio.gather(ask(), return_exceptions=True)
-    assert provider_guard.take_refusals() == [Seen("requests", "POST", "chat")]
 
 
 @pytest.mark.asyncio

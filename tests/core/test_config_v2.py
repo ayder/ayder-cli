@@ -143,7 +143,7 @@ num_ctx = 4096
 
 
 @pytest.mark.parametrize("drv", ["openai", "ollama", "deepseek", "anthropic",
-                                 "google", "qwen", "dashscope", "glm", "zhipu"])
+                                 "google", "glm", "zhipu"])
 def test_validate_driver_accepts_all_supported(drv):
     assert Config(driver=drv).driver == drv  # preserved verbatim, incl. aliases
 
@@ -198,9 +198,9 @@ def test_think_can_be_set_in_llm_profile():
 
 def test_provider_profile_infers_driver():
     # A [llm.<name>] profile with no explicit driver infers via _DRIVER_BY_PROVIDER.
-    cfg = Config(**{"app": {"provider": "qwen"},
-                    "llm": {"qwen": {"model": "qwen3-coder", "num_ctx": 4096}}})
-    assert cfg.driver == "qwen"
+    cfg = Config(**{"app": {"provider": "gemini"},
+                    "llm": {"gemini": {"model": "gemini-3-pro"}}})
+    assert cfg.driver == "google"
     cfg_glm = Config(**{"app": {"provider": "glm"},
                         "llm": {"glm": {"model": "glm-4.6"}}})
     assert cfg_glm.driver == "glm"

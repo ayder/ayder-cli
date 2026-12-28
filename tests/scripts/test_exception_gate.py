@@ -394,9 +394,10 @@ def test_full_tree_census_is_frozen():
     # The old context managers, their factory and the cache monitor are gone (Context 2):
     # four modules and two handlers fewer. So are the helpers of ui.py that nothing
     # called, with three.
+    # The native Qwen driver is gone: one module fewer.
     code, out = _run()
     assert "broad=119" in out, out
-    assert "files=131/131" in out, out
+    assert "files=130/130" in out, out
     code, out = _run("--expect-broad", "137")
     assert code == 1
     assert "census: found 119" in out

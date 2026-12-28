@@ -111,13 +111,13 @@ def reported_limit(value: Any) -> Optional[int]:
 
 
 def served_limits(entry: Any, **fields: Sequence[str]) -> Limits:
-    """The limits on ``entry``, a model's own record: for each figure of ``Limits``, the first
-    of its ``fields`` that reports one, which is then named as its source."""
+    """The limits on ``entry``, a model's own record, object or mapping: for each figure of
+    ``Limits``, the first of its ``fields`` that reports one, which is then named as its source."""
     figures: Dict[str, Optional[int]] = dict.fromkeys(("window", "max_input", "max_output"))
     source: Dict[str, str] = {}
     for figure, names in fields.items():
         for name in names:
-            if (value := reported_limit(getattr(entry, name, None))) is not None:
+            if (value := reported_limit(field_at(entry, name))) is not None:
                 figures[figure], source[figure] = value, name
                 break
     return Limits(**figures, source=source)
@@ -214,6 +214,27 @@ def length_refusals(
         if refusal := read(exc):
             raise refusal from exc
         raise
+
+
+_ERROR_BODY_CHARS = 2000
+
+
+def describe_llm_error(exc: BaseException) -> str:
+    """str(exc), plus the API error body when the SDK's message is only the status.
+
+    openai 3.x builds "Error code: <status>" and appends only a body's
+    error.message; a body of another shape (Gemini's OpenAI-compat endpoint
+    sends a JSON list) is kept on exc.body and never shown.
+    """
+    text = str(exc)
+    status = getattr(exc, "status_code", None)
+    body = getattr(exc, "body", None)
+    if status is None or body is None or body == "" or text.strip() != f"Error code: {status}":
+        return text
+    detail = body if isinstance(body, str) else json.dumps(body, ensure_ascii=False, default=str)
+    if len(detail) > _ERROR_BODY_CHARS:
+        detail = f"{detail[:_ERROR_BODY_CHARS]}... ({len(detail) - _ERROR_BODY_CHARS} more chars)"
+    return f"{text} - {detail}"
 
 
 _AVAILABLE_SIZE = "exceeds the available context size"
@@ -402,3 +423,11 @@ class ProviderUnavailableError(RuntimeError):
             f"  available:      {', '.join(installed)}\n"
             f"  not installed:  {', '.join(missing)}"
         )
+
+
+class DriverRemovedError(ProviderUnavailableError):
+    """Raised for a profile whose driver ayder no longer has. ``instead`` says what to do."""
+
+    def __init__(self, driver: str, instead: str) -> None:
+        self.driver = driver
+        RuntimeError.__init__(self, f"Error: the '{driver}' driver was removed in {instead}")

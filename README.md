@@ -5,71 +5,33 @@ or any OpenAI-compatible API and provides an autonomous coding assistant with fi
 
 ![ayder](https://raw.githubusercontent.com/ayder/ayder-cli/main/docs/cc.png)
 
-## What's New in 2.0
-
-Provider SDKs are now **optional**. The core install ships only OpenAI + Ollama (plus DeepSeek, which reuses the OpenAI SDK); Anthropic, Google, Qwen, and GLM are opt-in extras -- install only what you use. Selecting a driver whose package isn't installed fails fast with the exact `pip install` command and a list of the drivers available in your install. See [CHANGELOG.md](CHANGELOG.md) and [Installation](#installation).
-
-> **Upgrading from 1.x (breaking):** `anthropic` and `google` are no longer installed by default. Run `pip install ayder-cli[anthropic]` / `[google]` (or `[all]`) if you use them.
-
-## Supported LLM providers
-
-- [Ollama](https://ollama.com) (local or cloud)
-- [Anthropic Claude](https://www.anthropic.com)
-- [OpenAI](https://openai.com/)
-- [Gemini](https://gemini.google.com/)
-- [DeepSeek](https://deepseek.com/) (via OpenAI-compatible driver)
-- [Qwen](https://qwen.ai/) (via DashScope native driver)
-- [GLM / ChatGLM](https://open.bigmodel.cn/) (via ZhipuAI native driver)
-
 ## Why ayder-cli?
 
 Most AI coding assistants require cloud APIs, subscriptions, or heavy IDE plugins. ayder-cli takes a different approach:
 
-- **Multi-provider** -- switch between Ollama, Anthropic Claude, Gemini, or any OpenAI-compatible API with a single `/provider` command. Each provider has its own config profile.
-- **7 native drivers** -- Ollama, OpenAI, Anthropic, Gemini, DeepSeek, Qwen (DashScope), and GLM (ZhipuAI). Each driver guarantees native tool calling and streaming support.
+- **Multi-provider** -- switch between Ollama, Anthropic Claude, Gemini, or any OpenAI-compatible API with a single `/provider` command. Each provider has its own config profile. See [Providers](docs/PROVIDERS.md).
 - **Fully local or cloud** -- run locally with Ollama, or connect to any cloud provider.
 - **Agentic workflow** -- the LLM reads files, edits code, runs shell commands, and iterates autonomously with configurable iteration limits per message.
-- **Multi-agent** — [Dynamic Agents](docs/README_AGENTS.md) run background tasks with their own models and conversations. The main session collects results by run ID.
+- **Multi-agent** -- [Dynamic Agents](docs/README_AGENTS.md) run background tasks with their own models and conversations. The main session collects results by run ID.
+- **Long conversations** -- when a conversation reaches the model's limit, the model summarizes it and the task goes on. See [Context management](docs/CONTEXT_MANAGEMENT.md).
 - **Textual TUI** -- a full-screen terminal interface whose chat view shows the model's reasoning, tool calls and agent runs as items, in order, next to the conversation (one line each until you expand them), with slash command auto-completion, permission toggles, and tool confirmation modals with diff previews.
-- **Batteries included** -- the OpenAI and Ollama SDKs ship with ayder-cli core. Anthropic, Google, Qwen, and GLM are optional extras (install only what you need). The terminal UI is built on Rich and Textual.
-
-### Tools
-
-LLMs on their own can only generate text. To be a useful coding assistant, the model needs to *act* on your codebase. ayder-cli ships 16 built-in tools that the model can call, plus optional plugin toolsets (see [Plugins](#plugins)):
-
-Each tool has an OpenAI-compatible JSON schema so models that support function calling can use them natively. For models that don't, ayder-cli also parses a custom XML-like syntax (`<function=name><parameter=key>value</parameter></function>`) as a fallback.
-
-- **Path sandboxing** — `ProjectContext` limits file tools to the project, session scratch space and [directories you add](#additional-directories). The system prompt identifies the session's private scratch directory under `/tmp/ayder-<uid>/`. Agent runs have their own scratch subdirectories.
-- **Safe mode** (TUI): Blocks `file_editor`, `bash`, `background_process`, and `fetch_web`.
-- Every tool call requires your confirmation before it runs -- you always stay in control. Use `-r`, `-w`, `-x` flags to auto-approve tool categories.
-- You may also prefer to run ayder-cli in a container for additional security.
+- **Extensible** -- [plugins](docs/PLUGINS.md), [MCP servers](docs/MCP.md) and [skills](docs/SKILLS.md) add tools and instructions.
 
 ## Installation
 
-Requires Python 3.12+.
-Works best with uv. If you don't have uv in your path, get it from
-[Astral uv](https://docs.astral.sh/uv/#highlights).
-
-Core install (OpenAI + Ollama, plus DeepSeek which reuses the OpenAI SDK):
-
-    pip install ayder-cli
-
-Optional providers (install only what you use):
-
-    pip install ayder-cli[anthropic]   # Claude
-    pip install ayder-cli[google]      # Gemini
-    pip install ayder-cli[qwen]        # Qwen (dashscope)
-    pip install ayder-cli[glm]         # GLM (zhipuai)
-    pip install ayder-cli[all]         # everything
-
-If you select a driver whose package isn't installed, ayder prints the exact
-install command and lists the drivers available in your install.
+Requires Python 3.12+. Works best with [uv](https://docs.astral.sh/uv/#highlights).
 
 ```bash
-# Install to user environment (uv tool)
-uv tool install ayder-cli
+uv tool install ayder-cli        # or: pip install ayder-cli
+```
 
-# Or for nightly / development builds:
+This includes the OpenAI, Ollama and DeepSeek drivers. Claude, Gemini and GLM are optional
+extras, for example `uv tool install "ayder-cli[anthropic]"`, or `[all]` for all three. See
+[Supported providers](docs/PROVIDERS.md#supported-providers).
+
+For a development build:
+
+```bash
 git clone https://github.com/ayder/ayder-cli.git
 cd ayder-cli
 
@@ -82,737 +44,59 @@ uv pip install -e .
 uv tool install -e .
 ```
 
-### Ollama setup (default provider)
+## Quick start
+
+With a local model on Ollama:
 
 ```bash
-# Make sure Ollama is running with a model
+# Ollama's own default context can be too small for ayder's first prompt
+OLLAMA_CONTEXT_LENGTH=65536 ollama serve
+
+# in another terminal
 ollama pull qwen3-coder
-ollama serve
-
-# The context Ollama loads a model with, for the server's environment
-export OLLAMA_CONTEXT_LENGTH=65536
-# Optional: optimize Ollama for your model
-export OLLAMA_FLASH_ATTENTION=true
-export OLLAMA_MAX_LOADED_MODELS=1
 ```
 
-ayder leaves the size of the context to the server unless you set
-`max_context_tokens` in the profile, which Ollama receives as `num_ctx`. Ollama's
-own default can be as small as 4,096 tokens. ayder's system prompt and tools can
-fill that alone, and then Ollama refuses the very first prompt as too long. A larger
-`OLLAMA_CONTEXT_LENGTH` or `max_context_tokens` solves that.
-
-### Cloud providers
-
-Add an API key to a profile with `/config` (or edit `~/.ayder/config.toml`,
-see Configuration below) and switch provider in the TUI:
+Then start ayder in your project:
 
 ```bash
-/provider anthropic   # or: openai, google, deepseek, qwen, glm
-```
-
-Note: `anthropic` and `google` require the corresponding optional extra
-(see Installation above). `openai`, `ollama`, and `deepseek` are included
-in the core install.
-
-### Configuration: Profiles and Drivers
-
-ayder-cli uses a flexible profile-based configuration system. On the first run, it creates a config file at `~/.ayder/config.toml`. When that first run opens the TUI, the config wizard opens over it so you can set up a provider right away; a first run without the TUI (`ayder "..."`, piped input, task commands) only writes the file.
-
-The generated file includes an `[llm.evren]` profile for the evren gateway (`https://evren-llmapi.ssyz.org.tr/v1`) with an empty `api_key`. Fill in your key with `/config` and make it the default, or switch to it with `/provider evren`.
-
-### The Config Wizard (`/config`)
-
-`/config` opens the config wizard at any time; it is the same screen the first run shows. It lists the `[llm.<name>]` profiles (★ marks the default, "(in use)" the session's profile) and edits them in place:
-
-- **`a` add:** pick Claude, Gemini, Evren, Ollama, or any OpenAI-compatible endpoint; each comes with its default settings. A provider whose SDK extra is not installed is greyed out with the command to install it (e.g. `pip install ayder-cli[anthropic]`). Picking a preset whose seeded profile still has an empty API key (`anthropic`, `gemini`, `evren`) edits that profile instead of adding a copy.
-- **`e` / Enter edit:** the form shows only the keys the profile's driver reads: base URL as Host, Port and Path (with a preview), a masked API key, the model, and an Advanced section (`max_context_tokens`, `max_concurrent_requests` and `request_timeout_seconds`, and depending on the driver `max_output_tokens`, `reasoning_effort`, `think` and `stop_sequences`). A field left blank is removed from the profile, so the provider's own value applies again. For OpenAI-compatible and Ollama profiles, **Fetch models** lists the endpoint's models in a picker: type to filter, ↑↓ to move, Enter to fill the Model field, Esc to keep it (the evren terms are shown first when the gateway asks for them).
-- **`s` set default:** writes `provider` under `[app]` and switches the session to it. A profile becomes the default only if its provider can be built, so a missing SDK or a bad URL can never stop the next start.
-- **`d` delete:** asks first; the default profile, the session's profile, a profile referenced by a project or user agent file, and the last profile cannot be deleted.
-
-Saving the session's profile applies the change to the running session. The wizard rewrites only the edited `[llm.<name>]` table and the `provider` line: comments, ordering and every other section of `config.toml` stay as they are.
-
-**Key Concepts:**
-- **Profile Name:** A custom named section (e.g., `[llm.my_ollama]`). You can define as many profiles as you want.
-- **Driver:** The underlying native SDK or adapter used by the profile (`ollama`, `openai`, `anthropic`, `google`, `deepseek`, `qwen`, or `glm`). Each driver guarantees full support for native tool calling and streaming.
-- **Active Provider:** The `provider` setting under `[app]` determines which profile is currently active.
-- **Chat Protocol:** By default, all drivers use native tool calling (`chat_protocol = "ollama"`). If you encounter a model that fails to trigger tools natively, you can set `chat_protocol = "xml"` in that profile to force an XML-based fallback.
-
-#### Example: Running the Same Model via Different Drivers
-
-Because profiles are just names, you can configure the same model to run through different drivers:
-
-```toml
-config_version = "2.0"
-
-[app]
-provider = "qwen_local" # <--- Currently using the local Ollama version
-
-# --- Profiles ---
-
-# 1. Local Qwen via Ollama driver
-[llm.qwen_local]
-driver = "ollama"
-base_url = "http://localhost:11434"
-model = "qwen2.5-coder:latest"
-max_context_tokens = 65536    # optional
-
-# 2. Cloud Qwen via OpenAI driver (e.g., DeepInfra, Together)
-[llm.qwen_cloud]
-driver = "openai"
-base_url = "https://api.deepinfra.com/v1/openai"
-api_key = "sk-..."
-model = "Qwen/Qwen2.5-Coder-32B-Instruct"
-```
-
-In the TUI, typing `/provider qwen_cloud` seamlessly switches from your local GPU to the cloud endpoint.
-
-#### Full Configuration Reference
-
-```toml
-config_version = "2.0"
-
-[app]
-provider = "openai"           # Active provider profile name
-editor = "vim"                # Editor for /task-edit command
-verbose = false               # Show file contents after write + LLM debug
-max_background_processes = 5  # Max concurrent background processes (1-20)
-max_iterations = 0            # LLM calls per message before the loop stops (default 0 = unlimited)
-# max_output_tokens = 8192    # Longest reply, for profiles without their own (default: the provider's limit)
-prompt = "STANDARD"           # System prompt tier: MINIMAL, STANDARD, EXTENDED
-tool_tags = ["core", "metadata"]  # Built-in tool tags
-# skills = ["development-workflow"]    # or "none"; default: the built-in skills
-agent_timeout = 300           # Seconds before a background agent is cancelled
-
-[logging]
-file_enabled  = true                     # master switch for ALL file logging
-file_path     = ".ayder/log/ayder.log"
-error_path    = ".ayder/log/errors.log"  # always written unless file_enabled = false
-trace_enabled = false
-trace_path    = ".ayder/log/trace.jsonl"
-rotation      = "10 MB"
-retention     = "7 days"
-# level = "INFO"   # optional; omitted entirely when unset, which means NONE.
-                   # NONE, ERROR, WARNING, INFO, DEBUG, TRACE
-
-[logging.channels]
-# Per-channel level overrides. Unlisted channels inherit the global level.
-# Channels: llm, tool, agent, context, plugin, ui, core, external
-#   llm      = "TRACE"     # verbose LLM traffic
-#   plugin   = "WARNING"   # quiet plugin discovery
-#   external = "ERROR"     # throttle third-party libraries
-#   ui       = "NONE"      # disable this channel entirely
-
-# --- Provider Profiles ---
-
-[llm.my_local_ollama]
-driver = "ollama"
-base_url = "http://localhost:11434"
-model = "qwen3-coder:latest"
-max_context_tokens = 65536    # optional: sent as num_ctx, the context the model is loaded with
-max_output_tokens = 8192      # optional: longest reply, sent as num_predict
-
-[llm.openai_cloud]
-driver = "openai"
-api_key = "sk-..."
-model = "gpt-4o"
-
-[llm.anthropic]
-driver = "anthropic"
-api_key = "sk-ant-..."
-model = "claude-sonnet-5-5"
-
-[llm.gemini]
-driver = "google"
-api_key = "AIza..."
-model = "gemini-3-pro"
-request_timeout_seconds = 0   # seconds the stream may stay silent before the attempt is retried, and the most a lookup of the model's limits may take; 0 = no timeout (default)
-max_concurrent_requests = 0   # requests this profile may have in flight at once, main chat and agents together; 0 = unlimited (default)
-```
-
-Both token limits are optional, and a profile without them runs with what its
-provider allows, see [Context Management](#context-management). For a local model,
-choose `max_context_tokens` by the memory you have: if Ollama runs out of it,
-lower the value.
-
-### Reasoning Effort (`/effort`)
-
-Use `/effort` to open a picker, or `/effort high` to change the active session.
-Changes apply between turns and are inherited by future agents that use the
-session's profile; explicit agent settings take precedence. They do not change
-`config.toml`. `/effort default` restores the provider's default behavior
-(omits OpenAI effort and Ollama's `think` parameter).
-
-| Driver | Runtime values |
-|--------|----------------|
-| `openai` | `default`, `none`, `minimal`, `low`, `medium`, `high`, `xhigh`, `max` |
-| `ollama` | `default`, `on`, `off`, `low`, `medium`, `high` (`true`/`false` and `none` are also accepted) |
-
-Support varies by model. OpenAI values follow its
-[Chat Completions API](https://developers.openai.com/api/reference/resources/chat/subresources/completions/methods/create).
-Ollama uses the installed Python SDK's boolean and three-level `think` options;
-its SDK does not yet accept the server API's newer `max` value. GPT-OSS expects
-`low`, `medium`, or `high`, and cannot disable thinking. See
-[Ollama thinking](https://docs.ollama.com/capabilities/thinking).
-
-Set persistent defaults in LLM profiles. Individual [agent files](docs/README_AGENTS.md) can override them.
-
-```toml
-[llm.openai]
-driver = "openai"
-reasoning_effort = "medium"
-
-[llm.ollama]
-driver = "ollama"
-reasoning_effort = "high"
-```
-
-Omit an agent's `reasoning_effort` to inherit its profile, or set it to
-`"default"` to clear an inherited effort. On Ollama, `"none"` maps to
-`think = false`; an explicit effort overrides the legacy `think` setting.
-Existing `think = true/false/"low"/"medium"/"high"` profile and agent settings
-remain supported. OpenAI omits reasoning effort by default, preserving
-compatibility with models and endpoints that do not support it.
-
-### Changing Models on the Fly (`/model`)
-
-You do **not** need a separate profile for every model. The profile defines the *connection* (driver, base URL, API key).
-
-Once a profile is active, use `/model` in the TUI to swap models on the fly:
-
-- **Interactive Picker:** `/model` with no arguments queries the active driver for available models and opens a picker.
-- **Direct Switch:** `/model <model-name>` immediately switches to that model.
-
-If the provider rejects the listing request, `/model` shows the server's error.
-
-For the evren gateway (`evren-llmapi.ssyz.org.tr`), if your account has not accepted the current terms of use, `/model` shows them and asks you to Approve or Deny; Approve accepts them on the server.
-
-evren limits how many requests an account may have in flight. When it refuses one, ayder waits as long as evren's `Retry-After` asks, shows the wait in the chat, and lowers the evren profile's request pool to the limit evren reported; the pool grows back by one each time that many requests, started after the refusal, have completed, up to `max_concurrent_requests` (0 = no ceiling). The main chat and its agents share the pool; separate ayder sessions on one account do not. `/quota` shows the account's concurrent requests and token quota.
-
-Changes made with `/model` apply to the current session only. To make a model the permanent default, update `model = "..."` in your `config.toml`.
-
-## Usage
-
-```bash
-# Start (launches TUI by default)
 ayder
-
-# Or run as a module
-python3 -m ayder_cli
 ```
 
-### Command Mode (Non-Interactive)
+On the first run a wizard opens in which you set up a provider, local or cloud. `/config`
+opens it again at any time, `/provider` switches between your profiles, `/model` between the
+models of one, and `/help` lists every command.
+
+ayder also runs without the TUI:
 
 ```bash
 # Execute a single command and exit
 ayder "create a hello.py script"
 
-# Pipe input (auto-detected, no flag needed)
-echo "create a test.py file" | ayder
-
-# Read from file
-ayder -f instructions.txt
-
-# Explicit stdin mode
-ayder --stdin < prompt.txt
-
-# Override the main LLM system prompt with a file
-# (the environment section with working directory and start time,
-#  and the tool instructions, are still appended)
-ayder --system-prompt prompt-file.md "refactor this code"
+# Pipe input, and let the tools write files (-w) and run commands (-x) without asking
+echo "fix the failing test" | ayder --stdin -w -x
 ```
 
-Exit codes, for scripts:
-
-| Code | Meaning |
-| ---- | ------- |
-| `0` | The turn finished. |
-| `1` | The turn ended in an error: the provider call failed (the API error body is shown), the model returned an empty response or only reasoning, or `max_iterations` was reached. |
-| `130` | Interrupted with Ctrl+C. |
-
-### Task Commands (CLI Mode)
-
-Execute task-related commands directly without entering the TUI:
-
-```bash
-# List all tasks
-ayder --tasks
-
-# Implement a specific task by ID or name
-ayder --implement 1
-ayder --implement auth
-
-# Implement all pending tasks sequentially
-ayder --implement-all
-```
-
-### Tool Permissions (-r/-w/-x/--http)
-
-Read tools are approved by default. Permission flags grant additional access for the session.
-
-| Flag | Category | Built-in tools |
-| ---- | -------- | -------------- |
-| `-r` | Read | `file_explorer`, `read_file`, `search_codebase`, `get_project_structure`, `skill`, `agent`, `create_agent` (session) |
-| `-w` | Write | `file_editor`, `create_agent` (save), `context`, `note`, `task`, `manage_environment_vars` |
-| `-x` | Execute | `bash`, `background_process` |
-| `--http` | Web/Network | `fetch_web` |
-
-Installed plugins extend these categories (e.g. `python_editor` → write, virtualenv tools → execute, `dbs_tool` → web).
-
-```bash
-# Auto-approve read-only tools
-ayder -r
-
-# Auto-approve read and write tools
-ayder -r -w
-
-# Auto-approve reads, writes and command execution
-ayder -r -w -x
-
-# Allow web tools without prompts
-ayder -r --http
-
-# Combine with other flags
-ayder -r -w "refactor the login module"
-echo "fix the bug" | ayder -r -w -x
-```
-
-### Context Management
-
-A conversation grows until the next request would not fit the model's context any
-more. Then the model in use writes a summary, which takes the place of the older
-messages in what the model is sent, and the task goes on. Nothing is trimmed or
-rewritten before that, so every request repeats the previous one and adds to it,
-and the provider's prompt cache stays useful. This works the same with every
-provider.
-
-**The figures.** The limit is the one the server reports, or names when it refuses
-a request, and the size of the conversation is the one it counted. ayder leaves
-room for the next reply: your `max_output_tokens`, or else as much as the longest
-reply since the last summary. While the server has not counted a request or names
-no limit, nothing is summarized automatically, and the server decides what it takes.
-
-**Your own limits.** Two optional settings of an `[llm.<name>]` profile. An
-[agent file](docs/README_AGENTS.md#file-format) can override them.
-
-| Setting | Meaning | Not set |
-|---------|---------|---------|
-| `max_context_tokens` | The longest context to use. Ollama loads the model with it (`num_ctx`). | The model's own context |
-| `max_output_tokens` | The longest reply. `[app]` can hold a default for all profiles. | The provider's limit. Claude's API requires a figure and gets the model's maximum. |
-
-A larger `max_context_tokens` than the server's own limit has no effect on the
-line ayder keeps to.
-
-**When a request is refused as too long**, ayder summarizes and sends it once more.
-If there is nothing to summarize, or it is refused again, the turn ends with the
-server's reason. That prompt is left out of later requests, so a shorter one can
-follow. A new session on Ollama can meet this at its first prompt, see
-[Ollama setup](#ollama-setup-default-provider).
-
-**Tool results.** Once the limit and a count are known, a result that does not fit
-in what is left is replaced by a notice for the model that says whether the tool
-ran. Before that, results are cut at 65,535 characters, except those of tools that
-page their own output. The chat shows the result either way.
-
-**By hand.** `/compact` summarizes now, and waits its turn if something is running.
-The model can hand in a summary of its own with
-`context(action="clear", content="<summary>")`. Esc cancels a summary. `/context`
-shows the tokens of the last reply, the limits and who named them, the room for a
-reply, the number of summaries, and what the last one cost. In the status bar, `~`
-marks an estimate and `—` a figure that nobody has reported yet.
-
-The whole conversation stays in the session file, summaries included, and
-`ayder --resume <id>` goes on from the same summary. Sessions saved by earlier
-versions still open. The `[context_manager]` table, `num_ctx` and
-`max_history_messages` of earlier versions are ignored.
-
-### Slash Commands
-
-| Command | Description |
-| ------- | ----------- |
-| `/help` | List the slash commands (Ctrl+H for keyboard shortcuts) |
-| `/provider` | Switch LLM provider (interactive selector or direct name) |
-| `/config` | Config wizard: add, edit or delete provider profiles and set the default |
-| `/model` | List available models or switch model (e.g., `/model qwen3-coder`) |
-| `/effort` | Pick reasoning effort or set it directly (e.g., `/effort high`) |
-| `/plugin` | List installed plugins or toggle a plugin for this session |
-| `/addir [path]` | List [additional directories](#additional-directories) or add one |
-| `/tools` | Table of the enabled tools and their descriptions |
-| `/permission` | Toggle permission levels (r/w/x/http) interactively |
-| `/ask` | Ask a general question without using tools |
-| `/plan` | Analyze request and create implementation tasks |
-| `/tasks` | Browse and implement tasks from `.ayder/tasks/` |
-| `/implement [id]` | Interactive task picker, or implement by ID (e.g., `/implement 1`) |
-| `/notes` | Browse and edit markdown notes |
-| `/skill` | Load a skill as a user message: `/skill <name> [request]`, or pick one |
-| `/verbose` | Toggle verbose mode |
-| `/logging` | Set log level for current session (NONE, ERROR, WARNING, INFO, DEBUG, TRACE) |
-| `/clear` | Start over: end what runs, drop queued prompts and the agents' conversations, and clear the conversation. It is saved first as the `latest-context-before-clear` context slot |
-| `/compact` | Replace what the model is sent of the conversation with a summary. Agents and their results are not affected. |
-| `/context [stats]` | Show the last reply as the server counted it, the limits and who named them, and the summaries so far |
-| `/context list` | List saved context slots |
-| `/context save <name>` | Summarize conversation and save it to a named context slot (no clear) |
-| `/context load <name>` | Load a saved context slot and restore it |
-| `/quota` | evren profiles only (listed only there): show concurrent requests and the token quota |
-| `/archive-completed-tasks` | Move completed tasks to `.ayder/task_archive/` |
-| `/agent` or `/agent list` | Open the picker or list agents, sources and kept conversations |
-| `/agent <name> <task>` | Start a background run |
-| `/agent stop <name>` | Stop that agent's runs (`cancel` is an alias) |
-| `/agent destroy <name>` | Stop runs, release the agent's contexts and remove its session definition |
-| `/rename <name>` | Rename this session's messaging handle |
-
-### Additional directories
-
-Only you can use `/addir` in the TUI. For example, `/addir ../shared` adds an
-existing directory and its descendants to the session's file tools. The project
-root stays the same. The same read and write permissions apply throughout.
-A link cannot grant access to a target outside the allowed trees.
-
-`/addir` alone lists the added paths. `ayder --resume <id>` restores the
-saved directories that are still available and reports any it cannot restore.
-
-### Skills
-
-A skill is a directory with a `SKILL.md` file, optionally starting with
-`name:` and `description:` frontmatter. ayder looks in three places, and a
-later one overrides an earlier one with the same name:
-
-1. built-in skills in `~/.ayder/builtin/skills/`, managed by ayder and
-   replaced on upgrade; to customize one, copy it to `~/.ayder/skills/<name>/`
-2. your skills in `~/.ayder/skills/<name>/`
-3. project skills in `<project>/.ayder/skills/<name>/`
-
-Installed plugins add their own skills (see [Plugins](#plugins)): a plugin's
-`skills/<name>/` folder is the skill `plugin:<name>`, listed with the source
-`plugin:<plugin-name>`. The `plugin:` prefix is reserved for them: a user or
-project skill folder named `plugin:…` is listed with a problem and never read.
-A plugin's skills are offered while one of its tags is enabled (`/plugin`); a
-plugin that has skills but no tools offers them always.
-
-`development-workflow` covers plans, approval and task tracking.
-`agentic-usage` covers delegation, shared conversations and branch worktrees
-in the main session. A tag filter that hides `skill` also hides its catalog.
-When available, the tool lists enabled skills in the system prompt under
-`### Skills`. The `skills` setting controls that selection.
-
-| `skills` | Enabled skills |
-|---|---|
-| not set | the built-in skills, including your or the project's copy of the same name, and the skills of enabled plugins |
-| `"none"` or `[]` | none: no skill tool, no catalog |
-| `["a", "b"]` | exactly these names, from any layer; a plugin skill is named `plugin:<name>` |
-
-The main session reads `[llm.<provider>].skills`, then `[app].skills`. An
-agent reads `skills` from its file, then its provider profile. It ignores
-`[app].skills`. The `/skill` command loads any discovered skill, including project
-skills that are not in the catalog.
-
-The model loads one with `skill(action="load", name=...)`; the instructions
-come back as the tool result, so the conversation's earlier messages (and the
-provider's KV cache) are unchanged. Several skills can be active; other files
-in a skill's directory are read on demand with `skill(action="read")`.
-A skill directory or `SKILL.md` that links outside its skills directory is
-listed but never read or loaded; copy the skill instead of symlinking it.
-A loaded skill stays active until it is unloaded: a summary carries its text as it
-was loaded. A skill that would leave no room for a prompt is not loaded, and the
-chat says why.
-
-### Logging
-
-- Errors are always captured to `.ayder/log/errors.log`, even when
-  `logging_level` is `NONE`. Set `file_enabled = false` under `[logging]` to
-  turn off all file logging including errors.
-- Unhandled exceptions, SIGTERM and SIGINT are captured to
-  `.ayder/log/errors.log`. Records in flight are lost on `SIGKILL` (`kill -9`),
-  which no process can intercept.
-- Narrative logs go to `.ayder/log/ayder.log` when a level is set.
-- Beside `file_path`, the TUI writes `stderr.log` (anything that writes to the
-  terminal's stdout or stderr while the UI runs, and a crash traceback) so it
-  cannot draw over the screen, and each stdio MCP server writes its stderr to
-  `mcp-<server>.log`.
-- `--trace` writes structured events to `.ayder/log/trace.jsonl`. It is not a
-  log level.
-- `--log-channel llm,tool` limits console and narrative output to those
-  subsystems. It never filters the error log.
-- TUI `/logging` changes are session-only and do not modify `config.toml`.
-- CLI `--verbose` enables stdout logging for that run; it does not narrow
-  channels.
-
-### Keyboard Shortcuts
-
-ayder runs full-screen. When you quit, the terminal is restored and the session
-is saved; continue it later with `ayder --resume <id>`.
-
-| Shortcut | Action |
-| -------- | ------ |
-| `Ctrl+Q` | Quit |
-| `Ctrl+X` | Cancel current operation |
-| `Ctrl+C` | Copy selected text; cancel the current operation when nothing is selected |
-| `Ctrl+L` | Redraw the screen; `/clear` starts the conversation over |
-| `Ctrl+O` | Expand or collapse every tool and agent item in the chat |
-| `Ctrl+T` | Show the full reasoning in every thinking box, or the last few lines |
-| `Ctrl+G` | Expand or collapse every agent item |
-| Drag | Select text in the chat, including assistant replies; `Ctrl+C` copies it through OSC 52, which needs the terminal's clipboard access (Terminal.app has none) |
-| `Esc` | Clear the selection; cancel a summary, or a turn that still waits for the model's limits, so its prompt is never sent |
-| `Shift` + drag | The terminal's own selection (Option in iTerm2 and Terminal.app) |
-| `Ctrl+P` | Command palette; **Theme** switches the colour scheme for this session |
-| `PageUp` / `PageDown` | Scroll chat view |
-| `Tab` | Auto-complete slash commands |
-
-### Colour Scheme
-
-The TUI's colours, including the syntax colours of code blocks in replies, come from a
-Textual theme. Set it in `~/.ayder/config.toml`:
-
-```toml
-[ui]
-theme = "ayder"     # layout: ayder (default), ayder-dark, ayder-light or claude
-palette = "auto"    # colour scheme of the ayder layout
-```
-
-- `auto`, the default, keeps your terminal's own colours; code uses its ANSI palette.
-- Any Textual theme (`monokai`, `dracula`, `nord`, `gruvbox`, `tokyo-night`,
-  `catppuccin-mocha`, `solarized-light`, …) paints its own colours, code included,
-  and its own background.
-- `Ctrl+P` → **Theme** lists every theme and switches for the current session only.
-- An unknown name falls back to the layout's own palette and says so in the chat.
-- The `claude` layout keeps its fixed colours and ignores `palette`.
-
-## Efficiency & Optimization
-
-ayder-cli is optimized for both large and small (local) LLMs:
-
-- **Dynamic Tool Loading** — `tool_tags` defaults to `core` and `metadata`. Set additional built-in tags in config. `/plugin` controls installed plugins. The main session always has `agent` and `create_agent`.
-- **Tiered Prompts**: Use `prompt = "MINIMAL"` in config for smaller models (7B-14B) to strip complex reasoning frameworks and improve follow-through.
-- **Stable prompt prefix**: Between two summaries each request only adds to the one before, so a local server can reuse its prompt cache. See [Context Management](#context-management).
-- **Tool System Prompts**: Tool-specific prompt blocks (e.g., DBS instructions) are only injected when their tag is enabled, keeping the system prompt lean.
-
-## Operational Modes
-
-### Default Mode
-
-The standard mode for general coding and chat. Uses the system prompt.
-
-```
-> create a fibonacci function
-```
-
-Available tools: file read/write, shell commands, search, context, notes, tasks.
-
-### Planning Mode (`/plan`)
-
-Activated with `/plan`. The AI breaks down requirements into tasks stored in `.ayder/tasks/`.
-
-```
-> /plan add user authentication to the app
-```
-
-### Task Mode (`/implement`)
-
-Activated with `/implement`. The AI implements tasks from the task list.
-
-```
-> /implement        # Interactive task picker
-> /implement 1      # Implement TASK-001 directly
-```
-
-### Task Management
-
-ayder-cli includes a built-in task system:
-
-1. **Plan** (`/plan`) -- Break down requirements into tasks
-2. **Implement** (`/implement`) -- Work through tasks one by one
-3. **Archive** (`/archive-completed-tasks`) -- Move done tasks to archive
-
-Tasks are stored as markdown files in `.ayder/tasks/` using slug-based filenames (e.g., `TASK-001-add-auth-middleware.md`).
-
-The `task` tool holds a lock on `.ayder/tasks/.lock` while it creates or edits a task, so two ayder sessions, or a session and an agent, editing the same task do not overwrite each other. Do not delete that file while ayder is running. On Windows the lock is not available, and only edits within one ayder process are serialized.
-
-The `task` tool resolves identifiers (a path, filename, ID or slug) only to files inside `.ayder/tasks/`. An identifier that points elsewhere, including through a symlink, is not resolved. If `.ayder/tasks/`, `.ayder/context/` or `.ayder/notes/` itself resolves outside the project, those tools return a security error. An ID (`7`, `007`, `TASK-007`) matches only that task. A slug must match one task (an exact slug wins); if several match, the tool lists them and asks for the ID. `section` names a `##` heading; the `#` title is never a section.
-
-```
-> /tasks            # Interactive task browser
-> /task-edit 1      # Open TASK-001 in the in-app editor
-> /implement 1      # Implement TASK-001
-```
-
-### Pluggable Tool Architecture
-
-Adding a new tool is as simple as:
-
-1. **Create a definition file**: `src/ayder_cli/tools/builtins/mytool_definitions.py`
-2. **Implement the tool function**: Add your logic in a corresponding `.py` file
-3. **Done!** Auto-discovery registers the tool automatically
-
-The tool system:
-- Discovers all `*_definitions.py` files automatically
-- Validates for duplicate names and required tools
-- Registers tools with the LLM via OpenAI-compatible schemas
-- Supports tag-based filtering for dynamic enable/disable
-- Injects tool-specific system prompts when enabled
-
-**Built-in tools (13):**
-
-| Category | Tools |
-|----------|-------|
-| **Filesystem** | `file_explorer`, `read_file`, `file_editor` |
-| **Search** | `search_codebase`, `get_project_structure` |
-| **Shell** | `bash` |
-| **Context** | `context` (save / load / list / stats / clear session context slots) |
-| **Notes** | `note` (create / read / update / list / delete) |
-| **Background Processes** | `background_process` (start / logs / stop / list / info) |
-| **Tasks** | `task` (create / list / show / status / update_status / update / update_dependencies) |
-| **Skills** | `skill` (list / load / read / unload) |
-| **Environment** | `manage_environment_vars` |
-| **Web** | `fetch_web` |
-
-By default, `fetch_web` uses the Chrome profile via `curl_cffi` and accepts `impersonate=none` to opt out.
-HTML is returned as text by default, with `parse=false` for the raw body and `links=true` to include link URLs.
-Cookies: `cookies=private` (the default) keeps a cookie jar per agent, `cookies=session` shares one jar between the main agent and its sub-agents, and `cookies=none` sends no stored cookies and keeps none.
-A body over `max_content_chars` (or over the 65,535-character result limit) is saved to the session's scratch directory instead of being cut: the result gives the file and its size. `save_to` writes any body to a file there (relative to the agent's own scratch directory, or an absolute path inside the session's), with `overwrite` and `preview_chars`. Extracted text is saved as UTF-8 and other bodies as their bytes. `timeout_seconds` defaults to 60, and results show the elapsed time.
-Pages rendered by JavaScript require a browser MCP server.
-
-The main session also registers the two [agent tools](#multi-agent-system).
-
-**Plugin tools** — `python_editor`, `dbs_tool`, virtualenv tools, and MCP integrations ship as optional plugins in the [ayder/ayder-plugins](https://github.com/ayder/ayder-plugins) repo (see [Plugins](#plugins)). Once installed they are auto-discovered exactly like built-ins.
-
-## Multi-Agent System
-
-Every main session can define a role with `create_agent` and delegate work
-with `agent`, even in an empty project. In the TUI, `/agent` opens the picker
-and `/agent reviewer Check the latest diff` starts a run if `reviewer` exists.
-
-```sh
-ayder agent list
-ayder agent import             # legacy definitions into ~/.ayder/agents/
-ayder agent import --project   # into this project's .ayder/agents/
-```
-
-[Dynamic Agents](docs/README_AGENTS.md) covers role files, permissions,
-result collection and worktrees. The [optional workflow example](docs/README_AGENTS.md#optional-workflow-example)
-shows how to combine nine roles with your own provider profiles.
-
-## MCP servers
-
-MCP support is built in and installed with Ayder. Add `.ayder/mcp.json` in your
-project root, then start Ayder:
-
-```json
-{
-  "mcpServers": {
-    "local-tools": {
-      "command": "python",
-      "args": ["server.py"],
-      "env": {"EXAMPLE_SETTING": "value"},
-      "parallel": false
-    },
-    "remote-tools": {
-      "url": "http://localhost:8000/mcp"
-    }
-  }
-}
-```
-
-Local servers use stdio and run from the project root; remote servers use
-Streamable HTTP. Their tools automatically join the standard `core` toolset in
-the CLI, TUI, and delegated agents. No plugin installation or `/plugin` toggle
-is needed. Tool calls retain the usual permissions: `x` for stdio servers and
-`http` for HTTP servers. Configure only servers you intend Ayder to connect to:
-local server commands start during runtime initialization to discover tools.
-
-Calls to MCP tools in one response run at the same time by default. Set
-`"parallel": false` on a server to run its calls one at a time, in the order the
-model sent them. Do this for servers that write local files, so a read sent in
-the same response cannot see the file before the write. `"parallel": true` runs
-all of a server's tools concurrently, whatever the server declares. Without the
-key, the server's own tool annotations decide: a tool marked `readOnlyHint`
-runs concurrently, and one marked `readOnlyHint: false` or `destructiveHint`
-runs alone. MCP calls always wait for built-in tools that change things
-(`file_editor`, `bash`, ...) sent before them.
-
-Tools keep their server-provided names unless they conflict with an existing
-tool; conflicting names receive a `server__` prefix (and a numeric suffix if
-needed). Unreachable servers are skipped so other tools remain available.
-Connections are shared by agents in the same project and closed on process
-exit. Restart Ayder after changing `mcp.json`.
-
-Existing `mcp-tool` plugin installations are automatically skipped in favor of
-built-in support; your existing `.ayder/mcp.json` continues to work. The legacy
-`ayder-cli[mcp]` installation extra is still accepted.
-
-## Plugins
-
-Official plugins (venv-tools, python-tools, zendriver-tools) are maintained in the **[ayder/ayder-plugins](https://github.com/ayder/ayder-plugins)** repository. Install one by its name:
-
-```bash
-ayder plugin install venv-tools
-ayder plugin install python-tools
-ayder plugin install zendriver-tools@<branch>     # at a branch, tag or commit
-ayder plugin install zendriver-tools@v1.2.0       # a release: tag zendriver-tools-v1.2.0
-```
-
-Manage installed plugins with the other `ayder plugin` verbs (`ayder plugin -h`
-lists them):
-
-```bash
-ayder plugin list                  # installed plugins, global and project
-ayder plugin update [<name>]       # re-install from the recorded source (all when no name)
-ayder plugin uninstall <name>
-ayder plugin disable <name>        # keep it installed but don't load it (from the next start)
-ayder plugin enable <name>
-ayder plugin install <source> --project   # into this project's .ayder/plugins/
-```
-
-ayder's own options go before `plugin`: `ayder -c x.toml plugin list`. After the
-verb, only that verb's options are accepted.
-
-The old commands `install-plugin`, `uninstall-plugin`, `update-plugin` and
-`list-plugins` still work in 2.5.x and print the new form; they are removed in 2.6.0.
-
-How sources, refs and tags are resolved, and the naming rules a plugin repository should follow, are in [docs/PLUGIN_GITHUB_SOURCES.md](docs/PLUGIN_GITHUB_SOURCES.md).
-
-A name that is also a folder in the current directory installs that local folder; write `./name` or a path to be explicit.
-
-Plugins can also be hosted in any public GitHub repository — point `ayder plugin install` at any repo or subdirectory containing a `plugin.toml`, or at a `/tree/<branch-or-tag>/<path>` URL to install from that branch or tag:
-
-```bash
-ayder plugin install https://github.com/<owner>/<repo>/tree/<ref>/<plugin-dir>
-```
-
-An install copies the plugin's folder without links, its top-level `tests/`, `.git/`, `.venv/` and Python or tool caches; a GitHub install downloads one archive of the commit. A plugin holds no links (see [docs/PLUGIN_GITHUB_SOURCES.md](docs/PLUGIN_GITHUB_SOURCES.md)).
-
-When the TUI starts, ayder checks in the background whether any installed
-plugin has a higher `version` at the source it was installed from (a local
-folder, or on GitHub the branch, tag or commit its `/tree/<ref>/` URL names,
-else the default branch), and shows one message
-naming them with the `ayder plugin update` command to run. Nothing is updated
-automatically. A GitHub source is checked at most once a day; the result is
-kept in `~/.ayder/plugins/update-check.json`. When the check cannot reach a
-source, it says nothing.
-
-`ayder plugin install` installs a plugin's `[dependencies]` into ayder's
-environment, but `uv tool install` does not record them, so reinstalling or
-upgrading ayder drops them. When ayder starts, it checks each loaded plugin's
-declared dependencies and names any that are missing or outside their version
-range: in the TUI as one message, and in a one-shot run on stderr. For each
-plugin it gives the fixes: the command that reinstalls it from the source it
-was installed from (`ayder plugin install <source> --force`, with `--project`
-and the folder to run it in for a project plugin), or `--with "<requirement>"`
-on your `uv tool install` command so they survive reinstalls. Nothing is
-installed automatically.
-
-An installed plugin's tools are enabled at startup. `/plugin <tag>` switches a
-plugin's capability tag off and on for the session (`/plugin` alone opens a
-picker); the system prompt is rebuilt, so the plugin's tool prompts and skills
-follow the switch, and switching a plugin off unloads its active skills.
-Project plugins in `<project>/.ayder/plugins/` behave the same way.
-
-A plugin can ship skills that teach the model its tools: each
-`skills/<name>/SKILL.md` in the plugin folder becomes the skill
-`plugin:<name>` (see [Skills](#skills)); `plugin.toml` declares nothing for
-them. A plugin with a `skills/` folder may omit `[tools]` and ship skills only.
-Two plugins may not ship a skill of the same name: the plugin loaded later
-(global plugins before project plugins, each in folder-name order) is not
-loaded, and a warning names both.
+Reading tools run without asking. Every other tool call needs your confirmation, unless a
+[permission flag](docs/USAGE.md#tool-permissions--r-w-x--http) approves its category. File
+tools are limited to your project, the session's scratch directory and the directories you
+add. You may also prefer to run ayder-cli in a container for additional security.
+
+## Documentation
+
+Online: [github.com/ayder/ayder-cli/tree/main/docs](https://github.com/ayder/ayder-cli/tree/main/docs)
+
+| Page | What is in it |
+|------|---------------|
+| [Providers](docs/PROVIDERS.md) | Supported providers and extras; setup of Ollama, cloud providers, Alibaba Cloud (Qwen) and evren; `/model` |
+| [Configuration](docs/CONFIGURATION.md) | The config wizard, profiles, every setting, reasoning effort, logging, colours |
+| [Usage](docs/USAGE.md) | Command line, exit codes, permissions, slash commands, shortcuts, tasks |
+| [Context management](docs/CONTEXT_MANAGEMENT.md) | How long conversations are summarized, and your own limits |
+| [Tools](docs/TOOLS.md) | The built-in tools, their sandbox, `fetch_web`, adding a tool |
+| [Agents](docs/README_AGENTS.md) | Agent files, delegation, worktrees, and an [example with nine roles](docs/README_AGENTS.md#optional-workflow-example) |
+| [Skills](docs/SKILLS.md) | Instructions the model loads on demand |
+| [MCP servers](docs/MCP.md) | Connecting tools over the Model Context Protocol |
+| [Plugins](docs/PLUGINS.md) | Installing, updating and writing plugins |
+| [Ollama guide](docs/README_OLLAMA.md) | Tool-call compatibility of Ollama models |
 
 ## License
 

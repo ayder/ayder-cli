@@ -40,7 +40,7 @@ from ayder_cli.core.tool_results import truncate_tool_result
 from ayder_cli.core.result import SuppliedSummary, ToolResultText, ToolSuccess
 from ayder_cli.core.skills import loaded_text, unloaded_names
 from ayder_cli.log import emit_event, get_logger
-from ayder_cli.providers.base import _FunctionCall, _ToolCall, closing
+from ayder_cli.providers.base import _FunctionCall, _ToolCall, closing, describe_llm_error
 from ayder_cli.providers.facts_session import FactsSession, ModelSwitched
 from ayder_cli.providers.retry import retry_notice
 from ayder_cli.tools.builtins.context import snapshot_conversation_for_clear
@@ -149,7 +149,7 @@ def _failure_message(stage: str, exc: BaseException) -> str:
     An empty description reads as the exception's class name, so a bare
     ``CancelledError`` is not shown as ``Error: ``.
     """
-    description = _describe_llm_error(exc) if stage == "llm" else str(exc)
+    description = describe_llm_error(exc) if stage == "llm" else str(exc)
     return _STAGE_PREFIX[stage] + (description or type(exc).__name__)
 
 
@@ -2019,27 +2019,6 @@ def _unwrap_exec_result(exec_result) -> str:
     return str(exec_result)
 
 
-_ERROR_BODY_CHARS = 2000
-
-
-def _describe_llm_error(exc: BaseException) -> str:
-    """str(exc), plus the API error body when the SDK's message is only the status.
-
-    openai 3.x builds "Error code: <status>" and appends only a body's
-    error.message; a body of another shape (Gemini's OpenAI-compat endpoint
-    sends a JSON list) is kept on exc.body and never shown.
-    """
-    text = str(exc)
-    status = getattr(exc, "status_code", None)
-    body = getattr(exc, "body", None)
-    if status is None or body is None or body == "" or text.strip() != f"Error code: {status}":
-        return text
-    detail = body if isinstance(body, str) else json.dumps(body, ensure_ascii=False, default=str)
-    if len(detail) > _ERROR_BODY_CHARS:
-        detail = f"{detail[:_ERROR_BODY_CHARS]}... ({len(detail) - _ERROR_BODY_CHARS} more chars)"
-    return f"{text} - {detail}"
-
-
 class _UiKeys:
     """The keys a chat's tool items are shown under, unique in the session (R9c).
 
@@ -2080,7 +2059,7 @@ class _ToolCallAssembler:
     padded to reach a later index takes the id and name of the first delta that fills it. A slot no
     delta fills is absent. Arguments accumulate in a parts list, joined once per call.
 
-    A fragment with no key at all (no index, id or name; GLM and Qwen drop the index) continues the
+    A fragment with no key at all (no index, id or name; GLM drops the index) continues the
     most recent call only while every earlier call is sealed, that is, its arguments are non-empty
     text that decodes to a JSON object. A call is judged once, when the next call opens, so a long
     argument stream is never decoded per fragment. Any other fragment is refused (R9b, D6): it joins
