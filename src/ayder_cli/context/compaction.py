@@ -352,7 +352,8 @@ class Compactor:
         ):
             return self._left_whole(run, cause, ceiling)
         if fits:
-            status, note = self._noted(run, now, units, summary, now.covered)
+            refused = isinstance(cause, ContextOverflow)
+            status, note = self._noted(run, now, units, summary, now.covered, refused=refused)
             if status is not Status.FAILED:
                 return status, note
         # The next request may be fine all the same, if only the room for a reply was missing.
@@ -411,13 +412,13 @@ class Compactor:
 
     def _noted(
         self, run: _Run, now: Snapshot, units: list[Unit], before: str, quoted: int, *,
-        shorter: bool = False,
+        shorter: bool = False, refused: bool = False,
     ) -> Ended:
         """Put ``before`` and a note about the last of ``units`` in the place of all messages up to
         there. ``before`` is the summary there is, with the messages before ``quoted`` word for
         word. FAILED, with the shortest note, where not even that leaves room for a prompt.
         STOPPED, with everything as it is, where no note can say what they are."""
-        note, notes = "", self._notes(now, units)
+        note, notes = "", self._notes(now, units, refused)
         if not notes:
             what = f"some messages, {self._taken(now, units[-1])}"
             reason = f"{_NOTE.format(what)}; no note can say what they are"
@@ -577,10 +578,11 @@ class Compactor:
             f"in the {context}"
         )
 
-    def _notes(self, now: Snapshot, units: list[Unit]) -> list[str]:
+    def _notes(self, now: Snapshot, units: list[Unit], refused: bool = False) -> list[str]:
         """What can stand for the last of ``units``, and for a closed request before it, from the
         fullest to the shortest. None of it where the calls or the content of these are not what
-        a message has."""
+        a message has. Where the server ``refused`` a summary request that fits by the figures,
+        they say nothing about the room there was for one."""
         budget = self.budget
         start, end = units[-1]
         raw = dict(now.read(units[0].start))
@@ -591,7 +593,7 @@ class Compactor:
         size = self._taken(now, units[-1])
         left = budget.left([*now.view(end), _INSTRUCTION])
         room = ""
-        if left is not None:
+        if left is not None and not (refused and left > 0):
             free = f"~{max(0, floor(left)):,} of {budget.ceiling:,} tokens"
             room = f", with {free} left for a summary"
         full, short = described

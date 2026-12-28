@@ -229,3 +229,28 @@ async def test_omlx_refused_prompt_leaves_the_view(monkeypatch):
         SYSTEM, {"role": "user", "content": "A short question?"}]
     assert len(server.chats) == 2
     await loop.facts.aclose()
+
+
+@pytest.mark.asyncio
+async def test_a_refused_summary_shows_no_room_for_it(monkeypatch):
+    """Baseline regression: the server refuses the summary request too, and the line about the
+    messages that a note replaces says that ~252,000 of 262,144 tokens were left for a summary."""
+    loop, server = await _omlx_loop(
+        monkeypatch, EARLIER[:2], _streamed("ready", 9400), status(400, OMLX_EXCEEDED),
+        status(400, OMLX_EXCEEDED), _streamed("done", 20),
+    )
+    await asyncio.wait_for(loop.run(), TURN_TIMEOUT)
+    loop.conversation.ask(PROMPT["content"])
+    await asyncio.wait_for(loop.run(), TURN_TIMEOUT)
+
+    assert loop.outcome.stage == "context_overflow"
+    note = loop.conversation.snapshot.checkpoint.text
+    for text in (loop.outcome.message, note):
+        assert "ot summarized, for its length: " in text and "characters, ~9," in text
+        assert "262,144" not in text and "left for a summary" not in text
+
+    loop.conversation.ask("A short question?")
+    await asyncio.wait_for(loop.run(), TURN_TIMEOUT)
+    assert loop.outcome == TurnOutcome("completed")
+    assert "ot summarized, for its length: " in json.dumps(server.chats[-1]["messages"])
+    await loop.facts.aclose()
