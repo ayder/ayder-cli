@@ -22,6 +22,7 @@ from ayder_cli.providers.base import (
     NormalizedStreamChunk,
     PreparedDriver,
     describe_llm_error,
+    field_at,
     prepared_provider,
     provider_limits,
     provider_request_chars,
@@ -157,6 +158,12 @@ _RETRYABLE_NAMES: frozenset[tuple[str, str]] = frozenset({
 })
 
 
+# The types of Anthropic's 429, 500, 504 and 529, which are retried by their class above.
+_ANTHROPIC_TRANSIENT_TYPES: frozenset[str] = frozenset({
+    "rate_limit_error", "api_error", "timeout_error", "overloaded_error",
+})
+
+
 def _match_name(exc: BaseException, extra: Iterable[str]) -> bool:
     """Return True if exc's class (or any ancestor) matches a retryable entry."""
     extra_set = set(extra)
@@ -196,6 +203,14 @@ def classify_error(
     if (
         type(exc).__module__.split(".", 1)[0] in ("openai", "anthropic")
         and getattr(exc, "status_code", None) in (408, 409)
+    ):
+        return RetryVerdict.RETRYABLE
+    # An error event in an open Anthropic stream has the stream's status, 200, and the SDK's
+    # bare status class: only the type in its body tells what it is.
+    if (
+        type(exc).__module__.split(".", 1)[0] == "anthropic"
+        and getattr(exc, "status_code", None) == 200
+        and field_at(exc, "body", "error", "type") in _ANTHROPIC_TRANSIENT_TYPES
     ):
         return RetryVerdict.RETRYABLE
     # google-genai raises one ClientError class for every 4xx; only 429 is transient.
