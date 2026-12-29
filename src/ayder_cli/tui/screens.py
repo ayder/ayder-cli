@@ -13,6 +13,7 @@ from rich.text import Text
 from ayder_cli.providers.evren import EvrenTerms
 from ayder_cli.tui.keybindings import get_keybindings_by_category
 from ayder_cli.tui.types import ConfirmResult
+from ayder_cli.tui.widgets import TextBlock
 from ayder_cli.log import get_logger
 
 logger = get_logger("ui")
@@ -106,10 +107,10 @@ class CLIConfirmScreen(AnswerOnceScreen[ConfirmResult | None]):
             if self.diff_content:
                 diff_text = self._render_diff()
                 with VerticalScroll(classes="diff-container", id="diff-scroll"):
-                    yield Static(diff_text, id="diff-content")
+                    yield TextBlock(diff_text, id="diff-content")
 
             list_content = self._render_list()
-            yield Static(list_content, id="option-list", classes="option-list")
+            yield TextBlock(list_content, id="option-list", classes="option-list")
 
             yield Input(placeholder="Type your instructions...", id="instruction-input")
 
@@ -258,7 +259,7 @@ class CLIPermissionScreen(AnswerOnceScreen[set | None]):
             yield Label(
                 "Toggle which tool categories are auto-approved", classes="description"
             )
-            yield Static(self._render_list(), id="perm-list", classes="option-list")
+            yield TextBlock(self._render_list(), id="perm-list", classes="option-list")
             yield Label(
                 "↑↓ navigate, Space/Enter toggle, Esc apply & close", classes="hint"
             )
@@ -371,7 +372,7 @@ class CLISelectScreen(AnswerOnceScreen[str | None]):
 
             # Build the list display
             list_content = self._render_list()
-            yield Static(list_content, id="select-list", classes="select-list")
+            yield TextBlock(list_content, id="select-list", classes="select-list")
 
             yield Label(
                 "↑↓ to navigate, Enter to select, Esc to cancel", classes="hint"
@@ -476,7 +477,7 @@ class CLIMultiSelectScreen(AnswerOnceScreen[set[str] | None]):
             if self.description:
                 yield Label(self.description, classes="description", markup=False)
             list_content = self._render_list()
-            yield Static(list_content, id="select-list", classes="select-list")
+            yield TextBlock(list_content, id="select-list", classes="select-list")
             yield Label(
                 "↑↓ navigate, Space to toggle, Enter to confirm, Esc to cancel",
                 classes="hint",
@@ -670,7 +671,7 @@ class AgentListScreen(AnswerOnceScreen[str | None]):
                 markup=False,
             )
             with VerticalScroll(classes="select-list"):
-                yield Static(self._render_list(), id="agent-list")
+                yield TextBlock(self._render_list(), id="agent-list")
             yield Label(
                 "↑↓ select, PgUp/PgDn scroll details, Enter to fill /agent <name>, Esc cancel",
                 classes="hint",

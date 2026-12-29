@@ -376,7 +376,7 @@ async def test_items_mount_in_order_and_a_chunk_after_an_item_starts_a_new_reply
 
         kinds = [type(w).__name__ for w in chat.children if w.id != "banner-spacer"]
         assert kinds[-6:] == [
-            "Static", "ThinkingItem", "AssistantReply", "ToolBox", "AssistantReply", "AgentBox",
+            "TextBlock", "ThinkingItem", "AssistantReply", "ToolBox", "AssistantReply", "AgentBox",
         ]
         first, second = chat.query(AssistantReply)
         assert "first chunk more of the first" in first.source
