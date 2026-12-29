@@ -135,15 +135,6 @@ def _add_common_args(parser: argparse.ArgumentParser) -> None:
     parser.add_argument("--version", action="version", version=get_app_version())
 
 
-# The verbs of `ayder plugin`, and the old top-level commands that name them.
-_OLD_PLUGIN_COMMANDS = {
-    "install-plugin": "install",
-    "uninstall-plugin": "uninstall",
-    "update-plugin": "update",
-    "list-plugins": "list",
-}
-
-
 _HELP_EPILOG = "Agents: `ayder agent -h`. Plugins: `ayder plugin -h` (install, uninstall, update, list, disable, enable)"
 
 
@@ -196,8 +187,7 @@ def create_parser() -> argparse.ArgumentParser:
         prog="ayder", description="AI-powered CLI assistant", epilog=_HELP_EPILOG
     )
 
-    # The metavar keeps the old commands out of usage lines and help.
-    subparsers = parser.add_subparsers(dest="subcommand", metavar="{agent,plugin}")
+    subparsers = parser.add_subparsers(dest="subcommand")
 
     agents = subparsers.add_parser("agent", help="Manage agent files")
     agent_verbs = agents.add_subparsers(dest="agent_verb", required=True)
@@ -224,14 +214,6 @@ def create_parser() -> argparse.ArgumentParser:
         if add_args is not None:
             add_args(verb_parser)
 
-    # The old top-level commands, deprecated until 2.6.0: same arguments as
-    # their verbs, and no help= so the command list doesn't show them.
-    for old, verb in _OLD_PLUGIN_COMMANDS.items():
-        _, add_args = _PLUGIN_VERBS[verb]
-        old_parser = subparsers.add_parser(old)
-        if add_args is not None:
-            add_args(old_parser)
-
     _add_common_args(parser)
 
     return parser
@@ -256,12 +238,12 @@ def _is_subcommand(argv: list[str]) -> bool:
     """Whether *argv*'s command, read after any options, is a management command.
 
     Each candidate word is checked with the arguments up to it only: the words
-    after the command are the command's own (`install-plugin src --f` is
-    install's --force, not ayder's --file).
+    after the command are the command's own (`plugin install src --f`
+    is install's --force, not ayder's --file).
     """
     parser = _create_detection_parser()
     for i, word in enumerate(argv):
-        if word not in ("agent", "plugin") and word not in _OLD_PLUGIN_COMMANDS:
+        if word not in ("agent", "plugin"):
             continue
         try:
             known, _ = parser.parse_known_args(argv[: i + 1])
@@ -349,16 +331,7 @@ def main():
         parser = create_parser()
         args = parser.parse_args()
         args.command = None
-        plugin_verb = (
-            args.verb if args.subcommand == "plugin"
-            else _OLD_PLUGIN_COMMANDS.get(args.subcommand)
-        )
-        if args.subcommand in _OLD_PLUGIN_COMMANDS:
-            print(
-                f"{args.subcommand} is now `ayder plugin {plugin_verb}`; "
-                "the old form goes in 2.6.0",
-                file=sys.stderr,
-            )
+        plugin_verb = args.verb if args.subcommand == "plugin" else None
     else:
         # Build the parser without subparsers so a free-form `ayder -w "do X"`
         # command string is accepted as a plain positional.
@@ -421,7 +394,7 @@ def main():
         _run_implement_all_cli,
     )
 
-    # Handle `ayder plugin <verb>` and the old plugin commands
+    # Handle `ayder plugin <verb>`
     if plugin_verb == "install":
         from ayder_cli.tools.plugin_manager import (
             install_plugin,
