@@ -24,9 +24,6 @@ ayder plugin install <source> --project   # into this project's .ayder/plugins/
 ayder's own options go before `plugin`: `ayder -c x.toml plugin list`. After the
 verb, only that verb's options are accepted.
 
-The old commands `install-plugin`, `uninstall-plugin`, `update-plugin` and
-`list-plugins` still work in 2.5.x and print the new form; they are removed in 2.6.0.
-
 How sources, refs and tags are resolved, and the naming rules a plugin repository should follow, are in [PLUGIN_GITHUB_SOURCES.md](PLUGIN_GITHUB_SOURCES.md).
 
 A name that is also a folder in the current directory installs that local folder; write `./name` or a path to be explicit.

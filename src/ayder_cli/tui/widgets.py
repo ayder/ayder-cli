@@ -19,6 +19,7 @@ from textual.highlight import (
 )
 from textual.message import Message
 from textual.reactive import reactive
+from textual.selection import Selection
 from textual.widgets import Static, Label, TextArea
 from textual.widgets.markdown import Markdown, MarkdownFence
 from textual.worker import Worker, WorkerState
@@ -211,7 +212,24 @@ def _tail_rows(text: str, width: int, rows: int) -> list[Content]:
     return Content(window).wrap(width, overflow="fold")[-rows:]
 
 
-class _InChatItem(Static):
+class TextBlock(Static):
+    """A Static for a text that may end with a line break.
+
+    Such a text has an empty last row on the screen. Textual 8.2.8 does not count it when it
+    copies (Textualize/textual#6708): a selection that starts there raises an IndexError, which
+    ends the app, and one that ends there loses most of the line above.
+    """
+
+    def get_selection(self, selection: Selection) -> tuple[str, str] | None:
+        lines = len(str(self.visual).splitlines())
+        if selection.start is not None and selection.start.y >= lines:
+            return None
+        if selection.end is not None and selection.end.y >= lines:
+            selection = Selection(selection.start, None)
+        return super().get_selection(selection)
+
+
+class _InChatItem(TextBlock):
     """An item in the chat: a Static whose Content is rebuilt from its state.
 
     Content, not a Rich renderable, so the mouse can select its text. Live items
@@ -564,7 +582,7 @@ class ChatView(VerticalScroll):
             self._message_widgets.append(reply)
             self.mount(reply)
         else:
-            msg_widget = Static(
+            msg_widget = TextBlock(
                 self._create_text(content, msg_type), classes=f"message {msg_type.value}"
             )
             self._message_widgets.append(msg_widget)

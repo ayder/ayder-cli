@@ -59,6 +59,7 @@ from ayder_cli.tui.widgets import (
     ActivityBar,
     CLIInputBar,
     StatusBar,
+    TextBlock,
     _SubmitTextArea,
 )
 from ayder_cli.tui.commands import (
@@ -755,7 +756,7 @@ class AyderApp(App):
         banner = create_tui_banner(self.model)
         self._banner_spacer = Static("", id="banner-spacer")
         chat_view.mount(self._banner_spacer)
-        chat_view.mount(Static(banner, classes="banner-content"))
+        chat_view.mount(TextBlock(banner, classes="banner-content"))
 
         if self._palette_notice:
             chat_view.add_system_message(self._palette_notice)

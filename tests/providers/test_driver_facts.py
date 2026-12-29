@@ -992,6 +992,17 @@ GOOGLE_REPLIES = [
           stream=[_candidate(finish="MAX_TOKENS", usage=_google_tokens(100, 164, thoughts=64))],
           whole=_candidate(finish="MAX_TOKENS", usage=_google_tokens(100, 164, thoughts=64)),
           old_stream=({"total_tokens": 164},), old_chat={"total_tokens": 164}),
+    # Gemma 4 sends its thinking unasked.
+    Reply("marked-thought", CONSTRUCTED, Usage(120, 28, 20, None, Stop.TOOL_CALLS),
+          text="Bakıyorum.", reasoning="Önce dosya.", calls=(READ,),
+          stream=[_candidate({"text": "Önce ", "thought": True}),
+                  _candidate({"text": "dosya.", "thought": True}, {"text": "Bakıyorum."}),
+                  _candidate(_google_call(*READ), finish="STOP",
+                             usage=_google_tokens(120, 148, 8, 20))],
+          whole=_candidate({"text": "Önce dosya.", "thought": True}, {"text": "Bakıyorum."},
+                           _google_call(*READ), finish="STOP",
+                           usage=_google_tokens(120, 148, 8, 20)),
+          old_stream=({"total_tokens": 148},), old_chat={"total_tokens": 148}),
     Reply("filtered", CONSTRUCTED, Usage(100, None, None, None, Stop.OTHER), text="ya",
           stream=[_candidate({"text": "ya"}),
                   _candidate(finish="SAFETY", usage=_google_tokens(100, 100))],
@@ -1049,7 +1060,8 @@ def _google_sent(server: ChatServer) -> list:
 @pytest.mark.parametrize("reply", GOOGLE_REPLIES, ids=lambda r: r.id)
 async def test_google_replies(monkeypatch, mode, wrapped, reply):
     """Baseline regression: the usage event without a candidate is dropped, no reply says why it
-    stopped, and a whole reply without content is an AttributeError."""
+    stopped, a whole reply without content is an AttributeError, and marked thinking is part of
+    the reply."""
     server = _google_server(monkeypatch, _google_reply(reply, mode))
     provider = make_provider("google", base_url=None)
 

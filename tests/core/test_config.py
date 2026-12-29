@@ -26,7 +26,7 @@ class TestDefaultValues:
         assert DEFAULTS["openai"]["api_key"] == "ollama"
         assert DEFAULTS["openai"]["model"] == "qwen3-coder:latest"
         assert DEFAULTS["anthropic"]["model"] == "claude-sonnet-5-5"
-        assert DEFAULTS["gemini"]["model"] == "gemini-3-flash"
+        assert DEFAULTS["gemini"]["model"] == "gemini-3.5-flash-lite"
         assert DEFAULTS["editor"] == "vim"
         assert DEFAULTS["verbose"] is False
         assert DEFAULTS["logging"]["file_enabled"] is True
@@ -164,7 +164,7 @@ class TestLoadConfigFirstRun:
         # Verify anthropic section values
         assert 'model = "claude-sonnet-5-5"' in content
         # Verify gemini section values
-        assert 'model = "gemini-3-flash"' in content
+        assert 'model = "gemini-3.5-flash-lite"' in content
         # Verify utility sections
         assert 'editor = "vim"' in content
         assert "verbose = false" in content

@@ -7,7 +7,7 @@ or any OpenAI-compatible API and provides an autonomous coding assistant with fi
 
 ## Why ayder-cli?
 
-Most AI coding assistants require cloud APIs, subscriptions, or heavy IDE plugins. ayder-cli takes a different approach:
+ayder-cli is a light, portable agent for your terminal. You choose the model, on your own machine or in the cloud, and it needs no IDE and no account of its own:
 
 - **Multi-provider** -- switch between Ollama, Anthropic Claude, Gemini, or any OpenAI-compatible API with a single `/provider` command. Each provider has its own config profile. See [Providers](docs/PROVIDERS.md).
 - **Fully local or cloud** -- run locally with Ollama, or connect to any cloud provider.

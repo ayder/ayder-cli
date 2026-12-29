@@ -22,6 +22,7 @@ from ayder_cli.providers.base import (
     NormalizedStreamChunk,
     PreparedDriver,
     describe_llm_error,
+    field_at,
     prepared_provider,
     provider_limits,
     provider_request_chars,
@@ -130,12 +131,17 @@ _RETRYABLE_NAMES: frozenset[tuple[str, str]] = frozenset({
     ("httpx", "ReadTimeout"),
     ("httpx", "RemoteProtocolError"),
     ("httpx", "TransportError"),
-    # httpx2 — openai 3.x and anthropic 2.x transport; raw errors can escape a stream
+    # httpx2 — openai 3.x, anthropic 2.x and google-genai transport; raw errors can
+    # escape a stream
     ("httpx2", "ConnectError"),
     ("httpx2", "ReadError"),
     ("httpx2", "ReadTimeout"),
     ("httpx2", "RemoteProtocolError"),
     ("httpx2", "TransportError"),
+    # aiohttp — google-genai's transport where it is installed. A refused or lost
+    # connection, and one that drops while the reply is read.
+    ("aiohttp", "ClientConnectionError"),
+    ("aiohttp", "ClientPayloadError"),
     # openai
     ("openai", "APIConnectionError"),
     ("openai", "APITimeoutError"),
@@ -154,6 +160,12 @@ _RETRYABLE_NAMES: frozenset[tuple[str, str]] = frozenset({
     # The committed=False gate above ensures we never retry after content
     # has been yielded to the chat loop.
     ("ollama", "ResponseError"),
+})
+
+
+# The types of Anthropic's 429, 500, 504 and 529, which are retried by their class above.
+_ANTHROPIC_TRANSIENT_TYPES: frozenset[str] = frozenset({
+    "rate_limit_error", "api_error", "timeout_error", "overloaded_error",
 })
 
 
@@ -196,6 +208,15 @@ def classify_error(
     if (
         type(exc).__module__.split(".", 1)[0] in ("openai", "anthropic")
         and getattr(exc, "status_code", None) in (408, 409)
+    ):
+        return RetryVerdict.RETRYABLE
+    # An error event in an open Anthropic stream has the stream's status, 200, and the SDK's
+    # bare status class: only the type in its body tells what it is.
+    if (
+        type(exc).__module__.split(".", 1)[0] == "anthropic"
+        and getattr(exc, "status_code", None) == 200
+        and isinstance(kind := field_at(exc, "body", "error", "type"), str)
+        and kind in _ANTHROPIC_TRANSIENT_TYPES
     ):
         return RetryVerdict.RETRYABLE
     # google-genai raises one ClientError class for every 4xx; only 429 is transient.

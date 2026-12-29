@@ -132,6 +132,15 @@ def anthropic_call(name: str, arguments: dict) -> httpx.Response:
     ))
 
 
+def anthropic_stream_error(kind: Any, shown: str = "") -> httpx.Response:
+    """A stream that opens, says ``shown`` and then ends with an error event of type ``kind``."""
+    start, block, delta, *_ = _ANTHROPIC_EVENTS
+    text = [block, {**delta, "delta": {"type": "text_delta", "text": shown}}] if shown else []
+    return httpx.Response(200, headers={"content-type": "text/event-stream"}, text=anthropic_sse(
+        start, *text, {"type": "error", "error": {"type": kind, "message": f"a {kind}"}},
+    ))
+
+
 def status(code: int, body: dict | None = None, headers: dict | None = None) -> httpx.Response:
     """An error response with a JSON body."""
     payload = body if body is not None else {"error": {"message": f"status {code}", "code": None}}

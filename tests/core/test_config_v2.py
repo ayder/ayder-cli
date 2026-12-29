@@ -1,5 +1,7 @@
 """Tests for v2 configuration parsing."""
 
+import tomllib
+
 import pytest
 
 from ayder_cli.core.config import Config, load_config, load_config_for_provider
@@ -243,6 +245,15 @@ def test_empty_agent_table_and_first_run(tmp_path, monkeypatch):
     assert "agents.reviewer" not in path.read_text()
     path.write_text(CONFIG + "[agents]\n")
     assert load_config().model == "L"
+
+
+def test_the_first_run_writes_a_gemini_model_that_exists(tmp_path, monkeypatch):
+    """Baseline regression: Google answered 404 for the model a new config named."""
+    path = tmp_path / "config.toml"
+    monkeypatch.setattr("ayder_cli.core.config.CONFIG_PATH", path)
+    monkeypatch.setattr("ayder_cli.core.config.CONFIG_DIR", tmp_path)
+    load_config()
+    assert tomllib.loads(path.read_text())["llm"]["gemini"]["model"] == "gemini-3.5-flash-lite"
 
 
 def test_agent_timeout_validation():

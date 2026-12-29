@@ -75,7 +75,7 @@ def _lookup_failures() -> tuple[type[Exception], ...]:
     return (APIError, *(getattr(module, name) for module, name in loaded if module))
 
 # Keywords a Gemini function declaration's ``parameters`` Schema accepts, in the
-# JSON-Schema spelling ayder's tool definitions use. This is google-genai 3.3.0's
+# JSON-Schema spelling ayder's tool definitions use. This is google-genai 3.12.0's
 # ``types.Schema`` field set minus ``additional_properties`` (the Gemini API rejects
 # it: 400 "Unknown name 'additional_properties'") and ``defs``/``ref`` (the SDK cannot
 # take them from ``$defs``/``$ref``). Anything else is dropped.
@@ -171,6 +171,7 @@ class GeminiProvider(AIProvider):
     def _normalize_response(self, response: Any) -> NormalizedStreamChunk:
         """Map Gemini response to normalized format."""
         content = ""
+        reasoning = ""
         tool_calls = []
         
         if not response.candidates:
@@ -179,7 +180,9 @@ class GeminiProvider(AIProvider):
         # A reply cut while the model was still thinking has no content.
         candidate_content = response.candidates[0].content
         for part in (candidate_content.parts if candidate_content else None) or []:
-            if part.text:
+            if part.text and part.thought:
+                reasoning += part.text
+            elif part.text:
                 content += part.text
             elif part.function_call:
                 tool_calls.append(self._function_call_def(part.function_call, part.thought_signature))
@@ -188,6 +191,7 @@ class GeminiProvider(AIProvider):
         usage = {"total_tokens": getattr(response.usage_metadata, "total_token_count", 0)}
         return NormalizedStreamChunk(
             content=content,
+            reasoning=reasoning,
             tool_calls=tool_calls,
             raw_chunk=response,
             usage=usage
@@ -242,6 +246,7 @@ class GeminiProvider(AIProvider):
     def _normalize_chunk(self, chunk: Any) -> NormalizedStreamChunk:
         """Map Gemini stream chunk to normalized format."""
         content = ""
+        reasoning = ""
         tool_calls = []
         usage = None
 
@@ -251,7 +256,9 @@ class GeminiProvider(AIProvider):
         candidate_content = chunk.candidates[0].content
         parts = (candidate_content.parts if candidate_content else None) or []
         for part in parts:
-            if part.text:
+            if part.text and part.thought:
+                reasoning += part.text
+            elif part.text:
                 content += part.text
             elif part.function_call:
                 # Gemini emits complete function calls, not deltas
@@ -265,6 +272,7 @@ class GeminiProvider(AIProvider):
 
         return NormalizedStreamChunk(
             content=content,
+            reasoning=reasoning,
             tool_calls=tool_calls,
             raw_chunk=chunk,
             usage=usage
