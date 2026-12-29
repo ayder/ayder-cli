@@ -131,12 +131,17 @@ _RETRYABLE_NAMES: frozenset[tuple[str, str]] = frozenset({
     ("httpx", "ReadTimeout"),
     ("httpx", "RemoteProtocolError"),
     ("httpx", "TransportError"),
-    # httpx2 — openai 3.x and anthropic 2.x transport; raw errors can escape a stream
+    # httpx2 — openai 3.x, anthropic 2.x and google-genai transport; raw errors can
+    # escape a stream
     ("httpx2", "ConnectError"),
     ("httpx2", "ReadError"),
     ("httpx2", "ReadTimeout"),
     ("httpx2", "RemoteProtocolError"),
     ("httpx2", "TransportError"),
+    # aiohttp — google-genai's transport where it is installed. A refused or lost
+    # connection, and one that drops while the reply is read.
+    ("aiohttp", "ClientConnectionError"),
+    ("aiohttp", "ClientPayloadError"),
     # openai
     ("openai", "APIConnectionError"),
     ("openai", "APITimeoutError"),

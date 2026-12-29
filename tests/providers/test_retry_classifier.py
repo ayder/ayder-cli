@@ -1,4 +1,5 @@
 """Unit tests for retry config and error classifier."""
+import aiohttp
 import httpx
 import httpx2
 import pytest
@@ -44,6 +45,22 @@ def test_classify_httpx2_transport_errors_are_retryable(error_type):
     """openai 3.x and anthropic 2.x run on httpx2; its transport errors retry like httpx's."""
     err = getattr(httpx2, error_type)("transport failure")
     assert classify_error(err) == RetryVerdict.RETRYABLE
+
+
+@pytest.mark.parametrize("err", [
+    aiohttp.ClientConnectorError(None, OSError("connection refused")),
+    aiohttp.ServerDisconnectedError(),
+    aiohttp.ClientPayloadError("Response payload is not completed"),
+], ids=lambda err: type(err).__name__)
+def test_classify_aiohttp_connection_errors_are_retryable(err):
+    """Baseline regression: google-genai uses aiohttp where it is installed, and its connection
+    errors were fatal, unlike those of httpx2."""
+    assert classify_error(err) == RetryVerdict.RETRYABLE
+
+
+def test_classify_aiohttp_invalid_url_is_fatal():
+    """Preservation: a wrong address stays wrong."""
+    assert classify_error(aiohttp.InvalidURL("nowhere")) == RetryVerdict.FATAL
 
 
 def test_classify_value_error_is_fatal():
