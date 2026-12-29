@@ -215,7 +215,8 @@ def classify_error(
     if (
         type(exc).__module__.split(".", 1)[0] == "anthropic"
         and getattr(exc, "status_code", None) == 200
-        and field_at(exc, "body", "error", "type") in _ANTHROPIC_TRANSIENT_TYPES
+        and isinstance(kind := field_at(exc, "body", "error", "type"), str)
+        and kind in _ANTHROPIC_TRANSIENT_TYPES
     ):
         return RetryVerdict.RETRYABLE
     # google-genai raises one ClientError class for every 4xx; only 429 is transient.

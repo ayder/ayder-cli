@@ -132,7 +132,7 @@ def anthropic_call(name: str, arguments: dict) -> httpx.Response:
     ))
 
 
-def anthropic_stream_error(kind: str, shown: str = "") -> httpx.Response:
+def anthropic_stream_error(kind: Any, shown: str = "") -> httpx.Response:
     """A stream that opens, says ``shown`` and then ends with an error event of type ``kind``."""
     start, block, delta, *_ = _ANTHROPIC_EVENTS
     text = [block, {**delta, "delta": {"type": "text_delta", "text": shown}}] if shown else []

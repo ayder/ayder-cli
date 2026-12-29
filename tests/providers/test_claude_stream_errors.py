@@ -60,3 +60,15 @@ async def test_other_errors_in_a_stream_end_the_turn(kind, text, monkeypatch):
 
     assert "".join(shown) == text
     assert len(script.requests) == 1
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("kind", [{"code": "broken"}, ["broken"]], ids=["object", "list"])
+async def test_an_error_of_an_unknown_shape_is_shown_as_it_came(kind, monkeypatch):
+    """Baseline regression: a type that is no text ended the turn with ayder's own TypeError."""
+    script = Script([anthropic_stream_error(kind), stream_ok("anthropic")])
+
+    with pytest.raises(anthropic.APIStatusError, match="broken"):
+        await _ask(monkeypatch, script, [])
+
+    assert len(script.requests) == 1
