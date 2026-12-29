@@ -101,19 +101,22 @@ def test_quoted_prompt_after_options_runs_the_prompt(env, installed):
     assert not _lists_demo(proc.stdout), proc.stdout
 
 
-@pytest.mark.parametrize("words", [
-    "install-plugin {newer} --force", "update-plugin demo", "uninstall-plugin demo", "list-plugins",
-])
-def test_the_commands_from_before_ayder_plugin_do_nothing(env, tmp_path, words):
+@pytest.mark.parametrize("argv, code, says", [
+    (["install-plugin", "{newer}", "--force"], 2, "unrecognized arguments"),
+    (["update-plugin", "demo"], 2, "unrecognized arguments"),
+    (["uninstall-plugin", "demo"], 2, "unrecognized arguments"),
+    (["list-plugins"], 1, "Connection error"),  # a prompt, for a port where nobody listens
+], ids=["install-plugin", "update-plugin", "uninstall-plugin", "list-plugins"])
+def test_the_commands_from_before_ayder_plugin_do_nothing(env, tmp_path, argv, code, says):
     """Baseline regression: the four commands that `ayder plugin` replaced still
     managed plugins. Now they are words like any other, and no plugin changes."""
     newer = write_plugin(tmp_path / "newer", "demo", version="2.0.0")
     installed = write_plugin(env.global_plugins, "demo")
     record_install(env.global_plugins, "demo", version="1.0.0", source=str(newer))
-    proc = env.run("-c", str(env.cfg), *words.format(newer=newer).split())
+    proc = env.run("-c", str(env.cfg), *(word.format(newer=newer) for word in argv))
     assert not _lists_demo(proc.stdout), proc.stdout
     assert 'version = "1.0.0"' in (installed / "plugin.toml").read_text()
-    assert proc.returncode != 0, proc.stdout
+    assert (proc.returncode, says in proc.stderr) == (code, True), proc.stderr
 
 
 def test_help_points_to_plugin_help(env):
