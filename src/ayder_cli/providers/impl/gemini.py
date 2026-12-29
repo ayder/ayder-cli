@@ -75,7 +75,7 @@ def _lookup_failures() -> tuple[type[Exception], ...]:
     return (APIError, *(getattr(module, name) for module, name in loaded if module))
 
 # Keywords a Gemini function declaration's ``parameters`` Schema accepts, in the
-# JSON-Schema spelling ayder's tool definitions use. This is google-genai 3.3.0's
+# JSON-Schema spelling ayder's tool definitions use. This is google-genai 3.12.0's
 # ``types.Schema`` field set minus ``additional_properties`` (the Gemini API rejects
 # it: 400 "Unknown name 'additional_properties'") and ``defs``/``ref`` (the SDK cannot
 # take them from ``$defs``/``$ref``). Anything else is dropped.
