@@ -4,8 +4,7 @@ A text that ends with a line break is shown with an empty row below it. Textual 
 count that row when it copies (Textualize/textual#6708): a selection that starts there ended the
 app with an IndexError, and one that ends there lost most of the line above.
 
-Kind: baseline regression. Environment: the real app in Textual's test driver, with mouse and
-keys; no model is asked. Layer: integration.
+Kind: baseline regression. Layer: tui, with mouse and keys. Environment: local-faked.
 """
 
 from types import SimpleNamespace
@@ -57,6 +56,21 @@ def _message(add: str):
     return show
 
 
+def _result(fill, selector: str):
+    """The box of a tool or an agent, expanded to its whole result."""
+    def show(app):
+        chat = app.query_one(ChatView)
+        fill(chat)
+        chat.toggle_tools_expanded()
+        return selector
+    return show
+
+
+def _tool_result(chat) -> None:
+    chat.tool_started("1", "bash", {"command": "echo hello"})
+    chat.tool_completed("1", "hello\n\n")
+
+
 def _dialog(make, selector: str):
     def show(app):
         app.push_screen(make())
@@ -67,6 +81,9 @@ def _dialog(make, selector: str):
 TEXTS = [
     pytest.param(_message("add_user_message"), "second", id="prompt"),
     pytest.param(_message("add_system_message"), "second", id="system-message"),
+    pytest.param(_result(_tool_result, "ToolBox"), "hello", id="tool-result"),
+    pytest.param(_result(lambda chat: chat.agent_completed(1, "reviewer", "done\n\n", "completed"),
+                         "AgentBox"), "done", id="agent-result"),
     pytest.param(_dialog(lambda: CLIConfirmScreen("file_editor", "Edit", DIFF), "#diff-content"),
                  "+new", id="diff"),
     pytest.param(_dialog(lambda: CLIConfirmScreen("bash", "Run"), "#option-list"),
@@ -90,11 +107,16 @@ async def _shown(app, pilot, show):
 
 
 async def _copied(app, pilot, start, end) -> str:
-    """What Ctrl+C copies after a drag from ``start`` to ``end``, each a widget and an offset."""
+    """What Ctrl+C copies after a drag from ``start`` to ``end``, each a widget and a place in its
+    text, which a border and a padding may surround."""
+    (first, at), (last, to) = [
+        (widget, widget.content_region.offset - widget.region.offset + place)
+        for widget, place in (start, end)
+    ]
     app.copy_to_clipboard("before")
-    await pilot.mouse_down(start[0], offset=start[1])
-    await pilot.hover(end[0], offset=end[1])
-    await pilot.mouse_up(end[0], offset=end[1])
+    await pilot.mouse_down(first, offset=at)
+    await pilot.hover(last, offset=to)
+    await pilot.mouse_up(last, offset=to)
     await pilot.pause()
     assert app.screen.selections, "the drag selected nothing"
     await pilot.press("ctrl+c")

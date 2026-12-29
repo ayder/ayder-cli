@@ -229,7 +229,7 @@ class TextBlock(Static):
         return super().get_selection(selection)
 
 
-class _InChatItem(Static):
+class _InChatItem(TextBlock):
     """An item in the chat: a Static whose Content is rebuilt from its state.
 
     Content, not a Rich renderable, so the mouse can select its text. Live items
