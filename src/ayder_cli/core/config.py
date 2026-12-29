@@ -47,7 +47,7 @@ DEFAULTS: Dict[str, Any] = {
     "gemini": {
         "driver": "google",
         "api_key": "",
-        "model": "gemini-3-flash",
+        "model": "gemini-3.5-flash-lite",
     },
     # Extra [llm.<name>] profiles written into a freshly created config.toml.
     "extra_llm_profiles": {
